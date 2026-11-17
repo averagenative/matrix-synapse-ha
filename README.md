@@ -12,10 +12,14 @@ copy and takes over when the first is lost. It is **active/passive**: only one
 node ever runs Synapse at a time, because two servers answering for the same
 Matrix server name corrupt federation.
 
-- **Manual mode** (two nodes): the standby stays seconds behind, and you fail
-  over with one command.
-- **Automatic mode** (two nodes plus a small witness): leader election and
-  failover with no one awake. Planned.
+| Mode | Nodes | Failover | Status |
+|---|---|---|---|
+| **Pair** | 2 data nodes | Manual: the standby stays seconds behind, and you fail over with one command | Implemented |
+| **Pair + witness** | 2 data nodes and 1 small voter that holds no data | Automatic, by majority vote | Planned |
+| **Trio** | 3 data nodes | Automatic, and a standby remains after one node is lost | Planned |
+
+Each mode builds on the one before it. In every mode only one node serves at a
+time, and automatic modes tolerate the loss of any one node.
 
 It runs in containers on Docker or Podman, and is driven by a single tool,
 `synha`.

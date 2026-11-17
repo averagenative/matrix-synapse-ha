@@ -506,7 +506,15 @@ func nodeConfig(example []byte, set map[string]any) ([]byte, error) {
 				}
 			}
 			if next == nil {
-				return nil, fmt.Errorf("%s: no key %s in the example", key, p)
+				// Optional keys are commented out in the example: add them.
+				if _, isStr := val.(string); !isStr || seq {
+					return nil, fmt.Errorf("%s: no key %s in the example", key, p)
+				}
+				next = &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+				if p == path[len(path)-1] {
+					next = &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str"}
+				}
+				cur.Content = append(cur.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: p}, next)
 			}
 			cur = next
 		}
@@ -579,6 +587,25 @@ func (n *node) composeMust(args ...string) cmdResult {
 // cli runs the engine CLI.
 func (n *node) cli(ctx context.Context, args ...string) (cmdResult, error) {
 	return run(ctx, os.Environ(), n.h.cli, args...)
+}
+
+// setRestart changes a container's restart policy in place. It reports
+// false, having changed nothing, on engines that cannot (Podman before 5.1
+// has no `update --restart`); callers skip the checks that depend on it.
+func (n *node) setRestart(svc, policy string) bool {
+	n.e.t.Helper()
+	ctx, cancel := ctxFor(2 * time.Minute)
+	defer cancel()
+	r, err := n.cli(ctx, "update", "--restart="+policy, n.container(svc))
+	n.e.logf("%s: %s", n, r)
+	if err == nil && r.code != 0 && strings.Contains(r.output(), "unknown flag") {
+		n.e.logf("%s: this engine cannot change a restart policy in place; skipping the check that needs it", n)
+		return false
+	}
+	if err != nil || r.code != 0 {
+		n.e.t.Fatalf("%s: set restart policy of %s to %s: %v\n%s", n, svc, policy, err, r)
+	}
+	return true
 }
 
 func (n *node) cliMust(ctx context.Context, args ...string) cmdResult {

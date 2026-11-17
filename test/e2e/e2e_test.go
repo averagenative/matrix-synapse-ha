@@ -91,17 +91,31 @@ func (c *cluster) bringUp() {
 	a.createFirstNode()
 
 	// init refuses a Synapse container that something else would start.
-	a.cliMust(context.Background(), "update", "--restart=always", a.container(svcSynapse))
-	r := a.synha("init", "--yes")
-	if r.code == 0 || !strings.Contains(r.output(), "restart policy") {
-		t.Fatalf("init with Synapse restart: always must be refused naming the restart policy:\n%s", r)
+	if a.setRestart(svcSynapse, "always") {
+		r := a.synha("init", "--yes")
+		if r.code == 0 || !strings.Contains(r.output(), "restart policy") {
+			t.Fatalf("init with Synapse restart: always must be refused naming the restart policy:\n%s", r)
+		}
+		if st := a.mustStatus(); st.Node.Role != "uninitialized" {
+			t.Fatalf("a refused init changed the role to %s", st.Node.Role)
+		}
+		a.setRestart(svcSynapse, "no")
 	}
-	if st := a.mustStatus(); st.Node.Role != "uninitialized" {
-		t.Fatalf("a refused init changed the role to %s", st.Node.Role)
-	}
-	a.cliMust(context.Background(), "update", "--restart=no", a.container(svcSynapse))
 
-	r = a.synhaOK("init", "--yes")
+	// The same holds for Postgres: a database the engine restarts on its own
+	// could come back as a writable primary on an old leader.
+	if a.setRestart(svcPostgres, "always") {
+		r := a.synha("init", "--yes")
+		if r.code == 0 || !strings.Contains(r.output(), "Postgres container") || !strings.Contains(r.output(), "restart policy") {
+			t.Fatalf("init with Postgres restart: always must be refused naming the container and policy:\n%s", r)
+		}
+		if st := a.mustStatus(); st.Node.Role != "uninitialized" {
+			t.Fatalf("a refused init changed the role to %s", st.Node.Role)
+		}
+		a.setRestart(svcPostgres, "no")
+	}
+
+	r := a.synhaOK("init", "--yes")
 	token := parseToken(r.stdout)
 	if token == "" || !strings.Contains(r.stdout, "Initialised node-a: leader at epoch 1") {
 		t.Fatalf("unexpected init output:\n%s", r)
@@ -547,6 +561,11 @@ func (c *cluster) partition() {
 func (c *cluster) refusals() {
 	t := c.t()
 	a, b := c.a, c.b
+	if c.leader != b {
+		// The partition scenario leaves node B leading; where it is skipped
+		// (the host topology cannot cut the link) get there by switchover.
+		c.switchoverWithTraffic()
+	}
 	if c.leader != b {
 		t.Fatalf("expected %s to be leader", b)
 	}

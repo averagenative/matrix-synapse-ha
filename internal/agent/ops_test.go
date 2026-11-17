@@ -94,6 +94,8 @@ func TestInitRefusals(t *testing.T) {
 		}, "collation"},
 		{"wrong restart policy", nodeOpts{synapseRunning: true, pgRunning: true, pgPrimary: true, restartPolicy: "unless-stopped"},
 			nil, `restart: \"no\"`},
+		{"wrong postgres restart policy", nodeOpts{synapseRunning: true, pgRunning: true, pgPrimary: true, pgRestartPolicy: "always"},
+			nil, `the Postgres container synapse-postgres`},
 		{"postgres not running", nodeOpts{synapseRunning: true, pgPrimary: true}, nil, "Postgres must be running"},
 		{"already initialised", nodeOpts{synapseRunning: true, pgRunning: true, pgPrimary: true,
 			state: &leadership.State{Role: leadership.RoleStandby, Epoch: 3}}, nil, "already has cluster state"},

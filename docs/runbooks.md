@@ -134,8 +134,10 @@ If the leader is still reachable and you want to move leadership, use a
    The command shows the time of the last contact with the old leader, how
    far behind the standby was then, the age of the last replayed transaction,
    and the time of the last media sync. It warns that if the old leader is
-   running, both nodes serve until it can reach this one. Type `yes` to
-   continue.
+   running, both nodes serve until it can reach this one. It also says what
+   the old leader needs afterwards. A leader that `promote` demotes, or that
+   was declared down, does not follow the new leader by itself. It stays out
+   of service until you run `synha rejoin` on it. Type `yes` to continue.
 
    For a script, run `synha promote --confirm-old-leader-down`. That flag is
    the confirmation. The `--yes` flag alone does not confirm that the old
@@ -148,7 +150,9 @@ If the leader is still reachable and you want to move leadership, use a
    ```
 
    If the old leader answers after all, `promote` demotes it first, and
-   allows this only if the standby is an up-to-date streaming replica.
+   allows this only if the standby is an up-to-date streaming replica. After a
+   promotion that involved the old leader, `promote` prints a reminder to run
+   `synha rejoin` on it.
 
 ### Verify
 
@@ -365,8 +369,11 @@ stale node.
    newest data. If the standby is the one you want to keep, run
    `synha switchover` first.
 2. If synchronous replication is on, turn it off before you stop the standby,
-   or writes stall. On the leader, run this in Postgres, using your database
-   superuser:
+   or writes stall. Set `replication.synchronous: false` in the leader's
+   configuration and restart its agent. The agent then clears the setting. To
+   do it by hand instead, run this in Postgres on the leader, using your
+   database superuser (the agent turns it on again if the configuration says
+   `true` and a standby streams):
 
    ```sh
    docker exec synapse-postgres psql -U synapse -c "ALTER SYSTEM RESET synchronous_standby_names"
@@ -421,14 +428,15 @@ The replication settings that `init` applied to Postgres, such as
 
 1. Run `docker ps` or `podman ps`. Synapse and Postgres are running, and the
    `synha-agent` and `synha-sshd` containers are not.
-2. Run `docker inspect` on the Synapse container. The restart policy is the one
-   you set.
+2. Run `docker inspect` on the Synapse and Postgres containers. The restart
+   policy is the one you set.
 3. Check that a client works through the proxy or DNS name.
 
 ### What can go wrong
 
 - **Writes stall.** Synchronous replication is still on and the standby is
-  gone. Run the step that clears `synchronous_standby_names`.
+  gone. Set `replication.synchronous: false` and restart the agent, or run the
+  step that clears `synchronous_standby_names`.
 - **The leader's disk fills with WAL.** The standby's slot still exists. Drop
   it.
 - **You kept the standby's data by mistake.** The standby is behind the leader.

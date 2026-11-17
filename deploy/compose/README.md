@@ -42,10 +42,12 @@ or `podman compose`. Run the commands in this directory.
    Edit `.env`: `PRIVATE_ADDR` (this node's private-link address),
    `POSTGRES_PASSWORD` and `ENGINE_SOCKET` (the comments list the path for each
    engine). Edit `config/config.yaml`: `node_id`, the server name in
-   `sync.config_paths`, and this node's addresses on the private link as the
-   peer reaches them: `listen.advertise` (`PRIVATE_ADDR` and `API_PORT`),
-   `postgres.advertise_address` (`PRIVATE_ADDR` and `POSTGRES_PORT`) and
-   `sync.advertise_address` (`PRIVATE_ADDR` and `SSHD_PORT`).
+   `sync.config_paths`, and `private_address` (the same value as
+   `PRIVATE_ADDR`). From it the agent derives the addresses the peer uses:
+   `listen.advertise` (port 7480), `postgres.advertise_address` (5432) and
+   `sync.advertise_address` (2222). If you changed `API_PORT`,
+   `POSTGRES_PORT` or `SSHD_PORT`, set the matching key explicitly; an
+   explicit key always wins.
 
 3. Generate Synapse's configuration into its data volume. Use your own server
    name:

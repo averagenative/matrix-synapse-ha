@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: init adopts the first node
-`synha init` SHALL turn an existing single-node Synapse deployment into the first cluster node: verify prerequisites, prepare Postgres for replication, verify the Synapse restart policy, validate the node configuration, generate the cluster token and other secrets, and persist role `leader` at epoch 1. It SHALL make no change when a prerequisite check fails.
+`synha init` SHALL turn an existing single-node Synapse deployment into the first cluster node: verify prerequisites, prepare Postgres for replication, verify the Synapse and Postgres restart policies, validate the node configuration, generate the cluster token and other secrets, and persist role `leader` at epoch 1. It SHALL make no change when a prerequisite check fails.
 
 #### Scenario: Healthy existing deployment
 - **WHEN** `init` runs on a server with a working Compose-based Synapse and Postgres
@@ -49,7 +49,7 @@
 - **THEN** the command restarts Synapse on the original leader and reports the failure
 
 ### Requirement: promote performs a manual failover
-`synha promote` SHALL make a standby the leader, subject to the fencing requirements. It SHALL display the replication lag at last contact with the old leader before asking for confirmation. When the current leader is reachable, it SHALL refuse unless this node is an up-to-date streaming replica of that leader.
+`synha promote` SHALL make a standby the leader, subject to the fencing requirements. It SHALL display the replication lag at last contact with the old leader before asking for confirmation. When the current leader is reachable, it SHALL refuse unless this node is an up-to-date streaming replica of that leader. The confirmation prompt and the result SHALL state whether the old leader needs `synha rejoin`, and SHALL NOT claim that it follows the new leader by itself, because a demoted or superseded leader stays out of service until rejoined.
 
 #### Scenario: Promotion after leader loss
 - **WHEN** the leader is down and an operator runs `promote` on the standby and confirms
@@ -58,6 +58,10 @@
 #### Scenario: Stale node against a healthy leader
 - **WHEN** `promote` runs on a node that is not an up-to-date streaming replica while the leader is reachable and healthy
 - **THEN** it refuses, the leader keeps serving, and the message points to `switchover` and `rejoin`
+
+#### Scenario: Prompt about the old leader's next step
+- **WHEN** `promote` asks for confirmation over a reachable leader or an unreachable one
+- **THEN** the prompt says the old leader stays out of service until `synha rejoin` is run on it, and the result repeats it after a successful promotion
 
 #### Scenario: Promote on the leader
 - **WHEN** `promote` runs on a node that is already leader
@@ -80,3 +84,18 @@ Commands that can discard data or bypass a safety check SHALL require interactiv
 #### Scenario: Non-interactive rejoin without a flag
 - **WHEN** `rejoin` runs without a terminal and without the confirmation flag
 - **THEN** it exits with an error and changes nothing
+
+### Requirement: One private address configures the advertise addresses
+The node configuration SHALL accept an optional `private_address` (a host or IP address without a port). When it is set, every advertise address that the configuration leaves empty (`listen.advertise`, `postgres.advertise_address`, `sync.advertise_address`) SHALL be derived from it with its default port, and an address set explicitly SHALL always take precedence. An invalid `private_address` SHALL be rejected with an error that names the field. Configurations without it SHALL behave as before.
+
+#### Scenario: Only the private address is set
+- **WHEN** the configuration sets `private_address: 100.64.0.1` and none of the advertise addresses
+- **THEN** the node advertises `100.64.0.1:7480`, `100.64.0.1:5432` and `100.64.0.1:2222`
+
+#### Scenario: Explicit address wins
+- **WHEN** the configuration sets `private_address` and also `postgres.advertise_address`
+- **THEN** the explicit value is used for Postgres and the others are derived
+
+#### Scenario: Invalid private address
+- **WHEN** `private_address` contains a port or is a wildcard such as `0.0.0.0`
+- **THEN** loading the configuration fails with an error naming `private_address`

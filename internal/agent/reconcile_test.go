@@ -14,6 +14,7 @@ import (
 
 	"github.com/averagenative/matrix-synapse-ha/internal/api"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
+	"github.com/averagenative/matrix-synapse-ha/internal/engine"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
 	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
 )
@@ -424,6 +425,43 @@ func TestReplicationMaintenance(t *testing.T) {
 	}
 }
 
+func TestSynchronousOffIsAuthoritative(t *testing.T) {
+	tests := []struct {
+		name      string
+		sync      bool
+		peer      *PeerInfo
+		start     string
+		wantNames string
+		wantClear bool
+	}{
+		{"off clears a leftover name", false, peerB, `"synha_b"`, "", true},
+		{"off clears with no peer registered", false, nil, `"synha_b"`, "", true},
+		{"off with nothing set does nothing", false, peerB, "", "", false},
+		{"on keeps the name", true, peerB, `"synha_b"`, `"synha_b"`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newWorld(t)
+			opts := nodeOpts{synapseRunning: true, pgRunning: true, pgPrimary: true,
+				state: &leadership.State{Role: leadership.RoleLeader, Epoch: 1}, token: "tok",
+				configure: func(c *config.Config) { c.Replication.Synchronous = tt.sync }}
+			if tt.peer != nil {
+				opts.peer = tt.peer
+			}
+			a := w.addNode("a", opts)
+			a.pg.set(func(p *fakePG) { p.syncNames = tt.start })
+			mark := w.mark()
+			_ = a.tick(t)
+			if a.pg.syncNames != tt.wantNames {
+				t.Fatalf("synchronous_standby_names = %q, want %q", a.pg.syncNames, tt.wantNames)
+			}
+			if got := hasEvent(w.eventsSince(mark), "a:pg.synchronous:"); got != tt.wantClear {
+				t.Fatalf("cleared = %v, want %v", got, tt.wantClear)
+			}
+		})
+	}
+}
+
 func TestRunStopsCleanlyAndLeavesContainers(t *testing.T) {
 	w := newWorld(t)
 	a := w.addNode("a", nodeOpts{synapseRunning: true, pgRunning: true, pgPrimary: true,
@@ -545,6 +583,25 @@ func TestMisconfiguredSynapseIsNotStartedAndReported(t *testing.T) {
 	}
 	if r := a.agent().Status(context.Background()); r.Healthy || r.Node.Synapse.Misconfigured == "" {
 		t.Fatalf("status = %+v", r.Node.Synapse)
+	}
+}
+
+func TestMisconfiguredPostgresIsReported(t *testing.T) {
+	w := newWorld(t)
+	a := w.addNode("a", nodeOpts{synapseRunning: true, pgRunning: true, pgPrimary: true, pgRestartPolicy: "unless-stopped",
+		state: &leadership.State{Role: leadership.RoleLeader, Epoch: 1}})
+	_ = a.tick(t)
+	msg := warningText(a, wPGMisconfigured)
+	for _, want := range []string{"synapse-postgres", "unless-stopped", `restart: "no"`} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("warning %q lacks %q", msg, want)
+		}
+	}
+	// Fixed: the warning goes away.
+	a.fake.Add(engine.Container{Name: "synapse-postgres", Running: true})
+	_ = a.tick(t)
+	if msg := warningText(a, wPGMisconfigured); msg != "" {
+		t.Fatalf("warning still set: %q", msg)
 	}
 }
 

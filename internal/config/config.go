@@ -16,6 +16,14 @@ import (
 // SchemaVersion is the configuration format this build reads and writes.
 const SchemaVersion = 1
 
+// Default ports used to derive advertise addresses from Config.PrivateAddress.
+// They match the reference Compose stack.
+const (
+	DefaultPeerPort     = "7480"
+	DefaultPostgresPort = "5432"
+	DefaultSyncPort     = "2222"
+)
+
 // Values for Runtime.Engine.
 const (
 	EngineAuto   = "auto"
@@ -45,6 +53,13 @@ type Config struct {
 	// ClusterTokenFile holds the shared secret that authenticates agents to
 	// each other.
 	ClusterTokenFile string `yaml:"cluster_token_file"`
+	// PrivateAddress is this node's address on the private link, as a host
+	// or IP without a port. When set, every advertise address that is not
+	// set explicitly is derived from it: listen.advertise with the port of
+	// listen.peer (default 7480), postgres.advertise_address with port 5432,
+	// and sync.advertise_address with port 2222. An explicit setting always
+	// wins. Empty derives nothing.
+	PrivateAddress string `yaml:"private_address"`
 
 	Listen      Listen      `yaml:"listen"`
 	Peer        Peer        `yaml:"peer"`
@@ -277,6 +292,7 @@ func Parse(data []byte) (Config, error) {
 	if err := dec.Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("parse config: %w", err)
 	}
+	cfg.deriveAdvertise()
 	// A container given by label replaces the default container name.
 	normaliseRef(&cfg.Synapse.ContainerRef, data, "synapse")
 	normaliseRef(&cfg.Postgres.ContainerRef, data, "postgres")
@@ -284,6 +300,43 @@ func Parse(data []byte) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// deriveAdvertise fills the advertise addresses that were left empty from
+// PrivateAddress. It does nothing when PrivateAddress is empty or not a valid
+// host, so that Validate reports the real problem.
+func (c *Config) deriveAdvertise() {
+	if c.PrivateAddress == "" || checkPrivateAddress(c.PrivateAddress) != nil {
+		return
+	}
+	if c.Listen.Advertise == "" {
+		port := DefaultPeerPort
+		if _, p, err := net.SplitHostPort(c.Listen.Peer); err == nil && p != "" {
+			port = p
+		}
+		c.Listen.Advertise = net.JoinHostPort(c.PrivateAddress, port)
+	}
+	if c.Postgres.AdvertiseAddress == "" {
+		c.Postgres.AdvertiseAddress = net.JoinHostPort(c.PrivateAddress, DefaultPostgresPort)
+	}
+	if c.Sync.AdvertiseAddress == "" {
+		c.Sync.AdvertiseAddress = net.JoinHostPort(c.PrivateAddress, DefaultSyncPort)
+	}
+}
+
+// checkPrivateAddress accepts a host name or IP address without a port that
+// another machine can connect to.
+func checkPrivateAddress(addr string) error {
+	switch {
+	case strings.TrimSpace(addr) != addr || strings.ContainsAny(addr, " \t/[]"):
+		return fmt.Errorf("%q must be a bare host name or IP address", addr)
+	case net.ParseIP(addr) == nil && strings.Contains(addr, ":"):
+		return fmt.Errorf("%q has a port; give only the address, such as 100.64.0.1", addr)
+	}
+	if ip := net.ParseIP(addr); ip != nil && ip.IsUnspecified() {
+		return fmt.Errorf("%q is a wildcard; give the address the peer connects to", addr)
+	}
+	return nil
 }
 
 // normaliseRef clears a defaulted container name when the file set only a
@@ -330,6 +383,11 @@ func (c Config) Validate() error {
 		add("cluster_token_file is required")
 	}
 
+	if c.PrivateAddress != "" {
+		if err := checkPrivateAddress(c.PrivateAddress); err != nil {
+			add("private_address: %w", err)
+		}
+	}
 	if err := checkHostPort(c.Listen.Peer); err != nil {
 		add("listen.peer: %w", err)
 	}
@@ -392,7 +450,9 @@ func (c Config) Validate() error {
 			add("%s is required", name)
 		}
 	}
-	if err := checkHostPort(c.Postgres.AdvertiseAddress); err != nil {
+	if c.Postgres.AdvertiseAddress == "" {
+		add("postgres.advertise_address is required (or set private_address)")
+	} else if err := checkHostPort(c.Postgres.AdvertiseAddress); err != nil {
 		add("postgres.advertise_address: %w", err)
 	}
 

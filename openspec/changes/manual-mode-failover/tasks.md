@@ -103,8 +103,8 @@
 
 ## 13. Follow-ups found during implementation
 
-- [ ] 13.1 Add a way to turn synchronous replication off through `synha` (today it is only turned on automatically; turning it off needs a manual `ALTER SYSTEM`)
-- [ ] 13.2 Have `init` report the Postgres container's restart policy, and decide whether anything but `no` should be refused
-- [ ] 13.3 Make the `promote` prompt say whether the peer will need `rejoin`, instead of always saying so
-- [ ] 13.4 Reduce the number of addresses a standby's operator must set by hand (derive the advertise addresses from one private address where possible)
+- [x] 13.1 Add a way to turn synchronous replication off through `synha` (today it is only turned on automatically; turning it off needs a manual `ALTER SYSTEM`)
+- [x] 13.2 Have `init` report the Postgres container's restart policy, and decide whether anything but `no` should be refused
+- [x] 13.3 Make the `promote` prompt say whether the peer will need `rejoin`, instead of always saying so
+- [x] 13.4 Reduce the number of addresses a standby's operator must set by hand (derive the advertise addresses from one private address where possible)
 

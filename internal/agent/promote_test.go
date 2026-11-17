@@ -103,7 +103,8 @@ func TestPromoteOverAReachableLeader(t *testing.T) {
 				t.Fatalf("%+v: want confirmation of the takeover, got %v", req, err)
 			}
 			for _, want := range []string{"healthy leader a will be stopped", "bytes of WAL behind",
-				"last successful media sync (2026-", "not copied", "synha switchover"} {
+				"last successful media sync (2026-", "not copied", "synha switchover",
+				"stays out of service as `demoting`", "run `synha rejoin` on it"} {
 				if !strings.Contains(ce.Prompt, want) {
 					t.Errorf("prompt lacks %q:\n%s", want, ce.Prompt)
 				}
@@ -147,8 +148,30 @@ func TestPromoteConfirmations(t *testing.T) {
 		if ev := c.w.eventsSince(mark); len(ev) != 0 {
 			t.Fatalf("changed: %v", ev)
 		}
-		if _, err := c.b.agent().Promote(ctx, PromoteRequest{Confirm: true}); err != nil {
+		if !strings.Contains(ce.Prompt, "out of service until you run `synha rejoin`") {
+			t.Fatalf("a demoting peer's prompt must say it needs rejoin:\n%s", ce.Prompt)
+		}
+		res, err := c.b.agent().Promote(ctx, PromoteRequest{Confirm: true})
+		if err != nil {
 			t.Fatal(err)
+		}
+		if !res.PeerNeedsRejoin {
+			t.Fatal("a demoting peer needs rejoin")
+		}
+	})
+	t.Run("old leader down: the prompt and result say it needs rejoin", func(t *testing.T) {
+		c := newCluster(t)
+		c.settle(t)
+		c.a.kill()
+		_, err := c.b.agent().Promote(ctx, PromoteRequest{})
+		var ce *ConfirmationRequiredError
+		if !errors.As(err, &ce) || !strings.Contains(ce.Prompt, "stays out of service until you run `synha rejoin`") ||
+			!strings.Contains(ce.Prompt, "discards any database changes") {
+			t.Fatalf("prompt = %v", err)
+		}
+		res, err := c.b.agent().Promote(ctx, PromoteRequest{ConfirmOldLeaderDown: true})
+		if err != nil || !res.PeerNeedsRejoin {
+			t.Fatalf("result = %+v, %v", res, err)
 		}
 	})
 	t.Run("old leader down: confirming it is down is the one confirmation", func(t *testing.T) {

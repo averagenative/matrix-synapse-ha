@@ -115,7 +115,15 @@ func TestIntegrationSessionManyQueries(t *testing.T) {
 
 	// 4. A Postgres restart is survived: queries may fail while it is down
 	// but work again afterwards, on a new session.
-	p.h.run(t, "restart", "-t", "10", n.name)
+	// Through the engine API, as the agent does: the CLI cannot restart a
+	// container of a rootless Podman 4 service ("kill network process:
+	// permission denied").
+	if err := n.mgr.Stop(ctx); err != nil {
+		t.Fatalf("stop postgres: %v", err)
+	}
+	if err := n.mgr.Start(ctx); err != nil {
+		t.Fatalf("start postgres: %v", err)
+	}
 	deadline := time.Now().Add(90 * time.Second)
 	for {
 		out, err := q("SELECT 'back'")

@@ -52,7 +52,10 @@ time. One lock serializes the agent's periodic checks and your commands.
 While a command runs, the periodic checks wait.
 
 The agent is also the only thing that starts Synapse. For that reason the
-Synapse container must have `restart: "no"`. The agent starts and stops the
+Synapse container must have `restart: "no"`. The Postgres container must have
+it too, so that a returning old leader's database does not come up as a writable
+primary on its own. `init` and `join` refuse either container otherwise, and
+`status` warns if the policy changes later. The agent starts and stops the
 existing container through the engine API. It does not create the container
 or edit your Compose file. If you stop the agent, it leaves every container as
 it is.
@@ -78,8 +81,8 @@ On a leader, each tick does this:
 5. It announces the node to the traffic backend once Synapse is healthy, and
    withdraws the announcement when Synapse is not.
 6. It keeps the standby's replication slot in place, and turns on synchronous
-   replication when you configure it and the standby is streaming. It never
-   turns synchronous replication off by itself.
+   replication when you configure it and the standby is streaming. When you
+   configure it off, it clears any synchronous setting left in Postgres.
 7. It checks Synapse's health endpoint every `synapse.health_interval`. After
    `synapse.health_failures` failed checks in a row, it restarts Synapse in
    place. The agent never fails over on its own.

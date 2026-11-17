@@ -83,10 +83,12 @@ change your Synapse and Postgres services to meet these requirements:
    anything else, and it prints the change it needs. It never edits your
    Compose file.
 2. Set `restart: "no"` on the Postgres service too. The agent decides when
-   Postgres runs and whether it is a primary or a replica. `init` does not
-   check this setting. If the engine starts Postgres on its own after a
-   reboot, the agent stops it on a standby, but you lose the guarantee that a
-   returning old leader stays down until the agent decides.
+   Postgres runs and whether it is a primary or a replica. `synha init` and
+   `synha join` refuse to continue if the Postgres restart policy is anything
+   else, and print the change they need, as for Synapse. A Postgres that the
+   engine restarts by itself on a returning old leader comes up as a writable
+   primary without the agent deciding so. The agent also warns in `status` if
+   it finds the policy changed later.
 3. Give the Synapse and Postgres containers fixed names, and set the same
    names in `synapse.container` and `postgres.container` in the node
    configuration. The reference stack uses `synapse` and `synapse-postgres`.
@@ -124,9 +126,12 @@ Copy [`config.example.yaml`](../deploy/compose/config.example.yaml) to
 `config/config.yaml` next to your Compose file. Change at least these keys:
 
 - `node_id`: `home`
-- `listen.advertise`: `100.64.0.1:7480`
-- `postgres.advertise_address`: `100.64.0.1:5432`
-- `sync.advertise_address`: `100.64.0.1:2222`
+- `private_address`: `100.64.0.1`. This is the one address you set. The agent
+  derives `listen.advertise` (`100.64.0.1:7480`),
+  `postgres.advertise_address` (`100.64.0.1:5432`) and
+  `sync.advertise_address` (`100.64.0.1:2222`) from it. If you published the
+  agent, Postgres or sync sshd on other host ports, set the matching key
+  yourself. A key you set always wins.
 - `postgres.superuser`: the Postgres role the agent uses
 - `sync.config_paths`: replace `example.org` with your server name, and list
   every file Synapse needs that is not in the database. Include
@@ -219,8 +224,7 @@ File sync copies `homeserver.yaml`, the signing key, and the media from the
 leader after the join, so both nodes have identical files.
 
 In `config/config.yaml` on node B, set a different `node_id` (`vps`) and
-node B's own addresses in `listen.advertise`, `postgres.advertise_address`,
-and `sync.advertise_address`. Set `peer.address` to `100.64.0.1:7480` so that
+`private_address` to node B's private address (`100.64.0.2`). Set `peer.address` to `100.64.0.1:7480` so that
 `join` can read it. Keep `postgres.superuser`, `sync.config_paths`, and
 `sync.media_path` the same as on node A.
 

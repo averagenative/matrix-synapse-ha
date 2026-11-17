@@ -122,16 +122,19 @@ the data. No committed write is then lost in a failover. The cost is that
 writes stall when the standby is unreachable, so Synapse stops accepting
 changes while the link between the nodes is down or the standby is offline.
 
-The agent turns synchronous replication on once the standby is streaming. It
-never turns it off by itself. To turn it off, set `replication.synchronous` to
-`false`, and clear `synchronous_standby_names` in the leader's Postgres. For
-example, run `ALTER SYSTEM SET synchronous_standby_names = ''` and
-`SELECT pg_reload_conf()`. `promote` and `switchover` turn it off on the new
+The configuration decides the mode. When `replication.synchronous` is `true`,
+the agent turns synchronous replication on once the standby is streaming. When
+it is `false`, the leader clears `synchronous_standby_names` and reloads
+Postgres, if it finds the setting still in place. To turn synchronous
+replication off, set `replication.synchronous` to `false` and restart the agent.
+The agent reads its configuration only at start. A standby that drops out does
+not turn synchronous replication off, so writes stall until it returns or you
+change the configuration. `promote` and `switchover` turn it off on the new
 leader, and the agent turns it on again when the old leader streams, if you
 configure it.
 
-`status` shows the replication mode, and warns when synchronous replication is
-on and the standby is not in sync.
+`status` shows the mode that is in effect (`async` or `sync (<standby>)`), and
+warns when synchronous replication is on and the standby is not in sync.
 
 ### Media since the last sync is missing after an unplanned failover
 

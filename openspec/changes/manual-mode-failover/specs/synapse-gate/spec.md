@@ -11,6 +11,17 @@ The Synapse container SHALL be started only by the agent. The agent SHALL verify
 - **WHEN** the agent finds the Synapse container configured with restart policy `always` or `unless-stopped`
 - **THEN** the agent does not start Synapse and reports the misconfiguration in `status`
 
+### Requirement: Agent is the only starter of Postgres
+The agent SHALL verify, with the same check it uses for Synapse, that the container engine will not start or restart the Postgres container on its own (restart policy `no`, and not registered for start at boot). `init` and `join` SHALL refuse to proceed when it could, with an error naming the container, the policy found and the change to make, and the running agent SHALL report the condition in `status`.
+
+#### Scenario: Postgres with a restart policy
+- **WHEN** `init` or `join` finds the Postgres container configured with restart policy `always` or `unless-stopped`
+- **THEN** the command fails without changing anything, and the error names the container, the policy and `restart: "no"`
+
+#### Scenario: Policy changed after init
+- **WHEN** the running agent finds the Postgres container configured to be started by the engine
+- **THEN** `status` shows a warning naming the container and the change to make
+
 ### Requirement: Synapse runs only on the confirmed leader
 The agent SHALL start Synapse only when the node's role is `leader`, the fencing checks have passed, and the local Postgres is a writable primary. The agent SHALL stop Synapse whenever any of these stops being true.
 

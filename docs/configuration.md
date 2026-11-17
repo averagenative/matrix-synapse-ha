@@ -27,9 +27,10 @@ else is normally the same on both.
 | Key | Why it differs |
 | --- | --- |
 | `node_id` | Must be unique in the cluster. |
-| `listen.advertise` | This node's private address and API port. |
-| `postgres.advertise_address` | This node's private address and Postgres port. |
-| `sync.advertise_address` | This node's private address and sync sidecar port. |
+| `private_address` | This node's private address. The usual way to set the three advertise addresses below. |
+| `listen.advertise` | This node's private address and API port. Derived from `private_address` when not set. |
+| `postgres.advertise_address` | This node's private address and Postgres port. Derived from `private_address` when not set. |
+| `sync.advertise_address` | This node's private address and sync sidecar port. Derived from `private_address` when not set. |
 | `peer.address` | The other node's API address, used by `join`. |
 
 ## Top level
@@ -49,7 +50,8 @@ The agent's own endpoints.
 | --- | --- | --- |
 | `listen.peer` | none, required | The `host:port` where the agent serves the inter-agent API. Use an address on the private link, never a public one. In a container, use `0.0.0.0:7480`, and publish the port on the private address in Compose. |
 | `listen.control` | `/run/synha/control.sock` | The Unix socket that the `synha` commands use to reach the local agent. It has no token, so protect access to it with file permissions. |
-| `listen.advertise` | empty, means `listen.peer` | The `host:port` where the peer reaches this node's API. Required when `listen.peer` binds every interface, because the peer cannot connect to `0.0.0.0`. It must name a specific host. |
+| `private_address` | empty | This node's address on the private link: a host name or IP address, with no port. When set, any advertise address you leave empty is derived from it: `listen.advertise` with the port of `listen.peer` (`7480` if that has none), `postgres.advertise_address` with port `5432`, and `sync.advertise_address` with port `2222`. An address you set explicitly always wins, so set it yourself if you publish a service on a different host port. It must not be a wildcard such as `0.0.0.0`. |
+| `listen.advertise` | empty; derived from `private_address` if set, otherwise `listen.peer` | The `host:port` where the peer reaches this node's API. Required when `listen.peer` binds every interface, because the peer cannot connect to `0.0.0.0`. It must name a specific host. |
 
 ## `peer`
 
@@ -100,7 +102,7 @@ Access to the Postgres container and the Synapse database. Set `container` or
 | `postgres.superuser` | `postgres` | The role the agent uses for administration, through the local socket inside the container. The reference stack uses `synapse`. |
 | `postgres.replication_user` | `synha_repl` | The role the standby streams as. `init` creates it. |
 | `postgres.replication_password_file` | `/etc/synha/replication-password` | The file that holds the replication role's password. `init` creates it, and `join` writes it. |
-| `postgres.advertise_address` | none, required | The `host:port` where the peer reaches this node's Postgres over the private link. |
+| `postgres.advertise_address` | empty; required unless `private_address` is set | The `host:port` where the peer reaches this node's Postgres over the private link. |
 
 ## `replication`
 
@@ -108,7 +110,7 @@ Streaming replication.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `replication.synchronous` | `false` | When `true`, commits wait for the standby. This avoids losing writes in a failover, and writes stall while the standby is unreachable. The agent turns it on once the standby streams and never turns it off by itself. See [data-loss caveats](failure-modes.md#synchronous-replication-avoids-the-loss-and-costs-availability). |
+| `replication.synchronous` | `false` | When `true`, commits wait for the standby. This avoids losing writes in a failover, and writes stall while the standby is unreachable. The configured value is authoritative: when `true`, the agent turns it on once the standby streams. When `false`, the leader clears any `synchronous_standby_names` it finds and reloads Postgres. To change it, edit the file and restart the agent. `status` shows the mode in effect. See [data-loss caveats](failure-modes.md#synchronous-replication-avoids-the-loss-and-costs-availability). |
 | `replication.max_slot_wal_keep_size` | `8GB` | The most WAL the leader keeps for an offline standby, in Postgres size syntax. When the standby falls further behind, Postgres invalidates the slot and you must run `synha rejoin` on the standby. Required. |
 | `replication.switchover_max_lag_bytes` | `16777216` (16 MiB) | The most lag that a switchover accepts in its preflight check. `promote` also uses it to decide whether a node is up to date enough to take over from a running leader. Must not be negative. |
 
@@ -125,7 +127,7 @@ File replication from the leader to the standby.
 | `sync.max_delete` | `1000` | A cycle that would delete more files than this stops before it deletes any. Must not be negative. |
 | `sync.warn_after` | `10m` | `status` warns when no cycle has succeeded for this long. |
 | `sync.target` | empty | The peer's sync endpoint as `host:port`. Empty means use the value learned at `join`. Set it only to override. |
-| `sync.advertise_address` | empty | The `host:port` where the peer reaches this node's sync sidecar. Empty means the host of this node's API address with port `2222`. It must name a specific host. |
+| `sync.advertise_address` | empty | The `host:port` where the peer reaches this node's sync sidecar. Empty means `private_address` with port `2222`, or, without it, the host of this node's API address with port `2222`. It must name a specific host. |
 | `sync.key_file` | `/etc/synha/sync_ed25519` | This node's private key for sync. `init` or `join` creates it, with the public key next to it as `.pub`. |
 | `sync.host_key_file` | empty | This node's sidecar public host key, as the agent sees it. The agent gives it to the peer at `join` so the peer can pin it. |
 | `sync.authorized_keys_file` | empty, means `sync_authorized_keys` in `state_dir` | The file where the agent writes the restricted key line that the sidecar reads. |

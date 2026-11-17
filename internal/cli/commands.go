@@ -224,6 +224,9 @@ func (a *app) promoteCommand() *cobra.Command {
 			if res.ReplayAge != "" {
 				out.f("Last replayed transaction was %s old.\n", res.ReplayAge)
 			}
+			if res.PeerNeedsRejoin {
+				out.f("The old leader does not follow by itself: run `synha rejoin` on it to make it a standby.\n")
+			}
 			if !res.SynapseRunning {
 				out.f("Synapse is not running yet; see `synha status`.\n")
 			}

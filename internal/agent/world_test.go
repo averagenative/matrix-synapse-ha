@@ -277,8 +277,10 @@ type nodeOpts struct {
 	pgPrimary      bool
 	pgEmpty        bool
 	restartPolicy  string
-	configure      func(*config.Config)
-	newPeer        func(address, token string) PeerClient
+	// pgRestartPolicy is the Postgres container's restart policy.
+	pgRestartPolicy string
+	configure       func(*config.Config)
+	newPeer         func(address, token string) PeerClient
 	// state, peer and token seed the node's durable files before its
 	// agent first starts.
 	state *leadership.State
@@ -317,6 +319,7 @@ func (w *world) addNode(id string, o nodeOpts) *node {
 	n := &node{w: w, id: id, cfg: cfg, logs: &syncBuffer{}, ln: ln, newPeer: o.newPeer}
 	n.fake = enginetest.New(engine.KindDocker)
 	n.fake.Add(engine.Container{Name: "synapse", Running: o.synapseRunning, RestartPolicy: o.restartPolicy})
+	n.fake.Add(engine.Container{Name: "synapse-postgres", Running: o.pgRunning, RestartPolicy: o.pgRestartPolicy})
 	n.eng = &recEngine{Fake: n.fake, n: n}
 	n.pg = &fakePG{w: w, id: id, addr: cfg.Postgres.AdvertiseAddress, running: o.pgRunning, primary: o.pgPrimary,
 		empty: o.pgEmpty, slots: map[string]bool{}, timeline: 1, control: "shut down",

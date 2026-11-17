@@ -11,6 +11,7 @@ import (
 
 	"github.com/averagenative/matrix-synapse-ha/internal/api"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
+	"github.com/averagenative/matrix-synapse-ha/internal/engine"
 	"github.com/averagenative/matrix-synapse-ha/internal/fencing"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
 	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
@@ -85,7 +86,7 @@ func (a *Agent) Init(ctx context.Context, req InitRequest) (InitResult, error) {
 	if err := a.requireUninitialized(); err != nil {
 		return res, err
 	}
-	if err := a.checkSynapseContainer(ctx); err != nil {
+	if err := a.checkManagedContainers(ctx); err != nil {
 		return res, err
 	}
 	pg := a.postgres()
@@ -238,16 +239,26 @@ func (a *Agent) requireUninitialized() error {
 	return nil
 }
 
-// checkSynapseContainer verifies that only synha will start Synapse.
-func (a *Agent) checkSynapseContainer(ctx context.Context) error {
-	ct, err := a.eng.Find(ctx, a.synapseRef)
+// checkManagedContainers verifies that only synha will start Synapse and
+// Postgres.
+func (a *Agent) checkManagedContainers(ctx context.Context) error {
+	if err := a.checkAutoStart(ctx, "Synapse", a.synapseRef); err != nil {
+		return err
+	}
+	return a.checkAutoStart(ctx, "Postgres", a.postgresRef)
+}
+
+// checkAutoStart refuses a container that the engine could start or restart
+// on its own.
+func (a *Agent) checkAutoStart(ctx context.Context, what string, r engine.Ref) error {
+	ct, err := a.eng.Find(ctx, r)
 	if err != nil {
-		return refuse("cannot find the Synapse container: %v", err)
+		return refuse("cannot find the %s container: %v", what, err)
 	}
 	if auto, why := a.eng.AutoStart(ct); auto {
-		return refuse("the Synapse container %s would be started by something other than synha: %s. "+
-			"Set `restart: \"no\"` on the Synapse service in your compose file and recreate the container; nothing was changed",
-			ct.Name, why)
+		return refuse("the %s container %s would be started by something other than synha: %s. "+
+			"Set `restart: \"no\"` on the %s service in your compose file and recreate the container; nothing was changed",
+			what, ct.Name, why, what)
 	}
 	return nil
 }
@@ -309,7 +320,7 @@ func (a *Agent) Join(ctx context.Context, req JoinRequest) (JoinResult, error) {
 	case ls.Role != string(leadership.RoleLeader):
 		return res, refuse("node %s at %s is %s, not leader; join the leader", ls.NodeID, req.Peer, ls.Role)
 	}
-	if err := a.checkSynapseContainer(ctx); err != nil {
+	if err := a.checkManagedContainers(ctx); err != nil {
 		return res, err
 	}
 	pg := a.postgres()
@@ -609,9 +620,13 @@ type PromoteResult struct {
 	ReplayAge string `json:"replay_age,omitempty"`
 	// LagBytesAtLastContact is how far behind this node was the last time
 	// the peer answered, or -1 when unknown.
-	LagBytesAtLastContact int64    `json:"lag_bytes_at_last_contact"`
-	SynapseRunning        bool     `json:"synapse_running"`
-	Warnings              []string `json:"warnings,omitempty"`
+	LagBytesAtLastContact int64 `json:"lag_bytes_at_last_contact"`
+	SynapseRunning        bool  `json:"synapse_running"`
+	// PeerNeedsRejoin is set when the old leader will not follow this node
+	// by itself: it was demoted or may be running, and `synha rejoin` on it
+	// is the way back.
+	PeerNeedsRejoin bool     `json:"peer_needs_rejoin,omitempty"`
+	Warnings        []string `json:"warnings,omitempty"`
 }
 
 // Promote makes this standby or demoting node the leader (D15), fencing
@@ -669,6 +684,7 @@ func (a *Agent) Promote(ctx context.Context, req PromoteRequest) (PromoteResult,
 		}
 		demote = true
 		res.OldLeader = "demoted"
+		res.PeerNeedsRejoin = true
 	case fencing.PromoteProceed:
 		switch {
 		case o.peer.Reachable:
@@ -682,10 +698,12 @@ func (a *Agent) Promote(ctx context.Context, req PromoteRequest) (PromoteResult,
 				demote = true
 				res.OldLeader = "peer fenced"
 			}
+			res.PeerNeedsRejoin = demote || o.peer.Role == leadership.RoleDemoting
 		default:
 			// The operator declared the old leader down, which is also the
 			// confirmation of the promotion.
 			res.OldLeader = "declared down by the operator"
+			res.PeerNeedsRejoin = true
 			log.Warn("operator override: promoting without fencing the old leader",
 				"check", "promotion fence", "time", a.now().UTC().Format(time.RFC3339),
 				"role", st.Role, "epoch", st.Epoch, "peer_error", errString(o.peerErr),
@@ -823,6 +841,8 @@ func (a *Agent) takeoverPrompt(o observation, lag int64, res PromoteResult, newE
 	}
 	b.WriteString("; the leader's remaining WAL is replayed here before promotion.\n")
 	b.WriteString(syncNote(o.peerState, true) + "\n")
+	fmt.Fprintf(&b, "%s then stays out of service as `demoting`, with Synapse and Postgres stopped. It does not follow "+
+		"this node by itself: run `synha rejoin` on it to make it a standby.\n", o.peer.NodeID)
 	fmt.Fprintf(&b, "For a planned move, `synha switchover` on %s is the right command.", o.peer.NodeID)
 	return b.String()
 }
@@ -843,7 +863,13 @@ func (a *Agent) peerNotLeaderPrompt(o observation, res PromoteResult, newEpoch u
 	if res.ReplayAge != "" {
 		fmt.Fprintf(&b, "The last transaction replayed here committed %s ago.\n", res.ReplayAge)
 	}
-	b.WriteString("Database changes the peer has and this node lacks are lost; the peer must then be rejoined.\n")
+	switch {
+	case ps.SynapseRunning || ps.PostgresWritable:
+		b.WriteString("Database changes the peer has and this node lacks are lost. Once it is stopped it stays out of " +
+			"service until you run `synha rejoin` on it.\n")
+	case ps.Role == string(leadership.RoleDemoting):
+		b.WriteString("The peer is out of service until you run `synha rejoin` on it.\n")
+	}
 	b.WriteString(syncNote(ps, true))
 	return b.String()
 }
@@ -896,7 +922,9 @@ func (a *Agent) downPrompt(d fencing.PromoteDecision, res PromoteResult, o obser
 	a.mu.Unlock()
 	b.WriteString(syncNote(last, known) + "\n")
 	fmt.Fprintf(&b, "This node becomes leader at epoch %d. If the old leader is still running, both nodes serve "+
-		"until it can reach this one again. Power it off or isolate it first.", d.ClusterEpoch+1)
+		"until it can reach this one again. Power it off or isolate it first.\n", d.ClusterEpoch+1)
+	b.WriteString("When the old leader comes back it stands down at the higher epoch and stays out of service until you " +
+		"run `synha rejoin` on it, which discards any database changes it has that this node lacks.")
 	return b.String()
 }
 

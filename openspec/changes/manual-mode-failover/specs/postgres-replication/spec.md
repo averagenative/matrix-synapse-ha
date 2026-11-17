@@ -53,3 +53,11 @@ The system SHALL use asynchronous replication by default and SHALL support a con
 #### Scenario: Synchronous mode with the standby down
 - **WHEN** synchronous mode is enabled and the standby is unreachable
 - **THEN** `status` reports that writes are blocked waiting for the standby and names the setting responsible
+
+#### Scenario: Synchronous mode configured off while Postgres still names a standby
+- **WHEN** the leader is running with synchronous mode configured off and Postgres has `synchronous_standby_names` set outside a promotion or switchover
+- **THEN** the leader clears the setting, reloads the configuration, and `status` shows asynchronous mode
+
+#### Scenario: Synchronous mode configured on
+- **WHEN** synchronous mode is configured on and the standby is streaming
+- **THEN** the leader sets `synchronous_standby_names` to that standby and `status` shows synchronous mode

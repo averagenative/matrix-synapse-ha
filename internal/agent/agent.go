@@ -74,17 +74,18 @@ type Agent struct {
 	now  func() time.Time
 	tick time.Duration
 
-	lead       Leadership
-	eng        engine.Engine
-	gate       Gate
-	traffic    traffic.Backend
-	creds      Credentials
-	newPG      func(string) Postgres
-	newPeer    func(address, token string) PeerClient
-	newSyncer  func(PeerInfo) (Syncer, error)
-	registry   *PeerRegistry
-	synapseRef engine.Ref
-	warn       *warnings
+	lead        Leadership
+	eng         engine.Engine
+	gate        Gate
+	traffic     traffic.Backend
+	creds       Credentials
+	newPG       func(string) Postgres
+	newPeer     func(address, token string) PeerClient
+	newSyncer   func(PeerInfo) (Syncer, error)
+	registry    *PeerRegistry
+	synapseRef  engine.Ref
+	postgresRef engine.Ref
+	warn        *warnings
 
 	// sem serialises reconcile ticks and operations.
 	sem chan struct{}
@@ -295,23 +296,24 @@ func NewWithDeps(d Deps) (*Agent, error) {
 		tick = DefaultTickInterval
 	}
 	a := &Agent{
-		cfg:        d.Config,
-		log:        log.With("node", d.Config.NodeID),
-		now:        now,
-		tick:       tick,
-		lead:       d.Leadership,
-		eng:        d.Engine,
-		gate:       d.Gate,
-		traffic:    d.Traffic,
-		creds:      d.Credentials,
-		newPG:      d.NewPostgres,
-		newPeer:    d.NewPeer,
-		newSyncer:  d.NewSyncer,
-		registry:   NewPeerRegistry(d.Config.StateDir),
-		synapseRef: ref(d.Config.Synapse.ContainerRef),
-		warn:       newWarnings(now),
-		sem:        make(chan struct{}, 1),
-		pg:         d.Postgres,
+		cfg:         d.Config,
+		log:         log.With("node", d.Config.NodeID),
+		now:         now,
+		tick:        tick,
+		lead:        d.Leadership,
+		eng:         d.Engine,
+		gate:        d.Gate,
+		traffic:     d.Traffic,
+		creds:       d.Credentials,
+		newPG:       d.NewPostgres,
+		newPeer:     d.NewPeer,
+		newSyncer:   d.NewSyncer,
+		registry:    NewPeerRegistry(d.Config.StateDir),
+		synapseRef:  ref(d.Config.Synapse.ContainerRef),
+		postgresRef: ref(d.Config.Postgres.ContainerRef),
+		warn:        newWarnings(now),
+		sem:         make(chan struct{}, 1),
+		pg:          d.Postgres,
 	}
 	a.warn.set(wLinger, d.LingerWarning)
 	if config.IsWildcardHost(d.Config.Listen.Peer) && d.Config.Listen.Advertise == "" {

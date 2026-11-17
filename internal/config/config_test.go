@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -115,6 +116,54 @@ func TestValidateErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPrivateAddressDerivesAdvertiseAddresses(t *testing.T) {
+	base := "node_id: a\nprivate_address: %s\nlisten:\n  peer: 0.0.0.0:7480\n"
+	tests := []struct {
+		name                string
+		yaml                string
+		api, postgres, sync string
+		wantErr             string
+	}{
+		{"all derived", fmt.Sprintf(base, "100.64.0.1"), "100.64.0.1:7480", "100.64.0.1:5432", "100.64.0.1:2222", ""},
+		{"ipv6", fmt.Sprintf(base, "fd00::1"), "[fd00::1]:7480", "[fd00::1]:5432", "[fd00::1]:2222", ""},
+		{"host name", fmt.Sprintf(base, "node-a.internal"), "node-a.internal:7480", "node-a.internal:5432", "node-a.internal:2222", ""},
+		{"api port follows listen.peer", "node_id: a\nprivate_address: 10.0.0.1\nlisten:\n  peer: 0.0.0.0:9000\n",
+			"10.0.0.1:9000", "10.0.0.1:5432", "10.0.0.1:2222", ""},
+		{"explicit settings win", fmt.Sprintf(base, "100.64.0.1") +
+			"  advertise: 9.9.9.9:1\npostgres:\n  advertise_address: 9.9.9.9:2\nsync:\n  advertise_address: 9.9.9.9:3\n",
+			"9.9.9.9:1", "9.9.9.9:2", "9.9.9.9:3", ""},
+		{"one explicit, others derived", fmt.Sprintf(base, "100.64.0.1") + "postgres:\n  advertise_address: 100.64.0.1:6000\n",
+			"100.64.0.1:7480", "100.64.0.1:6000", "100.64.0.1:2222", ""},
+		{"with a port", fmt.Sprintf(base, "100.64.0.1:7480"), "", "", "", "private_address"},
+		{"wildcard", fmt.Sprintf(base, "0.0.0.0"), "", "", "", "private_address"},
+		{"with a path", fmt.Sprintf(base, "a/b"), "", "", "", "private_address"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(tt.yaml))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("want an error naming %q, got %v", tt.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Listen.Advertise != tt.api || cfg.Postgres.AdvertiseAddress != tt.postgres || cfg.Sync.AdvertiseAddress != tt.sync {
+				t.Errorf("advertise = %q, %q, %q; want %q, %q, %q", cfg.Listen.Advertise, cfg.Postgres.AdvertiseAddress,
+					cfg.Sync.AdvertiseAddress, tt.api, tt.postgres, tt.sync)
+			}
+		})
+	}
+	t.Run("without it postgres.advertise_address is still required", func(t *testing.T) {
+		_, err := Parse([]byte("node_id: a\nlisten:\n  peer: 1.2.3.4:1\n"))
+		if err == nil || !strings.Contains(err.Error(), "postgres.advertise_address") {
+			t.Fatalf("err = %v", err)
+		}
+	})
 }
 
 func TestValidateReportsAllProblems(t *testing.T) {

@@ -48,6 +48,7 @@ func (a *Agent) reconcile(ctx context.Context) error {
 		return nil
 	}
 	a.warn.clear(wState)
+	a.checkPostgresAutoStart(ctx)
 
 	switch st.Role {
 	case leadership.RoleLeader:
@@ -248,9 +249,29 @@ func (a *Agent) ensurePrimary(ctx context.Context) (bool, error) {
 }
 
 // maintainReplication keeps the standby's slot in place and turns
-// synchronous replication on once the standby streams, if configured. It
-// never turns synchronous replication off.
+// synchronous replication on once the standby streams, if configured. The
+// configured value is authoritative in both directions: when
+// replication.synchronous is off and Postgres still names a synchronous
+// standby (left by an earlier configuration), it is cleared. A standby that
+// merely drops out never turns synchronous replication off; only the
+// configuration does.
 func (a *Agent) maintainReplication(ctx context.Context, snap pgSnapshot) error {
+	var errs []error
+	if !a.cfg.Replication.Synchronous && snap.err == nil && snap.status.Running && snap.status.SynchronousNames != "" {
+		a.log.Info("turning synchronous replication off: replication.synchronous is false",
+			"was", snap.status.SynchronousNames)
+		if err := a.postgres().SetSynchronous(ctx, ""); err != nil {
+			errs = append(errs, err)
+		}
+		snap.status.SynchronousNames = ""
+	}
+	if err := a.maintainSlotAndSync(ctx, snap); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func (a *Agent) maintainSlotAndSync(ctx context.Context, snap pgSnapshot) error {
 	_, info := a.peerClient()
 	if info == nil {
 		a.warn.clear(wReplication)
@@ -618,6 +639,24 @@ func (a *Agent) synapseWarnings(gst synapse.Status, err error) {
 	} else {
 		a.warn.clear(wSynapse)
 	}
+}
+
+// checkPostgresAutoStart warns when the engine would start the Postgres
+// container on its own. A Postgres that restarts by itself on a former
+// leader comes up as a writable primary without the agent deciding so. A
+// container that cannot be found is left to the Postgres status check.
+func (a *Agent) checkPostgresAutoStart(ctx context.Context) {
+	ct, err := a.eng.Find(ctx, a.postgresRef)
+	if err != nil {
+		a.warn.clear(wPGMisconfigured)
+		return
+	}
+	if auto, why := a.eng.AutoStart(ct); auto {
+		a.warn.set(wPGMisconfigured, "the Postgres container "+ct.Name+" is misconfigured: "+why+
+			". Set `restart: \"no\"` on the Postgres service and recreate the container; the engine could start it as a writable primary without synha deciding")
+		return
+	}
+	a.warn.clear(wPGMisconfigured)
 }
 
 func (a *Agent) syncWarnings() {

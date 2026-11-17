@@ -6,6 +6,14 @@ version: 1
 # Unique in the cluster, e.g. "home" and "vps".
 node_id: home
 
+# This node's address on the private link, the same as PRIVATE_ADDR in .env:
+# a host or IP, no port. The addresses the peer uses to reach this node are
+# derived from it unless you set them below: listen.advertise (port 7480),
+# postgres.advertise_address (5432) and sync.advertise_address (2222). If you
+# change API_PORT, POSTGRES_PORT or SSHD_PORT in .env, set the matching key
+# explicitly; an explicit key always wins.
+private_address: 100.64.0.1
+
 # Paths inside the agent container; they match the mounts in compose.yaml.
 state_dir: /var/lib/synha
 cluster_token_file: /etc/synha/cluster-token
@@ -16,8 +24,9 @@ listen:
   # PRIVATE_ADDR only, so it is not reachable elsewhere.
   peer: 0.0.0.0:7480
   # What the peer is told to connect to: this node's PRIVATE_ADDR:API_PORT.
-  # Required with the wildcard above.
-  advertise: 100.64.0.1:7480
+  # Derived from private_address when not set. Required with the wildcard
+  # above if private_address is not set.
+  #advertise: 100.64.0.1:7480
   control: /run/synha/control.sock
 
 peer:
@@ -52,9 +61,12 @@ postgres:
   replication_user: synha_repl
   replication_password_file: /etc/synha/replication-password
   # This node's PRIVATE_ADDR and POSTGRES_PORT, as the peer reaches them.
-  advertise_address: 100.64.0.1:5432
+  # Derived from private_address (port 5432) when not set.
+  #advertise_address: 100.64.0.1:5432
 
 replication:
+  # The value here is authoritative: false makes the leader clear any
+  # synchronous_standby_names it finds. Change it by editing and restarting the agent.
   synchronous: false
   max_slot_wal_keep_size: 8GB
   switchover_max_lag_bytes: 16777216
@@ -73,8 +85,9 @@ sync:
   media_path: /data/media_store
   max_delete: 1000
   # Where the peer reaches this node's sync-sshd sidecar: this node's
-  # PRIVATE_ADDR:SSHD_PORT. It is given to the peer at join.
-  advertise_address: 100.64.0.1:2222
+  # PRIVATE_ADDR:SSHD_PORT. It is given to the peer at join. Derived from
+  # private_address (port 2222) when not set.
+  #advertise_address: 100.64.0.1:2222
   # The peer's sidecar is learned at join (peer.json); set this only to
   # override it.
   target: ""

@@ -14,13 +14,13 @@
 
 ## 3. Container runtime and Synapse gate
 
-- [ ] 3.1 Define the `runtime` interface (find by name or label, inspect, start, stop with timeout, kill, exec, run one-shot, events) and implement the Docker driver
-- [ ] 3.1a Implement the Podman driver over the Docker-compatible API: rootful and rootless socket discovery, boot-start check, behavioural differences
-- [ ] 3.1b Implement engine detection and the no-usable-engine error; check user lingering for rootless Podman
-- [ ] 3.2 Implement restart-policy verification and the refusal path
-- [ ] 3.3 Implement the gate: start only when leader, fence passed and Postgres writable; bounded stop with kill and verification
-- [ ] 3.4 Implement health polling and in-place restart on the leader
-- [ ] 3.5 Enforce "stop Synapse if running while not leader" on every reconcile tick
+- [x] 3.1 Define the `runtime` interface (find by name or label, inspect, start, stop with timeout, kill, exec, run one-shot, events) and implement the Docker driver
+- [x] 3.1a Implement the Podman driver over the Docker-compatible API: rootful and rootless socket discovery, boot-start check, behavioural differences
+- [x] 3.1b Implement engine detection and the no-usable-engine error; check user lingering for rootless Podman
+- [x] 3.2 Implement restart-policy verification and the refusal path
+- [x] 3.3 Implement the gate: start only when leader, fence passed and Postgres writable; bounded stop with kill and verification
+- [x] 3.4 Implement health polling and in-place restart on the leader
+- [x] 3.5 Enforce "stop Synapse if running while not leader" on every reconcile tick
 - [ ] 3.6 Unit tests for the gate against a fake runtime, plus integration tests of both drivers against real Docker and real Podman
 
 ## 4. Postgres replication

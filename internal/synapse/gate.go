@@ -1,0 +1,347 @@
+// Package synapse supervises the Synapse container.
+//
+// The Gate is the only thing that starts Synapse. It starts it when, and
+// only when, this node is the confirmed leader with a writable database,
+// and it stops it the moment that stops being true.
+package synapse
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/averagenative/matrix-synapse-ha/internal/engine"
+)
+
+// Conditions are the facts that must all hold for Synapse to run.
+type Conditions struct {
+	// Leader is whether the leadership provider reports this node as leader.
+	Leader bool
+	// FencePassed is whether the fencing checks allow serving.
+	FencePassed bool
+	// PostgresWritable is whether the local Postgres is a writable primary.
+	PostgresWritable bool
+}
+
+// Allowed reports whether Synapse may run.
+func (c Conditions) Allowed() bool {
+	return c.Leader && c.FencePassed && c.PostgresWritable
+}
+
+func (c Conditions) reason() string {
+	switch {
+	case !c.Leader:
+		return "node is not leader"
+	case !c.FencePassed:
+		return "fencing has not confirmed leadership"
+	case !c.PostgresWritable:
+		return "local Postgres is not a writable primary"
+	}
+	return ""
+}
+
+// Status is what the gate last observed and did.
+type Status struct {
+	// Found is false when the Synapse container could not be located.
+	Found   bool
+	Running bool
+	// Healthy is whether the last health check passed. It is meaningful
+	// only while Running.
+	Healthy bool
+	// Misconfigured is non-empty when the container would be started by
+	// something other than the agent. The gate does not start it then.
+	Misconfigured string
+	// Reason says why Synapse is not running, when it is not.
+	Reason string
+	// ConsecutiveFailures counts failed health checks since the last pass.
+	ConsecutiveFailures int
+	// Restarts counts in-place restarts after health failures.
+	Restarts  int
+	LastStart time.Time
+	LastError string
+}
+
+// HealthChecker probes Synapse.
+type HealthChecker interface {
+	Check(ctx context.Context) error
+}
+
+// HTTPHealth checks Synapse's /health endpoint.
+type HTTPHealth struct {
+	URL    string
+	Client *http.Client
+}
+
+// Check implements HealthChecker.
+func (h HTTPHealth) Check(ctx context.Context) error {
+	client := h.Client
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.URL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("health endpoint returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// Options configure a Gate.
+type Options struct {
+	Ref engine.Ref
+	// StopTimeout is how long a graceful stop may take before a kill.
+	StopTimeout time.Duration
+	// HealthInterval is the minimum time between health checks.
+	HealthInterval time.Duration
+	// HealthFailures is how many consecutive failures trigger a restart.
+	HealthFailures int
+	// StartupGrace is how long after a start failures are not counted.
+	StartupGrace time.Duration
+	// VerifyTimeout bounds waiting for a killed container to disappear.
+	// Zero means 10 seconds.
+	VerifyTimeout time.Duration
+
+	Logger *slog.Logger
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
+}
+
+// Gate starts and stops the Synapse container according to Conditions.
+type Gate struct {
+	eng    engine.Engine
+	health HealthChecker
+	opts   Options
+	log    *slog.Logger
+	now    func() time.Time
+
+	mu        sync.Mutex
+	status    Status
+	lastCheck time.Time
+}
+
+// NewGate returns a Gate. It does nothing until Reconcile is called.
+func NewGate(eng engine.Engine, health HealthChecker, opts Options) *Gate {
+	if opts.VerifyTimeout <= 0 {
+		opts.VerifyTimeout = 10 * time.Second
+	}
+	if opts.HealthFailures < 1 {
+		opts.HealthFailures = 1
+	}
+	log := opts.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Gate{eng: eng, health: health, opts: opts, log: log.With("component", "synapse-gate"), now: now}
+}
+
+// Status returns the most recent status.
+func (g *Gate) Status() Status {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.status
+}
+
+// Reconcile brings the Synapse container in line with cond. It is safe and
+// cheap to call on every agent tick, and it must be: it is what catches a
+// Synapse that something else started on a node that is not leader.
+//
+// When cond does not allow Synapse, Reconcile returns only after the
+// container is confirmed not running, or with an error if that could not be
+// achieved.
+func (g *Gate) Reconcile(ctx context.Context, cond Conditions) (Status, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	st := g.status
+	st.LastError = ""
+	st.Reason = ""
+	defer func() { g.status = st }()
+
+	fail := func(err error) (Status, error) {
+		st.LastError = err.Error()
+		return st, err
+	}
+
+	ct, err := g.eng.Find(ctx, g.opts.Ref)
+	if err != nil {
+		st.Found, st.Running, st.Healthy = false, false, false
+		st.Reason = "Synapse container not found"
+		return fail(fmt.Errorf("locate Synapse container: %w", err))
+	}
+	st.Found = true
+	st.Running = ct.Running
+
+	auto, why := g.eng.AutoStart(ct)
+	st.Misconfigured = ""
+	if auto {
+		st.Misconfigured = why
+	}
+
+	// Not allowed: make sure it is down, whatever started it.
+	if !cond.Allowed() {
+		st.Reason = cond.reason()
+		st.Healthy = false
+		st.ConsecutiveFailures = 0
+		if !ct.Running {
+			return st, nil
+		}
+		g.log.Warn("stopping Synapse: it must not run on this node", "reason", st.Reason)
+		if err := g.stop(ctx, ct.ID); err != nil {
+			st.Running = true
+			return fail(err)
+		}
+		st.Running = false
+		return st, nil
+	}
+
+	// Allowed, but something else would start this container. Never start
+	// it ourselves; leave a running one alone, since this node is the
+	// legitimate leader, and report the problem.
+	if auto {
+		if !ct.Running {
+			st.Reason = "container is misconfigured: " + why
+			return fail(fmt.Errorf("refusing to start Synapse: %s", why))
+		}
+		g.log.Error("Synapse container is misconfigured", "problem", why)
+	}
+
+	if !ct.Running {
+		g.log.Info("starting Synapse")
+		if err := g.eng.Start(ctx, ct.ID); err != nil {
+			st.Reason = "start failed"
+			return fail(fmt.Errorf("start Synapse: %w", err))
+		}
+		st.Running = true
+		st.Healthy = false
+		st.ConsecutiveFailures = 0
+		st.LastStart = g.now()
+		g.lastCheck = time.Time{}
+		return st, nil
+	}
+
+	if st.LastStart.IsZero() {
+		// Already running when the agent first looked (for example after an
+		// agent restart). Use the engine's start time for the grace period.
+		st.LastStart = ct.StartedAt
+	}
+
+	// Health supervision, rate limited to the configured interval.
+	if g.health == nil || g.now().Sub(g.lastCheck) < g.opts.HealthInterval {
+		return st, nil
+	}
+	g.lastCheck = g.now()
+
+	if err := g.health.Check(ctx); err == nil {
+		if !st.Healthy {
+			g.log.Info("Synapse is healthy")
+		}
+		st.Healthy = true
+		st.ConsecutiveFailures = 0
+		return st, nil
+	} else if ctx.Err() != nil {
+		return st, ctx.Err()
+	} else {
+		st.Healthy = false
+		st.LastError = "health check: " + err.Error()
+	}
+
+	if g.now().Sub(st.LastStart) < g.opts.StartupGrace {
+		// Still starting up; do not count this against it.
+		return st, nil
+	}
+	st.ConsecutiveFailures++
+	if st.ConsecutiveFailures < g.opts.HealthFailures {
+		return st, nil
+	}
+
+	// A health failure never changes the node's role. Restart in place.
+	g.log.Warn("restarting Synapse after failed health checks", "failures", st.ConsecutiveFailures)
+	if err := g.stop(ctx, ct.ID); err != nil {
+		return fail(err)
+	}
+	st.Running = false
+	if err := g.eng.Start(ctx, ct.ID); err != nil {
+		st.Reason = "restart failed"
+		return fail(fmt.Errorf("restart Synapse: %w", err))
+	}
+	st.Running = true
+	st.Restarts++
+	st.ConsecutiveFailures = 0
+	st.LastStart = g.now()
+	return st, nil
+}
+
+// Stop stops Synapse and confirms it is not running. It is used by
+// operations such as switchover that need Synapse down before continuing.
+func (g *Gate) Stop(ctx context.Context) error {
+	_, err := g.Reconcile(ctx, Conditions{})
+	return err
+}
+
+// ErrStillRunning reports that the container could not be brought down.
+var ErrStillRunning = errors.New("Synapse container is still running")
+
+// stop asks the container to exit, kills it if it has not exited within the
+// stop timeout, and verifies it is gone. The caller's context may already
+// be near its deadline or cancelled; stopping must still complete, so the
+// work runs on its own deadline.
+func (g *Gate) stop(ctx context.Context, id string) error {
+	budget := g.opts.StopTimeout + g.opts.VerifyTimeout + 10*time.Second
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+	defer cancel()
+
+	// The engine sends SIGTERM, then SIGKILL after the timeout.
+	stopErr := g.eng.Stop(ctx, id, g.opts.StopTimeout)
+
+	running, err := g.isRunning(ctx, id)
+	if err == nil && !running {
+		return nil
+	}
+
+	g.log.Warn("Synapse did not stop; killing it", "stop_error", stopErr, "inspect_error", err)
+	killErr := g.eng.Kill(ctx, id)
+
+	// Wall-clock time: this bounds a real wait, independent of the
+	// injectable clock used for health-check scheduling.
+	deadline := time.Now().Add(g.opts.VerifyTimeout)
+	for {
+		running, err = g.isRunning(ctx, id)
+		if err == nil && !running {
+			return nil
+		}
+		if !time.Now().Before(deadline) || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("%w after stop and kill (stop: %v, kill: %v, inspect: %v)", ErrStillRunning, stopErr, killErr, err)
+}
+
+func (g *Gate) isRunning(ctx context.Context, id string) (bool, error) {
+	ct, err := g.eng.Inspect(ctx, id)
+	if errors.Is(err, engine.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	return ct.Running, nil
+}

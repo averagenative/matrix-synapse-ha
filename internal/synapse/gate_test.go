@@ -1,0 +1,301 @@
+package synapse
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/averagenative/matrix-synapse-ha/internal/engine"
+	"github.com/averagenative/matrix-synapse-ha/internal/engine/enginetest"
+)
+
+var allowed = Conditions{Leader: true, FencePassed: true, PostgresWritable: true}
+
+type fakeHealth struct{ err error }
+
+func (h *fakeHealth) Check(context.Context) error { return h.err }
+
+type clock struct{ t time.Time }
+
+func (c *clock) now() time.Time          { return c.t }
+func (c *clock) advance(d time.Duration) { c.t = c.t.Add(d) }
+
+type fixture struct {
+	eng    *enginetest.Fake
+	health *fakeHealth
+	clock  *clock
+	gate   *Gate
+}
+
+func newFixture(t *testing.T, ct engine.Container) *fixture {
+	t.Helper()
+	if ct.Name == "" {
+		ct.Name = "synapse"
+	}
+	f := &fixture{
+		eng:    enginetest.New(engine.KindPodman),
+		health: &fakeHealth{},
+		clock:  &clock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+	}
+	f.eng.Add(ct)
+	f.gate = NewGate(f.eng, f.health, Options{
+		Ref:            engine.Ref{Name: "synapse"},
+		StopTimeout:    time.Second,
+		HealthInterval: 10 * time.Second,
+		HealthFailures: 3,
+		StartupGrace:   time.Minute,
+		VerifyTimeout:  300 * time.Millisecond,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now:            f.clock.now,
+	})
+	return f
+}
+
+func (f *fixture) reconcile(t *testing.T, c Conditions) Status {
+	t.Helper()
+	st, err := f.gate.Reconcile(context.Background(), c)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	return st
+}
+
+func TestStartsOnlyWhenEveryConditionHolds(t *testing.T) {
+	tests := []struct {
+		name string
+		cond Conditions
+		want bool
+	}{
+		{"all hold", allowed, true},
+		{"not leader", Conditions{FencePassed: true, PostgresWritable: true}, false},
+		{"fence not passed", Conditions{Leader: true, PostgresWritable: true}, false},
+		{"leader with read-only database", Conditions{Leader: true, FencePassed: true}, false},
+		{"nothing holds", Conditions{}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t, engine.Container{})
+			st := f.reconcile(t, tt.cond)
+			if f.eng.Running("synapse") != tt.want {
+				t.Errorf("running = %v, want %v", f.eng.Running("synapse"), tt.want)
+			}
+			if st.Running != tt.want {
+				t.Errorf("status.Running = %v, want %v", st.Running, tt.want)
+			}
+			if !tt.want && st.Reason == "" {
+				t.Error("status should say why Synapse is not running")
+			}
+		})
+	}
+}
+
+func TestStopsSynapseStartedByAnythingElse(t *testing.T) {
+	// A standby: Synapse must be stopped, and stopped again if something
+	// starts it behind the agent's back.
+	f := newFixture(t, engine.Container{Running: true})
+	standby := Conditions{}
+
+	f.reconcile(t, standby)
+	if f.eng.Running("synapse") {
+		t.Fatal("Synapse left running on a node that is not leader")
+	}
+
+	f.eng.SetRunning("synapse", true) // operator runs `docker start synapse`
+	f.reconcile(t, standby)
+	if f.eng.Running("synapse") {
+		t.Fatal("Synapse must be stopped again on the next reconcile")
+	}
+}
+
+func TestStopsWhenLeadershipIsLost(t *testing.T) {
+	f := newFixture(t, engine.Container{})
+	f.reconcile(t, allowed)
+	if !f.eng.Running("synapse") {
+		t.Fatal("expected Synapse to start")
+	}
+	for _, lost := range []Conditions{
+		{FencePassed: true, PostgresWritable: true},
+		{Leader: true, PostgresWritable: true},
+		{Leader: true, FencePassed: true},
+	} {
+		f.eng.SetRunning("synapse", true)
+		f.reconcile(t, lost)
+		if f.eng.Running("synapse") {
+			t.Errorf("Synapse still running with conditions %+v", lost)
+		}
+	}
+}
+
+func TestStopKillsWhenStopIsIgnored(t *testing.T) {
+	f := newFixture(t, engine.Container{Running: true})
+	f.eng.StopIgnored["synapse"] = true
+
+	f.reconcile(t, Conditions{})
+	if f.eng.Running("synapse") {
+		t.Fatal("container survived")
+	}
+	calls := strings.Join(f.eng.Calls(), " ")
+	if !strings.Contains(calls, "stop:synapse") || !strings.Contains(calls, "kill:synapse") {
+		t.Errorf("expected a stop followed by a kill, got %q", calls)
+	}
+}
+
+func TestStopReportsFailureWhenContainerCannotBeBroughtDown(t *testing.T) {
+	f := newFixture(t, engine.Container{Running: true})
+	f.eng.StopIgnored["synapse"] = true
+	f.eng.KillIgnored["synapse"] = true
+
+	st, err := f.gate.Reconcile(context.Background(), Conditions{})
+	if !errors.Is(err, ErrStillRunning) {
+		t.Fatalf("err = %v, want ErrStillRunning", err)
+	}
+	if !st.Running {
+		t.Error("status must not claim Synapse is stopped when it is not")
+	}
+}
+
+func TestStopCompletesEvenWhenCallerContextIsCancelled(t *testing.T) {
+	f := newFixture(t, engine.Container{Running: true})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// Find uses the cancelled context in a real engine; the fake ignores
+	// it, which lets this test reach the stop path.
+	if _, err := f.gate.Reconcile(ctx, Conditions{}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if f.eng.Running("synapse") {
+		t.Fatal("an agent shutting down must still stop Synapse")
+	}
+}
+
+func TestRefusesToStartMisconfiguredContainer(t *testing.T) {
+	for _, policy := range []string{"always", "unless-stopped", "on-failure"} {
+		t.Run(policy, func(t *testing.T) {
+			f := newFixture(t, engine.Container{RestartPolicy: policy})
+			st, err := f.gate.Reconcile(context.Background(), allowed)
+			if err == nil {
+				t.Fatal("expected a refusal")
+			}
+			if f.eng.Running("synapse") {
+				t.Fatal("a container with an automatic restart policy must not be started")
+			}
+			if !strings.Contains(st.Misconfigured, policy) {
+				t.Errorf("Misconfigured = %q, should name the policy", st.Misconfigured)
+			}
+		})
+	}
+}
+
+func TestRefusesSystemdManagedContainer(t *testing.T) {
+	f := newFixture(t, engine.Container{Labels: map[string]string{"PODMAN_SYSTEMD_UNIT": "synapse.service"}})
+	if _, err := f.gate.Reconcile(context.Background(), allowed); err == nil {
+		t.Fatal("expected a refusal for a systemd-managed container")
+	}
+	if f.eng.Running("synapse") {
+		t.Fatal("must not start")
+	}
+}
+
+func TestMisconfiguredContainerIsStillStoppedOnStandby(t *testing.T) {
+	f := newFixture(t, engine.Container{RestartPolicy: "always", Running: true})
+	f.reconcile(t, Conditions{})
+	if f.eng.Running("synapse") {
+		t.Fatal("misconfiguration must never prevent stopping Synapse on a non-leader")
+	}
+}
+
+func TestContainerNotFound(t *testing.T) {
+	f := newFixture(t, engine.Container{Name: "something-else"})
+	st, err := f.gate.Reconcile(context.Background(), allowed)
+	if !errors.Is(err, engine.ErrNotFound) {
+		t.Fatalf("err = %v, want ErrNotFound", err)
+	}
+	if st.Found || st.Running {
+		t.Errorf("status = %+v", st)
+	}
+	if !strings.Contains(err.Error(), "something-else") {
+		t.Errorf("error should list visible containers: %v", err)
+	}
+}
+
+func TestHealthRestartInPlace(t *testing.T) {
+	f := newFixture(t, engine.Container{})
+	f.reconcile(t, allowed) // start
+	f.clock.advance(2 * time.Minute)
+	f.reconcile(t, allowed) // first health check passes
+	if st := f.gate.Status(); !st.Healthy {
+		t.Fatalf("expected healthy, got %+v", st)
+	}
+
+	f.health.err = errors.New("connection refused")
+	f.eng.ResetCalls()
+	for i := 1; i <= 2; i++ {
+		f.clock.advance(10 * time.Second)
+		st := f.reconcile(t, allowed)
+		if st.ConsecutiveFailures != i || st.Restarts != 0 {
+			t.Fatalf("after %d failures: %+v", i, st)
+		}
+	}
+	f.clock.advance(10 * time.Second)
+	st := f.reconcile(t, allowed)
+	if st.Restarts != 1 || !st.Running || st.ConsecutiveFailures != 0 {
+		t.Fatalf("after the third failure expected one restart, got %+v", st)
+	}
+	if got := strings.Join(f.eng.Calls(), " "); got != "stop:synapse start:synapse" {
+		t.Errorf("restart should be stop then start on the same node, got %q", got)
+	}
+}
+
+func TestHealthFailuresDuringStartupGraceAreNotCounted(t *testing.T) {
+	f := newFixture(t, engine.Container{})
+	f.health.err = errors.New("not ready")
+	f.reconcile(t, allowed) // start
+	for range 5 {
+		f.clock.advance(10 * time.Second) // 50s in total, inside the 1m grace
+		if st := f.reconcile(t, allowed); st.ConsecutiveFailures != 0 || st.Restarts != 0 {
+			t.Fatalf("failures counted during startup grace: %+v", st)
+		}
+	}
+}
+
+func TestHealthChecksAreRateLimited(t *testing.T) {
+	f := newFixture(t, engine.Container{})
+	f.reconcile(t, allowed)
+	f.clock.advance(2 * time.Minute)
+	f.health.err = errors.New("down")
+	f.reconcile(t, allowed)
+	// Many reconciles within one interval count as a single failure.
+	for range 10 {
+		f.clock.advance(100 * time.Millisecond)
+		f.reconcile(t, allowed)
+	}
+	if st := f.gate.Status(); st.ConsecutiveFailures != 1 {
+		t.Errorf("ConsecutiveFailures = %d, want 1", st.ConsecutiveFailures)
+	}
+}
+
+func TestCrashedSynapseIsStartedAgain(t *testing.T) {
+	f := newFixture(t, engine.Container{})
+	f.reconcile(t, allowed)
+	f.eng.SetRunning("synapse", false) // Synapse exits unexpectedly
+	f.reconcile(t, allowed)
+	if !f.eng.Running("synapse") {
+		t.Fatal("a crashed Synapse on the leader must be started again")
+	}
+}
+
+func TestStartFailureIsReported(t *testing.T) {
+	f := newFixture(t, engine.Container{})
+	f.eng.StartErr = errors.New("port already allocated")
+	st, err := f.gate.Reconcile(context.Background(), allowed)
+	if err == nil || !strings.Contains(err.Error(), "port already allocated") {
+		t.Fatalf("err = %v", err)
+	}
+	if st.Running || st.LastError == "" {
+		t.Errorf("status = %+v", st)
+	}
+}

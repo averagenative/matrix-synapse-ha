@@ -95,7 +95,7 @@
 ## 12. End-to-end verification
 
 - [x] 12.1 Scripted two-node compose environment with real Synapse and Postgres for local end-to-end runs, runnable on Docker and on Podman
-- [ ] 12.1a End-to-end run with one Docker node and one Podman node
+- [x] 12.1a End-to-end run with one Docker node and one Podman node
 - [x] 12.2 End-to-end: init, join, send messages, switchover, verify messages and media on the new leader
 - [x] 12.3 End-to-end: kill the leader, promote, bring the old leader back, verify it stays down then rejoins
 - [x] 12.4 Assert in both runs that two Synapses were never running and two primaries were never writable

@@ -42,7 +42,7 @@ A running leader SHALL periodically query the peer and the leader record. On obs
 - **THEN** the leader continues to run Synapse
 
 ### Requirement: Promotion requires the old leader to be fenced or declared down
-`promote` SHALL attempt to contact the current leader and demote it before promoting. If the leader cannot be reached, promotion SHALL proceed only after the operator explicitly confirms that the old leader is down.
+`promote` SHALL attempt to contact the current leader and demote it before promoting. If the leader cannot be reached, promotion SHALL proceed only after the operator explicitly confirms that the old leader is down. A single failed attempt to reach the leader SHALL NOT count as unreachable: before accepting the operator's confirmation, `promote` SHALL keep trying to reach the leader for a fixed window and SHALL treat the leader as reachable if any attempt succeeds.
 
 #### Scenario: Old leader reachable
 - **WHEN** an operator runs `promote` on the standby and the leader is reachable
@@ -51,6 +51,14 @@ A running leader SHALL periodically query the peer and the leader record. On obs
 #### Scenario: Old leader unreachable without confirmation
 - **WHEN** an operator runs `promote` non-interactively without the confirmation flag and the leader is unreachable
 - **THEN** the command fails without changing any state
+
+#### Scenario: Leader misses one contact but is up
+- **WHEN** an operator runs `promote` with the old-leader-down confirmation, the first attempt to reach the leader fails, and a later attempt within the window succeeds
+- **THEN** the leader is not treated as down, and the promotion follows the rules for a reachable leader
+
+#### Scenario: Leader silent for the whole window
+- **WHEN** an operator runs `promote` with the old-leader-down confirmation and every attempt to reach the leader within the window fails
+- **THEN** the node is promoted and the override is logged
 
 ### Requirement: Force overrides are explicit and recorded
 Any operation that bypasses a fencing check SHALL require an explicit flag and SHALL be logged with the time, the check bypassed, and the node state.

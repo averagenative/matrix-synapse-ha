@@ -32,7 +32,17 @@ import (
 	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
 )
 
-const pgPollEvery = 200 * time.Millisecond
+// pgPollEvery is how often each Postgres is sampled. A sample costs one
+// query on an open psql session, so it can be frequent.
+const pgPollEvery = 50 * time.Millisecond
+
+// pgResolution is what sampling can tell apart. A node's writable interval
+// is stamped from before the first sample that saw it writable to after the
+// first that did not, so two nodes handing over within a sample of each
+// other can appear to overlap. Overlaps shorter than this are reported, not
+// failed; the order of a handover is proven by the agent's simulation tests
+// and, where Postgres is stopped, by the engine's own event times.
+const pgResolution = 2 * pgPollEvery
 
 type interval struct {
 	from, to time.Time
@@ -56,6 +66,18 @@ func (tr *track) end(at time.Time) {
 		iv.to, iv.open = at, false
 		tr.done = append(tr.done, iv)
 		tr.cur = nil
+	}
+}
+
+// endExact ends the interval at a time known exactly (an engine event),
+// moving an end already recorded from a later sample back to it.
+func (tr *track) endExact(at time.Time) {
+	if tr.cur != nil {
+		tr.end(at)
+		return
+	}
+	if n := len(tr.done); n > 0 && at.After(tr.done[n-1].from) && at.Before(tr.done[n-1].to) {
+		tr.done[n-1].to = at
 	}
 }
 
@@ -168,6 +190,10 @@ func (m *monitor) follow(ctx context.Context, events <-chan engine.Event, errs <
 			m.synapse[n.name].end(ev.Time)
 		case svc == svcPostgres:
 			m.pgRunning[n.name] = ev.Action == "start"
+			if ev.Action == "die" {
+				// A stopped Postgres is not writable, as of the event.
+				m.writable[n.name].endExact(ev.Time)
+			}
 		}
 		if ev.Action == "start" {
 			m.starts[ev.Name] = append(m.starts[ev.Name], ev.Time)
@@ -226,13 +252,16 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 					sess = postgres.NewSession(st, "synapse", "postgres")
 				}
 				ectx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				out, err := sess.Query(ectx, id, "SELECT pg_is_in_recovery()")
+				out, err := sess.Query(ectx, id, "SELECT pg_is_in_recovery(), current_setting('default_transaction_read_only')")
 				cancel()
 				if ctx.Err() != nil {
 					return
 				}
 				if err == nil {
-					w = strings.TrimSpace(out) == "f"
+					// Writable as the agent defines it: a primary that is
+					// not held read-only.
+					f := strings.FieldsFunc(strings.TrimSpace(out), func(r rune) bool { return r == '\x1f' || r == '|' })
+					w = len(f) == 2 && f[0] == "f" && f[1] == "off"
 				} else {
 					// The container may have been recreated; look it up again.
 					id = ""
@@ -307,8 +336,12 @@ func (m *monitor) check(t *testing.T, label string) []overlap {
 	all := overlaps("Synapse running on both nodes", m.synapse[a].all(now), m.synapse[b].all(now))
 	all = append(all, overlaps("Postgres writable on both nodes", m.writable[a].all(now), m.writable[b].all(now))...)
 	blind := slices.Clone(m.blind)
-	var expected, bad []overlap
+	var expected, bad, fine []overlap
 	for _, o := range all {
+		if strings.HasPrefix(o.kind, "Postgres") && o.to.Sub(o.from) < pgResolution {
+			fine = append(fine, o)
+			continue
+		}
 		ok := false
 		for _, w := range m.expected {
 			if !o.from.Before(w.from) && (w.open || !o.to.After(w.to)) {
@@ -332,6 +365,17 @@ func (m *monitor) check(t *testing.T, label string) []overlap {
 		if first {
 			t.Logf("invariant (%s): expected, operator-forced overlap: %s from %s for %v",
 				label, o.kind, m.rel(o.from), o.to.Sub(o.from).Round(time.Millisecond))
+		}
+	}
+	for _, o := range fine {
+		key := o.kind + o.from.String()
+		m.mu.Lock()
+		first := !m.reported[key]
+		m.reported[key] = true
+		m.mu.Unlock()
+		if first {
+			t.Logf("invariant (%s): %s for %v at %s is below the probe's resolution of %v; not counted",
+				label, o.kind, o.to.Sub(o.from).Round(time.Millisecond), m.rel(o.from), pgResolution)
 		}
 	}
 	for _, s := range blind {

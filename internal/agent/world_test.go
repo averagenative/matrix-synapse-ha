@@ -71,6 +71,9 @@ type world struct {
 	nodes       map[string]*node
 	order       []string
 	partitioned bool
+	// declareDown is the agents' declare-down window; zero disables the
+	// retry, which waits in real time.
+	declareDown time.Duration
 	crashed     map[string]bool
 	dead        map[string]bool
 	faults      map[string]fault
@@ -181,6 +184,13 @@ func (w *world) inject(id, op string, crash bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.faults[id+":"+op] = fault{crash: crash}
+}
+
+func (w *world) downWindow() time.Duration {
+	if w.declareDown > 0 {
+		return w.declareDown
+	}
+	return -1
 }
 
 func (w *world) setPartitioned(v bool) {
@@ -397,17 +407,18 @@ func (n *node) startAgent() {
 		}
 	}
 	a, err := NewWithDeps(Deps{
-		Config:      n.cfg,
-		Logger:      log,
-		Now:         n.w.clock.now,
-		Leadership:  n.lead,
-		Engine:      n.eng,
-		Gate:        n.gate,
-		Postgres:    n.pg,
-		Traffic:     n.traffic,
-		NewPeer:     newPeer,
-		NewSyncer:   func(PeerInfo) (Syncer, error) { return n.sync, nil },
-		Credentials: n.cred,
+		Config:            n.cfg,
+		Logger:            log,
+		Now:               n.w.clock.now,
+		DeclareDownWindow: n.w.downWindow(),
+		Leadership:        n.lead,
+		Engine:            n.eng,
+		Gate:              n.gate,
+		Postgres:          n.pg,
+		Traffic:           n.traffic,
+		NewPeer:           newPeer,
+		NewSyncer:         func(PeerInfo) (Syncer, error) { return n.sync, nil },
+		Credentials:       n.cred,
 	})
 	if err != nil {
 		n.w.t.Fatal(err)

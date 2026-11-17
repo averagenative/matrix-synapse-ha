@@ -27,7 +27,12 @@ func newCluster(t *testing.T) *cluster {
 
 func newClusterWith(t *testing.T, ao, bo nodeOpts) *cluster {
 	t.Helper()
-	w := newWorld(t)
+	return newClusterOn(t, newWorld(t), ao, bo)
+}
+
+// newClusterOn builds the cluster in a world the caller has configured.
+func newClusterOn(t *testing.T, w *world, ao, bo nodeOpts) *cluster {
+	t.Helper()
 	c := &cluster{w: w, a: w.addNode("a", ao), b: w.addNode("b", bo), epochs: map[string]uint64{}}
 
 	res, err := c.a.agent().Init(ctx, InitRequest{})

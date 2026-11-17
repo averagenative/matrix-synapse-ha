@@ -38,6 +38,16 @@ import (
 // changes.
 const DefaultTickInterval = 2 * time.Second
 
+// DefaultDeclareDownWindow is how long promote keeps trying to reach a
+// silent peer before accepting that it is down, and declareDownEvery how
+// often it tries. One failed contact is not evidence: the peer may be busy
+// or the link may have dropped a connection, and the operator's
+// confirmation would then promote this node beside a healthy leader.
+const (
+	DefaultDeclareDownWindow = 15 * time.Second
+	declareDownEvery         = 2 * time.Second
+)
+
 // Deps are everything an Agent works through. New builds the real ones from
 // the configuration; tests inject fakes with NewWithDeps.
 type Deps struct {
@@ -47,6 +57,11 @@ type Deps struct {
 	Now func() time.Time
 	// TickInterval is the reconcile period; zero means DefaultTickInterval.
 	TickInterval time.Duration
+	// DeclareDownWindow is how long promote keeps trying to reach a peer
+	// that does not answer before it accepts the operator's word that the
+	// peer is down. Zero means DefaultDeclareDownWindow; negative means no
+	// retry.
+	DeclareDownWindow time.Duration
 
 	Leadership Leadership
 	Engine     engine.Engine
@@ -73,6 +88,8 @@ type Agent struct {
 	log  *slog.Logger
 	now  func() time.Time
 	tick time.Duration
+	// downWindow: see Deps.DeclareDownWindow.
+	downWindow time.Duration
 
 	lead        Leadership
 	eng         engine.Engine
@@ -295,11 +312,16 @@ func NewWithDeps(d Deps) (*Agent, error) {
 	if tick <= 0 {
 		tick = DefaultTickInterval
 	}
+	downWindow := d.DeclareDownWindow
+	if downWindow == 0 {
+		downWindow = DefaultDeclareDownWindow
+	}
 	a := &Agent{
 		cfg:         d.Config,
 		log:         log.With("node", d.Config.NodeID),
 		now:         now,
 		tick:        tick,
+		downWindow:  downWindow,
 		lead:        d.Leadership,
 		eng:         d.Engine,
 		gate:        d.Gate,

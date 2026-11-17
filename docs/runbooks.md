@@ -143,6 +143,12 @@ If the leader is still reachable and you want to move leadership, use a
    the confirmation. The `--yes` flag alone does not confirm that the old
    leader is down.
 
+   After you confirm, `promote` tries to reach the old leader for another 15
+   seconds before it takes your word. If the old leader answers in that
+   time, it is not down, and `promote` treats it as a reachable leader. This
+   protects you from promoting next to a leader that only dropped one
+   connection.
+
    When it finishes, it prints a line like this:
 
    ```text

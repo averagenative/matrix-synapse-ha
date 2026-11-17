@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/api"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
@@ -222,4 +223,52 @@ func TestSwitchoverTakeoverChecksTheOldLeader(t *testing.T) {
 			c.w.assertNoViolations(t)
 		})
 	}
+}
+
+// A peer that misses one contact is not down: promote keeps trying for the
+// declare-down window, and an operator's "it is down" does not promote a
+// stale node beside a leader that answers within it.
+func TestPromoteRetriesASilentPeerBeforeDeclaringItDown(t *testing.T) {
+	t.Run("the peer answers within the window", func(t *testing.T) {
+		w := newWorld(t)
+		w.declareDown = 2 * time.Second
+		c := newClusterOn(t, w, existingServer, emptyServer)
+		c.settle(t)
+		w.setPartitioned(true)
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			w.setPartitioned(false)
+		}()
+		// b is a healthy streaming standby and a a healthy leader: with a
+		// reachable leader, "it is down" confirms nothing, and promote
+		// asks for the takeover confirmation instead of proceeding.
+		_, err := c.b.agent().Promote(ctx, PromoteRequest{ConfirmOldLeaderDown: true})
+		var need *ConfirmationRequiredError
+		if !errors.As(err, &need) || need.Field != "confirm" {
+			t.Fatalf("promote = %v, want the takeover confirmation", err)
+		}
+		expectRole(t, c.a, leadership.RoleLeader, 1)
+		expectRole(t, c.b, leadership.RoleStandby, 1)
+		c.check(t, "a")
+	})
+
+	t.Run("the peer stays silent for the whole window", func(t *testing.T) {
+		w := newWorld(t)
+		w.declareDown = 200 * time.Millisecond
+		c := newClusterOn(t, w, existingServer, emptyServer)
+		c.settle(t)
+		c.a.kill()
+		start := time.Now()
+		res, err := c.b.agent().Promote(ctx, PromoteRequest{ConfirmOldLeaderDown: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d := time.Since(start); d < 200*time.Millisecond {
+			t.Errorf("promote accepted a silent peer as down after %v, before the window passed", d)
+		}
+		if res.OldLeader != "declared down by the operator" {
+			t.Errorf("old leader = %q", res.OldLeader)
+		}
+		expectRole(t, c.b, leadership.RoleLeader, 2)
+	})
 }

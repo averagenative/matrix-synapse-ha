@@ -634,6 +634,35 @@ type PromoteResult struct {
 // reachable leader unless this node is an up-to-date streaming replica of
 // it, and it asks the operator to confirm every promotion that changes
 // anything.
+// confirmSilent keeps trying to reach a peer that did not answer, for the
+// declare-down window, and returns the first observation in which it did,
+// or the last silent one. Promote calls it before it accepts the operator's
+// word that the peer is down.
+func (a *Agent) confirmSilent(ctx context.Context, o observation) observation {
+	silent := func(o observation) bool { return o.peerKnown && !o.peer.Reachable && !o.peerAnswered }
+	if !silent(o) || a.downWindow <= 0 {
+		return o
+	}
+	every := min(declareDownEvery, a.downWindow/4)
+	a.log.Info("the peer does not answer; trying again before accepting that it is down",
+		"op", "promote", "window", a.downWindow.String(), "error", errString(o.peerErr))
+	deadline := time.Now().Add(a.downWindow)
+	for time.Now().Before(deadline) {
+		t := time.NewTimer(every)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return o
+		case <-t.C:
+		}
+		if o = a.observe(ctx, true); !silent(o) {
+			a.log.Info("the peer answered after all; it is not down", "op", "promote")
+			return o
+		}
+	}
+	return o
+}
+
 func (a *Agent) Promote(ctx context.Context, req PromoteRequest) (PromoteResult, error) {
 	res := PromoteResult{NodeID: a.cfg.NodeID, LagBytesAtLastContact: -1}
 	if err := a.acquire(ctx, "promote"); err != nil {
@@ -650,6 +679,9 @@ func (a *Agent) Promote(ctx context.Context, req PromoteRequest) (PromoteResult,
 	}
 
 	o := a.observe(ctx, true)
+	if req.ConfirmOldLeaderDown {
+		o = a.confirmSilent(ctx, o)
+	}
 	if o.peerKnown && !o.peer.Reachable && o.peerAnswered {
 		return res, refuse("the peer answered but could not report its state (%v); it is up, so it cannot be declared down. "+
 			"Fix that first; nothing was changed", o.peerErr)

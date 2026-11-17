@@ -80,6 +80,26 @@ services:
       # Private link only, never 0.0.0.0: it accepts the peer's file pushes.
       - "${PRIVATE_ADDR}:${SSHD_PORT:-2222}:2222"
 
+  # Optional. Starts the agent and the sync sidecar if the engine could not
+  # start them at boot because PRIVATE_ADDR did not exist yet (the private
+  # link came up after the engine). Docker does not retry such a start by
+  # itself. It publishes no ports, so it always starts. As root you can
+  # instead set net.ipv4.ip_nonlocal_bind=1 and drop this service; see the
+  # README. The image is the Docker CLI; with Podman, use a podman-remote
+  # image and mount the Podman socket.
+  boot-helper:
+    image: docker.io/library/docker:28-cli
+    container_name: ${CONTAINER_PREFIX:-}synha-boot
+    restart: always
+    profiles: ["boot-helper"]
+    entrypoint: ["/bin/sh", "/boot-helper.sh"]
+    environment:
+      WATCH: ${CONTAINER_PREFIX:-}synha-agent ${CONTAINER_PREFIX:-}synha-sshd
+    volumes:
+      - ${ENGINE_SOCKET:?set ENGINE_SOCKET in .env}:/var/run/docker.sock
+      - ./boot-helper.sh:/boot-helper.sh:ro
+    network_mode: none
+
 volumes:
   synapse-data:
   postgres-data:

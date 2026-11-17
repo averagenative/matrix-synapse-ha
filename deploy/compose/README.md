@@ -123,6 +123,35 @@ the sync sshd (2222) are published on `PRIVATE_ADDR` only, never `0.0.0.0`.
 They are not safe for the public internet, and compose refuses to start if
 `PRIVATE_ADDR` is unset.
 
+## Starting after a reboot
+
+The agent and the sync sidecar publish ports on `PRIVATE_ADDR`. If that
+address does not exist when the engine starts them at boot, the start fails,
+and Docker does not try again: the containers stay stopped, and without the
+agent nothing starts Synapse. This happens when the private link comes up
+after the engine. Tailscale, for example, gets its address only after it has
+reached the internet, and nothing orders it before Docker.
+
+Pick one fix:
+
+- As root, let the engine bind an address that does not exist yet:
+
+  ```sh
+  echo 'net.ipv4.ip_nonlocal_bind = 1' | sudo tee /etc/sysctl.d/90-synha.conf
+  sudo sysctl --system
+  ```
+
+  The agent then starts at boot and waits for its peer as usual.
+- Without root, run the `boot-helper` service. It has no ports, so it always
+  starts, and it starts the agent and the sidecar when they failed on a
+  networking error. It leaves alone a container that you stopped yourself.
+
+  ```sh
+  compose --profile boot-helper up -d boot-helper
+  ```
+
+After a reboot, check with `./synha status`.
+
 ## Notes
 
 - Containers are named `synapse`, `synapse-postgres`, `synha-agent` and

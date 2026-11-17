@@ -236,6 +236,15 @@ func (s *Session) Query(ctx context.Context, containerID, sql string) (string, e
 	}
 }
 
+// lostConnection are psql's messages for a session without a server.
+var lostConnection = []string{
+	"not connected to a database",
+	"connection to the server was lost",
+	"server closed the connection unexpectedly",
+	"terminating connection",
+	"no connection to the server",
+}
+
 // queryError is a statement that Postgres rejected.
 type queryError struct{ msg string }
 
@@ -295,6 +304,14 @@ func (s *Session) run(c *psqlConn, sql string) (string, error) {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = "statement failed (SQLSTATE " + strings.TrimSpace(strings.TrimPrefix(flags, "true")) + ")"
+		}
+		// psql outlives its connection: after the server restarts inside
+		// a running container it stays up, disconnected, and fails every
+		// statement. That is a broken session, not a rejected statement.
+		for _, lost := range lostConnection {
+			if strings.Contains(msg, lost) {
+				return "", fmt.Errorf("psql session lost its connection: %s", msg)
+			}
 		}
 		return "", &queryError{msg: msg}
 	}

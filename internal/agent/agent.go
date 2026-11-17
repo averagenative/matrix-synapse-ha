@@ -106,6 +106,9 @@ type Agent struct {
 
 	// sem serialises reconcile ticks and operations.
 	sem chan struct{}
+	// opsWaiting counts operations waiting for sem; the reconcile loop
+	// yields to them.
+	opsWaiting atomic.Int32
 
 	peerSrv atomic.Pointer[api.Server]
 
@@ -434,6 +437,10 @@ func (a *Agent) PeerHandler() http.Handler {
 // acquire takes the node for a reconcile tick or an operation, waiting at
 // most until ctx ends.
 func (a *Agent) acquire(ctx context.Context, op string) error {
+	if op != "" {
+		a.opsWaiting.Add(1)
+		defer a.opsWaiting.Add(-1)
+	}
 	select {
 	case a.sem <- struct{}{}:
 	case <-ctx.Done():
@@ -513,8 +520,13 @@ func (a *Agent) reconcileLoop(ctx context.Context) {
 	t := time.NewTicker(a.tick)
 	defer t.Stop()
 	for {
-		if err := a.ReconcileOnce(ctx); err != nil && ctx.Err() == nil {
-			a.log.Warn("reconcile", "error", err)
+		// An operation that is waiting for the node goes first. A tick can
+		// take seconds when the peer does not answer, and ticks that kept
+		// winning the semaphore would hold up a promote or a takeover.
+		if a.opsWaiting.Load() == 0 {
+			if err := a.ReconcileOnce(ctx); err != nil && ctx.Err() == nil {
+				a.log.Warn("reconcile", "error", err)
+			}
 		}
 		select {
 		case <-ctx.Done():

@@ -203,7 +203,8 @@ func TestSwitchoverTakeoverChecksTheOldLeader(t *testing.T) {
 				t.Fatal(err)
 			}
 		}, "synapse running true"},
-		{"caller's state unreadable", func(c *cluster) { c.w.inject("b", "peer.state", false) }, "cannot read the old leader's state"},
+		{"caller's state unreadable", func(c *cluster) { c.w.injectSticky("b", "peer.state") }, "cannot read the old leader's state"},
+		{"caller's state unreadable once, and it has not given up", func(c *cluster) { c.w.inject("b", "peer.state", false) }, "has not given up leadership"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

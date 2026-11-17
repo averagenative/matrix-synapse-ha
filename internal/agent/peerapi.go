@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/api"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
@@ -197,6 +198,14 @@ func (a *Agent) acceptJoin(ctx context.Context, req api.JoinRequest) (api.JoinRe
 	}, nil
 }
 
+// oldLeaderStateWait is how long a takeover keeps trying to read the old
+// leader's state before it refuses, and oldLeaderStateRetry how often. A
+// variable so tests need not wait.
+var (
+	oldLeaderStateWait  = time.Minute
+	oldLeaderStateRetry = 2 * time.Second
+)
+
 // serveSwitchoverPromote is POST /v1/switchover/promote on the standby.
 func (a *Agent) serveSwitchoverPromote(w http.ResponseWriter, r *http.Request) {
 	var req api.SwitchoverPromoteRequest
@@ -248,8 +257,18 @@ func (a *Agent) SwitchoverPromote(ctx context.Context, req api.SwitchoverPromote
 	// Defence in depth: the request says the old leader has given up; check
 	// that it has, right before creating a second writer. It is waiting for
 	// this answer, so it must be able to answer.
+	// Nothing serves while it waits, so one failed contact is not worth
+	// giving up for: keep trying for a while before refusing.
 	peer, _ := a.peerClient()
 	old, err := peer.State(ctx)
+	for deadline := time.Now().Add(oldLeaderStateWait); err != nil && ctx.Err() == nil && time.Now().Before(deadline); {
+		log.Warn("cannot read the old leader's state yet; trying again", "error", err)
+		select {
+		case <-ctx.Done():
+		case <-time.After(oldLeaderStateRetry):
+		}
+		old, err = peer.State(ctx)
+	}
 	switch {
 	case err != nil:
 		return api.NodeState{}, refuse("cannot read the old leader's state (%v); not promoting", err)

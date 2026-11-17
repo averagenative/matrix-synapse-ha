@@ -43,6 +43,8 @@ type fault struct {
 	// crash makes the node's agent behave as dead from this point: every
 	// later call it makes fails without effect, as if the process exited.
 	crash bool
+	// sticky keeps the fault in place: the operation fails every time.
+	sticky bool
 }
 
 type clock struct {
@@ -165,7 +167,9 @@ func (w *world) faultLocked(id, op string) error {
 	if !ok {
 		return nil
 	}
-	delete(w.faults, id+":"+op)
+	if !f.sticky {
+		delete(w.faults, id+":"+op)
+	}
 	w.events = append(w.events, id+":FAULT "+op)
 	if f.crash {
 		w.crashed[id] = true
@@ -184,6 +188,13 @@ func (w *world) inject(id, op string, crash bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.faults[id+":"+op] = fault{crash: crash}
+}
+
+// injectSticky makes op fail on the node every time, not once.
+func (w *world) injectSticky(id, op string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.faults[id+":"+op] = fault{sticky: true}
 }
 
 func (w *world) downWindow() time.Duration {
@@ -1241,4 +1252,11 @@ func writeFile(t *testing.T, path, data string, mode os.FileMode) {
 	if err := os.WriteFile(path, []byte(data), mode); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// The takeover's retry of the old leader's state waits in real time; the
+// tests that make it fail need not wait a minute.
+func init() {
+	oldLeaderStateWait = 60 * time.Millisecond
+	oldLeaderStateRetry = 10 * time.Millisecond
 }

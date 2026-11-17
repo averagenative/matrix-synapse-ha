@@ -19,6 +19,7 @@ jobs:
       - run: make test
   integration:
     name: integration (${{ matrix.engine }})
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

@@ -25,15 +25,15 @@
 
 ## 4. Postgres replication
 
-- [ ] 4.1 Implement prerequisite checks (WAL settings, hints or checksums, encoding and collation, role, hba, slot, slot size limit)
-- [ ] 4.2 Implement applying prerequisites, with an explicit prompt before any restart
-- [ ] 4.3 Implement base backup into an empty data directory and replica configuration (`standby.signal`, `primary_conninfo`, slot)
-- [ ] 4.4 Implement promote and wait-until-writable
-- [ ] 4.5 Implement demote: read-only, stop, reconfigure as replica, start
-- [ ] 4.6 Implement rejoin with `pg_rewind` and fallback to base backup
-- [ ] 4.7 Implement replication state and lag measurement, slot retention warning, and LSN catch-up wait
-- [ ] 4.8 Implement the synchronous replication setting and its status reporting
-- [ ] 4.9 Integration tests with two real Postgres containers: join, promote, rewind rejoin, base-backup fallback
+- [x] 4.1 Implement prerequisite checks (WAL settings, hints or checksums, encoding and collation, role, hba, slot, slot size limit)
+- [x] 4.2 Implement applying prerequisites, with an explicit prompt before any restart
+- [x] 4.3 Implement base backup into an empty data directory and replica configuration (`standby.signal`, `primary_conninfo`, slot)
+- [x] 4.4 Implement promote and wait-until-writable
+- [x] 4.5 Implement demote: read-only, stop, reconfigure as replica, start
+- [x] 4.6 Implement rejoin with `pg_rewind` and fallback to base backup
+- [x] 4.7 Implement replication state and lag measurement, slot retention warning, and LSN catch-up wait
+- [x] 4.8 Implement the synchronous replication setting and its status reporting
+- [x] 4.9 Integration tests with two real Postgres containers: join, promote, rewind rejoin, base-backup fallback
 
 ## 5. Inter-agent API
 

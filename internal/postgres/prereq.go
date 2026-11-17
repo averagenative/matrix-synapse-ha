@@ -330,7 +330,9 @@ WHERE slot_name = %s AND NOT active`, quoteLiteral(slot)))
 
 // hbaAllows reports whether pg_hba.conf has host rules that let the
 // replication role connect both for replication and to the postgres
-// database, which pg_rewind uses.
+// database, which pg_rewind uses. Rules for loopback addresses do not count:
+// the stock Docker image trusts replication from 127.0.0.1 only, which the
+// standby cannot use.
 func (m *Manager) hbaAllows(ctx context.Context) (bool, error) {
 	out, err := m.query(ctx, fmt.Sprintf(`
 SELECT
@@ -340,6 +342,7 @@ FROM pg_hba_file_rules
 WHERE error IS NULL
   AND type LIKE 'host%%'
   AND auth_method NOT IN ('reject')
+  AND (address IS NULL OR address NOT IN ('127.0.0.1', '::1', 'localhost'))
   AND (%s = ANY(user_name) OR 'all' = ANY(user_name))`, quoteLiteral(m.opts.ReplicationUser)))
 	if err != nil {
 		return false, fmt.Errorf("read pg_hba rules: %w", err)

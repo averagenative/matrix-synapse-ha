@@ -103,6 +103,12 @@ func conninfoQuote(s string) string {
 	return "'" + r.Replace(s) + "'"
 }
 
+// confQuote quotes a value for postgresql.conf, where backslash is an escape
+// character inside quotes (unlike in an SQL literal).
+func confQuote(s string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `''`).Replace(s) + "'"
+}
+
 // BaseBackup builds this node's database as a streaming replica of primary.
 //
 // Postgres must be stopped. The data directory must be empty unless
@@ -146,7 +152,7 @@ func (m *Manager) BaseBackup(ctx context.Context, primary Primary, slot string, 
 // Existing values for those settings are replaced.
 func (m *Manager) writeReplicaConfig(ctx context.Context, primary Primary, slot string) error {
 	lines := fmt.Sprintf("primary_conninfo = %s\nprimary_slot_name = %s\n",
-		quoteLiteral(m.conninfo(primary, slot, "")), quoteLiteral(slot))
+		confQuote(m.conninfo(primary, slot, "")), confQuote(slot))
 	res, err := m.shell(ctx, []string{"SYNHA_LINES=" + lines}, `
 conf="$PGDATA/postgresql.auto.conf"
 touch "$conf"
@@ -187,11 +193,18 @@ func (m *Manager) Promote(ctx context.Context) error {
 			return err
 		}
 		if ok {
+			// pg_rewind refuses a source that has not yet completed a
+			// checkpoint on its new timeline, and the end-of-recovery
+			// checkpoint after promotion is spread out. Force one so a
+			// former primary can be rewound right away.
+			if _, err := m.query(ctx, "CHECKPOINT"); err != nil {
+				return fmt.Errorf("checkpoint after promotion: %w", err)
+			}
 			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("Postgres did not become writable after promotion: %w", ctx.Err())
+			return fmt.Errorf("the database did not become writable after promotion: %w", ctx.Err())
 		case <-time.After(250 * time.Millisecond):
 		}
 	}

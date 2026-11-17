@@ -1,0 +1,457 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/averagenative/matrix-synapse-ha/internal/engine"
+	"github.com/averagenative/matrix-synapse-ha/internal/engine/enginetest"
+)
+
+func newFake(t *testing.T, running bool) (*enginetest.Fake, *Manager) {
+	t.Helper()
+	f := enginetest.New(engine.KindPodman)
+	f.Add(engine.Container{Name: "pg", Image: "postgres:17", Running: running, Networks: []string{"net"}})
+	m := New(f, Options{
+		Ref:                 engine.Ref{Name: "pg"},
+		DataDir:             "/var/lib/postgresql/data",
+		Database:            "synapse",
+		Superuser:           "postgres",
+		ReplicationUser:     "synha_repl",
+		ReplicationPassword: "s3cret",
+		StopTimeout:         time.Second,
+	})
+	return f, m
+}
+
+func TestSlotName(t *testing.T) {
+	tests := map[string]string{
+		"node-a":    "synha_node_a",
+		"Node.B":    "synha_node_b",
+		"x1":        "synha_x1",
+		"":          "synha_",
+		"a b/c\"d'": "synha_a_b_c_d_",
+	}
+	for in, want := range tests {
+		if got := SlotName(in); got != want {
+			t.Errorf("SlotName(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := SlotName(strings.Repeat("a", 100)); len(got) != 63 {
+		t.Errorf("long slot name has length %d, want 63", len(got))
+	}
+}
+
+func TestLSN(t *testing.T) {
+	for _, s := range []string{"0/0", "0/16B3748", "1/0", "A1/FFFFFFFF", "FFFFFFFF/FFFFFFFF"} {
+		l, err := ParseLSN(s)
+		if err != nil {
+			t.Fatalf("ParseLSN(%q): %v", s, err)
+		}
+		if got := l.String(); got != s {
+			t.Errorf("round trip %q -> %q", s, got)
+		}
+	}
+	if l, _ := ParseLSN("1/2"); l != LSN(1<<32|2) {
+		t.Errorf("ParseLSN(1/2) = %d", l)
+	}
+	if l, _ := ParseLSN(" 0/10 \n"); l != 16 {
+		t.Errorf("whitespace not trimmed: %d", l)
+	}
+	for _, bad := range []string{"", "0", "/", "0/", "/0", "xyz/0", "0/xyz", "100000000/0", "0/100000000", "-1/0"} {
+		if _, err := ParseLSN(bad); err == nil {
+			t.Errorf("ParseLSN(%q) succeeded", bad)
+		}
+	}
+}
+
+func TestQuoting(t *testing.T) {
+	if got := quoteLiteral(`it's a \ test`); got != `'it''s a \ test'` {
+		t.Errorf("quoteLiteral = %s", got)
+	}
+	if got := quoteLiteral(""); got != "''" {
+		t.Errorf("quoteLiteral empty = %s", got)
+	}
+	if got := quoteIdent(`we"ird`); got != `"we""ird"` {
+		t.Errorf("quoteIdent = %s", got)
+	}
+	if got := conninfoQuote(`pa'ss\word`); got != `'pa\'ss\\word'` {
+		t.Errorf("conninfoQuote = %s", got)
+	}
+	if got := confQuote(`a\'b`); got != `'a\\''b'` {
+		t.Errorf("confQuote = %s", got)
+	}
+	if got := hbaQuote(`a"b`); got != `"a""b"` {
+		t.Errorf("hbaQuote = %s", got)
+	}
+}
+
+func TestConninfo(t *testing.T) {
+	_, m := newFake(t, false)
+	m.opts.ReplicationPassword = `p'w\d`
+	got := m.conninfo(Primary{Host: "db1", Port: 5432}, "synha_b", "postgres")
+	for _, want := range []string{"host='db1'", "port=5432", "user='synha_repl'", `password='p\'w\\d'`, "application_name='synha_b'", "dbname='postgres'"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("conninfo %q lacks %q", got, want)
+		}
+	}
+	if strings.Contains(m.conninfo(Primary{Host: "h", Port: 1}, "a", ""), "dbname") {
+		t.Error("empty dbname must be omitted")
+	}
+}
+
+const controlShutDown = `pg_control version number:            1700
+Catalog version number:               202406281
+Database system identifier:           7512345678901234567
+Database cluster state:               shut down
+pg_control last modified:             Mon 17 Nov 2026 10:00:00 AM UTC
+Latest checkpoint location:           0/3000098
+Latest checkpoint's REDO location:    0/3000098
+Latest checkpoint's REDO WAL file:    000000010000000000000003
+Latest checkpoint's TimeLineID:       1
+Latest checkpoint's PrevTimeLineID:   1
+`
+
+const controlInProduction = `Database cluster state:               in production
+Latest checkpoint location:           A/1B2C3D4
+Latest checkpoint's TimeLineID:       3
+`
+
+func TestParseControlData(t *testing.T) {
+	cd, err := parseControlData(controlShutDown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cd.State != "shut down" || cd.Checkpoint != 0x3000098 || cd.Timeline != 1 || !cd.CleanShutdown() {
+		t.Errorf("shut down = %+v", cd)
+	}
+
+	cd, err = parseControlData(controlInProduction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cd.State != "in production" || cd.Checkpoint != 0xA<<32|0x1B2C3D4 || cd.Timeline != 3 || cd.CleanShutdown() {
+		t.Errorf("in production = %+v", cd)
+	}
+
+	cd, _ = parseControlData("Database cluster state: shut down in recovery\nLatest checkpoint location: 0/10\n")
+	if !cd.CleanShutdown() {
+		t.Error("shut down in recovery is a clean shutdown")
+	}
+
+	for _, bad := range []string{"", "garbage", "Database cluster state: shut down\n", "Latest checkpoint location: 0/1\n",
+		"Database cluster state: shut down\nLatest checkpoint location: nope\n"} {
+		if _, err := parseControlData(bad); err == nil {
+			t.Errorf("parseControlData(%q) succeeded", bad)
+		}
+	}
+}
+
+func TestControlData(t *testing.T) {
+	f, m := newFake(t, true)
+	if _, err := m.ControlData(context.Background()); err == nil {
+		t.Error("ControlData must refuse while running")
+	}
+	f.SetRunning("pg", false)
+	f.RunFunc = func(spec engine.RunSpec) (engine.Result, error) {
+		if spec.Entrypoint[0] != "pg_controldata" {
+			t.Errorf("entrypoint = %v", spec.Entrypoint)
+		}
+		return engine.Result{Stdout: controlShutDown}, nil
+	}
+	cd, err := m.ControlData(context.Background())
+	if err != nil || !cd.CleanShutdown() {
+		t.Fatalf("ControlData = %+v, %v", cd, err)
+	}
+}
+
+func TestStatusWarnings(t *testing.T) {
+	const slot = "synha_b"
+	healthy := func() Status {
+		return Status{
+			Running:  true,
+			Replicas: []Replica{{Name: slot, State: "streaming", SyncState: "async"}},
+			Slots:    []Slot{{Name: slot, Active: true, WALStatus: "reserved", RetainedBytes: 100, SafeBytes: 1 << 30}},
+		}
+	}
+	tests := []struct {
+		name   string
+		mutate func(*Status)
+		want   string // substring of the single expected warning; "" for none
+	}{
+		{"healthy", func(*Status) {}, ""},
+		{"not connected", func(s *Status) { s.Replicas = nil; s.Slots[0].Active = false }, "not connected"},
+		{"other replica only", func(s *Status) { s.Replicas[0].Name = "other" }, "not connected"},
+		{"not streaming", func(s *Status) { s.Replicas[0].State = "catchup" }, "not streaming (state: catchup)"},
+		{"slot lost", func(s *Status) { s.Slots[0].WALStatus = "lost" }, "invalidated"},
+		{"slot unreserved", func(s *Status) { s.Slots[0].WALStatus = "unreserved"; s.Slots[0].RetainedBytes = 5 << 20 }, "about to be invalidated"},
+		{"low safe size", func(s *Status) {
+			s.Replicas = nil
+			s.Slots[0] = Slot{Name: slot, WALStatus: "extended", RetainedBytes: 800 << 20, SafeBytes: 100 << 20}
+		}, "only 100.0 MiB left"},
+		{"sync but not in sync", func(s *Status) { s.SynchronousNames = `"synha_b"`; s.Replicas[0].SyncState = "async" }, "writes are blocked"},
+		{"sync and in sync", func(s *Status) { s.SynchronousNames = `"synha_b"`; s.Replicas[0].SyncState = "sync" }, ""},
+		{"stopped", func(s *Status) { s.Running = false; s.Replicas = nil }, ""},
+		{"replica side", func(s *Status) { s.InRecovery = true; s.Replicas = nil }, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := healthy()
+			tt.mutate(&s)
+			got := s.Warnings(slot)
+			if tt.want == "" {
+				if len(got) != 0 {
+					t.Fatalf("warnings = %v, want none", got)
+				}
+				return
+			}
+			if len(got) == 0 || !strings.Contains(strings.Join(got, "\n"), tt.want) {
+				t.Fatalf("warnings = %v, want one containing %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestStatusReplica(t *testing.T) {
+	s := Status{Replicas: []Replica{{Name: "a"}, {Name: "b", State: "streaming"}}}
+	if r, ok := s.Replica("b"); !ok || r.State != "streaming" {
+		t.Errorf("Replica(b) = %+v, %v", r, ok)
+	}
+	if _, ok := s.Replica("c"); ok {
+		t.Error("Replica(c) found")
+	}
+}
+
+func TestHumanBytes(t *testing.T) {
+	for n, want := range map[int64]string{0: "0 B", 1023: "1023 B", 1024: "1.0 KiB", 5 << 20: "5.0 MiB", 3 << 30: "3.0 GiB"} {
+		if got := humanBytes(n); got != want {
+			t.Errorf("humanBytes(%d) = %s, want %s", n, got, want)
+		}
+	}
+}
+
+func TestPrereqsClassification(t *testing.T) {
+	p := Prereqs{Checks: []Check{
+		{Name: "ok", OK: true, Fix: FixRestart},
+		{Name: "online", Fix: FixOnline},
+		{Name: "restart", Fix: FixRestart},
+		{Name: "manual", Fix: FixNone},
+	}}
+	if got := len(p.Failed()); got != 3 {
+		t.Errorf("Failed = %d, want 3", got)
+	}
+	if u := p.Unfixable(); len(u) != 1 || u[0].Name != "manual" {
+		t.Errorf("Unfixable = %+v", u)
+	}
+	if !p.NeedsRestart() {
+		t.Error("NeedsRestart = false")
+	}
+
+	p = Prereqs{Checks: []Check{{Name: "ok", OK: true, Fix: FixRestart}, {Name: "online", Fix: FixOnline}}}
+	if p.NeedsRestart() || len(p.Unfixable()) != 0 {
+		t.Error("online-only failure must not need a restart or be unfixable")
+	}
+	if (Prereqs{}).NeedsRestart() || len((Prereqs{}).Failed()) != 0 {
+		t.Error("empty Prereqs must be clean")
+	}
+}
+
+func TestApplyPrereqs(t *testing.T) {
+	var applied []string
+	mk := func(name string, fix Fix, ok bool) Check {
+		return Check{Name: name, Fix: fix, OK: ok, apply: func(context.Context) error { applied = append(applied, name); return nil }}
+	}
+	_, m := newFake(t, true)
+	restart, err := m.ApplyPrereqs(context.Background(), Prereqs{Checks: []Check{
+		mk("passing", FixRestart, true), mk("online", FixOnline, false), {Name: "manual"},
+	}})
+	if err != nil || restart || strings.Join(applied, ",") != "online" {
+		t.Errorf("restart=%v err=%v applied=%v", restart, err, applied)
+	}
+	restart, err = m.ApplyPrereqs(context.Background(), Prereqs{Checks: []Check{mk("r", FixRestart, false)}})
+	if err != nil || !restart {
+		t.Errorf("restart=%v err=%v", restart, err)
+	}
+	boom := errors.New("boom")
+	_, err = m.ApplyPrereqs(context.Background(), Prereqs{Checks: []Check{
+		{Name: "bad", Fix: FixOnline, apply: func(context.Context) error { return boom }},
+	}})
+	if !errors.Is(err, boom) {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestScrub(t *testing.T) {
+	err := errors.New("connection failed: password=hunter2 rejected; hunter2")
+	got := scrub(err, "hunter2")
+	if strings.Contains(got.Error(), "hunter2") || !strings.Contains(got.Error(), "[redacted]") {
+		t.Errorf("scrub = %v", got)
+	}
+	if scrub(nil, "x") != nil {
+		t.Error("scrub(nil) != nil")
+	}
+	if !errors.Is(scrub(err, ""), err) {
+		t.Error("empty secret must return the error unchanged")
+	}
+	other := errors.New("nothing here")
+	if !errors.Is(scrub(other, "hunter2"), other) {
+		t.Error("error without the secret must be returned unchanged")
+	}
+}
+
+func TestWritable(t *testing.T) {
+	f, m := newFake(t, false)
+	ok, err := m.Writable(context.Background())
+	if ok || err != nil {
+		t.Fatalf("stopped: ok=%v err=%v", ok, err)
+	}
+
+	f.SetRunning("pg", true)
+	for out, want := range map[string]bool{
+		"f\x1foff": true,
+		"t\x1foff": false,
+		"f\x1fon":  false,
+	} {
+		f.ExecFunc = func(string, engine.ExecOptions) (engine.Result, error) {
+			return engine.Result{Stdout: out + "\n"}, nil
+		}
+		got, err := m.Writable(context.Background())
+		if err != nil || got != want {
+			t.Errorf("Writable(%q) = %v, %v; want %v", out, got, err, want)
+		}
+	}
+	f.ExecFunc = func(string, engine.ExecOptions) (engine.Result, error) {
+		return engine.Result{ExitCode: 2, Stderr: "boom"}, nil
+	}
+	if _, err := m.Writable(context.Background()); err == nil {
+		t.Error("psql failure must be an error")
+	}
+}
+
+func TestStatusStopped(t *testing.T) {
+	_, m := newFake(t, false)
+	st, err := m.Status(context.Background())
+	if err != nil || st.Running {
+		t.Errorf("Status = %+v, %v", st, err)
+	}
+}
+
+func TestStatusPrimaryParsing(t *testing.T) {
+	f, m := newFake(t, true)
+	f.ExecFunc = func(_ string, opts engine.ExecOptions) (engine.Result, error) {
+		sql := opts.Cmd[len(opts.Cmd)-1]
+		const s = "\x1f"
+		switch {
+		case strings.Contains(sql, "pg_is_in_recovery()"):
+			return engine.Result{Stdout: "f\n"}, nil
+		case strings.Contains(sql, "current_setting('synchronous_standby_names')"):
+			return engine.Result{Stdout: "0/5000000" + s + `"synha_b"` + s + "2\n"}, nil
+		case strings.Contains(sql, "pg_stat_replication"):
+			return engine.Result{Stdout: "synha_b" + s + "streaming" + s + "sync" + s + "128" + s + "0.5\n"}, nil
+		case strings.Contains(sql, "pg_replication_slots"):
+			return engine.Result{Stdout: "synha_b" + s + "t" + s + "reserved" + s + "64" + s + "-1\n"}, nil
+		}
+		t.Errorf("unexpected SQL %q", sql)
+		return engine.Result{}, nil
+	}
+	st, err := m.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Running || st.InRecovery || st.Timeline != 2 || st.CurrentLSN != 0x5000000 || st.SynchronousNames != `"synha_b"` {
+		t.Errorf("status = %+v", st)
+	}
+	r, ok := st.Replica("synha_b")
+	if !ok || r.State != "streaming" || r.SyncState != "sync" || r.LagBytes != 128 || r.ReplayLag != 500*time.Millisecond {
+		t.Errorf("replica = %+v", r)
+	}
+	if len(st.Slots) != 1 || !st.Slots[0].Active || st.Slots[0].RetainedBytes != 64 || st.Slots[0].SafeBytes != -1 {
+		t.Errorf("slots = %+v", st.Slots)
+	}
+	if w := st.Warnings("synha_b"); len(w) != 0 {
+		t.Errorf("warnings = %v", w)
+	}
+}
+
+func TestBaseBackupRefusesNonEmptyDataDir(t *testing.T) {
+	f, m := newFake(t, false)
+	var ran []string
+	f.RunFunc = func(spec engine.RunSpec) (engine.Result, error) {
+		script := strings.Join(spec.Cmd, " ")
+		ran = append(ran, script)
+		if strings.Contains(script, "ls -A") {
+			return engine.Result{Stdout: "PG_VERSION\n"}, nil
+		}
+		return engine.Result{}, nil
+	}
+	err := m.BaseBackup(context.Background(), Primary{Host: "h", Port: 5432}, "synha_b", false)
+	if !errors.Is(err, ErrDataDirNotEmpty) {
+		t.Fatalf("err = %v, want ErrDataDirNotEmpty", err)
+	}
+	for _, s := range ran {
+		if strings.Contains(s, "rm -rf") || strings.Contains(s, "pg_basebackup") {
+			t.Errorf("modifying command ran: %s", s)
+		}
+	}
+
+	ran = nil
+	if err := m.BaseBackup(context.Background(), Primary{Host: "h", Port: 5432}, "synha_b", true); err != nil {
+		t.Fatalf("overwrite: %v", err)
+	}
+	joined := strings.Join(ran, "\n")
+	if !strings.Contains(joined, "rm -rf") || !strings.Contains(joined, "standby.signal") {
+		t.Errorf("overwrite did not wipe and configure: %s", joined)
+	}
+}
+
+func TestBaseBackupRefusesWhileRunning(t *testing.T) {
+	f, m := newFake(t, true)
+	f.RunFunc = func(engine.RunSpec) (engine.Result, error) {
+		t.Error("no one-shot container may run while Postgres is running")
+		return engine.Result{}, nil
+	}
+	err := m.BaseBackup(context.Background(), Primary{Host: "h", Port: 5432}, "s", true)
+	if err == nil || !strings.Contains(err.Error(), "stopped") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestBaseBackupFailureScrubsPassword(t *testing.T) {
+	f, m := newFake(t, false)
+	f.RunFunc = func(spec engine.RunSpec) (engine.Result, error) {
+		if spec.Entrypoint[0] == "pg_basebackup" {
+			return engine.Result{ExitCode: 1, Stderr: "FATAL: bad password s3cret"}, nil
+		}
+		return engine.Result{}, nil // empty data dir, wipe ok
+	}
+	err := m.BaseBackup(context.Background(), Primary{Host: "h", Port: 5432}, "s", false)
+	if err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestStop(t *testing.T) {
+	f, m := newFake(t, true)
+	if err := m.Stop(context.Background()); err != nil || f.Running("pg") {
+		t.Fatalf("Stop: %v, running=%v", err, f.Running("pg"))
+	}
+	if err := m.Stop(context.Background()); err != nil {
+		t.Errorf("stopping a stopped container: %v", err)
+	}
+	f.SetRunning("pg", true)
+	f.StopIgnored["pg"] = true
+	if err := m.Stop(context.Background()); err == nil {
+		t.Error("Stop must fail when the container keeps running")
+	}
+}
+
+func TestExecNotFound(t *testing.T) {
+	f := enginetest.New(engine.KindDocker)
+	m := New(f, Options{Ref: engine.Ref{Name: "missing"}})
+	if _, err := m.Running(context.Background()); !errors.Is(err, engine.ErrNotFound) {
+		t.Errorf("err = %v", err)
+	}
+}

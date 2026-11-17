@@ -148,7 +148,7 @@ func (m *Manager) WaitReady(ctx context.Context) error {
 			return err
 		}
 		if !ct.Running {
-			return fmt.Errorf("Postgres container exited while starting (exit code %d); check its logs", ct.ExitCode)
+			return fmt.Errorf("the Postgres container exited while starting (exit code %d); check its logs", ct.ExitCode)
 		}
 		if _, lastErr = m.query(ctx, "SELECT 1"); lastErr == nil {
 			return nil

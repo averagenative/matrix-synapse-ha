@@ -1,0 +1,430 @@
+// Package config loads and validates the per-node configuration file.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// SchemaVersion is the configuration format this build reads and writes.
+const SchemaVersion = 1
+
+// Values for Runtime.Engine.
+const (
+	EngineAuto   = "auto"
+	EngineDocker = "docker"
+	EnginePodman = "podman"
+)
+
+// Values for Fencing.OnUnconfirmedStart.
+const (
+	UnconfirmedStayDown = "stay-down"
+	UnconfirmedStart    = "start"
+)
+
+// Values for Traffic.Backend.
+const (
+	TrafficProxy = "proxy"
+)
+
+// Config is the configuration of one node.
+type Config struct {
+	Version int `yaml:"version"`
+
+	// NodeID names this node. It must be unique in the cluster.
+	NodeID string `yaml:"node_id"`
+	// StateDir holds the durable node state.
+	StateDir string `yaml:"state_dir"`
+	// ClusterTokenFile holds the shared secret that authenticates agents to
+	// each other.
+	ClusterTokenFile string `yaml:"cluster_token_file"`
+
+	Listen      Listen      `yaml:"listen"`
+	Peer        Peer        `yaml:"peer"`
+	Runtime     Runtime     `yaml:"runtime"`
+	Synapse     Synapse     `yaml:"synapse"`
+	Postgres    Postgres    `yaml:"postgres"`
+	Replication Replication `yaml:"replication"`
+	Sync        Sync        `yaml:"sync"`
+	Fencing     Fencing     `yaml:"fencing"`
+	Traffic     Traffic     `yaml:"traffic"`
+}
+
+// Listen configures the agent's own endpoints.
+type Listen struct {
+	// Peer is the host:port of the inter-agent API. It must be an address on
+	// the private link, never a public one.
+	Peer string `yaml:"peer"`
+	// Control is the Unix socket the CLI uses to reach the local agent.
+	Control string `yaml:"control"`
+}
+
+// Peer describes the other data node.
+type Peer struct {
+	// Address is the host:port of the peer's inter-agent API. It is empty on
+	// the first node until a standby joins.
+	Address string `yaml:"address"`
+	// Timeout bounds each request to the peer.
+	Timeout time.Duration `yaml:"timeout"`
+}
+
+// Runtime selects the container engine.
+type Runtime struct {
+	// Engine is "auto", "docker" or "podman".
+	Engine string `yaml:"engine"`
+	// Socket overrides the engine API socket path.
+	Socket string `yaml:"socket"`
+}
+
+// ContainerRef identifies a managed container by name or by a label.
+// Exactly one of the two must be set.
+type ContainerRef struct {
+	Container string `yaml:"container"`
+	// Label is "key=value".
+	Label string `yaml:"label"`
+}
+
+// Synapse configures supervision of the Synapse container.
+type Synapse struct {
+	ContainerRef `yaml:",inline"`
+	// HealthURL is Synapse's health endpoint as reachable from the agent.
+	HealthURL string `yaml:"health_url"`
+	// StopTimeout is how long a graceful stop may take before the container
+	// is killed.
+	StopTimeout    time.Duration `yaml:"stop_timeout"`
+	HealthInterval time.Duration `yaml:"health_interval"`
+	// HealthFailures is the number of consecutive failed health checks after
+	// which Synapse is restarted in place.
+	HealthFailures int `yaml:"health_failures"`
+	// StartupGrace is how long Synapse may take to become healthy after a
+	// start before failures count.
+	StartupGrace time.Duration `yaml:"startup_grace"`
+}
+
+// Postgres configures access to the local Postgres container.
+type Postgres struct {
+	ContainerRef `yaml:",inline"`
+	// DataDir is the data directory inside the container.
+	DataDir string `yaml:"data_dir"`
+	// Database is the Synapse database name.
+	Database string `yaml:"database"`
+	// Superuser is the role the agent uses for administration, through
+	// local socket access inside the container.
+	Superuser string `yaml:"superuser"`
+	// ReplicationUser is the role the standby streams as.
+	ReplicationUser string `yaml:"replication_user"`
+	// ReplicationPasswordFile holds the replication role's password.
+	ReplicationPasswordFile string `yaml:"replication_password_file"`
+	// AdvertiseAddress is the host:port at which the peer reaches this
+	// node's Postgres over the private link.
+	AdvertiseAddress string `yaml:"advertise_address"`
+}
+
+// Replication configures streaming replication.
+type Replication struct {
+	// Synchronous makes commits wait for the standby.
+	Synchronous bool `yaml:"synchronous"`
+	// MaxSlotWALKeepSize caps WAL retained for an offline standby, in
+	// Postgres size syntax such as "8GB".
+	MaxSlotWALKeepSize string `yaml:"max_slot_wal_keep_size"`
+	// SwitchoverMaxLagBytes is the most lag a planned switchover tolerates
+	// at preflight.
+	SwitchoverMaxLagBytes int64 `yaml:"switchover_max_lag_bytes"`
+}
+
+// Sync configures file replication from leader to standby.
+type Sync struct {
+	Interval time.Duration `yaml:"interval"`
+	// ConfigPaths are files and directories synced first in every cycle:
+	// signing key, homeserver.yaml, log config, appservice registrations.
+	ConfigPaths []string `yaml:"config_paths"`
+	// MediaPath is the media store directory.
+	MediaPath string `yaml:"media_path"`
+	// MaxDelete aborts a cycle that would delete more than this many files.
+	MaxDelete int `yaml:"max_delete"`
+	// Target is the peer's sync endpoint as host:port.
+	Target string `yaml:"target"`
+	// KeyFile is the private key used for sync.
+	KeyFile string `yaml:"key_file"`
+	// WarnAfter raises a warning when no cycle has succeeded for this long.
+	WarnAfter time.Duration `yaml:"warn_after"`
+}
+
+// Fencing configures the single-writer safety checks.
+type Fencing struct {
+	// OnUnconfirmedStart is what a node that believes it is leader does at
+	// start when nothing can confirm it: "stay-down" or "start".
+	OnUnconfirmedStart string `yaml:"on_unconfirmed_start"`
+	// PollInterval is how often a running leader checks for a higher epoch.
+	PollInterval time.Duration `yaml:"poll_interval"`
+}
+
+// Traffic selects and configures the traffic backend.
+type Traffic struct {
+	Backend string       `yaml:"backend"`
+	Proxy   ProxyTraffic `yaml:"proxy"`
+}
+
+// ProxyTraffic configures the proxy backend.
+type ProxyTraffic struct {
+	// Listen is the host:port of the unauthenticated leader endpoint that a
+	// reverse proxy health-checks.
+	Listen string `yaml:"listen"`
+}
+
+// Default returns a configuration with every default applied and the
+// node-specific fields empty.
+func Default() Config {
+	return Config{
+		Version:          SchemaVersion,
+		StateDir:         "/var/lib/synha",
+		ClusterTokenFile: "/etc/synha/cluster-token",
+		Listen: Listen{
+			Control: "/run/synha/control.sock",
+		},
+		Peer:    Peer{Timeout: 5 * time.Second},
+		Runtime: Runtime{Engine: EngineAuto},
+		Synapse: Synapse{
+			ContainerRef:   ContainerRef{Container: "synapse"},
+			HealthURL:      "http://synapse:8008/health",
+			StopTimeout:    30 * time.Second,
+			HealthInterval: 10 * time.Second,
+			HealthFailures: 3,
+			StartupGrace:   2 * time.Minute,
+		},
+		Postgres: Postgres{
+			ContainerRef:            ContainerRef{Container: "synapse-postgres"},
+			DataDir:                 "/var/lib/postgresql/data",
+			Database:                "synapse",
+			Superuser:               "postgres",
+			ReplicationUser:         "synha_repl",
+			ReplicationPasswordFile: "/etc/synha/replication-password",
+		},
+		Replication: Replication{
+			MaxSlotWALKeepSize:    "8GB",
+			SwitchoverMaxLagBytes: 16 << 20,
+		},
+		Sync: Sync{
+			Interval:  30 * time.Second,
+			MaxDelete: 1000,
+			KeyFile:   "/etc/synha/sync_ed25519",
+			WarnAfter: 10 * time.Minute,
+		},
+		Fencing: Fencing{
+			OnUnconfirmedStart: UnconfirmedStayDown,
+			PollInterval:       5 * time.Second,
+		},
+		Traffic: Traffic{
+			Backend: TrafficProxy,
+			Proxy:   ProxyTraffic{Listen: ":7481"},
+		},
+	}
+}
+
+// Load reads, defaults and validates the configuration at path.
+func Load(path string) (Config, error) {
+	data, err := os.ReadFile(path) // #nosec G304 -- operator-supplied config path
+	if err != nil {
+		return Config{}, fmt.Errorf("read config: %w", err)
+	}
+	cfg, err := Parse(data)
+	if err != nil {
+		return Config{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// Parse decodes configuration from YAML over the defaults and validates it.
+// Unknown keys are an error so that typos do not silently fall back to a
+// default.
+func Parse(data []byte) (Config, error) {
+	cfg := Default()
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		return Config{}, fmt.Errorf("parse config: %w", err)
+	}
+	// A container given by label replaces the default container name.
+	normaliseRef(&cfg.Synapse.ContainerRef, data, "synapse")
+	normaliseRef(&cfg.Postgres.ContainerRef, data, "postgres")
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// normaliseRef clears a defaulted container name when the file set only a
+// label for that section.
+func normaliseRef(ref *ContainerRef, data []byte, section string) {
+	if ref.Label == "" {
+		return
+	}
+	var raw map[string]any
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return
+	}
+	sec, _ := raw[section].(map[string]any)
+	if _, ok := sec["container"]; !ok {
+		ref.Container = ""
+	}
+}
+
+// Marshal encodes the configuration as YAML.
+func (c Config) Marshal() ([]byte, error) {
+	return yaml.Marshal(c)
+}
+
+// Validate reports every problem found, joined into one error.
+func (c Config) Validate() error {
+	var errs []error
+	add := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
+
+	if c.Version > SchemaVersion {
+		add("version %d is newer than this build supports (%d); upgrade synha", c.Version, SchemaVersion)
+	}
+	if c.Version < 1 {
+		add("version must be at least 1")
+	}
+	if strings.TrimSpace(c.NodeID) == "" {
+		add("node_id is required")
+	} else if strings.ContainsAny(c.NodeID, " \t\n/=;") {
+		add("node_id %q must not contain whitespace or any of / = ;", c.NodeID)
+	}
+	if c.StateDir == "" {
+		add("state_dir is required")
+	}
+	if c.ClusterTokenFile == "" {
+		add("cluster_token_file is required")
+	}
+
+	if err := checkHostPort(c.Listen.Peer); err != nil {
+		add("listen.peer: %w", err)
+	}
+	if c.Listen.Control == "" {
+		add("listen.control is required")
+	}
+	if c.Peer.Address != "" {
+		if err := checkHostPort(c.Peer.Address); err != nil {
+			add("peer.address: %w", err)
+		}
+	}
+	if c.Peer.Timeout <= 0 {
+		add("peer.timeout must be positive")
+	}
+
+	switch c.Runtime.Engine {
+	case EngineAuto, EngineDocker, EnginePodman:
+	default:
+		add("runtime.engine %q must be one of auto, docker, podman", c.Runtime.Engine)
+	}
+
+	if err := c.Synapse.ContainerRef.validate(); err != nil {
+		add("synapse: %w", err)
+	}
+	if c.Synapse.HealthURL == "" {
+		add("synapse.health_url is required")
+	}
+	if c.Synapse.StopTimeout <= 0 {
+		add("synapse.stop_timeout must be positive")
+	}
+	if c.Synapse.HealthInterval <= 0 {
+		add("synapse.health_interval must be positive")
+	}
+	if c.Synapse.HealthFailures < 1 {
+		add("synapse.health_failures must be at least 1")
+	}
+	if c.Synapse.StartupGrace < 0 {
+		add("synapse.startup_grace must not be negative")
+	}
+
+	if err := c.Postgres.ContainerRef.validate(); err != nil {
+		add("postgres: %w", err)
+	}
+	for name, v := range map[string]string{
+		"postgres.data_dir":                  c.Postgres.DataDir,
+		"postgres.database":                  c.Postgres.Database,
+		"postgres.superuser":                 c.Postgres.Superuser,
+		"postgres.replication_user":          c.Postgres.ReplicationUser,
+		"postgres.replication_password_file": c.Postgres.ReplicationPasswordFile,
+	} {
+		if v == "" {
+			add("%s is required", name)
+		}
+	}
+	if err := checkHostPort(c.Postgres.AdvertiseAddress); err != nil {
+		add("postgres.advertise_address: %w", err)
+	}
+
+	if c.Replication.MaxSlotWALKeepSize == "" {
+		add("replication.max_slot_wal_keep_size is required")
+	}
+	if c.Replication.SwitchoverMaxLagBytes < 0 {
+		add("replication.switchover_max_lag_bytes must not be negative")
+	}
+
+	if c.Sync.Interval <= 0 {
+		add("sync.interval must be positive")
+	}
+	if c.Sync.MaxDelete < 0 {
+		add("sync.max_delete must not be negative")
+	}
+	if c.Sync.Target != "" {
+		if err := checkHostPort(c.Sync.Target); err != nil {
+			add("sync.target: %w", err)
+		}
+	}
+
+	switch c.Fencing.OnUnconfirmedStart {
+	case UnconfirmedStayDown, UnconfirmedStart:
+	default:
+		add("fencing.on_unconfirmed_start %q must be stay-down or start", c.Fencing.OnUnconfirmedStart)
+	}
+	if c.Fencing.PollInterval <= 0 {
+		add("fencing.poll_interval must be positive")
+	}
+
+	switch c.Traffic.Backend {
+	case TrafficProxy:
+		if err := checkHostPort(c.Traffic.Proxy.Listen); err != nil {
+			add("traffic.proxy.listen: %w", err)
+		}
+	default:
+		add("traffic.backend %q is not supported (supported: proxy)", c.Traffic.Backend)
+	}
+
+	return errors.Join(errs...)
+}
+
+func (r ContainerRef) validate() error {
+	switch {
+	case r.Container == "" && r.Label == "":
+		return errors.New("one of container or label is required")
+	case r.Container != "" && r.Label != "":
+		return errors.New("set container or label, not both")
+	case r.Label != "" && !strings.Contains(r.Label, "="):
+		return fmt.Errorf("label %q must have the form key=value", r.Label)
+	}
+	return nil
+}
+
+// checkHostPort accepts "host:port" and ":port".
+func checkHostPort(addr string) error {
+	if addr == "" {
+		return errors.New("is required")
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("%q is not host:port", addr)
+	}
+	if port == "" {
+		return fmt.Errorf("%q has no port", addr)
+	}
+	return nil
+}

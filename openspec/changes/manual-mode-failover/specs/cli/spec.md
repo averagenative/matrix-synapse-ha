@@ -1,0 +1,78 @@
+## ADDED Requirements
+
+### Requirement: init adopts the first node
+`synha init` SHALL turn an existing single-node Synapse deployment into the first cluster node: verify prerequisites, prepare Postgres for replication, verify the Synapse restart policy, generate the node configuration and cluster token, and persist role `leader` at epoch 1. It SHALL make no change when a prerequisite check fails.
+
+#### Scenario: Healthy existing deployment
+- **WHEN** `init` runs on a server with a working Compose-based Synapse and Postgres
+- **THEN** the node is `leader` at epoch 1, Synapse is running under the agent, and the command prints the token and the `join` command for the second node
+
+#### Scenario: Already initialized
+- **WHEN** `init` runs on a node that already has cluster state
+- **THEN** it fails without changing anything
+
+### Requirement: join adds the standby
+`synha join` SHALL connect to the leader with the cluster token, create the replica database, set up the sync credential, pull configuration, and persist role `standby` at the leader's epoch.
+
+#### Scenario: Successful join
+- **WHEN** `join` runs with a valid peer address and token
+- **THEN** the node is a streaming standby and Synapse is not running on it
+
+#### Scenario: Wrong token
+- **WHEN** `join` runs with an invalid token
+- **THEN** it fails before modifying the node
+
+### Requirement: status reports cluster health
+`synha status` SHALL show, for the local node and for the peer when reachable: role, epoch, Synapse state, Postgres role, replication state and lag, last sync times, traffic backend state, and every active warning. It SHALL offer machine-readable output and SHALL exit non-zero when the node is unhealthy for its role.
+
+#### Scenario: Peer unreachable
+- **WHEN** `status` runs and the peer cannot be contacted
+- **THEN** it shows local state, marks the peer as unreachable with the time of last contact, and still completes
+
+#### Scenario: Machine-readable output
+- **WHEN** `status` runs with the JSON output option
+- **THEN** it prints a single JSON document containing the same information
+
+### Requirement: switchover moves leadership with no data loss
+`synha switchover` SHALL move leadership to the peer only when both nodes are reachable and the replica is streaming, and SHALL guarantee that every transaction committed on the old leader is present on the new leader. If it fails before the old leader gives up leadership, it SHALL restore service on the original leader.
+
+#### Scenario: Successful switchover
+- **WHEN** `switchover` runs on a healthy cluster
+- **THEN** the peer is leader at epoch N+1 with Synapse running, the old leader is a streaming standby, and no committed data is missing
+
+#### Scenario: Preflight failure
+- **WHEN** `switchover` runs while the replica is not streaming
+- **THEN** it fails with the reason and Synapse keeps running on the current leader
+
+#### Scenario: Failure before the point of no return
+- **WHEN** the final sync fails after Synapse was stopped on the leader
+- **THEN** the command restarts Synapse on the original leader and reports the failure
+
+### Requirement: promote performs a manual failover
+`synha promote` SHALL make a standby the leader, subject to the fencing requirements. It SHALL display the replication lag at last contact with the old leader before asking for confirmation.
+
+#### Scenario: Promotion after leader loss
+- **WHEN** the leader is down and an operator runs `promote` on the standby and confirms
+- **THEN** the standby becomes leader at epoch N+1 and starts Synapse
+
+#### Scenario: Promote on the leader
+- **WHEN** `promote` runs on a node that is already leader
+- **THEN** it reports that nothing needs doing and changes nothing
+
+### Requirement: rejoin returns an old leader as standby
+`synha rejoin` SHALL bring a node that is not the current leader back as a streaming standby of the current leader, discarding local database changes the current leader does not have. It SHALL state that those changes will be discarded and require confirmation.
+
+#### Scenario: Old leader rejoins
+- **WHEN** an old leader comes back after a failover and an operator runs `rejoin` and confirms
+- **THEN** the node is a streaming standby at the current epoch and file sync to it resumes
+
+#### Scenario: No current leader reachable
+- **WHEN** `rejoin` runs and no leader with an epoch at least as high as the local one can be reached
+- **THEN** it fails without changing local data
+
+### Requirement: Destructive commands confirm before acting
+Commands that can discard data or bypass a safety check SHALL require interactive confirmation or an explicit flag, and SHALL fail rather than assume consent when run non-interactively without the flag.
+
+#### Scenario: Non-interactive rejoin without a flag
+- **WHEN** `rejoin` runs without a terminal and without the confirmation flag
+- **THEN** it exits with an error and changes nothing

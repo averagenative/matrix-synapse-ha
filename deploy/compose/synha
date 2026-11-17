@@ -1,0 +1,27 @@
+#!/bin/sh
+# Run synha commands inside the agent container: ./synha status
+# Uses podman or docker, whichever is installed (SYNHA_ENGINE overrides);
+# SYNHA_CONTAINER overrides the container name.
+set -eu
+
+container=${SYNHA_CONTAINER:-synha-agent}
+
+if [ -n "${SYNHA_ENGINE:-}" ]; then
+	engine=$SYNHA_ENGINE
+elif command -v podman >/dev/null 2>&1; then
+	engine=podman
+elif command -v docker >/dev/null 2>&1; then
+	engine=docker
+else
+	echo "synha: neither podman nor docker found in PATH" >&2
+	exit 127
+fi
+
+# Allocate a TTY only when stdin is one, so pipes and scripts work.
+if [ -t 0 ]; then
+	flags=-it
+else
+	flags=-i
+fi
+
+exec "$engine" exec $flags "$container" synha "$@"

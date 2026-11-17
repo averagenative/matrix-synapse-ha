@@ -106,9 +106,11 @@ func sshString(dst, s []byte) []byte {
 }
 
 // AuthorizedKeyEntry returns the authorized_keys line for the sidecar: the
-// key may only run rrsync in write-only mode confined to root, and gets no
-// shell, tty, forwarding or rc files.
+// key may only run the sidecar's synha-rrsync wrapper, which runs rrsync in
+// write-only mode confined to root and refuses when root lacks the sentinel
+// file (volume not mounted). The key gets no shell, tty, forwarding or rc
+// files.
 func AuthorizedKeyEntry(publicKeyLine, root string) string {
 	root = strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(root)
-	return `command="rrsync -wo ` + root + `",restrict ` + strings.TrimSpace(publicKeyLine)
+	return `command="synha-rrsync ` + root + `",restrict ` + strings.TrimSpace(publicKeyLine)
 }

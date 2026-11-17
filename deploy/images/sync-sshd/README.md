@@ -12,11 +12,15 @@ path and ownership on the standby.
 - Key authentication only, on port 2222. No passwords, no keyboard-interactive.
 - Login as `root`, only through a forced command. Root is deliberate: synced
   files must keep their owners. The key's `authorized_keys` line is
-  `command="rrsync -wo /data",restrict ...`, so the key can only write under
-  `/data`: no shell, no other command, no tty, no forwarding, no reading.
+  `command="synha-rrsync /data",restrict ...`, so the key can only write under
+  `/data`, and only when `/data/.synha-root` exists (a wrapper around
+  `rrsync -wo`; it refuses when the volume is not mounted): no shell, no other command, no tty, no forwarding, no reading.
   `synha join` prints this line. `filesync.AuthorizedKeyEntry` builds it.
 - The container's host keys are created on first start and kept in
   `/etc/synha-sshd`, so the leader can pin them in `known_hosts`.
+
+The sentinel `/data/.synha-root` must exist in the standby's volume (`synha join`
+creates it). Without it every push fails with a clear message and writes nothing.
 
 ## Mounts
 
@@ -27,7 +31,7 @@ path and ownership on the standby.
 | `/etc/synha-sshd/authorized_keys` | Read-only file: the restricted key line. |
 
 If the path of the synced volume is not `/data`, change it in the
-`rrsync -wo` part of the key line and mount the volume there.
+`synha-rrsync` part of the key line and mount the volume there.
 
 ## Run
 

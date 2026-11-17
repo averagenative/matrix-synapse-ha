@@ -124,6 +124,8 @@ func newSidecar(t *testing.T) *sidecar {
 		t.Fatalf("parse port %q: %v", hp, err)
 	}
 	s.waitForSSH(t)
+	// The destination's own sentinel, as synha join creates it.
+	s.exec(t, "touch", "/data/"+SentinelName)
 
 	hostKey := strings.Fields(itRun(t, engine, "exec", s.name, "cat", "/etc/synha-sshd/ssh_host_ed25519_key.pub"))
 	s.hosts = filepath.Join(dir, "known_hosts")
@@ -248,8 +250,8 @@ func TestIntegrationSyncsFilesWithContentAndMode(t *testing.T) {
 			t.Errorf("%s mode = %s, want %s", path, got, w.mode)
 		}
 	}
-	if s.exists(t, "/data/.synha-root") {
-		t.Error("the source sentinel was copied to the standby")
+	if got := s.exec(t, "cat", "/data/.synha-root"); got != "" {
+		t.Errorf("the source sentinel overwrote the standby's: %q", got)
 	}
 }
 
@@ -337,6 +339,28 @@ func TestIntegrationMissingSentinelLeavesDestinationUntouched(t *testing.T) {
 	}
 	if after := s.files(t); strings.Join(after, "\n") != strings.Join(before, "\n") {
 		t.Fatalf("destination changed:\nbefore %v\nafter  %v", before, after)
+	}
+}
+
+func TestIntegrationMissingDestinationSentinelRefusesWrites(t *testing.T) {
+	s := newSidecar(t)
+	s.seed(t)
+	must(t, s.syncer(t, 10).Cycle(context.Background())) // works with the sentinel
+
+	// An unmounted destination volume: the sentinel is gone, as is all data.
+	s.exec(t, "sh", "-c", "rm -rf /data/* /data/.[!.]*")
+	if got := s.files(t); len(got) != 0 {
+		t.Fatalf("destination not empty: %v", got)
+	}
+	err := s.syncer(t, 10).Cycle(context.Background())
+	if err == nil {
+		t.Fatal("sync succeeded without the destination sentinel")
+	}
+	if !strings.Contains(err.Error(), ".synha-root") {
+		t.Errorf("error does not explain the refusal: %v", err)
+	}
+	if got := s.files(t); len(got) != 0 {
+		t.Fatalf("files written to the unmounted destination: %v", got)
 	}
 }
 

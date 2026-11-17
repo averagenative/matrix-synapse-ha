@@ -1,0 +1,19 @@
+#!/bin/sh
+# Forced command for the sync key: rrsync confined to a root, but only when
+# the root carries the sentinel file. If the standby's data volume failed to
+# mount, the root is the container's own filesystem and has no sentinel, so
+# the push is refused instead of silently landing in the wrong place.
+set -eu
+
+if [ "$#" -ne 1 ]; then
+	echo "synha-rrsync: usage: synha-rrsync <root>" >&2
+	exit 2
+fi
+root=$1
+
+if [ ! -f "$root/.synha-root" ]; then
+	echo "synha-rrsync: refusing to write: $root/.synha-root is missing, so the synced volume is probably not mounted here" >&2
+	exit 1
+fi
+
+exec rrsync -wo "$root"

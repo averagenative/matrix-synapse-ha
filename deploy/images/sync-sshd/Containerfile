@@ -5,7 +5,8 @@ RUN apk add --no-cache openssh-server rsync rrsync
 
 COPY sshd_config /etc/ssh/sshd_config
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 0755 /usr/local/bin/entrypoint.sh
+COPY synha-rrsync /usr/local/bin/synha-rrsync
+RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/synha-rrsync
 
 # Mount a volume at /etc/synha-sshd so the host keys, which the peer pins,
 # survive the container being recreated.

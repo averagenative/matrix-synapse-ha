@@ -1,0 +1,79 @@
+# synha node configuration. Copy to config/config.yaml next to compose.yaml
+# (it is mounted at /etc/synha/config.yaml in the agent container). Keys not
+# listed take their defaults. Unknown keys are an error.
+version: 1
+
+# Unique in the cluster, e.g. "home" and "vps".
+node_id: home
+
+# Paths inside the agent container; they match the mounts in compose.yaml.
+state_dir: /var/lib/synha
+cluster_token_file: /etc/synha/cluster-token
+
+listen:
+  # Inside the container the agent listens on every interface; compose.yaml
+  # publishes the port on PRIVATE_ADDR only, so it is not reachable elsewhere.
+  peer: 0.0.0.0:7480
+  control: /run/synha/control.sock
+
+peer:
+  # The other node's PRIVATE_ADDR:API_PORT. Empty on the first node until a
+  # standby joins.
+  address: ""
+  timeout: 5s
+
+runtime:
+  # auto probes the sockets; compose.yaml mounts the engine socket here.
+  engine: auto
+  socket: /run/engine.sock
+
+synapse:
+  container: synapse            # container_name in compose.yaml
+  health_url: http://synapse:8008/health
+  stop_timeout: 30s
+  health_interval: 10s
+  health_failures: 3
+  startup_grace: 2m
+
+postgres:
+  container: synapse-postgres   # container_name in compose.yaml
+  data_dir: /var/lib/postgresql/data
+  database: synapse
+  # POSTGRES_USER in compose.yaml is the superuser.
+  superuser: synapse
+  replication_user: synha_repl
+  replication_password_file: /etc/synha/replication-password
+  # This node's PRIVATE_ADDR and POSTGRES_PORT, as the peer reaches them.
+  advertise_address: 100.64.0.1:5432
+
+replication:
+  synchronous: false
+  max_slot_wal_keep_size: 8GB
+  switchover_max_lag_bytes: 16777216
+
+sync:
+  interval: 30s
+  # Synced first on every cycle. Paths must be literal (no wildcards) and
+  # inside /data. Replace example.org with your server_name.
+  config_paths:
+    - /data/homeserver.yaml
+    - /data/example.org.signing.key
+    - /data/example.org.log.config
+  media_path: /data/media_store
+  max_delete: 1000
+  # The peer's sync endpoint (its PRIVATE_ADDR:SSHD_PORT). Set by join.
+  target: ""
+  key_file: /etc/synha/sync_ed25519
+  warn_after: 10m
+
+fencing:
+  # stay-down: a restarted leader that cannot confirm its epoch keeps Synapse
+  # down. start: favour availability.
+  on_unconfirmed_start: stay-down
+  poll_interval: 5s
+
+traffic:
+  backend: proxy
+  proxy:
+    # The unauthenticated leader endpoint a reverse proxy health-checks.
+    listen: 0.0.0.0:7481

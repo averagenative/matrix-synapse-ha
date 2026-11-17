@@ -85,9 +85,9 @@
 
 ## 11. Deployment and docs
 
-- [ ] 11.1 Agent Containerfile (binary, rsync, OpenSSH client), multi-arch image build in CI, and the `synha` wrapper script for `docker exec` or `podman exec`
-- [ ] 11.2 `deploy/compose` node example: Synapse (`restart: "no"`), Postgres, agent with the engine socket and state volume, sshd sidecar; fully qualified images and SELinux labels
-- [ ] 11.2a Verify the example starts unchanged with `docker compose`, rootful `podman compose` and rootless `podman compose` on an SELinux-enforcing host
+- [x] 11.1 Agent Containerfile (binary, rsync, OpenSSH client), multi-arch image build in CI, and the `synha` wrapper script for `docker exec` or `podman exec`
+- [x] 11.2 `deploy/compose` node example: Synapse (`restart: "no"`), Postgres, agent with the engine socket and state volume, sshd sidecar; fully qualified images and SELinux labels
+- [x] 11.2a Verify the example starts unchanged with `docker compose`, rootful `podman compose` and rootless `podman compose` on an SELinux-enforcing host
 - [ ] 11.3 Quickstart: adopt an existing server, add a standby, put the proxy in front
 - [ ] 11.4 How-it-works and failure-modes docs, including data-loss and one-time-key caveats for async failover
 - [ ] 11.5 Runbooks: planned switchover, failover after leader loss, rejoin, rollback to single node

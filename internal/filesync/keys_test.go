@@ -52,7 +52,7 @@ func TestGenerateKeyPair(t *testing.T) {
 
 func TestAuthorizedKeyEntry(t *testing.T) {
 	got := AuthorizedKeyEntry("ssh-ed25519 AAAA synha-sync\n", "/data")
-	want := `command="rrsync -wo /data",restrict ssh-ed25519 AAAA synha-sync`
+	want := `command="synha-rrsync /data",restrict ssh-ed25519 AAAA synha-sync`
 	if got != want {
 		t.Fatalf("got %q", got)
 	}

@@ -1,0 +1,28 @@
+# synha agent image. Works with podman build and docker build; the build
+# context is the repository root:
+#   podman build -f deploy/images/agent/Containerfile -t synha-agent .
+FROM docker.io/library/golang:1.24-alpine AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+ARG VERSION=dev
+ARG COMMIT=unknown
+ARG PKG=github.com/averagenative/matrix-synapse-ha
+RUN CGO_ENABLED=0 go build -trimpath \
+      -ldflags "-s -w -X ${PKG}/internal/version.Version=${VERSION} -X ${PKG}/internal/version.Commit=${COMMIT}" \
+      -o /out/synha ./cmd/synha
+
+FROM docker.io/library/alpine:3.22
+# rsync and ssh run the file sync; tzdata and ca-certificates keep logs and
+# TLS sane.
+RUN apk add --no-cache rsync openssh-client ca-certificates tzdata
+COPY --from=build /out/synha /usr/local/bin/synha
+
+# The agent runs as root inside the container, by design: it must read and
+# preserve the ownership of Synapse's files (rsync -a as root) and reach the
+# container engine's API socket, which is root-owned (rootful) or owned by
+# the invoking user, who is root inside a rootless Podman container.
+USER root
+ENTRYPOINT ["synha"]
+CMD ["agent"]

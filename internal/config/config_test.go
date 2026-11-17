@@ -78,7 +78,7 @@ synapse:
 }
 
 func TestUnknownKeyIsRejected(t *testing.T) {
-	_, err := Parse([]byte(minimal + "fencing:\n  on_unconfirmed_strat: start\n"))
+	_, err := Parse([]byte(minimal + "fencing:\n  on_unconfirmed_sart: start\n"))
 	if err == nil {
 		t.Fatal("a misspelt key must be an error, not a silent default")
 	}

@@ -308,7 +308,7 @@ func TestIntegrationEvents(t *testing.T) {
 
 	seen := map[string]bool{}
 	timeout := time.After(20 * time.Second)
-	for !(seen["start"] && seen["die"]) {
+	for !seen["start"] || !seen["die"] {
 		select {
 		case ev, ok := <-events:
 			if !ok {

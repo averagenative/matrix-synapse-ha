@@ -1,4 +1,7 @@
 version: "2"
+run:
+  build-tags:
+    - integration
 linters:
   default: standard
   enable:
@@ -7,6 +10,27 @@ linters:
     - misspell
     - nilerr
     - unconvert
+  settings:
+    errcheck:
+      exclude-functions:
+        - (io.Closer).Close
+        - (*os.File).Close
+        - (net.Listener).Close
+        - (*net/http.Response).Body.Close
+    gosec:
+      excludes:
+        - G101 # flags file paths that merely contain words like "token"
+        - G304 # paths come from the operator's configuration by design
+        - G704 # requests go to a local Unix socket, not a caller-chosen host
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters: [misspell]
+        text: sart
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck
 formatters:
   enable:
     - gofmt

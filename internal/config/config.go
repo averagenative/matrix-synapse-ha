@@ -325,7 +325,7 @@ func (c Config) Validate() error {
 		add("runtime.engine %q must be one of auto, docker, podman", c.Runtime.Engine)
 	}
 
-	if err := c.Synapse.ContainerRef.validate(); err != nil {
+	if err := c.Synapse.validate(); err != nil {
 		add("synapse: %w", err)
 	}
 	if c.Synapse.HealthURL == "" {
@@ -344,7 +344,7 @@ func (c Config) Validate() error {
 		add("synapse.startup_grace must not be negative")
 	}
 
-	if err := c.Postgres.ContainerRef.validate(); err != nil {
+	if err := c.Postgres.validate(); err != nil {
 		add("postgres: %w", err)
 	}
 	for name, v := range map[string]string{

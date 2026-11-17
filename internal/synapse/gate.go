@@ -294,7 +294,7 @@ func (g *Gate) Stop(ctx context.Context) error {
 }
 
 // ErrStillRunning reports that the container could not be brought down.
-var ErrStillRunning = errors.New("Synapse container is still running")
+var ErrStillRunning = errors.New("the Synapse container is still running")
 
 // stop asks the container to exit, kills it if it has not exited within the
 // stop timeout, and verifies it is gone. The caller's context may already
@@ -332,7 +332,15 @@ func (g *Gate) stop(ctx context.Context, id string) error {
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
-	return fmt.Errorf("%w after stop and kill (stop: %v, kill: %v, inspect: %v)", ErrStillRunning, stopErr, killErr, err)
+	return fmt.Errorf("%w after stop and kill: %w", ErrStillRunning,
+		errors.Join(wrapNonNil("stop", stopErr), wrapNonNil("kill", killErr), wrapNonNil("inspect", err)))
+}
+
+func wrapNonNil(what string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", what, err)
 }
 
 func (g *Gate) isRunning(ctx context.Context, id string) (bool, error) {

@@ -21,7 +21,7 @@
 - [x] 3.3 Implement the gate: start only when leader, fence passed and Postgres writable; bounded stop with kill and verification
 - [x] 3.4 Implement health polling and in-place restart on the leader
 - [x] 3.5 Enforce "stop Synapse if running while not leader" on every reconcile tick
-- [ ] 3.6 Unit tests for the gate against a fake runtime, plus integration tests of both drivers against real Docker and real Podman
+- [x] 3.6 Unit tests for the gate against a fake runtime, plus integration tests of both drivers against real Docker and real Podman
 
 ## 4. Postgres replication
 

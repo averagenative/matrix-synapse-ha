@@ -82,21 +82,41 @@ func Dial(ctx context.Context, socket string) (*Client, error) {
 
 // podmanRootless asks Podman whether it runs without root. Podman's native
 // API requires a version in the path; its own version is tried first, then
-// the oldest version current releases accept.
+// the oldest version current releases accept. If the native info cannot be
+// read (some builds answer it with an error), the Docker-compatible info is
+// used, which lists "rootless" among the security options.
 func (c *Client) podmanRootless(ctx context.Context) bool {
-	var info struct {
-		Host struct {
-			Security struct {
-				Rootless bool `json:"rootless"`
-			} `json:"security"`
-		} `json:"host"`
-	}
 	for _, v := range []string{c.version, "4.0.0"} {
 		if v == "" {
 			continue
 		}
-		if err := c.getJSONRaw(ctx, "/v"+v+"/libpod/info", nil, &info); err == nil {
+		var info struct {
+			Host *struct {
+				Security struct {
+					Rootless bool `json:"rootless"`
+				} `json:"security"`
+			} `json:"host"`
+		}
+		// The path carries its own version, so it is sent as is. An error
+		// answer must not be read as "not rootless".
+		resp, err := c.do(ctx, http.MethodGet, "/v"+v+"/libpod/info", nil, nil, false)
+		if err != nil {
+			continue
+		}
+		ok := resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&info) == nil
+		_ = resp.Body.Close()
+		if ok && info.Host != nil {
 			return info.Host.Security.Rootless
+		}
+	}
+	var compat struct {
+		SecurityOptions []string `json:"SecurityOptions"`
+	}
+	if err := c.getJSON(ctx, "/info", nil, &compat); err == nil {
+		for _, o := range compat.SecurityOptions {
+			if o == "rootless" || strings.HasPrefix(o, "name=rootless") {
+				return true
+			}
 		}
 	}
 	return false
@@ -155,15 +175,6 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 
 func (c *Client) getJSON(ctx context.Context, path string, query url.Values, out any) error {
 	return c.call(ctx, http.MethodGet, path, query, nil, out)
-}
-
-func (c *Client) getJSONRaw(ctx context.Context, path string, query url.Values, out any) error {
-	resp, err := c.do(ctx, http.MethodGet, path, query, nil, false)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	return json.NewDecoder(resp.Body).Decode(out)
 }
 
 // call performs a request and decodes a JSON response into out when out is

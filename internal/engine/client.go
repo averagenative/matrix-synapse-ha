@@ -75,7 +75,11 @@ func Dial(ctx context.Context, socket string) (*Client, error) {
 	if resp, err := c.do(ctx, http.MethodGet, "/libpod/_ping", nil, nil, false); err == nil {
 		_ = resp.Body.Close()
 		c.kind = KindPodman
-		c.rootless = c.podmanRootless(ctx)
+		// Podman's info can take several seconds on a cold start, longer
+		// than a caller's dial timeout; it gets its own.
+		ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+		c.rootless = c.podmanRootless(ictx)
+		cancel()
 	}
 	return c, nil
 }

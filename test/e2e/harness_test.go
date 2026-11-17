@@ -664,8 +664,8 @@ func (n *node) synhaReachOK(args ...string) cmdResult {
 			return r
 		}
 		out := r.output()
-		unreachable := strings.Contains(out, "nothing was changed") &&
-			(strings.Contains(out, "cannot reach") || strings.Contains(out, "unreachable"))
+		unchanged := strings.Contains(out, "nothing was changed") || strings.Contains(out, "keeps running here")
+		unreachable := unchanged && (strings.Contains(out, "cannot reach") || strings.Contains(out, "unreachable"))
 		if !unreachable || time.Now().After(deadline) {
 			n.e.t.Fatalf("%s: synha %s failed:\n%s", n, strings.Join(args, " "), r)
 		}

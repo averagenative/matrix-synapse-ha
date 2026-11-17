@@ -114,7 +114,9 @@ func TestIntegrationPatroniFailover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.must(8*time.Minute, "build", "--build-arg", "BASE_IMAGE="+testBaseImage, "-t", image, ctxDir)
+	// Docker looks for a file named Dockerfile unless told otherwise.
+	e.must(8*time.Minute, "build", "-f", filepath.Join(ctxDir, "Containerfile"),
+		"--build-arg", "BASE_IMAGE="+testBaseImage, "-t", image, ctxDir)
 
 	e.must(time.Minute, "network", "create", network)
 	e.must(time.Minute, "volume", "create", vol1)

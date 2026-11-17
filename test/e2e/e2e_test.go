@@ -353,7 +353,7 @@ func (c *cluster) switchoverWithTraffic() {
 	c.uploadMedia()
 
 	c.e.mon.note("switchover %s -> %s", old, old.peer)
-	r := old.synhaOK("switchover")
+	r := old.synhaReachOK("switchover")
 	want := fmt.Sprintf("Switched over: %s is leader at epoch %d; %s is a streaming standby", old.peer.id, c.epoch+1, old.id)
 	if !strings.Contains(r.stdout, want) {
 		t.Fatalf("unexpected switchover output, want %q:\n%s", want, r)
@@ -460,7 +460,7 @@ func (c *cluster) failoverAndReturn() {
 	c.waitReplicated(a)
 
 	c.e.mon.note("switchover %s -> %s", b, a)
-	r = b.synhaOK("switchover")
+	r = b.synhaReachOK("switchover")
 	if !strings.Contains(r.stdout, fmt.Sprintf("Switched over: node-a is leader at epoch %d", c.epoch+1)) {
 		t.Fatalf("unexpected switchover output:\n%s", r)
 	}

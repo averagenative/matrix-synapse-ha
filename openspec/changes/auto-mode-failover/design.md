@@ -13,7 +13,7 @@ Reference deployment: a home server, a VPS, and a small witness VPS in a differe
 - Keep manual mode fully supported for people without a third machine.
 
 **Non-Goals:**
-- More than two data nodes.
+- More than two data nodes in this change. A third full data node in place of the witness is a planned extension (see Open Questions); nothing here should make it harder than necessary.
 - Automatic failback to a preferred node (operators use `switchover`).
 - Kubernetes, Consul or ZooKeeper as the coordination store.
 - Workers and Redis.
@@ -81,6 +81,8 @@ A thin image: the official `postgres` image plus Patroni and its etcd client, wi
 New clusters: `init --mode auto`, `join`, `witness init`. Existing manual clusters: `enable-auto` as in D9. Rollback from auto to manual: stop Patroni on the standby then the leader, restart Postgres directly with the manual replication settings, switch providers; documented as a runbook, not automated in this change.
 
 ## Open Questions
+
+- **Third data node instead of a witness.** Requested by the first deployer. It keeps a standby after one node is lost and offers a choice of failover target, but does not raise the number of failures tolerated (still one of three), and it needs a third machine sized for Synapse and Postgres. Patroni and etcd already handle N members. What assumes exactly one peer today, and would need generalising: the peer registry, file sync fan-out, replication slot upkeep, the switchover target choice, and the manual-mode fencing rules. Design the auto-mode agent pieces around a peer list of length one so this is an extension, not a rewrite.
 
 - Default for Synapse-failure handover: on or off?
 - Should the witness be allowed to double as the reverse proxy for the `proxy` backend? Convenient, but it makes the witness a traffic single point of failure.

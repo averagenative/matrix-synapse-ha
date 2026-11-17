@@ -108,6 +108,11 @@ type Node interface {
 
 // Error is a non-2xx response. Handlers may return one to choose the
 // status; the client returns one for every non-2xx response.
+// CodeTakeoverRefused marks a switchover takeover that the standby refused
+// before it changed anything: it did not promote and remains a standby. The
+// old leader may resume on this answer, and on no other failure.
+const CodeTakeoverRefused = "takeover_refused"
+
 type Error struct {
 	Status  int
 	Message string

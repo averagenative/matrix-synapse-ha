@@ -175,6 +175,16 @@ func TestSwitchoverFailureAtEachStep(t *testing.T) {
 							return
 						}
 						c.finish(t, c.a, committed)
+					case errors.Is(err, ErrResumed):
+						// The standby refused before it changed anything
+						// and the old leader resumed at the next epoch.
+						expectRole(t, c.a, leadership.RoleLeader, 2)
+						expectRole(t, c.b, leadership.RoleStandby, 2)
+						c.check(t, "a")
+						if recoverOn == "b" {
+							return
+						}
+						c.finish(t, c.a, committed)
 					case errors.Is(err, ErrNoLeader) && c.b.state().Role == leadership.RoleLeader:
 						// The old leader could not tell that the peer took
 						// over (its answer was lost and it then crashed); it

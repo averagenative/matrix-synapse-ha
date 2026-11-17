@@ -83,8 +83,16 @@ rehearse a failover. A switchover loses no data.
 - **A step fails before the point of no return.** The command restarts
   Synapse on the original leader and reports that the original node is still
   leader. Check `synha status` to confirm.
-- **A step fails after the point of no return.** The error says no node is
-  leader. Follow
+- **The standby refuses to take over after the point of no return.** For
+  example, it is not caught up, or it cannot read the old leader's state. It
+  has changed nothing, so the old leader resumes by itself: it asks the
+  standby to confirm that it stands by, becomes leader again at the next
+  epoch, and restarts Synapse. The command reports that the switchover was
+  refused and that the original node is leader again. Check `synha status`,
+  fix what the error names, and run the switchover again.
+- **Any other step fails after the point of no return.** The error says no
+  node is leader. This also happens when the old leader cannot get the
+  standby's confirmation. Follow
   [Recover from a failed switchover](#recover-from-a-failed-switchover).
 - **The new leader takes over but the old one cannot follow.** The error tells
   you to run `synha rejoin` on the old leader.
@@ -314,9 +322,11 @@ That favors availability and carries the split-brain risk described in
 
 ### When to use it
 
-Use this when `synha switchover` fails after the point of no return. The error
-says that no node is leader. Before that point, a failure restores Synapse on
-the original leader, and you do not need this procedure.
+Use this when `synha switchover` fails after the point of no return and the
+error says that no node is leader. Before that point, a failure restores
+Synapse on the original leader, and you do not need this procedure. You also
+do not need it when the error says that the standby refused and the original
+node is leader again: the old leader resumed by itself.
 
 After the point of no return, the old leader is `demoting`. Its Postgres is
 stopped after a clean shutdown, and it holds every committed transaction.

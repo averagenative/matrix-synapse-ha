@@ -214,10 +214,22 @@ func (a *Agent) serveSwitchoverPromote(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := a.SwitchoverPromote(r.Context(), req)
 	if err != nil {
+		var he *api.Error
+		if errors.As(err, &he) && he.Code != "" {
+			api.WriteErrorCode(w, httpStatus(err), he.Code, err.Error())
+			return
+		}
 		api.WriteError(w, httpStatus(err), err.Error())
 		return
 	}
 	api.WriteJSON(w, http.StatusOK, st)
+}
+
+// refuseTakeover is a refusal of a switchover takeover made before anything
+// was changed. It carries api.CodeTakeoverRefused, on which the old leader
+// resumes, so it must never be returned once promotion has begun.
+func refuseTakeover(format string, args ...any) error {
+	return &api.Error{Status: http.StatusConflict, Code: api.CodeTakeoverRefused, Message: fmt.Sprintf(format, args...)}
 }
 
 // SwitchoverPromote takes over leadership from the peer in a planned
@@ -235,11 +247,13 @@ func (a *Agent) SwitchoverPromote(ctx context.Context, req api.SwitchoverPromote
 	_, info := a.peerClient()
 	switch {
 	case st.Role != leadership.RoleStandby:
+		// Not coded as a takeover refusal: a node that is not a standby
+		// may be a leader, and the old leader must not resume beside it.
 		return api.NodeState{}, refuse("this node is %s, not a standby", st.Role)
 	case req.Epoch != st.Epoch:
-		return api.NodeState{}, refuse("the switchover is for epoch %d but this node is at epoch %d", req.Epoch, st.Epoch)
+		return api.NodeState{}, refuseTakeover("the switchover is for epoch %d but this node is at epoch %d", req.Epoch, st.Epoch)
 	case info == nil || info.NodeID != req.FromNodeID:
-		return api.NodeState{}, refuse("%q is not this node's registered peer", req.FromNodeID)
+		return api.NodeState{}, refuseTakeover("%q is not this node's registered peer", req.FromNodeID)
 	}
 	lsn, err := postgres.ParseLSN(req.LSN)
 	if err != nil {
@@ -251,7 +265,7 @@ func (a *Agent) SwitchoverPromote(ctx context.Context, req api.SwitchoverPromote
 	err = pg.WaitReplayed(wctx, lsn)
 	cancel()
 	if err != nil {
-		return api.NodeState{}, refuse("not caught up with the old leader: %v; not promoting", err)
+		return api.NodeState{}, refuseTakeover("not caught up with the old leader: %v; not promoting", err)
 	}
 
 	// Defence in depth: the request says the old leader has given up; check
@@ -271,11 +285,11 @@ func (a *Agent) SwitchoverPromote(ctx context.Context, req api.SwitchoverPromote
 	}
 	switch {
 	case err != nil:
-		return api.NodeState{}, refuse("cannot read the old leader's state (%v); not promoting", err)
+		return api.NodeState{}, refuseTakeover("cannot read the old leader's state (%v); not promoting", err)
 	case old.NodeID != req.FromNodeID:
-		return api.NodeState{}, refuse("the peer answers as %q, not %q; not promoting", old.NodeID, req.FromNodeID)
+		return api.NodeState{}, refuseTakeover("the peer answers as %q, not %q; not promoting", old.NodeID, req.FromNodeID)
 	case old.Role != string(leadership.RoleDemoting) || old.SynapseRunning || old.PostgresWritable:
-		return api.NodeState{}, refuse("the old leader has not given up leadership (role %s, synapse running %v, "+
+		return api.NodeState{}, refuseTakeover("the old leader has not given up leadership (role %s, synapse running %v, "+
 			"postgres writable %v); not promoting", old.Role, old.SynapseRunning, old.PostgresWritable)
 	}
 

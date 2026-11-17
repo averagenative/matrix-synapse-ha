@@ -48,6 +48,14 @@
 - **WHEN** the final sync fails after Synapse was stopped on the leader
 - **THEN** the command restarts Synapse on the original leader and reports the failure
 
+#### Scenario: Standby refuses the takeover
+- **WHEN** the old leader has given up leadership and the standby answers that it did not take over and remains a standby
+- **THEN** the old leader records itself leader at the next epoch, obtains the standby's confirmation that it is a standby at that epoch with no writer, and only then starts Postgres and Synapse; the command reports that the switchover was refused and that the original node is leader again
+
+#### Scenario: Resume cannot be confirmed
+- **WHEN** the standby refused the takeover and the old leader cannot obtain the standby's confirmation, or the standby answers as a leader
+- **THEN** the old leader starts nothing, returns to `demoting`, and the command reports that no node is leader
+
 ### Requirement: promote performs a manual failover
 `synha promote` SHALL make a standby the leader, subject to the fencing requirements. It SHALL display the replication lag at last contact with the old leader before asking for confirmation. When the current leader is reachable, it SHALL refuse unless this node is an up-to-date streaming replica of that leader. The confirmation prompt and the result SHALL state whether the old leader needs `synha rejoin`, and SHALL NOT claim that it follows the new leader by itself, because a demoted or superseded leader stays out of service until rejoined.
 

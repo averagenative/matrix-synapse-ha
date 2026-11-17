@@ -136,6 +136,18 @@ All run inside the agent. Destructive ones require `confirm: true` in the reques
 ### D16. Control and peer routes
 Peer (token-authenticated): `GET /v1/state`, `POST /v1/demote`, `POST /v1/join`, `POST /v1/switchover/promote`. Control socket (local, no token): `GET /v1/ctl/status`, `POST /v1/ctl/{init,join,switchover,promote,rejoin,start}`. Operation requests block until done; progress is in the agent log.
 
+### D17. The old leader resumes when the standby refuses a takeover
+After the point of no return a switchover used to end with no leader whenever the standby did not take over. When the standby answers that it refused before changing anything (a coded refusal, `takeover_refused`, which the standby may only send before promotion begins), the old leader resumes by itself. It holds every committed transaction and shut down cleanly, so nothing is lost.
+
+The order keeps a second writer out:
+1. The old leader persists `leader` at epoch N+1 and starts nothing. From here a promote on the peer sees a reachable leader and has to fence it.
+2. It asks the peer to adopt epoch N+1 as a standby, using the demote request. The peer handles that under its operation lock, so a promote that started there earlier has finished and shows as a leader.
+3. Only on the answer "standby, epoch N+1, no Synapse, Postgres not writable" does it start Postgres and Synapse.
+On any other answer, or none, it returns to `demoting` and reports no leader; the operator decides, as before.
+
+Any other failure of the takeover (a timeout, an error after promotion began, a peer that says it is not a standby) is ambiguous and never triggers a resume.
+*Alternative:* leave recovery to `synha promote`. Rejected: it turns a refused switchover, which is safe to undo, into an outage that waits for a person.
+
 ## Risks / Trade-offs
 
 - **Operator promotes while the old leader is alive but partitioned** → Two writers until the partition heals. Mitigation: promote demands explicit confirmation when the old leader is unreachable; the old leader self-demotes on first contact; docs tell operators to power off or isolate the old node; the DNS backend and auto mode close this properly later.

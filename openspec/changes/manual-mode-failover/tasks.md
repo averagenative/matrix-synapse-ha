@@ -107,4 +107,4 @@
 - [x] 13.2 Have `init` report the Postgres container's restart policy, and decide whether anything but `no` should be refused
 - [x] 13.3 Make the `promote` prompt say whether the peer will need `rejoin`, instead of always saying so
 - [x] 13.4 Reduce the number of addresses a standby's operator must set by hand (derive the advertise addresses from one private address where possible)
-- [ ] 13.5 When the standby definitively refuses a switchover takeover (it answers that it is not promoting), have the old leader resume leadership by itself; today it stays `demoting` and the operator runs `promote`
+- [x] 13.5 When the standby definitively refuses a switchover takeover (it answers that it is not promoting), have the old leader resume leadership by itself; today it stays `demoting` and the operator runs `promote`

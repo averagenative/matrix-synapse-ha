@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -48,6 +49,66 @@ const StatusConfirmationRequired = http.StatusPreconditionRequired
 // Nothing was changed.
 func refuse(format string, args ...any) error {
 	return &api.Error{Status: http.StatusConflict, Message: fmt.Sprintf(format, args...)}
+}
+
+// takeoverRefused reports whether err is the standby's answer that it did
+// not take over and remains a standby.
+func takeoverRefused(err error) bool {
+	var he *api.Error
+	return errors.As(err, &he) && he.Code == api.CodeTakeoverRefused
+}
+
+// resumeAfterRefusal makes this node leader again, at the next epoch, after
+// the standby refused a switchover takeover. This node holds every committed
+// transaction and stopped cleanly, so nothing is lost.
+//
+// The order is what keeps a second writer out. First this node persists
+// leader at the new epoch, without starting anything: from here a promote on
+// the peer sees a reachable leader and must fence it. Then it has the peer
+// adopt that epoch as a standby. The peer handles that under its own
+// operation lock, so a promote that began there before this node was leader
+// again has finished by the time the peer answers, and shows as a leader at
+// this epoch. Only on the answer "standby, at the new epoch, no writer" does
+// this node start Postgres and Synapse. On any other answer, or none, it
+// goes back to demoting and leaves the decision to the operator.
+func (a *Agent) resumeAfterRefusal(ctx context.Context, log *slog.Logger, res SwitchoverResult, st leadership.State,
+	peerID string, peer PeerClient, cause error, noLeader func(string, error) (SwitchoverResult, error),
+) (SwitchoverResult, error) {
+	log.Warn("the standby refused the takeover and did not promote; resuming leadership here", "error", cause)
+	nst, err := a.lead.Promote(st.Epoch)
+	if err != nil {
+		return noLeader("resume leadership", fmt.Errorf("%s refused the takeover (%w) and this node could not resume: %w", peerID, cause, err))
+	}
+	a.noteState(nst)
+	standDown := func(why error) (SwitchoverResult, error) {
+		if _, derr := a.lead.BeginDemote(); derr != nil {
+			log.Error("standing down after a failed resume", "error", derr)
+		}
+		a.noteState(a.lead.Current())
+		return noLeader("resume leadership", fmt.Errorf("%s refused the takeover (%w) and this node could not confirm that it is safe to resume: %w",
+			peerID, cause, why))
+	}
+	ns, err := peer.Demote(ctx, api.DemoteRequest{Epoch: nst.Epoch, Reason: "the old leader resumes after a refused switchover takeover"})
+	switch {
+	case err != nil:
+		return standDown(err)
+	case ns.Role != string(leadership.RoleStandby) || ns.Epoch != nst.Epoch || ns.SynapseRunning || ns.PostgresWritable:
+		return standDown(fmt.Errorf("%s reports %s at epoch %d (synapse running %v, postgres writable %v)",
+			peerID, ns.Role, ns.Epoch, ns.SynapseRunning, ns.PostgresWritable))
+	}
+	a.mu.Lock()
+	a.confirmedEpoch = nst.Epoch
+	a.mu.Unlock()
+	res.Epoch = nst.Epoch
+	log.Info("resumed: this node is leader again", "epoch", nst.Epoch)
+	a.resumeSync()
+	if err := a.reconcile(ctx); err != nil {
+		log.Error("restoring service after resuming", "error", err)
+		return res, fmt.Errorf("%w: switchover refused by %s: %w; %s is leader again at epoch %d, but restoring service failed: %w; the agent keeps trying",
+			ErrResumed, peerID, cause, st.NodeID, nst.Epoch, err)
+	}
+	return res, fmt.Errorf("%w: switchover refused by %s: %w; %s is leader again at epoch %d and Synapse was restarted",
+		ErrResumed, peerID, cause, st.NodeID, nst.Epoch)
 }
 
 // --- init --------------------------------------------------------------------
@@ -443,6 +504,11 @@ type SwitchoverResult struct {
 // ErrNoLeader wraps a switchover failure after the point of no return.
 var ErrNoLeader = errors.New("no node is leader")
 
+// ErrResumed wraps a switchover that the standby refused and from which the
+// old leader resumed: the switchover did not happen, and service is back
+// where it was, at the next epoch.
+var ErrResumed = errors.New("the old leader resumed")
+
 // Switchover hands leadership to the standby (D7, D15). Before the point of
 // no return a failure restores Synapse here; after it, the node never
 // serves again on its own and the operator recovers with promote.
@@ -555,6 +621,8 @@ func (a *Agent) Switchover(ctx context.Context, _ SwitchoverRequest) (Switchover
 		if again, serr := peer.State(ctx); serr == nil && again.Role == string(leadership.RoleLeader) && again.Epoch > st.Epoch {
 			log.Warn("the takeover request failed but the standby is leader; continuing", "error", err)
 			ns = again
+		} else if takeoverRefused(err) {
+			return a.resumeAfterRefusal(ctx, log, res, st, info.NodeID, peer, err, noLeader)
 		} else {
 			return noLeader("standby takeover", err)
 		}

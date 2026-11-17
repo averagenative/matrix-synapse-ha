@@ -1,0 +1,44 @@
+# Patroni on top of the operator's own Postgres image.
+#
+# BASE_IMAGE must be an official postgres image (Alpine or Debian based) of the same major
+# version as the existing data directory, so the data keeps the same Postgres binaries and C
+# library. Build it with:
+#
+#   podman build --build-arg BASE_IMAGE=docker.io/library/postgres:17-alpine -t synha-postgres-patroni .
+ARG BASE_IMAGE=docker.io/library/postgres:17-alpine
+FROM ${BASE_IMAGE}
+
+ARG PATRONI_VERSION=4.1.5
+
+# Patroni lives in its own virtualenv under /opt/patroni so it cannot disturb the system Python
+# or the Postgres packages. Everything is installed from wheels (psycopg[binary] and
+# cryptography ship musllinux and manylinux wheels); no compiler is installed, so a package that
+# would need one fails the build instead of silently growing the image.
+RUN set -eux; \
+    if command -v apk >/dev/null 2>&1; then \
+        apk add --no-cache python3 py3-pip; \
+    elif command -v apt-get >/dev/null 2>&1; then \
+        apt-get update; \
+        apt-get install -y --no-install-recommends python3 python3-venv python3-pip; \
+        rm -rf /var/lib/apt/lists/*; \
+    else \
+        echo "unsupported base image: neither apk nor apt-get found" >&2; exit 1; \
+    fi; \
+    python3 -m venv /opt/patroni; \
+    /opt/patroni/bin/pip install --no-cache-dir --prefer-binary \
+        "patroni[etcd3,psycopg3]==${PATRONI_VERSION}"; \
+    ln -s /opt/patroni/bin/patroni /usr/local/bin/patroni; \
+    ln -s /opt/patroni/bin/patronictl /usr/local/bin/patronictl; \
+    /opt/patroni/bin/patroni --version; \
+    find /opt/patroni -name __pycache__ -prune -exec rm -rf {} +; \
+    rm -rf /root/.cache
+
+COPY entrypoint.sh /usr/local/bin/synha-patroni-entrypoint
+RUN chmod 0755 /usr/local/bin/synha-patroni-entrypoint
+
+# Patroni REST API and Postgres. Patroni, not this image, decides whether Postgres is a primary.
+EXPOSE 8008 5432
+
+# The official image's docker-entrypoint.sh (which would run initdb) is replaced on purpose.
+ENTRYPOINT ["/usr/local/bin/synha-patroni-entrypoint"]
+CMD []

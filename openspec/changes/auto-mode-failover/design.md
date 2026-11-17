@@ -66,6 +66,46 @@ Each step is resumable, and steps 1 to 3 can be rolled back without downtime.
 ### D10. Postgres image
 A thin image: the official `postgres` image plus Patroni and its etcd client, with the same major version the operator already runs. Published per supported Postgres major.
 
+## Implementation decisions
+
+These refine D1 to D10 now that manual mode exists. Where they differ from the text above, these win.
+
+### D11. Mode is a configuration setting, and auto mode is a separate control loop
+`mode: manual | auto | witness` in the node configuration, default `manual`. In `auto` the agent runs a different, much smaller reconcile loop and none of the manual-mode leadership operations:
+1. Ask the local Patroni whether this node holds the leader lock and is a running primary.
+2. If yes: make sure the cluster epoch names this node (D13), check Postgres is writable, start Synapse, announce to the traffic backend, push files to the other data node.
+3. If no, or if Patroni does not answer: withdraw from the traffic backend and stop Synapse.
+The Synapse gate, traffic backends, file sync, the persistent psql session and `status` are reused unchanged. The manual-mode fencing rules, `init`, `join`, and the manual `promote` and `switchover` paths are not used in auto mode.
+
+### D12. One Postgres container per node; in auto mode it runs Patroni
+The node's Postgres container uses the Patroni image (D10) built on the operator's own Postgres image, with `restart: unless-stopped`: Patroni must always run, and Patroni, not the engine, decides whether Postgres is a primary. The manual-mode rule that the engine must not restart Postgres does not apply in auto mode, and the agent's check for it is skipped. Synapse still has `restart: "no"` and is started only by the agent.
+
+### D13. Cluster material, issued by the first node
+The first data node's configuration lists all three members (`auto.members`: node ID, private address, role `data` or `witness`). `synha auto init` on that node creates a cluster CA, issues its own certificate, generates the replication, rewind and Patroni REST passwords, and writes into the configuration directory: the CA certificate, the node certificate and key, an environment file for the etcd container (static three-member bootstrap) and `patroni.yml`. The other data node runs `synha auto join`, and the witness runs `synha witness init`; both present the cluster token to the first node's agent, which checks the caller is a listed member and returns that member's certificate and the shared material. The CA key stays on the first node.
+etcd uses mutual TLS for peers and clients with these certificates, in addition to the private link. etcd listens on the private address only.
+
+### D14. Epoch and leader record in etcd
+The key `/synha/<cluster>/leader` holds `{node, epoch}`. A node that finds itself holding the Patroni leader lock while the record names another node (or does not exist) writes `{self, epoch+1}` with a compare-and-swap on the key's revision, and only then starts Synapse and announces. The agent also persists role and epoch locally for `status` and for the traffic backend. Migration from manual mode seeds the record with the manual-mode epoch.
+
+### D15. What stops Synapse
+Postgres is the real fence: Patroni demotes it when it cannot renew the lock, before the lock can expire for the other side, and Synapse cannot write to a read-only database. On top of that the agent polls Patroni every second and stops Synapse as soon as Patroni stops reporting this node as the lock-holding running primary, or does not answer. Configuration validation rejects a Synapse stop timeout that does not fit inside `ttl - loop_wait - retry_timeout`.
+
+### D16. Operations in auto mode
+- `switchover`: stop Synapse, run a final file sync, ask Patroni for a switchover to the other data node; if Patroni refuses, the loop restarts Synapse here.
+- `promote`: ask Patroni for a failover to this node, after confirmation; for when Patroni withheld promotion (lag over the limit).
+- `rejoin`: ask Patroni to reinitialise this node's database from the leader.
+- `init` and `join` refuse in auto mode and point to the `auto` commands.
+- `status`: adds the etcd members and quorum, the lock holder, Patroni's view of both data nodes with lag, and the watchdog state.
+
+### D17. The witness
+The witness runs etcd and `synha` in `witness` mode: no engine socket, no Postgres, no Synapse, no file sync. Its agent serves `status` (its own etcd member, quorum, who leads) and nothing else.
+
+### D18. Migration from manual mode is a per-node procedure
+D9's single orchestrating command is replaced by a documented procedure, because the agent does not own the operator's compose file and cannot change a container's image. With etcd running on all three nodes: convert the standby (stop its Postgres, switch the service to the Patroni image, set `mode: auto`, start it; Patroni adopts the existing replica data directory), then the leader (stop Synapse and Postgres, switch, start; Patroni adopts the existing primary data directory, takes the lock, and the agent starts Synapse). `synha auto check` verifies each step's preconditions and results. The leader step is the outage, about a minute. Until the leader is converted, the cluster is still a working manual-mode cluster with a standby that is temporarily not replicating.
+
+### D19. First deliverable
+In order: the packages (`pki`, `etcdgw`, `patroni`) and the image; the auto loop, `auto init`, `auto join`, `witness init`, `status`; a three-site end-to-end suite that takes down the leader, the standby and the witness in turn and partitions the leader; then `switchover`, `promote`, `rejoin`, the migration procedure and the handover on persistent Synapse failure. The watchdog is reported in `status` but not required.
+
 ## Risks / Trade-offs
 
 - **Witness shares a failure domain with a data node** → One outage removes quorum from the surviving node and service stops. Mitigation: placement rule in docs and in `witness init`, which warns when the witness and a data node have addresses in the same network.

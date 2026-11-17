@@ -447,7 +447,7 @@ func (c *cluster) failoverAndReturn() {
 		t.Fatalf("rejoin without confirmation must fail and change nothing:\n%s", r)
 	}
 	c.e.mon.note("rejoin %s", a)
-	r = a.synhaOK("rejoin", "--yes")
+	r = a.synhaReachOK("rejoin", "--yes")
 	mm := regexp.MustCompile(`method: ([a-z ]+)\)`).FindStringSubmatch(r.stdout)
 	if mm == nil {
 		t.Fatalf("unexpected rejoin output:\n%s", r)
@@ -547,7 +547,7 @@ func (c *cluster) partition() {
 		t.Errorf("the forced promotion during the partition produced no dual-writer interval; the monitor did not see it")
 	}
 
-	r = a.synhaOK("rejoin", "--yes")
+	r = a.synhaReachOK("rejoin", "--yes")
 	if mm := regexp.MustCompile(`method: ([a-z ]+)\)`).FindStringSubmatch(r.stdout); mm != nil {
 		c.rejoinMethods = append(c.rejoinMethods, "after partition: "+mm[1])
 	}
@@ -616,7 +616,7 @@ func (c *cluster) refusals() {
 	}
 	a.waitLeader(c.epoch)
 
-	r = b.synhaOK("rejoin", "--yes")
+	r = b.synhaReachOK("rejoin", "--yes")
 	if mm := regexp.MustCompile(`method: ([a-z ]+)\)`).FindStringSubmatch(r.stdout); mm != nil {
 		c.rejoinMethods = append(c.rejoinMethods, "after takeover: "+mm[1])
 	}

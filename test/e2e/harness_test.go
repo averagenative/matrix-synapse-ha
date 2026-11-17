@@ -650,6 +650,30 @@ func (n *node) synhaOK(args ...string) cmdResult {
 	return r
 }
 
+// synhaReachOK runs a command that needs the peer and tolerates the peer
+// being unreachable for a while: right after a link is restored or a
+// container restarted, connections between containers can fail for some
+// seconds, and the command then refuses without changing anything. Any
+// other failure is fatal at once.
+func (n *node) synhaReachOK(args ...string) cmdResult {
+	n.e.t.Helper()
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		r := n.synha(args...)
+		if r.code == 0 {
+			return r
+		}
+		out := r.output()
+		unreachable := strings.Contains(out, "nothing was changed") &&
+			(strings.Contains(out, "cannot reach") || strings.Contains(out, "unreachable"))
+		if !unreachable || time.Now().After(deadline) {
+			n.e.t.Fatalf("%s: synha %s failed:\n%s", n, strings.Join(args, " "), r)
+		}
+		n.e.logf("%s: the peer is not reachable yet; trying %s again", n, args[0])
+		time.Sleep(3 * time.Second)
+	}
+}
+
 // status asks the agent for `synha status --json`.
 func (n *node) status() (agent.StatusReport, cmdResult, error) {
 	n.e.t.Helper()

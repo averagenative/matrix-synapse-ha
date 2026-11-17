@@ -1,7 +1,11 @@
 # synha agent image. Works with podman build and docker build; the build
 # context is the repository root:
 #   podman build -f deploy/images/agent/Containerfile -t synha-agent .
-FROM docker.io/library/golang:1.24-alpine AS build
+# The build stage runs on the builder's own architecture and cross-compiles
+# for the target, so a multi-architecture build needs no emulation here.
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:1.24-alpine AS build
+ARG TARGETOS
+ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -9,7 +13,7 @@ COPY . .
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG PKG=github.com/averagenative/matrix-synapse-ha
-RUN CGO_ENABLED=0 go build -trimpath \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-$(go env GOARCH)} go build -trimpath \
       -ldflags "-s -w -X ${PKG}/internal/version.Version=${VERSION} -X ${PKG}/internal/version.Commit=${COMMIT}" \
       -o /out/synha ./cmd/synha
 

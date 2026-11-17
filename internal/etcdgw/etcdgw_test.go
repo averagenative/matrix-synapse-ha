@@ -1,0 +1,351 @@
+package etcdgw
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func enc(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+
+// fake is an httptest server that records the paths and bodies it receives.
+type fake struct {
+	*httptest.Server
+	mu     sync.Mutex
+	hits   []string
+	bodies []string
+}
+
+func newFake(t *testing.T, h func(w http.ResponseWriter, path string, body []byte)) *fake {
+	t.Helper()
+	f := &fake{}
+	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.hits = append(f.hits, r.URL.Path)
+		f.bodies = append(f.bodies, string(b))
+		f.mu.Unlock()
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		h(w, r.URL.Path, b)
+	}))
+	t.Cleanup(f.Close)
+	return f
+}
+
+func (f *fake) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.hits)
+}
+
+func (f *fake) lastBody() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.bodies[len(f.bodies)-1]
+}
+
+func fixed(status int, body string) func(http.ResponseWriter, string, []byte) {
+	return func(w http.ResponseWriter, _ string, _ []byte) {
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+// deadURL returns a URL nothing listens on.
+func deadURL(t *testing.T) string {
+	t.Helper()
+	s := httptest.NewServer(http.NotFoundHandler())
+	u := s.URL
+	s.Close()
+	return u
+}
+
+func TestGetFound(t *testing.T) {
+	f := newFake(t, fixed(200, `{"header":{"revision":"9"},"kvs":[{"key":"`+enc("a/b")+`","create_revision":"3","mod_revision":"7","version":"2","value":"`+enc("hello\x00world")+`"}],"count":"1"}`))
+	c := New([]string{f.URL}, nil, time.Second)
+	v, rev, found, err := c.Get(context.Background(), "a/b")
+	if err != nil || !found || rev != 7 || string(v) != "hello\x00world" {
+		t.Fatalf("Get = %q %d %v %v", v, rev, found, err)
+	}
+	var req map[string]any
+	if err := json.Unmarshal([]byte(f.lastBody()), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req["key"] != enc("a/b") {
+		t.Errorf("key = %v", req["key"])
+	}
+	if _, ok := req["serializable"]; ok {
+		t.Error("read must be linearizable, serializable must not be set")
+	}
+	if f.hits[0] != "/v3/kv/range" {
+		t.Errorf("path = %s", f.hits[0])
+	}
+}
+
+func TestGetNotFound(t *testing.T) {
+	f := newFake(t, fixed(200, `{"header":{"revision":"9"}}`))
+	c := New([]string{f.URL}, nil, time.Second)
+	v, rev, found, err := c.Get(context.Background(), "nope")
+	if err != nil || found || rev != 0 || v != nil {
+		t.Fatalf("Get = %q %d %v %v", v, rev, found, err)
+	}
+}
+
+func TestGetEmptyValue(t *testing.T) {
+	// etcd omits "value" for an empty value.
+	f := newFake(t, fixed(200, `{"kvs":[{"key":"`+enc("k")+`","mod_revision":"12"}]}`))
+	c := New([]string{f.URL}, nil, time.Second)
+	v, rev, found, err := c.Get(context.Background(), "k")
+	if err != nil || !found || rev != 12 || len(v) != 0 {
+		t.Fatalf("Get = %q %d %v %v", v, rev, found, err)
+	}
+}
+
+func TestPutIfRevisionShape(t *testing.T) {
+	f := newFake(t, fixed(200, `{"header":{"revision":"10"},"succeeded":true,"responses":[{"response_put":{}}]}`))
+	c := New([]string{f.URL}, nil, time.Second)
+	ok, err := c.PutIfRevision(context.Background(), "lock", []byte("me"), 42)
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if f.hits[0] != "/v3/kv/txn" {
+		t.Errorf("path = %s", f.hits[0])
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(f.lastBody()), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"compare": []any{map[string]any{"key": enc("lock"), "result": "EQUAL", "target": "MOD", "mod_revision": "42"}},
+		"success": []any{map[string]any{"request_put": map[string]any{"key": enc("lock"), "value": enc("me")}}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("txn body\n got %v\nwant %v", got, want)
+	}
+}
+
+func TestPutIfRevisionCreateUsesZero(t *testing.T) {
+	f := newFake(t, fixed(200, `{"succeeded":true}`))
+	c := New([]string{f.URL}, nil, time.Second)
+	if ok, err := c.PutIfRevision(context.Background(), "k", nil, 0); err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if !strings.Contains(f.lastBody(), `"mod_revision":"0"`) {
+		t.Errorf("body = %s", f.lastBody())
+	}
+}
+
+func TestPutIfRevisionConditionNotHeld(t *testing.T) {
+	// etcd omits "succeeded" when it is false.
+	f := newFake(t, fixed(200, `{"header":{"revision":"10"}}`))
+	c := New([]string{f.URL}, nil, time.Second)
+	ok, err := c.PutIfRevision(context.Background(), "k", []byte("v"), 5)
+	if err != nil || ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+}
+
+func TestFailoverOrderAndStickiness(t *testing.T) {
+	bad := newFake(t, fixed(503, `{"error":"etcdserver: no leader","code":14,"message":"etcdserver: no leader"}`))
+	good := newFake(t, fixed(200, `{"kvs":[{"mod_revision":"1","value":"`+enc("x")+`"}]}`))
+	c := New([]string{deadURL(t), bad.URL, good.URL}, nil, time.Second)
+	ctx := context.Background()
+	if _, _, found, err := c.Get(ctx, "k"); err != nil || !found {
+		t.Fatalf("first Get: %v %v", found, err)
+	}
+	if bad.count() != 1 || good.count() != 1 {
+		t.Fatalf("hits bad=%d good=%d", bad.count(), good.count())
+	}
+	// Sticky: the next call goes straight to the endpoint that worked.
+	if _, _, _, err := c.Get(ctx, "k"); err != nil {
+		t.Fatal(err)
+	}
+	if bad.count() != 1 || good.count() != 2 {
+		t.Fatalf("after second Get bad=%d good=%d", bad.count(), good.count())
+	}
+}
+
+func TestAllFailNamesEveryEndpoint(t *testing.T) {
+	a := deadURL(t)
+	b := newFake(t, fixed(500, `{"message":"boom"}`))
+	c := New([]string{a, b.URL}, nil, time.Second)
+	_, _, _, err := c.Get(context.Background(), "k")
+	if err == nil {
+		t.Fatal("want error")
+	}
+	for _, s := range []string{a, b.URL, "boom"} {
+		if !strings.Contains(err.Error(), s) {
+			t.Errorf("error %q does not mention %q", err, s)
+		}
+	}
+}
+
+func Test4xxIsNotRetried(t *testing.T) {
+	first := newFake(t, fixed(400, `{"error":"etcdserver: key is not provided","code":3,"message":"etcdserver: key is not provided"}`))
+	second := newFake(t, fixed(200, `{}`))
+	c := New([]string{first.URL, second.URL}, nil, time.Second)
+	_, _, _, err := c.Get(context.Background(), "k")
+	if err == nil || !strings.Contains(err.Error(), "key is not provided") {
+		t.Fatalf("err = %v", err)
+	}
+	if second.count() != 0 {
+		t.Error("4xx was retried on another endpoint")
+	}
+}
+
+func TestPutDialFailureFailsOver(t *testing.T) {
+	good := newFake(t, fixed(200, `{"succeeded":true}`))
+	c := New([]string{deadURL(t), good.URL}, nil, time.Second)
+	ok, err := c.PutIfRevision(context.Background(), "k", []byte("v"), 0)
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+}
+
+func TestPutUnknownOutcomeIsNotRetried(t *testing.T) {
+	// The server accepts the request and then drops the connection.
+	drop := newFake(t, func(w http.ResponseWriter, _ string, _ []byte) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("no hijacker")
+			return
+		}
+		conn, _, _ := hj.Hijack()
+		_ = conn.Close()
+	})
+	second := newFake(t, fixed(200, `{"succeeded":true}`))
+	c := New([]string{drop.URL, second.URL}, nil, time.Second)
+	ok, err := c.PutIfRevision(context.Background(), "k", []byte("v"), 3)
+	if ok || err == nil || !strings.Contains(err.Error(), "outcome unknown") {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if second.count() != 0 {
+		t.Error("write was retried on another endpoint")
+	}
+}
+
+func TestPut5xxIsUnknownOutcome(t *testing.T) {
+	first := newFake(t, fixed(503, `{"message":"etcdserver: request timed out"}`))
+	second := newFake(t, fixed(200, `{"succeeded":true}`))
+	c := New([]string{first.URL, second.URL}, nil, time.Second)
+	_, err := c.PutIfRevision(context.Background(), "k", []byte("v"), 3)
+	if err == nil || !strings.Contains(err.Error(), "outcome unknown") {
+		t.Fatalf("err = %v", err)
+	}
+	if second.count() != 0 {
+		t.Error("write was retried on another endpoint")
+	}
+}
+
+func TestPutTimeoutIsUnknownOutcome(t *testing.T) {
+	slow := newFake(t, func(w http.ResponseWriter, _ string, _ []byte) {
+		time.Sleep(300 * time.Millisecond)
+		_, _ = io.WriteString(w, `{"succeeded":true}`)
+	})
+	c := New([]string{slow.URL}, nil, 50*time.Millisecond)
+	_, err := c.PutIfRevision(context.Background(), "k", []byte("v"), 0)
+	if err == nil || !strings.Contains(err.Error(), "outcome unknown") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestContextCancelled(t *testing.T) {
+	f := newFake(t, fixed(200, `{}`))
+	c := New([]string{f.URL}, nil, time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, _, err := c.Get(ctx, "k"); err == nil {
+		t.Fatal("want error")
+	}
+	if f.count() != 0 {
+		t.Error("request sent with cancelled context")
+	}
+}
+
+func TestMembers(t *testing.T) {
+	f := newFake(t, fixed(200, `{"header":{},"members":[
+		{"ID":"11111111111111111111","name":"a","peerURLs":["https://10.0.0.1:2380"],"clientURLs":["https://10.0.0.1:2379"]},
+		{"ID":"22","name":"b","peerURLs":["https://10.0.0.2:2380"]}]}`))
+	c := New([]string{f.URL}, nil, time.Second)
+	ms, err := c.Members(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Member{
+		{ID: "11111111111111111111", Name: "a", PeerURLs: []string{"https://10.0.0.1:2380"}, ClientURLs: []string{"https://10.0.0.1:2379"}},
+		{ID: "22", Name: "b", PeerURLs: []string{"https://10.0.0.2:2380"}},
+	}
+	if !reflect.DeepEqual(ms, want) {
+		t.Errorf("members\n got %+v\nwant %+v", ms, want)
+	}
+	if f.hits[0] != "/v3/cluster/member/list" {
+		t.Errorf("path = %s", f.hits[0])
+	}
+}
+
+const statusBody = `{"header":{"cluster_id":"1","member_id":"%s","revision":"5","raft_term":"4"},"version":"3.5.21","dbSize":"20480","leader":"%s","raftIndex":"10","raftTerm":"4"}`
+
+func statusFake(t *testing.T, member, leader string) *fake {
+	b := strings.Replace(strings.Replace(statusBody, "%s", member, 1), "%s", leader, 1)
+	return newFake(t, fixed(200, b))
+}
+
+func TestStatusOneDown(t *testing.T) {
+	a := statusFake(t, "100", "100")
+	b := statusFake(t, "200", "100")
+	dead := deadURL(t)
+	c := New([]string{a.URL, dead, b.URL}, nil, time.Second)
+	st := c.Status(context.Background())
+	if len(st) != 3 {
+		t.Fatalf("len = %d", len(st))
+	}
+	if !st[0].Reachable || !st[0].IsLeader || st[0].MemberID != "100" || st[0].LeaderID != "100" || st[0].RaftTerm != 4 || st[0].Version != "3.5.21" {
+		t.Errorf("st[0] = %+v", st[0])
+	}
+	if st[1].Reachable || st[1].Err == "" || st[1].Endpoint != dead {
+		t.Errorf("st[1] = %+v", st[1])
+	}
+	if !st[2].Reachable || st[2].IsLeader || st[2].MemberID != "200" {
+		t.Errorf("st[2] = %+v", st[2])
+	}
+	q := Summarise(st)
+	if q.Total != 3 || q.Healthy != 2 || !q.HasQuorum || q.Tolerates != 0 {
+		t.Errorf("quorum = %+v", q)
+	}
+}
+
+func TestSummarise(t *testing.T) {
+	ok := func(leader string) EndpointStatus { return EndpointStatus{Reachable: true, LeaderID: leader} }
+	down := EndpointStatus{}
+	tests := []struct {
+		name string
+		in   []EndpointStatus
+		want Quorum
+	}{
+		{"3 of 3", []EndpointStatus{ok("1"), ok("1"), ok("1")}, Quorum{3, 3, true, 1}},
+		{"2 of 3", []EndpointStatus{ok("1"), ok("1"), down}, Quorum{3, 2, true, 0}},
+		{"1 of 3", []EndpointStatus{ok("1"), down, down}, Quorum{3, 1, false, 0}},
+		{"0 of 3", []EndpointStatus{down, down, down}, Quorum{3, 0, false, 0}},
+		{"disagree 2 vs 1", []EndpointStatus{ok("1"), ok("1"), ok("2")}, Quorum{3, 2, true, 0}},
+		{"all disagree", []EndpointStatus{ok("1"), ok("2"), ok("3")}, Quorum{3, 1, false, 0}},
+		{"no leader known", []EndpointStatus{ok("0"), ok(""), ok("1")}, Quorum{3, 1, false, 0}},
+		{"empty", nil, Quorum{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Summarise(tt.in); got != tt.want {
+				t.Errorf("got %+v want %+v", got, tt.want)
+			}
+		})
+	}
+}

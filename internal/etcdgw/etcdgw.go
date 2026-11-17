@@ -1,0 +1,407 @@
+// Package etcdgw is a small client for etcd's v3 JSON gateway (the gRPC-gateway
+// HTTP API under /v3/...), using only the standard library.
+//
+// On the wire, keys and values are base64 strings and int64/uint64 fields are
+// JSON strings. This package hides both details.
+//
+// Reads are linearizable (the "serializable" flag is never set). Writes are
+// single conditional transactions. The client does not use authentication,
+// leases or watches.
+package etcdgw
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// maxBody bounds how much of a response the client reads.
+const maxBody = 4 << 20
+
+// Client talks to an etcd cluster through the v3 JSON gateway.
+type Client struct {
+	endpoints []string
+	timeout   time.Duration
+	hc        *http.Client
+	// cur is the index of the endpoint that last worked.
+	cur atomic.Int64
+}
+
+// New returns a client for the given endpoints (for example "https://100.64.0.1:2379").
+// tlsConfig may be nil for plain HTTP (tests). timeout bounds each request to one endpoint.
+func New(endpoints []string, tlsConfig *tls.Config, timeout time.Duration) *Client {
+	eps := make([]string, 0, len(endpoints))
+	for _, e := range endpoints {
+		eps = append(eps, strings.TrimRight(e, "/"))
+	}
+	tr := &http.Transport{
+		TLSClientConfig:     tlsConfig,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     30 * time.Second,
+		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
+	}
+	return &Client{
+		endpoints: eps,
+		timeout:   timeout,
+		hc:        &http.Client{Transport: tr},
+	}
+}
+
+// jint is an int64 that the gateway renders as a JSON string but that also
+// accepts a bare number.
+type jint int64
+
+func (j *jint) UnmarshalJSON(b []byte) error {
+	s := strings.Trim(strings.TrimSpace(string(b)), `"`)
+	if s == "" || s == "null" {
+		*j = 0
+		return nil
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return fmt.Errorf("bad int64 %q: %w", s, err)
+	}
+	*j = jint(n)
+	return nil
+}
+
+// juint is the unsigned counterpart of jint.
+type juint uint64
+
+func (j *juint) UnmarshalJSON(b []byte) error {
+	s := strings.Trim(strings.TrimSpace(string(b)), `"`)
+	if s == "" || s == "null" {
+		*j = 0
+		return nil
+	}
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return fmt.Errorf("bad uint64 %q: %w", s, err)
+	}
+	*j = juint(n)
+	return nil
+}
+
+// apiError is an error reported by etcd (or the gateway) in a response body.
+type apiError struct {
+	status int
+	msg    string
+}
+
+func (e *apiError) Error() string { return fmt.Sprintf("etcd returned HTTP %d: %s", e.status, e.msg) }
+
+// errorBody is the gateway's error JSON.
+type errorBody struct {
+	Error   string `json:"error"`
+	Message string `json:"message"`
+	Code    int    `json:"code"`
+}
+
+func describeBody(b []byte) string {
+	var eb errorBody
+	if json.Unmarshal(b, &eb) == nil {
+		if eb.Message != "" {
+			return eb.Message
+		}
+		if eb.Error != "" {
+			return eb.Error
+		}
+	}
+	s := strings.TrimSpace(string(b))
+	if len(s) > 200 {
+		s = s[:200] + "..."
+	}
+	if s == "" {
+		return "(empty body)"
+	}
+	return s
+}
+
+// attemptKind classifies a failed attempt on one endpoint.
+type attemptKind int
+
+const (
+	// notSent: the request certainly never reached the server (dial failure).
+	notSent attemptKind = iota
+	// maybeSent: the request may have reached the server and been applied.
+	maybeSent
+)
+
+// post sends one POST to one endpoint and returns the body of a 2xx reply.
+// retry reports whether the caller may try another endpoint.
+func (c *Client) post(ctx context.Context, endpoint, path string, body []byte) (resp []byte, retry bool, kind attemptKind, err error) {
+	rctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodPost, endpoint+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, false, notSent, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := c.hc.Do(req)
+	if err != nil {
+		var oe *net.OpError
+		if errors.As(err, &oe) && oe.Op == "dial" {
+			return nil, true, notSent, err
+		}
+		return nil, true, maybeSent, err
+	}
+	defer func() { _ = res.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxBody))
+	if err != nil {
+		return nil, true, maybeSent, fmt.Errorf("reading response: %w", err)
+	}
+	switch {
+	case res.StatusCode >= 200 && res.StatusCode < 300:
+		return data, false, notSent, nil
+	case res.StatusCode >= 500:
+		return nil, true, maybeSent, &apiError{res.StatusCode, describeBody(data)}
+	default:
+		return nil, false, notSent, &apiError{res.StatusCode, describeBody(data)}
+	}
+}
+
+// do posts to the endpoints in order, starting from the one that last worked.
+// If idempotent is false, any failure after the request may have been sent
+// ends the attempt with an unknown-outcome error instead of trying elsewhere.
+func (c *Client) do(ctx context.Context, path string, body []byte, idempotent bool) ([]byte, error) {
+	n := len(c.endpoints)
+	if n == 0 {
+		return nil, errors.New("etcd: no endpoints configured")
+	}
+	start := int(c.cur.Load())
+	var tried []string
+	for i := 0; i < n; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("etcd %s: %w (tried: %s)", path, err, strings.Join(tried, "; "))
+		}
+		idx := (start + i) % n
+		ep := c.endpoints[idx]
+		resp, retry, kind, err := c.post(ctx, ep, path, body)
+		if err == nil {
+			c.cur.Store(int64(idx))
+			return resp, nil
+		}
+		if !retry {
+			return nil, fmt.Errorf("etcd %s via %s: %w", path, ep, err)
+		}
+		if !idempotent && kind == maybeSent {
+			return nil, fmt.Errorf("etcd %s via %s: outcome unknown, the write may or may not have been applied (re-read the key): %w", path, ep, err)
+		}
+		tried = append(tried, fmt.Sprintf("%s: %v", ep, err))
+	}
+	return nil, fmt.Errorf("etcd %s: all %d endpoints failed: %s", path, n, strings.Join(tried, "; "))
+}
+
+func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+
+// Get reads one key. found is false when the key does not exist. modRevision identifies this
+// version of the key for PutIfRevision.
+func (c *Client) Get(ctx context.Context, key string) (value []byte, modRevision int64, found bool, err error) {
+	reqBody, err := json.Marshal(map[string]any{"key": b64([]byte(key)), "limit": "1"})
+	if err != nil {
+		return nil, 0, false, err
+	}
+	data, err := c.do(ctx, "/v3/kv/range", reqBody, true)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	var r struct {
+		KVs []struct {
+			Key         string `json:"key"`
+			Value       string `json:"value"`
+			ModRevision jint   `json:"mod_revision"`
+		} `json:"kvs"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, 0, false, fmt.Errorf("etcd range: bad response: %w", err)
+	}
+	if len(r.KVs) == 0 {
+		return nil, 0, false, nil
+	}
+	kv := r.KVs[0]
+	v, err := base64.StdEncoding.DecodeString(kv.Value)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("etcd range: bad value encoding: %w", err)
+	}
+	return v, int64(kv.ModRevision), true, nil
+}
+
+// PutIfRevision writes key=value only if the key's mod revision is still modRevision
+// (0 means: only if the key does not exist). ok is false when the condition did not hold.
+// It is one etcd transaction.
+//
+// If the request fails after it may have reached etcd, the error says the outcome is
+// unknown and nothing is retried on another endpoint; the caller should re-read the key.
+func (c *Client) PutIfRevision(ctx context.Context, key string, value []byte, modRevision int64) (ok bool, err error) {
+	k := b64([]byte(key))
+	txn := map[string]any{
+		"compare": []any{map[string]any{
+			"key":          k,
+			"result":       "EQUAL",
+			"target":       "MOD",
+			"mod_revision": strconv.FormatInt(modRevision, 10),
+		}},
+		"success": []any{map[string]any{
+			"request_put": map[string]any{"key": k, "value": b64(value)},
+		}},
+	}
+	reqBody, err := json.Marshal(txn)
+	if err != nil {
+		return false, err
+	}
+	data, err := c.do(ctx, "/v3/kv/txn", reqBody, false)
+	if err != nil {
+		return false, err
+	}
+	var r struct {
+		Succeeded bool `json:"succeeded"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return false, fmt.Errorf("etcd txn: bad response, outcome unknown (re-read the key): %w", err)
+	}
+	return r.Succeeded, nil
+}
+
+// Member is one cluster member.
+type Member struct {
+	ID         string // as etcd reports it (decimal string in JSON)
+	Name       string
+	PeerURLs   []string
+	ClientURLs []string
+}
+
+// Members lists the cluster's members as any reachable endpoint reports them.
+func (c *Client) Members(ctx context.Context) ([]Member, error) {
+	data, err := c.do(ctx, "/v3/cluster/member/list", []byte("{}"), true)
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		Members []struct {
+			ID          string   `json:"ID"`
+			Name        string   `json:"name"`
+			PeerURLs    []string `json:"peerURLs"`
+			ClientURLs  []string `json:"clientURLs"`
+			PeerURLs2   []string `json:"peer_urls"`
+			ClientURLs2 []string `json:"client_urls"`
+		} `json:"members"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, fmt.Errorf("etcd member list: bad response: %w", err)
+	}
+	out := make([]Member, 0, len(r.Members))
+	for _, m := range r.Members {
+		mm := Member{ID: m.ID, Name: m.Name, PeerURLs: m.PeerURLs, ClientURLs: m.ClientURLs}
+		if mm.PeerURLs == nil {
+			mm.PeerURLs = m.PeerURLs2
+		}
+		if mm.ClientURLs == nil {
+			mm.ClientURLs = m.ClientURLs2
+		}
+		out = append(out, mm)
+	}
+	return out, nil
+}
+
+// EndpointStatus is one endpoint's own view.
+type EndpointStatus struct {
+	Endpoint  string
+	Reachable bool
+	Err       string // why not, when unreachable
+	MemberID  string
+	LeaderID  string // "" or "0" means it knows no leader
+	RaftTerm  uint64
+	Version   string
+	IsLeader  bool
+}
+
+// Status asks every endpoint (in parallel) for its own status. It never returns an error:
+// unreachable endpoints are reported as such. The result is in endpoint order.
+func (c *Client) Status(ctx context.Context) []EndpointStatus {
+	out := make([]EndpointStatus, len(c.endpoints))
+	var wg sync.WaitGroup
+	for i, ep := range c.endpoints {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out[i] = c.status(ctx, ep)
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+func (c *Client) status(ctx context.Context, ep string) EndpointStatus {
+	st := EndpointStatus{Endpoint: ep}
+	data, _, _, err := c.post(ctx, ep, "/v3/maintenance/status", []byte("{}"))
+	if err != nil {
+		st.Err = err.Error()
+		return st
+	}
+	var r struct {
+		Header struct {
+			MemberID  juint `json:"member_id"`
+			RaftTerm  juint `json:"raft_term"`
+			RaftTerm2 juint `json:"raftTerm"`
+		} `json:"header"`
+		Version   string `json:"version"`
+		Leader    juint  `json:"leader"`
+		RaftTerm  juint  `json:"raftTerm"`
+		RaftTerm2 juint  `json:"raft_term"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		st.Err = fmt.Sprintf("bad status response: %v", err)
+		return st
+	}
+	term := max(r.RaftTerm, r.RaftTerm2, r.Header.RaftTerm, r.Header.RaftTerm2)
+	st.Reachable = true
+	st.MemberID = strconv.FormatUint(uint64(r.Header.MemberID), 10)
+	st.LeaderID = strconv.FormatUint(uint64(r.Leader), 10)
+	st.RaftTerm = uint64(term)
+	st.Version = r.Version
+	st.IsLeader = r.Leader != 0 && r.Leader == r.Header.MemberID
+	return st
+}
+
+// Quorum summarises Status: how many endpoints answered and agree on a leader, out of how many,
+// whether that is a majority of total, and whether losing one more would lose the majority.
+type Quorum struct {
+	Total, Healthy int
+	HasQuorum      bool
+	Tolerates      int // further failures survivable while keeping a majority
+}
+
+// Summarise reduces per-endpoint statuses to a Quorum. Healthy is the largest group of
+// reachable endpoints that name the same non-zero leader; endpoints that know no leader
+// or disagree with that group do not count.
+func Summarise(st []EndpointStatus) Quorum {
+	q := Quorum{Total: len(st)}
+	votes := map[string]int{}
+	for _, s := range st {
+		if !s.Reachable || s.LeaderID == "" || s.LeaderID == "0" {
+			continue
+		}
+		votes[s.LeaderID]++
+		if votes[s.LeaderID] > q.Healthy {
+			q.Healthy = votes[s.LeaderID]
+		}
+	}
+	majority := q.Total/2 + 1
+	if q.Total > 0 && q.Healthy >= majority {
+		q.HasQuorum = true
+		q.Tolerates = q.Healthy - majority
+	}
+	return q
+}

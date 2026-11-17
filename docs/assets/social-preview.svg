@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#101b33"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#2dd4a7" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#2dd4a7" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#1a2744" stroke-width="1"/>
+    </pattern>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#5b8def"/>
+    </marker>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect width="1280" height="640" fill="url(#grid)" opacity="0.6"/>
+  <rect x="0" y="0" width="1280" height="6" fill="#2dd4a7"/>
+
+  <!-- Text -->
+  <g font-family="'Liberation Sans', 'DejaVu Sans', Arial, sans-serif">
+    <text x="72" y="200" font-family="'Liberation Mono', 'DejaVu Sans Mono', monospace" font-size="62" font-weight="700" fill="#f4f7fb">matrix-synapse-ha</text>
+    <text x="72" y="268" font-size="33" fill="#c3cee0">High availability for self-hosted</text>
+    <text x="72" y="312" font-size="33" fill="#c3cee0">Matrix Synapse homeservers</text>
+
+    <g font-size="23" fill="#8ea0bd">
+      <circle cx="82" cy="383" r="5" fill="#2dd4a7"/>
+      <text x="102" y="391">One leader at a time, never two</text>
+      <circle cx="82" cy="425" r="5" fill="#2dd4a7"/>
+      <text x="102" y="433">Failover across sites, no data loss on a planned move</text>
+      <circle cx="82" cy="467" r="5" fill="#2dd4a7"/>
+      <text x="102" y="475">Docker and Podman, no Kubernetes</text>
+    </g>
+
+    <text x="72" y="566" font-family="'Liberation Mono', 'DejaVu Sans Mono', monospace" font-size="22" fill="#5b8def">$ synha switchover</text>
+    <text x="72" y="596" font-size="17" fill="#5f7191">Unofficial community project. MIT licensed.</text>
+  </g>
+
+  <!-- Diagram -->
+  <g font-family="'Liberation Sans', 'DejaVu Sans', Arial, sans-serif">
+    <circle cx="905" cy="235" r="150" fill="url(#glow)"/>
+
+    <!-- leader -->
+    <rect x="795" y="150" width="220" height="170" rx="16" fill="#12223f" stroke="#2dd4a7" stroke-width="3"/>
+    <rect x="817" y="174" width="176" height="14" rx="7" fill="#1d3358"/>
+    <rect x="817" y="200" width="176" height="14" rx="7" fill="#1d3358"/>
+    <circle cx="981" cy="181" r="4" fill="#2dd4a7"/>
+    <circle cx="981" cy="207" r="4" fill="#2dd4a7"/>
+    <text x="905" y="262" text-anchor="middle" font-size="26" font-weight="700" fill="#2dd4a7">LEADER</text>
+    <text x="905" y="294" text-anchor="middle" font-size="18" fill="#9fb2d1">Synapse running</text>
+
+    <!-- standby -->
+    <rect x="1010" y="400" width="200" height="150" rx="16" fill="#101c33" stroke="#3b4d70" stroke-width="3"/>
+    <rect x="1030" y="422" width="160" height="12" rx="6" fill="#1a2a49"/>
+    <rect x="1030" y="444" width="160" height="12" rx="6" fill="#1a2a49"/>
+    <circle cx="1180" cy="428" r="4" fill="#5b8def"/>
+    <circle cx="1180" cy="450" r="4" fill="#5b8def"/>
+    <text x="1110" y="498" text-anchor="middle" font-size="22" font-weight="700" fill="#9fb2d1">STANDBY</text>
+    <text x="1110" y="526" text-anchor="middle" font-size="16" fill="#7286a8">seconds behind</text>
+
+    <!-- witness -->
+    <circle cx="760" cy="475" r="52" fill="#101c33" stroke="#3b4d70" stroke-width="3" stroke-dasharray="7 6"/>
+    <text x="760" y="472" text-anchor="middle" font-size="17" font-weight="700" fill="#9fb2d1">WITNESS</text>
+    <text x="760" y="494" text-anchor="middle" font-size="13" fill="#7286a8">tie-breaker</text>
+
+    <!-- links -->
+    <path d="M1000 322 L1082 396" stroke="#5b8def" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+    <text x="1058" y="350" font-size="16" fill="#5b8def">replication</text>
+    <path d="M840 322 L785 422" stroke="#3b4d70" stroke-width="2" stroke-dasharray="6 6" fill="none"/>
+    <path d="M814 478 L1008 478" stroke="#3b4d70" stroke-width="2" stroke-dasharray="6 6" fill="none"/>
+  </g>
+</svg>

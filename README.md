@@ -1,5 +1,7 @@
 # matrix-synapse-ha
 
+![matrix-synapse-ha: high availability for self-hosted Matrix Synapse homeservers. A leader node replicates to a standby, with a witness as tie-breaker.](docs/assets/social-preview.png)
+
 High availability and automatic failover for self-hosted Matrix Synapse homeservers.
 
 Today, `matrix-synapse-ha` gives you operator-driven failover: you decide when

@@ -1,0 +1,14 @@
+# sshd sidecar for synha file sync. Works with podman build and docker build.
+FROM docker.io/library/alpine:3.22
+
+RUN apk add --no-cache openssh-server rsync rrsync
+
+COPY sshd_config /etc/ssh/sshd_config
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/bin/entrypoint.sh
+
+# Mount a volume at /etc/synha-sshd so the host keys, which the peer pins,
+# survive the container being recreated.
+EXPOSE 2222
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

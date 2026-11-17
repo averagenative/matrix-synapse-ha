@@ -53,11 +53,11 @@
 
 ## 7. Media and config sync
 
-- [ ] 7.1 Build the sshd sidecar image (restricted rsync only, mounts only the synced directories) and implement credential creation at join
-- [ ] 7.2 Implement the sync cycle: config and key first, then media; interval scheduling; leader-only
-- [ ] 7.3 Implement deletion safety (missing or empty source, max-delete limit)
-- [ ] 7.4 Implement on-demand final sync and last-success tracking for status
-- [ ] 7.5 Integration test: sync between two containers, interrupted cycle, empty-source abort, credential restriction
+- [x] 7.1 Build the sshd sidecar image (restricted rsync only, mounts only the synced directories) and implement credential creation at join
+- [x] 7.2 Implement the sync cycle: config and key first, then media; interval scheduling; leader-only
+- [x] 7.3 Implement deletion safety (missing or empty source, max-delete limit)
+- [x] 7.4 Implement on-demand final sync and last-success tracking for status
+- [x] 7.5 Integration test: sync between two containers, interrupted cycle, empty-source abort, credential restriction
 
 ## 8. Traffic switching
 

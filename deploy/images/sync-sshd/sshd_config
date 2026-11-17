@@ -1,0 +1,34 @@
+# Locked-down sshd for synha file sync. The only way in is a key whose
+# authorized_keys line forces `rrsync -wo <root>,restrict`.
+Port 2222
+HostKey /etc/synha-sshd/ssh_host_ed25519_key
+HostKey /etc/synha-sshd/ssh_host_rsa_key
+
+# Root is deliberate: synced files keep their owners, and the forced command
+# confines what root can do. Anything but a forced command is refused.
+PermitRootLogin forced-commands-only
+AllowUsers root
+PubkeyAuthentication yes
+AuthorizedKeysFile /root/.ssh/authorized_keys
+StrictModes yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+UsePAM no
+
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+GatewayPorts no
+X11Forwarding no
+AllowAgentForwarding no
+PermitTunnel no
+PermitTTY no
+PermitUserRC no
+PermitUserEnvironment no
+DisableForwarding yes
+
+MaxAuthTries 3
+LoginGraceTime 20
+ClientAliveInterval 30
+ClientAliveCountMax 4
+LogLevel INFO

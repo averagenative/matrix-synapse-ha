@@ -249,7 +249,8 @@ func (f *Fake) AutoStart(c engine.Container) (bool, string) {
 	if c.RestartPolicy != "" && c.RestartPolicy != "no" {
 		return true, fmt.Sprintf("restart policy is %q; it must be \"no\" so that only synha starts this container", c.RestartPolicy)
 	}
-	if unit := c.Labels["PODMAN_SYSTEMD_UNIT"]; unit != "" {
+	project := c.Labels["io.podman.compose.project"]
+	if unit := c.Labels["PODMAN_SYSTEMD_UNIT"]; unit != "" && (project == "" || unit != "podman-compose@"+project+".service") {
 		return true, fmt.Sprintf("container is managed by systemd unit %s", unit)
 	}
 	return false, ""

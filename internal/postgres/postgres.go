@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/engine"
@@ -46,6 +47,9 @@ type Manager struct {
 	eng  engine.Engine
 	opts Options
 	log  *slog.Logger
+
+	mu       sync.Mutex
+	sessions map[string]*Session // by database
 }
 
 // New returns a Manager.
@@ -177,7 +181,54 @@ func (m *Manager) queryDB(ctx context.Context, db, sql string) (string, error) {
 	if !ct.Running {
 		return "", ErrNotRunning
 	}
-	res, err := m.eng.Exec(ctx, ct.ID, engine.ExecOptions{
+	// Where the engine can stream, a persistent psql carries the query:
+	// one exec per query is too costly on Podman.
+	if st, ok := m.eng.(engine.Streamer); ok {
+		return m.session(st, db).Query(ctx, ct.ID, sql)
+	}
+	return m.exec(ctx, ct.ID, db, sql)
+}
+
+// queryOnce runs SQL through a one-shot psql exec. It is for statements
+// that must not share a session (SET, multiple statements) and so are run
+// once, not every tick.
+func (m *Manager) queryOnce(ctx context.Context, sql string) (string, error) {
+	ct, err := m.container(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !ct.Running {
+		return "", ErrNotRunning
+	}
+	return m.exec(ctx, ct.ID, "postgres", sql)
+}
+
+func (m *Manager) session(st engine.Streamer, db string) *Session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sessions == nil {
+		m.sessions = map[string]*Session{}
+	}
+	s := m.sessions[db]
+	if s == nil {
+		s = NewSession(st, m.opts.Superuser, db)
+		m.sessions[db] = s
+	}
+	return s
+}
+
+// Close ends the persistent psql sessions. The Manager remains usable; the
+// next query opens a new session.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.sessions {
+		s.Close()
+	}
+}
+
+func (m *Manager) exec(ctx context.Context, id, db, sql string) (string, error) {
+	res, err := m.eng.Exec(ctx, id, engine.ExecOptions{
 		Cmd: []string{
 			"psql", "-X", "-q", "-At", "-F", fieldSep,
 			"-v", "ON_ERROR_STOP=1",

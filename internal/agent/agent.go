@@ -375,9 +375,18 @@ func (a *Agent) setReplicationPassword(pw string) Postgres {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.newPG != nil {
+		closePostgres(a.pg) // release its persistent psql session
 		a.pg = a.newPG(pw)
 	}
 	return a.pg
+}
+
+// closePostgres ends a controller's persistent database sessions, when it
+// keeps any.
+func closePostgres(pg Postgres) {
+	if c, ok := pg.(interface{ Close() }); ok {
+		c.Close()
+	}
 }
 
 // peerClient returns the peer client and registration, or nils.
@@ -469,6 +478,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	cancel()
 	wg.Wait()
+	closePostgres(a.postgres())
 	a.log.Info("agent stopped; containers left as they are")
 	return err
 }

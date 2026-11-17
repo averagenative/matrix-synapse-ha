@@ -290,7 +290,8 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_stat_file(text, boolean) TO %[2]s;
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_binary_file(text) TO %[2]s;
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_binary_file(text, bigint, bigint, boolean) TO %[2]s;
 `, quoteLiteral(m.opts.ReplicationUser), role, quoteLiteral(m.opts.ReplicationPassword))
-	if _, err := m.query(ctx, sql); err != nil {
+	// One-shot exec: the SETs above must not outlive this call.
+	if _, err := m.queryOnce(ctx, sql); err != nil {
 		return fmt.Errorf("set up replication role: %w", scrub(err, m.opts.ReplicationPassword))
 	}
 	return nil

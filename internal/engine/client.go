@@ -432,7 +432,24 @@ func (c *Client) Exec(ctx context.Context, id string, opts ExecOptions) (Result,
 	if err := c.call(ctx, http.MethodGet, "/exec/"+created.ID+"/json", nil, nil, &st); err != nil {
 		return Result{}, fmt.Errorf("inspect exec in %s: %w", id, err)
 	}
+	c.removeExec(ctx, created.ID)
 	return Result{ExitCode: st.ExitCode, Stdout: stdout, Stderr: stderr}, nil
+}
+
+// removeExec drops a finished exec session on Podman, which otherwise keeps
+// the session record until the container goes away. Best effort: errors are
+// ignored. Docker removes its exec records on its own.
+func (c *Client) removeExec(ctx context.Context, execID string) {
+	if c.kind != KindPodman {
+		return
+	}
+	// Podman's native API needs a version in the path; 4.0.0 is accepted by
+	// every current release (see podmanRootless).
+	resp, err := c.do(ctx, http.MethodPost, "/v4.0.0/libpod/exec/"+url.PathEscape(execID)+"/remove",
+		nil, map[string]any{}, false)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
 }
 
 // RunOnce implements Engine.
@@ -611,6 +628,21 @@ func (c *Client) Events(ctx context.Context) (<-chan Event, <-chan error) {
 // which would start it without the agent.
 const labelPodmanSystemdUnit = "PODMAN_SYSTEMD_UNIT"
 
+// labelPodmanComposeProject is the project label podman-compose sets.
+const labelPodmanComposeProject = "io.podman.compose.project"
+
+// podmanComposeUnit is the PODMAN_SYSTEMD_UNIT value podman-compose puts on
+// every container of a project, whether or not that unit exists: it names
+// the template unit of podman-compose's optional systemd integration, which
+// exists only after `podman-compose systemd -a register` and runs only once
+// the operator enables it. The label alone is no evidence that anything
+// starts the container. (Quadlet and `podman generate systemd` name their
+// own unit, and those are still refused.)
+func podmanComposeUnit(ct Container) bool {
+	project := ct.Labels[labelPodmanComposeProject]
+	return project != "" && ct.Labels[labelPodmanSystemdUnit] == "podman-compose@"+project+".service"
+}
+
 // AutoStart implements Engine.
 func (c *Client) AutoStart(ct Container) (bool, string) {
 	return autoStart(c.kind, ct)
@@ -624,7 +656,7 @@ func autoStart(kind string, ct Container) (bool, string) {
 		}
 		return true, why
 	}
-	if unit := ct.Labels[labelPodmanSystemdUnit]; unit != "" {
+	if unit := ct.Labels[labelPodmanSystemdUnit]; unit != "" && !podmanComposeUnit(ct) {
 		return true, fmt.Sprintf("container is managed by systemd unit %s, which starts it without synha; "+
 			"systemd-managed (Quadlet) containers are not supported yet", unit)
 	}

@@ -70,6 +70,16 @@ func TestAutoStart(t *testing.T) {
 		{"unless-stopped", Container{RestartPolicy: "unless-stopped"}, true},
 		{"on-failure", Container{RestartPolicy: "on-failure"}, true},
 		{"systemd unit", Container{RestartPolicy: "no", Labels: map[string]string{"PODMAN_SYSTEMD_UNIT": "synapse.service"}}, true},
+		// podman-compose labels every container with its template unit,
+		// which exists only if the operator registered the project.
+		{"podman-compose label", Container{RestartPolicy: "no", Labels: map[string]string{
+			"PODMAN_SYSTEMD_UNIT": "podman-compose@node.service", "io.podman.compose.project": "node"}}, false},
+		{"podman-compose label, other project", Container{RestartPolicy: "no", Labels: map[string]string{
+			"PODMAN_SYSTEMD_UNIT": "podman-compose@other.service", "io.podman.compose.project": "node"}}, true},
+		{"podman-compose label without project", Container{RestartPolicy: "no", Labels: map[string]string{
+			"PODMAN_SYSTEMD_UNIT": "podman-compose@node.service"}}, true},
+		{"podman-compose label, restart always", Container{RestartPolicy: "always", Labels: map[string]string{
+			"PODMAN_SYSTEMD_UNIT": "podman-compose@node.service", "io.podman.compose.project": "node"}}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

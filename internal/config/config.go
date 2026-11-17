@@ -70,6 +70,11 @@ type Config struct {
 	Sync        Sync        `yaml:"sync"`
 	Fencing     Fencing     `yaml:"fencing"`
 	Traffic     Traffic     `yaml:"traffic"`
+
+	// Mode selects the control loop: manual (the default), auto or
+	// witness. See auto.go.
+	Mode string `yaml:"mode"`
+	Auto Auto   `yaml:"auto"`
 }
 
 // Listen configures the agent's own endpoints.
@@ -224,6 +229,8 @@ type ProxyTraffic struct {
 func Default() Config {
 	return Config{
 		Version:          SchemaVersion,
+		Mode:             ModeManual,
+		Auto:             defaultAuto(),
 		StateDir:         "/var/lib/synha",
 		ClusterTokenFile: "/etc/synha/cluster-token",
 		Listen: Listen{
@@ -379,6 +386,7 @@ func (c Config) Validate() error {
 	if c.StateDir == "" {
 		add("state_dir is required")
 	}
+	c.validateAuto(add)
 	if c.ClusterTokenFile == "" {
 		add("cluster_token_file is required")
 	}

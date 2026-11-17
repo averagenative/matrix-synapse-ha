@@ -7,9 +7,13 @@ Each node SHALL persist its node ID, role and epoch to local storage, and SHALL 
 - **WHEN** the agent process is killed immediately after a role change is reported as complete
 - **THEN** the restarted agent reads the new role and epoch from disk
 
-#### Scenario: Corrupt or missing state file
-- **WHEN** the agent starts and the state file is missing or cannot be parsed
-- **THEN** the agent treats the node as `uninitialized`, does not start Synapse, and reports the problem in `status`
+#### Scenario: Corrupt state file
+- **WHEN** the agent starts and the state file exists but cannot be parsed
+- **THEN** the agent treats the node as `uninitialized`, keeps Synapse down, and reports the problem in `status`
+
+#### Scenario: Missing state file
+- **WHEN** the agent starts and there is no state file
+- **THEN** the agent treats the node as `uninitialized` and never starts Synapse, and takes no other action on the node's containers until `init` or `join`
 
 ### Requirement: Monotonic epoch
 The epoch SHALL increase by exactly one on every leadership change and SHALL never decrease on any node. A node SHALL adopt a higher epoch observed from its peer.

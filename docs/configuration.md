@@ -1,0 +1,167 @@
+# Configuration
+
+Each node reads one YAML file. The default path is `/etc/synha/config.yaml`.
+Override it with `--config`. In the reference Compose stack, you write
+`config/config.yaml` next to `compose.yaml`, and the stack mounts it at
+`/etc/synha/config.yaml` in the agent container.
+
+The agent needs this file before it can start, so you write it by hand.
+Start from [`config.example.yaml`](../deploy/compose/config.example.yaml).
+`synha init` and `synha join` validate it but do not write it.
+
+Keys you leave out take their defaults. Unknown keys are an error, so a typo
+does not silently fall back to a default. The agent reports every problem it
+finds in one message.
+
+Durations use Go syntax, such as `500ms`, `30s`, `2m`, or `1h`. Paths are
+paths inside the agent container.
+
+What a node learns about its peer at `join` (the node ID, addresses, and
+sync keys) is stored in `peer.json` in `state_dir`, not in this file.
+
+## Settings that differ per node
+
+These settings have no default or differ between the two nodes. Everything
+else is normally the same on both.
+
+| Key | Why it differs |
+| --- | --- |
+| `node_id` | Must be unique in the cluster. |
+| `listen.advertise` | This node's private address and API port. |
+| `postgres.advertise_address` | This node's private address and Postgres port. |
+| `sync.advertise_address` | This node's private address and sync sidecar port. |
+| `peer.address` | The other node's API address, used by `join`. |
+
+## Top level
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `version` | `1` | The configuration format version. A newer version than the build supports is an error. |
+| `node_id` | none, required | The name of this node. Must be unique in the cluster. It must not contain whitespace or any of `/ = ;`. Also used to name the node's replication slot, as `synha_` followed by the lowercase ID. |
+| `state_dir` | `/var/lib/synha` | The directory that holds the durable node state (`state.json`), the peer registry (`peer.json`), and the sync host-key pins. Keep it on a persistent volume. |
+| `cluster_token_file` | `/etc/synha/cluster-token` | The file that holds the shared secret that authenticates the two agents to each other. `init` creates it, and `join` writes it. |
+
+## `listen`
+
+The agent's own endpoints.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `listen.peer` | none, required | The `host:port` where the agent serves the inter-agent API. Use an address on the private link, never a public one. In a container, use `0.0.0.0:7480`, and publish the port on the private address in Compose. |
+| `listen.control` | `/run/synha/control.sock` | The Unix socket that the `synha` commands use to reach the local agent. It has no token, so protect access to it with file permissions. |
+| `listen.advertise` | empty, means `listen.peer` | The `host:port` where the peer reaches this node's API. Required when `listen.peer` binds every interface, because the peer cannot connect to `0.0.0.0`. It must name a specific host. |
+
+## `peer`
+
+The other node.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `peer.address` | empty | The other node's API address. It is only the bootstrap address for `synha join`. It can stay empty. |
+| `peer.timeout` | `5s` | The time limit for each request to the peer. |
+| `peer.operation_timeout` | `5m` | The time limit for a request that makes the peer do work, such as stopping Synapse and Postgres or promoting its database. |
+
+## `runtime`
+
+The container engine.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `runtime.engine` | `auto` | `auto`, `docker`, or `podman`. `auto` probes the sockets. |
+| `runtime.socket` | empty | The path of the engine's API socket. Empty means probe the usual locations. In the Compose stack, `/run/engine.sock`. |
+
+## `synapse`
+
+How the agent finds and supervises the Synapse container. Set `container` or
+`label`, not both. If you set only `label`, the default container name does not
+apply.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `synapse.container` | `synapse` | The container name. |
+| `synapse.label` | empty | A container label in the form `key=value`, as an alternative to the name. |
+| `synapse.health_url` | `http://synapse:8008/health` | Synapse's health endpoint as the agent reaches it. |
+| `synapse.stop_timeout` | `30s` | How long a graceful stop can take before the agent kills the container. |
+| `synapse.health_interval` | `10s` | The time between health checks. |
+| `synapse.health_failures` | `3` | The number of failed checks in a row after which the agent restarts Synapse in place. Must be at least 1. |
+| `synapse.startup_grace` | `2m` | How long Synapse can take to become healthy after a start before failed checks count. |
+
+## `postgres`
+
+Access to the Postgres container and the Synapse database. Set `container` or
+`label`, not both.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `postgres.container` | `synapse-postgres` | The container name. |
+| `postgres.label` | empty | A container label in the form `key=value`, as an alternative to the name. |
+| `postgres.data_dir` | `/var/lib/postgresql/data` | The data directory inside the container. |
+| `postgres.database` | `synapse` | The Synapse database name. It must use UTF8 encoding and `C` collation. |
+| `postgres.superuser` | `postgres` | The role the agent uses for administration, through the local socket inside the container. The reference stack uses `synapse`. |
+| `postgres.replication_user` | `synha_repl` | The role the standby streams as. `init` creates it. |
+| `postgres.replication_password_file` | `/etc/synha/replication-password` | The file that holds the replication role's password. `init` creates it, and `join` writes it. |
+| `postgres.advertise_address` | none, required | The `host:port` where the peer reaches this node's Postgres over the private link. |
+
+## `replication`
+
+Streaming replication.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `replication.synchronous` | `false` | When `true`, commits wait for the standby. This avoids losing writes in a failover, and writes stall while the standby is unreachable. The agent turns it on once the standby streams and never turns it off by itself. See [data-loss caveats](failure-modes.md#synchronous-replication-avoids-the-loss-and-costs-availability). |
+| `replication.max_slot_wal_keep_size` | `8GB` | The most WAL the leader keeps for an offline standby, in Postgres size syntax. When the standby falls further behind, Postgres invalidates the slot and you must run `synha rejoin` on the standby. Required. |
+| `replication.switchover_max_lag_bytes` | `16777216` (16 MiB) | The most lag that a switchover accepts in its preflight check. `promote` also uses it to decide whether a node is up to date enough to take over from a running leader. Must not be negative. |
+
+## `sync`
+
+File replication from the leader to the standby.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `sync.interval` | `30s` | The time between sync cycles. |
+| `sync.root` | `/data` | The sync root. Every synced path must be inside it. The standby's sidecar mounts the same volume at the same path. Must be absolute. |
+| `sync.config_paths` | none | Files and directories that sync first in each cycle: `homeserver.yaml`, the signing key, the log config, and appservice registration files. Paths are literal, with no wildcards, and must be inside `sync.root`. Required for file sync. |
+| `sync.media_path` | none | The media store directory. Required for file sync. |
+| `sync.max_delete` | `1000` | A cycle that would delete more files than this stops before it deletes any. Must not be negative. |
+| `sync.warn_after` | `10m` | `status` warns when no cycle has succeeded for this long. |
+| `sync.target` | empty | The peer's sync endpoint as `host:port`. Empty means use the value learned at `join`. Set it only to override. |
+| `sync.advertise_address` | empty | The `host:port` where the peer reaches this node's sync sidecar. Empty means the host of this node's API address with port `2222`. It must name a specific host. |
+| `sync.key_file` | `/etc/synha/sync_ed25519` | This node's private key for sync. `init` or `join` creates it, with the public key next to it as `.pub`. |
+| `sync.host_key_file` | empty | This node's sidecar public host key, as the agent sees it. The agent gives it to the peer at `join` so the peer can pin it. |
+| `sync.authorized_keys_file` | empty, means `sync_authorized_keys` in `state_dir` | The file where the agent writes the restricted key line that the sidecar reads. |
+| `sync.known_hosts_file` | empty, means `sync_known_hosts` in `state_dir` | The file that pins the peer sidecar's host key. |
+
+Without `sync.config_paths` and `sync.media_path`, file sync is not set up.
+`status` reports it, and `synha switchover` refuses to run.
+
+## `fencing`
+
+The single-writer safety checks. See
+[How it works](how-it-works.md#fencing-rules).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `fencing.on_unconfirmed_start` | `stay-down` | What a leader does at start when it cannot reach its peer. `stay-down` keeps Synapse down until the peer answers or you run `synha start --force`. `start` starts Synapse without confirmation, and risks two nodes serving if you promoted the peer. |
+| `fencing.poll_interval` | `5s` | How often a running leader checks for a higher epoch. Must be positive. |
+
+## `traffic`
+
+Traffic switching.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `traffic.backend` | `proxy` | The traffic backend. `proxy` is the only supported value. |
+| `traffic.proxy.listen` | `:7481` | The `host:port` of the unauthenticated `GET /leader` endpoint that a reverse proxy checks. It answers `200` on the leader and `503` elsewhere. In a container, use `0.0.0.0:7481`, and publish the port on the private address only. |
+
+## Command-line flags
+
+These flags apply to every `synha` command.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--config` | `/etc/synha/config.yaml` | The path of the node configuration file. |
+| `--socket` | `listen.control` from the configuration | The control socket of the local agent. |
+
+The `synha agent` command also accepts `--log-format` (`text` or `json`, the
+default is `text`) and `--log-level` (`debug`, `info`, `warn`, or `error`, the
+default is `info`).

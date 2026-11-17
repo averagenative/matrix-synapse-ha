@@ -1,0 +1,48 @@
+# Traefik v3 dynamic configuration for the synha front door (proxy traffic
+# backend).
+#
+# One load balancer holds both nodes' Synapse URLs. Traefik health-checks
+# GET /leader on each agent (port 7481) and sends traffic only to a node that
+# answers 200. A standby answers 503, so only the leader receives traffic. If
+# neither node answers 200, Traefik returns 503 to clients.
+#
+# PLACEHOLDERS to replace:
+#   matrix.example.com   your public Matrix server name
+#   10.0.0.1             private address of node A
+#   10.0.0.2             private address of node B
+# Synapse listens on port 8008 on each node for both client and federation
+# traffic. Your DNS name must point at this proxy.
+
+http:
+  routers:
+    matrix-client:
+      rule: "Host(`matrix.example.com`)"
+      entryPoints:
+        - websecure
+      service: synapse
+      tls:
+        certResolver: letsencrypt
+    matrix-federation:
+      rule: "Host(`matrix.example.com`)"
+      entryPoints:
+        - federation
+      service: synapse
+      tls:
+        certResolver: letsencrypt
+
+  services:
+    synapse:
+      loadBalancer:
+        servers:
+          - url: "http://10.0.0.1:8008"
+          - url: "http://10.0.0.2:8008"
+        healthCheck:
+          # The health check goes to the agent, not to Synapse.
+          path: /leader
+          port: 7481
+          scheme: http
+          # Accept only 200. Any other status removes the node from rotation.
+          status: 200
+          # Check every 2 seconds, and fail a check that takes over 1 second.
+          interval: 2s
+          timeout: 1s

@@ -1,0 +1,55 @@
+# Traefik v3 static configuration for the synha front door (proxy traffic
+# backend). Pair it with dynamic.yml in this directory.
+#
+# Traefik terminates TLS (automatic certificates) and forwards plain HTTP to
+# whichever node answers 200 on GET /leader at port 7481.
+#
+# PLACEHOLDERS to replace:
+#   admin@example.com   the contact address for your ACME account
+
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+entryPoints:
+  # Matrix client traffic.
+  websecure:
+    address: ":443"
+    http:
+      encodedCharacters:
+        # Event IDs in room version 3 can contain an encoded slash. Traefik
+        # rejects it unless you allow it.
+        allowEncodedSlash: true
+    transport:
+      respondingTimeouts:
+        # Allow large media uploads. The Traefik default is 60s.
+        readTimeout: 10m
+  # Matrix federation traffic.
+  federation:
+    address: ":8448"
+    http:
+      encodedCharacters:
+        allowEncodedSlash: true
+    transport:
+      respondingTimeouts:
+        readTimeout: 10m
+  # Plain HTTP, used only by the ACME HTTP challenge.
+  web:
+    address: ":80"
+
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      email: admin@example.com
+      storage: /letsencrypt/acme.json
+      httpChallenge:
+        entryPoint: web
+
+providers:
+  file:
+    filename: /etc/traefik/dynamic.yml
+    # Reload the file when it changes.
+    watch: true
+
+log:
+  level: INFO

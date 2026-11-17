@@ -1,0 +1,436 @@
+# Runbooks
+
+These procedures cover the operations you run in a manual-mode cluster. Each
+one says when to use it, the steps, how to verify the result, and what can go
+wrong.
+
+Run `synha` commands on the node named in each step. With the reference
+Compose stack, run `./synha ...` from the `deploy/compose` directory on that
+node. The wrapper runs `synha` inside the agent container.
+
+Operations run inside the agent and block until they finish. Progress goes to
+the agent log. Read it with `docker logs -f synha-agent` or
+`podman logs -f synha-agent`.
+
+Before you rely on any of these, read [Failure modes](failure-modes.md),
+especially the [data-loss caveats](failure-modes.md#data-loss-caveats).
+
+Runbooks in this page:
+
+- [Planned switchover](#planned-switchover)
+- [Fail over after losing the leader](#fail-over-after-losing-the-leader)
+- [Bring the old leader back with rejoin](#bring-the-old-leader-back-with-rejoin)
+- [Start a leader that waits for confirmation](#start-a-leader-that-waits-for-confirmation)
+- [Recover from a failed switchover](#recover-from-a-failed-switchover)
+- [Roll back to a single node](#roll-back-to-a-single-node)
+
+## Planned switchover
+
+### When to use it
+
+Use a switchover to move leadership to the standby while both nodes are
+healthy. For example, use it before you maintain the leader's host, or to
+rehearse a failover. A switchover loses no data.
+
+### Steps
+
+1. On the leader, run `synha status`. Check that the standby is streaming and
+   that the `Sync` line shows a recent `config` and `media` time. Fix any
+   warnings first.
+2. On the leader, run:
+
+   ```sh
+   synha switchover
+   ```
+
+   The command runs on the leader. It does the following:
+
+   1. Checks that the peer is reachable, is a standby at the same epoch, is
+      streaming, and is no more than `replication.switchover_max_lag_bytes`
+      behind (16 MiB by default). It also checks that file sync is set up.
+      If a check fails, the command stops and Synapse keeps running.
+   2. Pauses file sync and stops Synapse. Users see an outage from here.
+   3. Runs a final file sync.
+   4. Records `demoting`, stops Postgres cleanly, and reads the final WAL
+      position. This is the point of no return.
+   5. Asks the standby to take over. The standby waits until it has replayed
+      up to the final position, promotes its Postgres, records `leader` at the
+      next epoch, and starts Synapse.
+   6. Turns the old leader into a streaming standby of the new leader, without
+      a rebuild.
+
+   When it finishes, it prints a line like this:
+
+   ```text
+   Switched over: vps is leader at epoch 2; home is a streaming standby (final WAL position 0/5000060).
+   ```
+
+### Verify
+
+1. On the new leader, run `synha status`. Expect `leader` at the new epoch,
+   `healthy`, Synapse `running, healthy`, and the old leader as a `standby`
+   with `Postgres replica streaming`.
+2. On the old leader, run `synha status`. Expect `standby`, `healthy`, and
+   Synapse `stopped`.
+3. From the proxy host, run `curl -i http://<new-leader>:7481/leader`. Expect
+   `200`. The old leader answers `503`.
+4. Check that a client works through the proxy.
+
+### What can go wrong
+
+- **The preflight refuses.** The message says which check failed and that
+  Synapse keeps running. Fix the cause and run the command again.
+- **A step fails before the point of no return.** The command restarts
+  Synapse on the original leader and reports that the original node is still
+  leader. Check `synha status` to confirm.
+- **A step fails after the point of no return.** The error says no node is
+  leader. Follow
+  [Recover from a failed switchover](#recover-from-a-failed-switchover).
+- **The new leader takes over but the old one cannot follow.** The error tells
+  you to run `synha rejoin` on the old leader.
+- **The command takes a long time.** It waits for the standby to replay and
+  for Synapse to stop. Read the agent log to see the current step.
+
+## Fail over after losing the leader
+
+### When to use it
+
+Use this when the leader is down or unusable and you cannot wait for it. The
+standby holds a copy that is seconds behind. You accept that recent writes can
+be lost. Read the [data-loss caveats](failure-modes.md#data-loss-caveats)
+first.
+
+If the leader is still reachable and you want to move leadership, use a
+[planned switchover](#planned-switchover).
+
+### Steps
+
+1. On the standby, run `synha status`. Check these:
+   - The `Peer` line shows the old leader as `UNREACHABLE`, with the time of
+     the last contact.
+   - Postgres is a `replica`. Note the lag and the time of the last replayed
+     transaction.
+2. Make sure that the old leader is down. This is the step that protects you
+   from two nodes serving. In manual mode, you are the fence. Do one of the
+   following, in this order of preference:
+   1. Power the old leader off, or stop it from your provider's console. Wait
+      until the console shows it stopped.
+   2. If you cannot power it off, isolate it from both the other node and the
+      users. Cut its private link, for example by disabling the machine in your
+      Tailscale admin console or removing its WireGuard peer. Also stop the
+      proxy from sending traffic to it, and block its public ports. If you
+      cut only the private link, the proxy can still reach the old leader and
+      send users to it, and then two nodes serve.
+   3. If you cannot do either, do not promote. Restore the link instead.
+
+   A leader that is cut off but alive keeps serving until it can reach the
+   other node.
+3. On the standby, run:
+
+   ```sh
+   synha promote
+   ```
+
+   The command shows the time of the last contact with the old leader, how
+   far behind the standby was then, the age of the last replayed transaction,
+   and the time of the last media sync. It warns that if the old leader is
+   running, both nodes serve until it can reach this one. Type `yes` to
+   continue.
+
+   For a script, run `synha promote --confirm-old-leader-down`. That flag is
+   the confirmation. The `--yes` flag alone does not confirm that the old
+   leader is down.
+
+   When it finishes, it prints a line like this:
+
+   ```text
+   Promoted: vps is leader at epoch 2 (old leader: declared down by the operator).
+   ```
+
+   If the old leader answers after all, `promote` demotes it first, and
+   allows this only if the standby is an up-to-date streaming replica.
+
+### Verify
+
+1. On the new leader, run `synha status`. Expect `leader` at the new epoch,
+   Synapse `running, healthy`, and Postgres a writable `primary`. The `Peer`
+   line shows the old leader as `UNREACHABLE`. That is expected.
+2. Check that `curl -i http://<new-leader>:7481/leader` returns `200`, and that
+   a client works through the proxy.
+3. Tell your users that some clients can need to re-sync or log in again.
+   See [stream positions and one-time keys](failure-modes.md#asynchronous-failover-can-lose-the-last-seconds-of-writes).
+4. Check for missing media. Files uploaded after the last sync are not on
+   the new leader.
+
+You now have no standby. Until the old leader is back and rejoined, you have
+no failover target. The new leader keeps WAL for the old leader's slot, up to
+`replication.max_slot_wal_keep_size`.
+
+### What can go wrong
+
+- **`promote` refuses because the peer answered but cannot report its state.**
+  The old leader is up, so you cannot declare it down. Fix the old leader or
+  isolate it, then try again.
+- **`promote` refuses because the leader is reachable and healthy and this node
+  is not an up-to-date replica.** Promoting would discard the leader's newer
+  data. Run `synha switchover` on the leader, or `synha rejoin` here.
+- **Synapse does not start after the promotion.** The command prints that
+  Synapse is not running yet. Run `synha status` and read the `Problems` and
+  `Warnings` lists.
+- **You confirmed and the old leader was running.** Both nodes serve until
+  they connect. See
+  [the split-brain note](failure-modes.md#split-brain-after-a-wrong-confirmation).
+  Stop the old leader's Synapse, then rejoin it.
+
+## Bring the old leader back with rejoin
+
+### When to use it
+
+Use `rejoin` on a node that is not the leader and must become a streaming
+standby of the current leader. Typical cases:
+
+- A former leader that returned after a promotion. Its `status` shows the role
+  `demoting` and a warning that tells you to run `synha rejoin`.
+- A standby whose replication slot was invalidated or whose database cannot
+  catch up.
+- A node left without a role after a
+  [failed switchover](#recover-from-a-failed-switchover).
+
+Rejoin discards database changes on this node that the current leader lacks.
+The next file sync deletes media that the leader lacks. If you need those
+changes, back up this node's Postgres volume and media first.
+
+### Steps
+
+1. On the current leader, run `synha status`. Check that it is the leader and
+   is healthy.
+2. Start the old node and its agent container. The agent keeps Synapse and
+   Postgres stopped on a `demoting` node. If the agent was not running, start
+   it with `compose up -d synha sync-sshd`.
+3. Optional: back up the old node's Postgres volume and media store.
+4. On the old node, run:
+
+   ```sh
+   synha rejoin
+   ```
+
+   The command shows what it will discard and asks you to type `yes`. To skip
+   the prompt, pass `--yes`. It then stops Synapse, rewinds the database with
+   `pg_rewind` or, if the rewind fails, replaces it with a full copy of the
+   leader's database. It waits for streaming to start. When it finishes, it
+   prints a line like this:
+
+   ```text
+   Rejoined as a streaming standby of vps at epoch 2 (method: rewind).
+   ```
+
+   The method is `rewind` or `base backup`. A base backup of a large database
+   takes a long time.
+
+### Verify
+
+1. On the rejoined node, run `synha status`. Expect `standby` at the leader's
+   epoch, `healthy`, Synapse `stopped`, and Postgres `replica, streaming`.
+2. On the leader, run `synha status`. Expect the rejoined node as a `standby`
+   under `Peer`, and a `replica` line with state `streaming`.
+
+### What can go wrong
+
+- **The leader is not reachable.** The command refuses and changes nothing.
+  Restore the link to the leader.
+- **The peer is not the leader, or its epoch is lower than this node's.** The
+  command refuses. Check `synha status` on both nodes. If neither is leader,
+  use [Fail over after losing the leader](#fail-over-after-losing-the-leader).
+- **The rewind fails.** The command falls back to a full base backup. This
+  takes longer and needs space for a second copy of the database.
+- **Streaming does not start.** The command reports a timeout after 2 minutes.
+  Check the Postgres logs and that the leader's Postgres port is reachable on
+  the private link.
+
+## Start a leader that waits for confirmation
+
+### When to use it
+
+A leader that restarts while its peer is unreachable keeps Synapse down, by
+default, until it can confirm that no other node was promoted. Use this
+procedure when you know the peer was not promoted and cannot wait for the link.
+
+You see this state in `synha status`: `Fence NOT PASSED (start check)`,
+Synapse `stopped`, and a warning that says `Synapse is not started` and names
+`synha start --force`.
+
+### Steps
+
+1. Try to restore the link first. The node starts by itself once the peer
+   answers and confirms that no higher epoch exists.
+2. Make sure that the peer was not promoted. Check the peer by another
+   route, such as your provider's console or a login to the machine. On the
+   peer, `synha status` must show a `standby` at the same epoch as this node,
+   or the peer must be powered off.
+3. On the waiting leader, run:
+
+   ```sh
+   synha start
+   ```
+
+   The command warns that this bypasses the check that no other node holds a
+   higher epoch, and asks you to type `yes`. In a script, run
+   `synha start --force`, which does not ask. Either way, the command prints
+   `Started without confirmation (recorded in the agent log)`, and the agent
+   writes a warning to its log.
+
+### Verify
+
+1. Run `synha status`. Expect Synapse `running, healthy`. The `Fence` line
+   reads `passed` and says that the operator forced it. A warning reports that
+   start confirmation was bypassed.
+2. Check `curl -i http://<this-node>:7481/leader` returns `200`.
+
+### What can go wrong
+
+- **The peer was promoted.** If this node can reach the peer, the agent sees
+  the higher epoch and demotes this node instead of starting. `--force` never
+  overrides evidence of a higher epoch. If this node cannot reach the peer,
+  both nodes serve until they can. Check the peer first. If this happens, see
+  [the split-brain note](failure-modes.md#split-brain-after-a-wrong-confirmation).
+- **The command reports that Synapse was not started.** The reason names the
+  failed check, such as a leadership conflict.
+
+To avoid the wait on every reboot, set `fencing.on_unconfirmed_start: start`.
+That favors availability and carries the split-brain risk described in
+[How it works](how-it-works.md#the-fencingon_unconfirmed_start-setting).
+
+## Recover from a failed switchover
+
+### When to use it
+
+Use this when `synha switchover` fails after the point of no return. The error
+says that no node is leader. Before that point, a failure restores Synapse on
+the original leader, and you do not need this procedure.
+
+After the point of no return, the old leader is `demoting`. Its Postgres is
+stopped after a clean shutdown, and it holds every committed transaction.
+
+### Steps
+
+1. On both nodes, run `synha status`. Find which of these cases applies.
+2. **Case A: the other node is the leader, but this node did not follow.**
+   The standby took over, and the old leader could not become a standby.
+   Run `synha rejoin` on the old leader. See
+   [Bring the old leader back with rejoin](#bring-the-old-leader-back-with-rejoin).
+3. **Case B: neither node is the leader.** The old leader is `demoting` and
+   the standby is still a `standby`.
+   1. Read the agent log on the old leader to see why the takeover failed.
+      Fix the cause if you can, such as the link between the nodes.
+   2. On the old leader, run `synha promote`. It holds every committed
+      transaction, so the promotion loses nothing. The command starts
+      its Postgres as a primary, records `leader` at the next epoch, and
+      starts Synapse. Type `yes` to confirm.
+   3. On the other node, run `synha status`. If it does not show
+      `Postgres replica streaming`, run `synha rejoin` on it.
+4. Promote the standby instead only if the old leader's disk is lost. The
+   standby can be missing transactions that the old leader committed.
+
+### Verify
+
+1. On the leader, run `synha status`. Expect `leader`, `healthy`, Synapse
+   `running, healthy`, and a streaming standby under `Peer`.
+2. Check `curl -i http://<leader>:7481/leader` returns `200`, and that a
+   client works through the proxy.
+
+### What can go wrong
+
+- **Postgres on the old leader did not shut down cleanly.** The switchover
+  stops at that step. `promote` on the old leader starts Postgres, which
+  runs crash recovery before it accepts writes.
+- **Neither node is reachable from the other.** `promote` on the old leader
+  asks the peer for its state. If the peer cannot be reached, it asks you to
+  confirm that the peer is down. Be sure before you confirm.
+
+## Roll back to a single node
+
+### When to use it
+
+Use this to stop using `synha` and run one Synapse on one node, as before. The
+procedure removes the agent and the standby. It leaves your Synapse and
+Postgres in place.
+
+You can also keep a standby and stop using `synha` by following only the
+steps for the leader. Without the agent, nothing manages failover or fences a
+stale node.
+
+### Steps
+
+1. Decide which node keeps running. It must be the leader, because it holds the
+   newest data. If the standby is the one you want to keep, run
+   `synha switchover` first.
+2. If synchronous replication is on, turn it off before you stop the standby,
+   or writes stall. On the leader, run this in Postgres, using your database
+   superuser:
+
+   ```sh
+   docker exec synapse-postgres psql -U synapse -c "ALTER SYSTEM RESET synchronous_standby_names"
+   docker exec synapse-postgres psql -U synapse -c "SELECT pg_reload_conf()"
+   ```
+
+   Use `podman` instead of `docker` if that is your engine. Use your
+   container name and superuser.
+3. On the standby, stop and remove the stack, and delete its volumes if you
+   no longer need them:
+
+   ```sh
+   compose down
+   ```
+
+4. On the leader, drop the standby's replication slot. It keeps WAL on the
+   leader's disk until you do. The slot is named `synha_` plus the standby's
+   node ID, such as `synha_vps`. `synha status` lists the slots.
+
+   ```sh
+   docker exec synapse-postgres psql -U synapse -c "SELECT pg_drop_replication_slot('synha_vps')"
+   ```
+
+5. On the leader, stop the agent and the sidecar. Stopping the agent leaves
+   Synapse and Postgres running:
+
+   ```sh
+   compose stop synha sync-sshd
+   ```
+
+6. In your Compose file, remove the `synha` and `sync-sshd` services, and
+   restore the restart policy you used before for Synapse and Postgres, such as
+   `restart: unless-stopped`. Then recreate the two containers. This restarts
+   them once:
+
+   ```sh
+   compose up -d synapse postgres
+   ```
+
+7. Point the proxy, or your public DNS record, at the remaining node. Remove
+   the other node.
+8. Optional: remove the `synha-state` volume and the files in `config/`. The
+   agent keeps the node's role and the cluster token there. Do not start the
+   agent again with the old state on a node that is no longer part of a
+   cluster.
+
+The replication settings that `init` applied to Postgres, such as
+`wal_level` and the replication role, are harmless and can stay. Remove the
+`synha_repl` role and its `pg_hba.conf` line if you want a clean database.
+
+### Verify
+
+1. Run `docker ps` or `podman ps`. Synapse and Postgres are running, and the
+   `synha-agent` and `synha-sshd` containers are not.
+2. Run `docker inspect` on the Synapse container. The restart policy is the one
+   you set.
+3. Check that a client works through the proxy or DNS name.
+
+### What can go wrong
+
+- **Writes stall.** Synchronous replication is still on and the standby is
+  gone. Run the step that clears `synchronous_standby_names`.
+- **The leader's disk fills with WAL.** The standby's slot still exists. Drop
+  it.
+- **You kept the standby's data by mistake.** The standby is behind the leader.
+  Do not point users at it unless you accept the loss described in
+  [Failure modes](failure-modes.md#data-loss-caveats).

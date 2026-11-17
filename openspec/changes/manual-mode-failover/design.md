@@ -153,7 +153,7 @@ Peer (token-authenticated): `GET /v1/state`, `POST /v1/demote`, `POST /v1/join`,
 
 Adopting an existing deployment:
 1. Back up (database dump, signing key, media).
-2. Install the agent on the current server; run `synha init`. It checks prerequisites, applies Postgres settings (one restart), sets Synapse's restart policy to `no`, and writes state `leader`, epoch 1.
+2. Install the agent on the current server; run `synha init`. It checks prerequisites, including that the Synapse container's restart policy is already `no` (the operator changes the compose file; `init` never edits it), applies Postgres settings (one restart), and writes state `leader`, epoch 1.
 3. On the second server, install the same Compose stack with empty volumes; run `synha join` with the peer address and token.
 4. Put the reverse proxy in front, or keep existing routing until the DNS backend exists.
 5. Rehearse `switchover` in both directions before relying on it.

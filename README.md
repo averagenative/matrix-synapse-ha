@@ -2,60 +2,120 @@
 
 High availability and automatic failover for self-hosted Matrix Synapse homeservers.
 
-> **Status: early development. Not ready for production use.** Manual mode
-> is implemented. Automatic mode is planned and is not available. The software
-> is not yet proven in production.
+Today, `matrix-synapse-ha` gives you operator-driven failover: you decide when
+to fail over, and one command does it. Automatic failover is planned and is
+not built yet.
 
-`matrix-synapse-ha` runs one Synapse homeserver across two machines in
-different places. One node serves; the other holds a continuously replicated
-copy and takes over when the first is lost. It is **active/passive**: only one
-node ever runs Synapse at a time, because two servers answering for the same
-Matrix server name corrupt federation.
+It is **active/passive**. Exactly one node serves at a time, never two. Two
+servers answering for the same Matrix server name corrupt federation, so the
+design refuses to allow it.
 
-| Mode | Nodes | Failover | Status |
-|---|---|---|---|
-| **Pair** | 2 data nodes | Manual: the standby stays seconds behind, and you fail over with one command | Implemented |
-| **Pair + witness** | 2 data nodes and 1 small voter that holds no data | Automatic, by majority vote | Planned |
-| **Trio** | 3 data nodes | Automatic, and a standby remains after one node is lost | Planned |
+This is an unofficial community project. It is not affiliated with or endorsed
+by Element or the Matrix.org Foundation.
 
-Each mode builds on the one before it. In every mode only one node serves at a
-time, and automatic modes tolerate the loss of any one node.
+## Status
 
-It runs in containers on Docker or Podman, and is driven by a single tool,
-`synha`.
+The project is pre-1.0 and young. It runs one small real homeserver, where a
+live switchover and a live failover drill both passed. That is one
+deployment, not a track record. Treat it accordingly and keep backups.
 
-## Limits to know about
+| Capability | Status |
+|---|---|
+| Two nodes, manual failover (`init`, `join`, `switchover`, `promote`, `rejoin`) | Built |
+| Postgres streaming replication, file sync, fencing by epoch | Built |
+| Docker and Podman (rootless included) | Built, tested in CI |
+| End-to-end test suite with two full nodes | Built, still growing |
+| Automatic failover with a witness (Patroni and etcd) | Planned |
+| Three data nodes | Planned |
+| DNS traffic backend | Planned |
+| Release packaging | Planned |
 
-- Failing over with asynchronous replication can lose the last few seconds of
-  messages. Synchronous replication is available at the cost of write stalls
-  when the link between sites drops.
+Not covered yet: Synapse workers, Redis, bridges, and Matrix Authentication
+Service.
+
+## Why it exists
+
+Synapse has no free, packaged way to survive the loss of a site. If your
+homeserver machine dies, your server is down until you restore it by hand.
+`matrix-synapse-ha` keeps a second node close behind and gives you a safe,
+checked way to move to it.
+
+## How it works
+
+- One node is the **leader** and runs Synapse. The other is the **standby**.
+- Each node stores an **epoch**. It rises by one on every change of leader. A
+  node that sees a higher epoch stops serving, which fences a stale leader.
+- The `synha` agent on each node is the only thing that starts Synapse. Your
+  container engine never restarts it on its own.
+- Postgres streaming replication copies the database to the standby.
+- File sync copies the media store and the signing key to the standby.
+- A reverse proxy in front follows the leader.
+
+For the details, read [How it works](docs/how-it-works.md).
+
+## Data-loss caveats
+
+- Failing over after you lose the leader can lose the last few seconds of
+  writes, because replication is asynchronous by default.
+- A planned `switchover` loses nothing.
 - Other Matrix servers follow a failover only after their DNS and delegation
-  caches expire, which can take minutes. Their messages are delayed, not lost.
-- Workers, Redis, bridges and Matrix Authentication Service are not covered yet.
+  caches expire.
 
-## Documentation
+Read [Failure modes](docs/failure-modes.md) before you rely on this.
 
-Start with the [documentation index](docs/README.md).
+## Requirements
 
-- [Quickstart](docs/quickstart.md): adopt an existing Compose-based Synapse,
-  add a standby, and put a proxy in front.
-- [How it works](docs/how-it-works.md): leader, standby, epoch, and fencing.
-- [Failure modes](docs/failure-modes.md): what happens when things fail, and
-  the data-loss caveats.
-- [Runbooks](docs/runbooks.md): switchover, failover, rejoin, and rollback.
-- [Configuration](docs/configuration.md): every setting.
-- [Proxy examples](deploy/proxy/README.md): HAProxy, Caddy, and Traefik.
+- Two machines, each running Docker or Podman 4.4 or later. Rootless Podman
+  works.
+- A private link between them, such as WireGuard or Tailscale.
+- An existing Synapse on Postgres 14 or later, run with Compose.
+- A reverse proxy host for the public name.
+
+No host packages are needed beyond the container engine. Everything else runs
+in containers.
+
+## Get started
+
+Follow the [Quickstart](docs/quickstart.md). It adopts your existing Synapse,
+adds a standby, and puts a proxy in front. The
+[documentation index](docs/README.md) lists everything else.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `synha init` | Makes this existing Synapse server the first cluster node and prints a join token. |
+| `synha join` | Adds this node to the cluster as the standby. |
+| `synha status` | Shows the state of this node and its peer. |
+| `synha switchover` | Hands leadership to the standby with no data loss. Run it on the leader. |
+| `synha promote` | Makes this node the leader after you lose the old one (manual failover). |
+| `synha rejoin` | Brings a former leader back as a standby. |
+| `synha start` | Starts Synapse on a leader that is waiting for your confirmation. |
+
+`init` and `join` refuse to continue if the engine could restart a Postgres or
+Synapse container on its own. See the [Runbooks](docs/runbooks.md) and the
+[Configuration](docs/configuration.md) reference.
 
 ## Development
 
+```sh
+make build         # builds bin/synha
+make test          # unit tests with the race detector
+make lint          # go vet and golangci-lint
+make integration   # runs against a real engine (SYNHA_TEST_ENGINE=docker or podman)
+make e2e           # two full nodes through failover and partition
 ```
-make build   # bin/synha
-make test
-```
 
-The design and specifications live in [`openspec/`](openspec/).
+Warning: `make e2e` starts two complete nodes, each with Synapse, Postgres, an
+agent, and a sync sidecar. Run it on a machine with plenty of CPU, memory, and
+time.
 
-## Licence
+CI runs the unit, integration, and end-to-end tests on both Docker and Podman.
 
-MIT. This is an unofficial community project. It is not affiliated with or
-endorsed by Element or the Matrix.org Foundation.
+The project plans its work with OpenSpec. Each change has a proposal and a task
+list under [`openspec/changes/`](openspec/changes/). The planned modes above
+each have a change there.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

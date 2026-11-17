@@ -24,6 +24,10 @@ health-check intervals (roughly 2 to 4 seconds), with no change to the proxy.
 - `traefik/traefik.yml` and `traefik/dynamic.yml`: Traefik v3 terminates TLS
   and forwards plain HTTP to port 8008 on the node. See
   [Traefik](#traefik).
+- `haproxy-on-node.cfg`: HAProxy in a container on each node, behind that
+  node's existing TLS proxy. It reaches the local node by container name. Use
+  it when you have no third machine and want either site to be an entry
+  point. This is the layout of the first live deployment.
 
 ## Placeholders to replace
 
@@ -109,4 +113,14 @@ no configuration errors.
   traffic until the older leader sees the higher epoch and steps down.
   The Caddy example (`lb_policy first`) prefers the first listed node.
   HAProxy and Traefik alternate between the two.
+- A proxy that runs on one of the nodes, in a container, often cannot reach
+  ports published on its own host's private address: the host firewall drops
+  traffic from the container network. The health check then times out and the
+  proxy never routes to its own node. Reach the local node by container name
+  instead, as [`haproxy-on-node.cfg`](haproxy-on-node.cfg) does. That example
+  is for a proxy on each node behind the node's existing TLS proxy, so either
+  site can be the entry point.
+- Until `synha init` has run on the first node, no node answers 200, so a
+  proxy that is already in the path returns errors. Put the proxy in the path
+  after `init`, or run `init` right after you recreate the containers.
 - The planned `dns` traffic backend will remove the proxy from the path.

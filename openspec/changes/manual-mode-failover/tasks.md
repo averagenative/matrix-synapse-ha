@@ -108,3 +108,5 @@
 - [x] 13.3 Make the `promote` prompt say whether the peer will need `rejoin`, instead of always saying so
 - [x] 13.4 Reduce the number of addresses a standby's operator must set by hand (derive the advertise addresses from one private address where possible)
 - [x] 13.5 When the standby definitively refuses a switchover takeover (it answers that it is not promoting), have the old leader resume leadership by itself; today it stays `demoting` and the operator runs `promote`
+- [ ] 13.6 `status` on a node that is not initialised reports "Synapse container not found" and "Postgres stopped" while both run; show what is there (found in the first live deployment)
+- [ ] 13.7 Ports published on the private address fail to bind if the private link is not up when the engine starts at boot, and the agent container then does not start; document the fix per engine and have `status` or the quickstart check for it (found in the first live deployment; not yet reproduced)

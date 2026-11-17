@@ -15,8 +15,12 @@ The Synapse container SHALL be started only by the agent. The agent SHALL verify
 The agent SHALL start Synapse only when the node's role is `leader`, the fencing checks have passed, and the local Postgres is a writable primary. The agent SHALL stop Synapse whenever any of these stops being true.
 
 #### Scenario: Standby never runs Synapse
-- **WHEN** a node's role is `standby`, `demoting` or `uninitialized`
+- **WHEN** a node's role is `standby` or `demoting`, or its state file exists but cannot be used
 - **THEN** the Synapse container is stopped, and the agent stops it again if anything else starts it
+
+#### Scenario: Node that was never initialised
+- **WHEN** the agent runs on a node that has no state file
+- **THEN** it takes no action on the Synapse or Postgres containers until `init` or `join` is run
 
 #### Scenario: Leader with a read-only database
 - **WHEN** the node's role is `leader` but the local Postgres is in recovery

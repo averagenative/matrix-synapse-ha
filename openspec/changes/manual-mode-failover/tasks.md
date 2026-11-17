@@ -88,18 +88,18 @@
 - [x] 11.1 Agent Containerfile (binary, rsync, OpenSSH client), multi-arch image build in CI, and the `synha` wrapper script for `docker exec` or `podman exec`
 - [x] 11.2 `deploy/compose` node example: Synapse (`restart: "no"`), Postgres, agent with the engine socket and state volume, sshd sidecar; fully qualified images and SELinux labels
 - [x] 11.2a Verify the example starts unchanged with `docker compose`, rootful `podman compose` and rootless `podman compose` on an SELinux-enforcing host
-- [ ] 11.3 Quickstart: adopt an existing server, add a standby, put the proxy in front
-- [ ] 11.4 How-it-works and failure-modes docs, including data-loss and one-time-key caveats for async failover
-- [ ] 11.5 Runbooks: planned switchover, failover after leader loss, rejoin, rollback to single node
+- [x] 11.3 Quickstart: adopt an existing server, add a standby, put the proxy in front
+- [x] 11.4 How-it-works and failure-modes docs, including data-loss and one-time-key caveats for async failover
+- [x] 11.5 Runbooks: planned switchover, failover after leader loss, rejoin, rollback to single node
 
 ## 12. End-to-end verification
 
-- [ ] 12.1 Scripted two-node compose environment with real Synapse and Postgres for local end-to-end runs, runnable on Docker and on Podman
+- [x] 12.1 Scripted two-node compose environment with real Synapse and Postgres for local end-to-end runs, runnable on Docker and on Podman
 - [ ] 12.1a End-to-end run with one Docker node and one Podman node
-- [ ] 12.2 End-to-end: init, join, send messages, switchover, verify messages and media on the new leader
-- [ ] 12.3 End-to-end: kill the leader, promote, bring the old leader back, verify it stays down then rejoins
-- [ ] 12.4 Assert in both runs that two Synapses were never running and two primaries were never writable
-- [ ] 12.5 Run `openspec validate manual-mode-failover --strict` and fix any findings
+- [x] 12.2 End-to-end: init, join, send messages, switchover, verify messages and media on the new leader
+- [x] 12.3 End-to-end: kill the leader, promote, bring the old leader back, verify it stays down then rejoins
+- [x] 12.4 Assert in both runs that two Synapses were never running and two primaries were never writable
+- [x] 12.5 Run `openspec validate manual-mode-failover --strict` and fix any findings
 
 ## 13. Follow-ups found during implementation
 

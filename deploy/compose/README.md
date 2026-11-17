@@ -88,6 +88,20 @@ or `podman compose`. Run the commands in this directory.
    during `join` (on the first node, when the standby joins); it picks up the
    key, and any later change to it, within seconds, without a restart.
 
+   On the second node (the one that joins as standby), skip steps 3 and 4
+   and do not start Postgres: `synha join` fills the empty database volume
+   with a copy of the leader's database, and file sync brings Synapse's
+   configuration and signing key from the leader. Create both containers
+   without starting them:
+
+   ```sh
+   compose up --no-start synapse postgres
+   compose up -d synha sync-sshd
+   ```
+
+   If Postgres was started there anyway, it created an empty database, and
+   `join` asks before replacing it (or pass `--overwrite`).
+
 6. Check the agent, then initialise or join the cluster with the `synha`
    commands (see the project documentation for `synha init` and `synha join`):
 
@@ -122,3 +136,15 @@ They are not safe for the public internet, and compose refuses to start if
   (or run the stack from systemd).
 - Synapse and Postgres have `restart: "no"` on purpose: the agent starts them
   according to the node's role.
+- podman-compose labels every container with
+  `PODMAN_SYSTEMD_UNIT=podman-compose@<project>.service`, the unit of its
+  optional systemd integration. Do not register (`podman-compose systemd -a
+  register`) or enable that unit for a synha node: it starts every container
+  of the project at boot, Synapse included. synha cannot see from the engine
+  whether it is enabled, so it does not refuse the label itself; it does
+  refuse containers owned by any other systemd unit (Quadlet,
+  `podman generate systemd`).
+- `CONTAINER_PREFIX` and `SYNHA_CONFIG_DIR` in `.env` exist so that two nodes
+  can run on one host, as the end-to-end tests do. Leave them unset on real
+  nodes; if you set `CONTAINER_PREFIX`, change the container names in
+  `config/config.yaml` to match.

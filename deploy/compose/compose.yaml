@@ -10,7 +10,7 @@ name: synha
 services:
   synapse:
     image: docker.io/matrixdotorg/synapse:v1.130.0
-    container_name: synapse
+    container_name: ${CONTAINER_PREFIX:-}synapse
     restart: "no"
     environment:
       # Used only by the README's one-shot config steps; Synapse ignores them.
@@ -23,7 +23,7 @@ services:
 
   postgres:
     image: docker.io/library/postgres:17-alpine
-    container_name: synapse-postgres
+    container_name: ${CONTAINER_PREFIX:-}synapse-postgres
     # The agent decides when Postgres runs and whether it is a primary or a
     # replica, so the engine must not start it on its own after a reboot.
     restart: "no"
@@ -46,7 +46,7 @@ services:
 
   synha:
     image: ${SYNHA_IMAGE:-localhost/synha-agent:latest}
-    container_name: synha-agent
+    container_name: ${CONTAINER_PREFIX:-}synha-agent
     restart: unless-stopped
     # The agent needs the container engine's socket. On SELinux hosts a
     # confined container may not connect to it, and relabelling the socket
@@ -58,7 +58,7 @@ services:
     volumes:
       - ${ENGINE_SOCKET:?set ENGINE_SOCKET in .env}:/run/engine.sock
       - synapse-data:/data:z
-      - ./config:/etc/synha:Z
+      - ${SYNHA_CONFIG_DIR:-./config}:/etc/synha:Z
       - synha-state:/var/lib/synha:Z
       # Shared with the sidecar: the agent writes authorized_keys and reads
       # the sidecar's host key here.
@@ -71,7 +71,7 @@ services:
 
   sync-sshd:
     image: ${SYNHA_SSHD_IMAGE:-localhost/synha-sync-sshd:latest}
-    container_name: synha-sshd
+    container_name: ${CONTAINER_PREFIX:-}synha-sshd
     restart: unless-stopped
     volumes:
       - synapse-data:/data:z

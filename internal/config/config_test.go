@@ -207,7 +207,7 @@ func TestComposeExampleMatchesComposeMounts(t *testing.T) {
 	}
 	mounts := map[string]string{ // agent mount point -> compose volume line
 		"/data":           "synapse-data:/data",
-		"/etc/synha":      "./config:/etc/synha",
+		"/etc/synha":      "${SYNHA_CONFIG_DIR:-./config}:/etc/synha",
 		"/var/lib/synha":  "synha-state:/var/lib/synha",
 		"/etc/synha-sshd": "sshd-keys:/etc/synha-sshd",
 	}

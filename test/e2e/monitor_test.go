@@ -1,0 +1,398 @@
+//go:build e2e
+
+package e2e
+
+// The single-writer invariant monitor (task 12.4).
+//
+// For the whole run it follows the engine's container events, which give
+// the exact start and die times of each node's Synapse container, and it
+// polls each node's Postgres with pg_is_in_recovery() through the engine
+// every 200 ms. From these it builds, per node, the intervals during which
+// Synapse was running and during which Postgres was a writable primary. Two
+// nodes' Synapse intervals, or two nodes' writable intervals, must never
+// overlap, except inside a window the test declared expected (an
+// operator-forced promotion during a partition).
+//
+// Writable intervals are widened to be safe: one starts when the first poll
+// that saw a writable primary began, and ends when the first later poll
+// that did not see one finished. Polling cannot see a writable period
+// shorter than the poll interval, so the monitor complements, and does not
+// replace, the ordering the agents' own tests check.
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/averagenative/matrix-synapse-ha/internal/engine"
+	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
+)
+
+const pgPollEvery = 200 * time.Millisecond
+
+type interval struct {
+	from, to time.Time
+	open     bool
+}
+
+type track struct {
+	cur  *interval
+	done []interval
+}
+
+func (tr *track) begin(at time.Time) {
+	if tr.cur == nil {
+		tr.cur = &interval{from: at, open: true}
+	}
+}
+
+func (tr *track) end(at time.Time) {
+	if tr.cur != nil {
+		iv := *tr.cur
+		iv.to, iv.open = at, false
+		tr.done = append(tr.done, iv)
+		tr.cur = nil
+	}
+}
+
+// all returns the intervals, an open one ending at now.
+func (tr *track) all(now time.Time) []interval {
+	out := slices.Clone(tr.done)
+	if tr.cur != nil {
+		iv := *tr.cur
+		iv.to = now
+		out = append(out, iv)
+	}
+	return out
+}
+
+type mEntry struct {
+	at   time.Time
+	what string
+}
+
+type window struct {
+	from, to time.Time
+	open     bool
+	why      string
+}
+
+type monitor struct {
+	e     *env
+	start time.Time
+
+	mu        sync.Mutex
+	timeline  []mEntry
+	synapse   map[string]*track // by node name
+	writable  map[string]*track
+	pgRunning map[string]bool
+	starts    map[string][]time.Time // container name -> start events
+	expected  []*window
+	reported  map[string]bool
+	blind     []string
+
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+func newMonitor(e *env) *monitor {
+	m := &monitor{
+		e: e, start: time.Now(),
+		synapse: map[string]*track{}, writable: map[string]*track{},
+		pgRunning: map[string]bool{}, starts: map[string][]time.Time{}, reported: map[string]bool{},
+	}
+	for _, n := range []*node{e.a, e.b} {
+		m.synapse[n.name] = &track{}
+		m.writable[n.name] = &track{}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancel = cancel
+	seen := map[*engineHandle]bool{}
+	for _, n := range []*node{e.a, e.b} {
+		if !seen[n.h] {
+			seen[n.h] = true
+			events, errs := n.h.eng.Events(ctx)
+			m.wg.Add(1)
+			go m.follow(ctx, events, errs)
+		}
+		m.wg.Add(1)
+		go m.poll(ctx, n)
+	}
+	return m
+}
+
+func (m *monitor) stop() {
+	m.cancel()
+	m.wg.Wait()
+}
+
+func (m *monitor) addLocked(at time.Time, format string, args ...any) {
+	m.timeline = append(m.timeline, mEntry{at: at, what: fmt.Sprintf(format, args...)})
+}
+
+// note puts a test step on the timeline.
+func (m *monitor) note(format string, args ...any) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addLocked(time.Now(), "--- "+format, args...)
+}
+
+func (m *monitor) nodeOf(container string) (*node, string) {
+	for _, n := range []*node{m.e.a, m.e.b} {
+		for svc := range containerSuffix {
+			if n.container(svc) == container {
+				return n, svc
+			}
+		}
+	}
+	return nil, ""
+}
+
+func (m *monitor) follow(ctx context.Context, events <-chan engine.Event, errs <-chan error) {
+	defer m.wg.Done()
+	for ev := range events {
+		n, svc := m.nodeOf(ev.Name)
+		if n == nil || (ev.Action != "start" && ev.Action != "die") {
+			continue
+		}
+		m.mu.Lock()
+		m.addLocked(ev.Time, "%s %s %s", n.id, svc, ev.Action)
+		switch {
+		case svc == svcSynapse && ev.Action == "start":
+			m.synapse[n.name].begin(ev.Time)
+		case svc == svcSynapse:
+			m.synapse[n.name].end(ev.Time)
+		case svc == svcPostgres:
+			m.pgRunning[n.name] = ev.Action == "start"
+		}
+		if ev.Action == "start" {
+			m.starts[ev.Name] = append(m.starts[ev.Name], ev.Time)
+		}
+		m.mu.Unlock()
+	}
+	if ctx.Err() == nil {
+		err := <-errs
+		m.mu.Lock()
+		m.blind = append(m.blind, fmt.Sprintf("engine event stream ended at %s: %v", time.Now().Format(time.RFC3339Nano), err))
+		m.mu.Unlock()
+	}
+}
+
+// poll samples a node's Postgres.
+func (m *monitor) poll(ctx context.Context, n *node) {
+	defer m.wg.Done()
+	t := time.NewTicker(pgPollEvery)
+	defer t.Stop()
+	var id string
+	// One persistent psql per Postgres container start, not one exec per
+	// sample: each API exec leaves helper processes behind on Podman.
+	var sess *postgres.Session
+	defer func() {
+		if sess != nil {
+			sess.Close()
+		}
+	}()
+	writable := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		m.mu.Lock()
+		running, known := m.pgRunning[n.name]
+		m.mu.Unlock()
+		began := time.Now()
+		w := false
+		if !known || running {
+			if id == "" {
+				fctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				ct, err := n.h.eng.Find(fctx, engine.Ref{Name: n.container(svcPostgres)})
+				cancel()
+				if err == nil {
+					id = ct.ID
+				}
+			}
+			if id != "" {
+				if sess == nil {
+					st, ok := any(n.h.eng).(engine.Streamer)
+					if !ok {
+						panic("e2e monitor: the engine cannot stream exec")
+					}
+					sess = postgres.NewSession(st, "synapse", "postgres")
+				}
+				ectx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				out, err := sess.Query(ectx, id, "SELECT pg_is_in_recovery()")
+				cancel()
+				if ctx.Err() != nil {
+					return
+				}
+				if err == nil {
+					w = strings.TrimSpace(out) == "f"
+				} else {
+					// The container may have been recreated; look it up again.
+					id = ""
+				}
+			}
+		}
+		ended := time.Now()
+		if w == writable {
+			continue
+		}
+		writable = w
+		m.mu.Lock()
+		if w {
+			m.writable[n.name].begin(began)
+			m.addLocked(began, "%s postgres writable", n.id)
+		} else {
+			m.writable[n.name].end(ended)
+			m.addLocked(ended, "%s postgres not writable", n.id)
+		}
+		m.mu.Unlock()
+	}
+}
+
+// expect declares that overlaps beginning from now are expected until the
+// returned function is called.
+func (m *monitor) expect(why string) func() {
+	m.mu.Lock()
+	w := &window{from: time.Now(), open: true, why: why}
+	m.expected = append(m.expected, w)
+	m.addLocked(w.from, "=== expected dual-writer window begins: %s", why)
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		w.to, w.open = time.Now(), false
+		m.addLocked(w.to, "=== expected dual-writer window ends: %s", why)
+	}
+}
+
+type overlap struct {
+	kind     string
+	from, to time.Time
+}
+
+func overlaps(kind string, a, b []interval) []overlap {
+	var out []overlap
+	for _, x := range a {
+		for _, y := range b {
+			from := x.from
+			if y.from.After(from) {
+				from = y.from
+			}
+			to := x.to
+			if y.to.Before(to) {
+				to = y.to
+			}
+			if from.Before(to) {
+				out = append(out, overlap{kind: kind, from: from, to: to})
+			}
+		}
+	}
+	return out
+}
+
+// check fails the test if the invariant was broken outside an expected
+// window, and logs expected overlaps. It returns the expected overlaps.
+func (m *monitor) check(t *testing.T, label string) []overlap {
+	t.Helper()
+	now := time.Now()
+	m.mu.Lock()
+	a, b := m.e.a.name, m.e.b.name
+	all := overlaps("Synapse running on both nodes", m.synapse[a].all(now), m.synapse[b].all(now))
+	all = append(all, overlaps("Postgres writable on both nodes", m.writable[a].all(now), m.writable[b].all(now))...)
+	blind := slices.Clone(m.blind)
+	var expected, bad []overlap
+	for _, o := range all {
+		ok := false
+		for _, w := range m.expected {
+			if !o.from.Before(w.from) && (w.open || !o.to.After(w.to)) {
+				ok = true
+			}
+		}
+		if ok {
+			expected = append(expected, o)
+		} else {
+			bad = append(bad, o)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, o := range expected {
+		key := o.kind + o.from.String()
+		m.mu.Lock()
+		first := !m.reported[key]
+		m.reported[key] = true
+		m.mu.Unlock()
+		if first {
+			t.Logf("invariant (%s): expected, operator-forced overlap: %s from %s for %v",
+				label, o.kind, m.rel(o.from), o.to.Sub(o.from).Round(time.Millisecond))
+		}
+	}
+	for _, s := range blind {
+		t.Errorf("invariant monitor (%s): %s", label, s)
+	}
+	for _, o := range bad {
+		t.Errorf("INVARIANT BROKEN (%s): %s from %s to %s (%v)", label, o.kind, m.rel(o.from), m.rel(o.to),
+			o.to.Sub(o.from).Round(time.Millisecond))
+	}
+	if len(bad) > 0 || len(blind) > 0 {
+		t.Logf("invariant timeline:\n%s", m.render())
+	}
+	return expected
+}
+
+// startsSince returns the start events of a container since t.
+func (m *monitor) startsSince(container string, since time.Time) []time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []time.Time
+	for _, at := range m.starts[container] {
+		if !at.Before(since) {
+			out = append(out, at)
+		}
+	}
+	return out
+}
+
+// lastSynapseEnd returns when the node's Synapse last stopped, if it is
+// not running now.
+func (m *monitor) synapseStoppedAt(n *node) (time.Time, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tr := m.synapse[n.name]
+	if tr.cur != nil || len(tr.done) == 0 {
+		return time.Time{}, false
+	}
+	return tr.done[len(tr.done)-1].to, true
+}
+
+// synapseRunning reports whether the monitor saw the node's Synapse start
+// and not die.
+func (m *monitor) synapseRunning(n *node) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.synapse[n.name].cur != nil
+}
+
+func (m *monitor) rel(t time.Time) string {
+	return fmt.Sprintf("+%.3fs", t.Sub(m.start).Seconds())
+}
+
+func (m *monitor) render() string {
+	m.mu.Lock()
+	tl := slices.Clone(m.timeline)
+	m.mu.Unlock()
+	slices.SortStableFunc(tl, func(x, y mEntry) int { return x.at.Compare(y.at) })
+	var b strings.Builder
+	fmt.Fprintf(&b, "monitor started %s\n", m.start.Format(time.RFC3339Nano))
+	for _, en := range tl {
+		fmt.Fprintf(&b, "%10s  %s\n", m.rel(en.at), en.what)
+	}
+	return b.String()
+}

@@ -100,8 +100,15 @@ Postgres is the real fence: Patroni demotes it when it cannot renew the lock, be
 ### D17. The witness
 The witness runs etcd and `synha` in `witness` mode: no engine socket, no Postgres, no Synapse, no file sync. Its agent serves `status` (its own etcd member, quorum, who leads) and nothing else.
 
-### D18. Migration from manual mode is a per-node procedure
-D9's single orchestrating command is replaced by a documented procedure, because the agent does not own the operator's compose file and cannot change a container's image. With etcd running on all three nodes: convert the standby (stop its Postgres, switch the service to the Patroni image, set `mode: auto`, start it; Patroni adopts the existing replica data directory), then the leader (stop Synapse and Postgres, switch, start; Patroni adopts the existing primary data directory, takes the lock, and the agent starts Synapse). `synha auto check` verifies each step's preconditions and results. The leader step is the outage, about a minute. Until the leader is converted, the cluster is still a working manual-mode cluster with a standby that is temporarily not replicating.
+### D18. Migration from manual mode is a per-node procedure, leader first
+D9's single orchestrating command is replaced by a documented procedure, because the agent does not own the operator's compose file and cannot change a container's image.
+
+Patroni adopts an existing data directory only on the node whose Postgres is the primary: with no cluster in etcd yet it records that database's system identifier and takes the lock, without running initdb. Started on a node whose Postgres runs as a replica, it refuses until the primary has done so. Patroni also creates roles only when it initialises a database itself, so on existing data the replication and rewind roles must exist first. The order is therefore:
+1. etcd runs on all three nodes and `synha auto check` reports quorum.
+2. On the leader, `synha auto init` creates the cluster material and, with Postgres still running, the rewind role.
+3. Convert the leader: stop Synapse and Postgres, switch the Postgres service to the Patroni image, set `mode: auto`, start it. Patroni adopts the data directory and takes the lock, and the agent starts Synapse. This is the outage, about a minute.
+4. Convert the standby: stop its Postgres, switch, start. Patroni joins it as a replica of the same system.
+Between steps 3 and 4 the cluster has a leader and no replica. Patroni rewrites `pg_hba.conf` from its configuration and moves `postgresql.conf` aside as a base file; going back to manual mode means starting the plain Postgres image again and re-running the manual `init`, which re-applies its settings.
 
 ### D19. First deliverable
 In order: the packages (`pki`, `etcdgw`, `patroni`) and the image; the auto loop, `auto init`, `auto join`, `witness init`, `status`; a three-site end-to-end suite that takes down the leader, the standby and the witness in turn and partitions the leader; then `switchover`, `promote`, `rejoin`, the migration procedure and the handover on persistent Synapse failure. The watchdog is reported in `status` but not required.

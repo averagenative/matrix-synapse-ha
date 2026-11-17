@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -293,6 +294,39 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_binary_file(text, bigint, bigint, b
 	// One-shot exec: the SETs above must not outlive this call.
 	if _, err := m.queryOnce(ctx, sql); err != nil {
 		return fmt.Errorf("set up replication role: %w", scrub(err, m.opts.ReplicationPassword))
+	}
+	return nil
+}
+
+// EnsureRewindRole creates or updates the role that pg_rewind connects as
+// under Patroni, with the four function grants pg_rewind needs and nothing
+// more. Patroni creates this role itself only when it initialises a new
+// database; on an existing one it has to be there before Patroni starts.
+func (m *Manager) EnsureRewindRole(ctx context.Context, user, password string) error {
+	if user == "" || password == "" {
+		return errors.New("the rewind role needs a name and a password")
+	}
+	role := quoteIdent(user)
+	sql := fmt.Sprintf(`
+SET log_statement = 'none';
+SET log_min_duration_statement = -1;
+SET password_encryption = 'scram-sha-256';
+DO $synha$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %[1]s) THEN
+    CREATE ROLE %[2]s;
+  END IF;
+END
+$synha$;
+ALTER ROLE %[2]s WITH LOGIN NOREPLICATION PASSWORD %[3]s;
+GRANT EXECUTE ON FUNCTION pg_catalog.pg_ls_dir(text, boolean, boolean) TO %[2]s;
+GRANT EXECUTE ON FUNCTION pg_catalog.pg_stat_file(text, boolean) TO %[2]s;
+GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_binary_file(text) TO %[2]s;
+GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_binary_file(text, bigint, bigint, boolean) TO %[2]s;
+`, quoteLiteral(user), role, quoteLiteral(password))
+	// One-shot exec: the SETs above must not outlive this call.
+	if _, err := m.queryOnce(ctx, sql); err != nil {
+		return fmt.Errorf("set up rewind role: %w", scrub(err, password))
 	}
 	return nil
 }

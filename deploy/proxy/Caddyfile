@@ -1,0 +1,45 @@
+# Caddy front door for synha (proxy traffic backend).
+#
+# Caddy terminates TLS (automatic certificates) and forwards plain HTTP to
+# whichever node answers 200 on GET /leader at port 7481. A standby answers
+# 503, so only the leader receives traffic. If neither answers 200, Caddy
+# returns 503 to clients.
+#
+# PLACEHOLDERS to replace:
+#   matrix.example.com   your public server name
+#   10.0.0.1             private address of node A
+#   10.0.0.2             private address of node B
+# Synapse listens on port 8008 on each node for both client and federation
+# traffic. Your DNS name must point at this proxy.
+
+# Client traffic on 443 and federation traffic on 8448 share one upstream
+# definition, kept in a snippet.
+(leader_upstreams) {
+	reverse_proxy 10.0.0.1:8008 10.0.0.2:8008 {
+		# Pick any healthy upstream; only the leader is ever healthy.
+		lb_policy first
+
+		# Active health checks against the agent, not Synapse.
+		health_uri /leader
+		health_port 7481
+		health_interval 2s
+		health_timeout 1s
+		health_status 200
+
+		# Fail fast when no upstream is healthy instead of queueing.
+		lb_try_duration 0s
+
+		# Large uploads and long-polling /sync need generous timeouts.
+		transport http {
+			response_header_timeout 5m
+		}
+	}
+}
+
+matrix.example.com {
+	import leader_upstreams
+}
+
+matrix.example.com:8448 {
+	import leader_upstreams
+}

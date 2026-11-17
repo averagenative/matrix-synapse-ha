@@ -37,11 +37,11 @@
 
 ## 5. Inter-agent API
 
-- [ ] 5.1 Implement the HTTP server bound to the private address with cluster-token authentication
+- [x] 5.1 Implement the HTTP server bound to the private address with cluster-token authentication
 - [ ] 5.2 Implement `GET /v1/state`, `POST /v1/demote`, and the switchover step endpoints
-- [ ] 5.3 Implement the peer client with timeouts and last-contact tracking
+- [x] 5.3 Implement the peer client with timeouts and last-contact tracking
 - [ ] 5.4 Implement the local Unix-socket control API used by CLI commands
-- [ ] 5.5 Tests for authentication failure, timeouts and unreachable peer
+- [x] 5.5 Tests for authentication failure, timeouts and unreachable peer
 
 ## 6. Fencing
 
@@ -61,10 +61,10 @@
 
 ## 8. Traffic switching
 
-- [ ] 8.1 Define the `traffic.Backend` interface (`Announce`, `ReadLeader`) and config-driven selection
-- [ ] 8.2 Implement the `proxy` backend and `GET /leader` with epoch header, tied to Synapse health
-- [ ] 8.3 Write and test the HAProxy example config in `deploy/proxy`
-- [ ] 8.4 Write and test the Caddy example config in `deploy/proxy`
+- [x] 8.1 Define the `traffic.Backend` interface (`Announce`, `ReadLeader`) and config-driven selection
+- [x] 8.2 Implement the `proxy` backend and `GET /leader` with epoch header, tied to Synapse health
+- [x] 8.3 Write and test the HAProxy example config in `deploy/proxy`
+- [x] 8.4 Write and test the Caddy example config in `deploy/proxy`
 
 ## 9. Agent reconcile loop
 

@@ -81,7 +81,7 @@ func newSidecar(t *testing.T) *sidecar {
 	}
 	engine := engineCLI(t)
 	buildOnce.Do(func() {
-		out, err := itRunErr(engine, "build", "-t", itImage, "../../deploy/images/sync-sshd")
+		out, err := itRunErr(engine, "build", "-t", itImage, "-f", "../../deploy/images/sync-sshd/Containerfile", "../../deploy/images/sync-sshd")
 		if err != nil {
 			buildErr = fmt.Errorf("build image: %w\n%s", err, out)
 		}

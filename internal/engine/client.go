@@ -352,9 +352,32 @@ func (c *Client) Stop(ctx context.Context, id string, timeout time.Duration) err
 	q := url.Values{"t": {strconv.Itoa(secs)}}
 	err := c.call(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/stop", q, nil, nil)
 	if err != nil && !isStatus(err, http.StatusNotModified) {
+		// Podman 4.x can stop the container and then fail the post-stop
+		// network cleanup (rootless netns "kill network process: permission
+		// denied"), answering 500 for a stop that worked. What matters is
+		// the container state, so check it before reporting failure.
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.Status >= 500 && c.stoppedWithin(ctx, id, 5*time.Second) {
+			return nil
+		}
 		return fmt.Errorf("stop container %s: %w", id, err)
 	}
 	return nil
+}
+
+// stoppedWithin reports whether the container is not running, polling for up
+// to d to cover a state that is still settling.
+func (c *Client) stoppedWithin(ctx context.Context, id string, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+	for {
+		if ct, err := c.Inspect(ctx, id); err == nil && !ct.Running {
+			return true
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return false
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 // Kill implements Engine.

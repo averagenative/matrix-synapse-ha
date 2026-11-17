@@ -302,3 +302,29 @@ func TestAPIErrorMessage(t *testing.T) {
 		t.Errorf("killing a stopped container must not be an error: %v", err)
 	}
 }
+
+func TestStopToleratesPostStopCleanupError(t *testing.T) {
+	running := false
+	sock := fakeAPI(t, true, func(mux *http.ServeMux) {
+		mux.HandleFunc("/v1.41/containers/c1/stop", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"rootless netns: kill network process: permission denied"}`))
+		})
+		mux.HandleFunc("/v1.41/containers/c1/json", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"Id":"c1","State":{"Running":` + map[bool]string{true: "true", false: "false"}[running] + `}}`))
+		})
+	})
+	c, err := Dial(context.Background(), sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Stop(context.Background(), "c1", time.Second); err != nil {
+		t.Errorf("stopped container with a cleanup error should succeed: %v", err)
+	}
+	running = true
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if err := c.Stop(ctx, "c1", time.Second); err == nil {
+		t.Error("a container still running must report the stop error")
+	}
+}

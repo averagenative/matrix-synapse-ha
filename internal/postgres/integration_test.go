@@ -695,3 +695,50 @@ func TestIntegrationStandbyOfflineWarning(t *testing.T) {
 		t.Errorf("stopped Writable = %v, %v", w, err)
 	}
 }
+
+func TestIntegrationEnsureSlotRecreatesInvalidatedSlot(t *testing.T) {
+	p := newPair(t)
+	p.prepare()
+	a := p.a
+	slot := p.b.slot
+	if err := a.mgr.EnsureSlot(p.ctx, slot); err != nil {
+		t.Fatal(err)
+	}
+	slotState := func() (status, restart string) {
+		row := p.sql(a, fmt.Sprintf("SELECT COALESCE(wal_status, ''), COALESCE(restart_lsn::text, '') FROM pg_replication_slots WHERE slot_name = %s", quoteLiteral(slot)))
+		status, restart, _ = strings.Cut(row, fieldSep)
+		return status, restart
+	}
+
+	// A healthy slot is left alone.
+	_, before := slotState()
+	if err := a.mgr.EnsureSlot(p.ctx, slot); err != nil {
+		t.Fatal(err)
+	}
+	if st, after := slotState(); st != "reserved" || after != before {
+		t.Fatalf("healthy slot changed: %s %s -> %s", st, before, after)
+	}
+
+	// With a tiny limit and no standby, the slot is invalidated once enough
+	// WAL has been written and a checkpoint removes it.
+	p.sql(a, "ALTER SYSTEM SET max_slot_wal_keep_size = '1MB'")
+	p.sql(a, "SELECT pg_reload_conf()")
+	p.eventually("slot invalidated", func() (bool, string) {
+		for i := range 3 {
+			p.insert(a, fmt.Sprintf("wal-%d-%d", time.Now().UnixNano(), i))
+			p.sql(a, "SELECT pg_switch_wal()")
+		}
+		p.sql(a, "CHECKPOINT")
+		st, _ := slotState()
+		return st == "lost", "wal_status " + st
+	})
+
+	if err := a.mgr.EnsureSlot(p.ctx, slot); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := slotState(); st != "reserved" {
+		t.Fatalf("after EnsureSlot, wal_status = %q, want a fresh reserved slot", st)
+	}
+	p.sql(a, "ALTER SYSTEM SET max_slot_wal_keep_size = "+quoteLiteral(maxKeep))
+	p.sql(a, "SELECT pg_reload_conf()")
+}

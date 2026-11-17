@@ -83,6 +83,15 @@ func NewUnixClient(path string) *Client {
 	}
 }
 
+// NewUnixClientTimeout is NewUnixClient with a different bound on each
+// call. Operator commands that wait for a long operation, such as a base
+// backup, need more than the default.
+func NewUnixClientTimeout(path string, timeout time.Duration) *Client {
+	c := NewUnixClient(path)
+	c.timeout = timeout
+	return c
+}
+
 // State fetches the peer's state.
 func (c *PeerClient) State(ctx context.Context) (NodeState, error) {
 	var st NodeState
@@ -94,6 +103,21 @@ func (c *PeerClient) State(ctx context.Context) (NodeState, error) {
 func (c *PeerClient) Demote(ctx context.Context, req DemoteRequest) (NodeState, error) {
 	var st NodeState
 	err := c.Do(ctx, http.MethodPost, "/v1/demote", req, &st)
+	return st, err
+}
+
+// Join registers this node with the leader as its standby.
+func (c *PeerClient) Join(ctx context.Context, req JoinRequest) (JoinResponse, error) {
+	var resp JoinResponse
+	err := c.Do(ctx, http.MethodPost, "/v1/join", req, &resp)
+	return resp, err
+}
+
+// SwitchoverPromote asks the standby to take over leadership in a planned
+// switchover. It returns the standby's state afterwards.
+func (c *PeerClient) SwitchoverPromote(ctx context.Context, req SwitchoverPromoteRequest) (NodeState, error) {
+	var st NodeState
+	err := c.Do(ctx, http.MethodPost, "/v1/switchover/promote", req, &st)
 	return st, err
 }
 
@@ -162,11 +186,11 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		var eb errorBody
-		msg := strings.TrimSpace(string(data))
+		msg, code := strings.TrimSpace(string(data)), ""
 		if json.Unmarshal(data, &eb) == nil && eb.Error != "" {
-			msg = eb.Error
+			msg, code = eb.Error, eb.Code
 		}
-		return &Error{Status: resp.StatusCode, Message: msg}
+		return &Error{Status: resp.StatusCode, Message: msg, Code: code}
 	}
 	if out == nil || len(bytes.TrimSpace(data)) == 0 {
 		return nil

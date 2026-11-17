@@ -115,6 +115,12 @@ func WriteError(w http.ResponseWriter, status int, msg string) {
 	WriteJSON(w, status, errorBody{Error: msg})
 }
 
+// WriteErrorCode writes {"error": msg, "code": code}; the client returns
+// code in Error.Code.
+func WriteErrorCode(w http.ResponseWriter, status int, code, msg string) {
+	WriteJSON(w, status, errorBody{Error: msg, Code: code})
+}
+
 // DecodeJSON reads a size-limited JSON body into dst, rejecting unknown
 // fields and trailing data. On failure it writes the error response and
 // returns false.

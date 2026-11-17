@@ -41,9 +41,11 @@ or `podman compose`. Run the commands in this directory.
 
    Edit `.env`: `PRIVATE_ADDR` (this node's private-link address),
    `POSTGRES_PASSWORD` and `ENGINE_SOCKET` (the comments list the path for each
-   engine). Edit `config/config.yaml`: `node_id`, `postgres.advertise_address`
-   (`PRIVATE_ADDR` and `POSTGRES_PORT`) and the server name in
-   `sync.config_paths`.
+   engine). Edit `config/config.yaml`: `node_id`, the server name in
+   `sync.config_paths`, and this node's addresses on the private link as the
+   peer reaches them: `listen.advertise` (`PRIVATE_ADDR` and `API_PORT`),
+   `postgres.advertise_address` (`PRIVATE_ADDR` and `POSTGRES_PORT`) and
+   `sync.advertise_address` (`PRIVATE_ADDR` and `SSHD_PORT`).
 
 3. Generate Synapse's configuration into its data volume. Use your own server
    name:
@@ -82,8 +84,9 @@ or `podman compose`. Run the commands in this directory.
    ```
 
    Postgres creates the `synapse` database as UTF8 with C collation on first
-   start. `sync-sshd` waits (and restarts) until the agent installs the peer's
-   sync key during `init` or `join`, so it may show as restarting until then.
+   start. `sync-sshd` waits until the agent installs the peer's sync key
+   during `join` (on the first node, when the standby joins); it picks up the
+   key, and any later change to it, within seconds, without a restart.
 
 6. Check the agent, then initialise or join the cluster with the `synha`
    commands (see the project documentation for `synha init` and `synha join`):

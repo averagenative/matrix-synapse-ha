@@ -307,10 +307,26 @@ func scrub(err error, secret string) error {
 // EnsureSlot creates the physical replication slot if it does not exist.
 // The slot reserves WAL immediately so a base backup that takes a while can
 // still catch up.
+//
+// A slot that exists but was invalidated (wal_status "lost": the standby
+// fell further behind than max_slot_wal_keep_size allows) can never be
+// used again, so an inactive invalidated slot is dropped and created anew.
+// The standby then needs a rebuild, which rejoin does. A healthy slot, or
+// one a walsender is using, is left alone.
 func (m *Manager) EnsureSlot(ctx context.Context, slot string) error {
-	_, err := m.query(ctx, fmt.Sprintf(`
+	lit := quoteLiteral(slot)
+	dropped, err := m.query(ctx, fmt.Sprintf(`
+SELECT count(pg_drop_replication_slot(slot_name)) FROM pg_replication_slots
+WHERE slot_name = %s AND slot_type = 'physical' AND wal_status = 'lost' AND NOT active`, lit))
+	if err != nil {
+		return fmt.Errorf("drop invalidated replication slot %s: %w", slot, err)
+	}
+	if dropped != "0" {
+		m.log.Warn("replication slot was invalidated; recreated it, so the standby must be rebuilt", "slot", slot)
+	}
+	_, err = m.query(ctx, fmt.Sprintf(`
 SELECT pg_create_physical_replication_slot(%[1]s, true)
-WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = %[1]s)`, quoteLiteral(slot)))
+WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = %[1]s)`, lit))
 	if err != nil {
 		return fmt.Errorf("create replication slot %s: %w", slot, err)
 	}

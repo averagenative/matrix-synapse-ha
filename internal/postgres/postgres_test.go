@@ -455,3 +455,45 @@ func TestExecNotFound(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+func TestEnsureSlotRecreatesOnlyAnInvalidatedInactiveSlot(t *testing.T) {
+	for _, dropped := range []string{"0", "1"} {
+		f, m := newFake(t, true)
+		var sqls []string
+		f.ExecFunc = func(_ string, o engine.ExecOptions) (engine.Result, error) {
+			sql := o.Cmd[len(o.Cmd)-1]
+			sqls = append(sqls, sql)
+			if strings.Contains(sql, "pg_drop_replication_slot") {
+				return engine.Result{Stdout: dropped + "\n"}, nil
+			}
+			return engine.Result{}, nil
+		}
+		if err := m.EnsureSlot(context.Background(), "synha_b"); err != nil {
+			t.Fatal(err)
+		}
+		if len(sqls) != 2 {
+			t.Fatalf("queries = %q", sqls)
+		}
+		drop, create := sqls[0], sqls[1]
+		for _, want := range []string{"pg_drop_replication_slot", "slot_name = 'synha_b'", "wal_status = 'lost'", "NOT active", "slot_type = 'physical'"} {
+			if !strings.Contains(drop, want) {
+				t.Errorf("drop query lacks %q:\n%s", want, drop)
+			}
+		}
+		for _, want := range []string{"pg_create_physical_replication_slot('synha_b', true)", "WHERE NOT EXISTS"} {
+			if !strings.Contains(create, want) {
+				t.Errorf("create query lacks %q:\n%s", want, create)
+			}
+		}
+	}
+	// A failed drop does not go on to create.
+	f, m := newFake(t, true)
+	calls := 0
+	f.ExecFunc = func(string, engine.ExecOptions) (engine.Result, error) {
+		calls++
+		return engine.Result{ExitCode: 1, Stderr: "ERROR: boom"}, nil
+	}
+	if err := m.EnsureSlot(context.Background(), "synha_b"); err == nil || calls != 1 {
+		t.Fatalf("err = %v after %d queries", err, calls)
+	}
+}

@@ -38,18 +38,18 @@
 ## 5. Inter-agent API
 
 - [x] 5.1 Implement the HTTP server bound to the private address with cluster-token authentication
-- [ ] 5.2 Implement `GET /v1/state`, `POST /v1/demote`, and the switchover step endpoints
+- [x] 5.2 Implement `GET /v1/state`, `POST /v1/demote`, and the switchover step endpoints
 - [x] 5.3 Implement the peer client with timeouts and last-contact tracking
-- [ ] 5.4 Implement the local Unix-socket control API used by CLI commands
+- [x] 5.4 Implement the local Unix-socket control API used by CLI commands
 - [x] 5.5 Tests for authentication failure, timeouts and unreachable peer
 
 ## 6. Fencing
 
-- [ ] 6.1 Implement start confirmation: query peer and leader record, self-demote on higher epoch, honour `on_unconfirmed_start`
-- [ ] 6.2 Implement the running-leader poll and ordered self-demotion (Synapse, then Postgres, then state)
-- [ ] 6.3 Implement the promote-time fence: demote reachable leader, require confirmation when unreachable
-- [ ] 6.4 Implement force flags with audit logging
-- [ ] 6.5 Table-driven tests for every scenario in the fencing spec
+- [x] 6.1 Implement start confirmation: query peer and leader record, self-demote on higher epoch, honour `on_unconfirmed_start`
+- [x] 6.2 Implement the running-leader poll and ordered self-demotion (Synapse, then Postgres, then state)
+- [x] 6.3 Implement the promote-time fence: demote reachable leader, require confirmation when unreachable
+- [x] 6.4 Implement force flags with audit logging
+- [x] 6.5 Table-driven tests for every scenario in the fencing spec
 
 ## 7. Media and config sync
 
@@ -68,20 +68,20 @@
 
 ## 9. Agent reconcile loop
 
-- [ ] 9.1 Implement the reconcile loop with the ordering from D3 for becoming and leaving leader
-- [ ] 9.2 Wire leadership watch, gate, Postgres, sync, traffic and fencing together
-- [ ] 9.3 Structured logging and a warnings registry consumed by status
-- [ ] 9.4 Tests driving the loop through role changes with fakes, asserting operation order
+- [x] 9.1 Implement the reconcile loop with the ordering from D3 for becoming and leaving leader
+- [x] 9.2 Wire leadership watch, gate, Postgres, sync, traffic and fencing together
+- [x] 9.3 Structured logging and a warnings registry consumed by status
+- [x] 9.4 Tests driving the loop through role changes with fakes, asserting operation order
 
 ## 10. CLI commands
 
-- [ ] 10.1 `synha init`: prerequisite checks, Postgres preparation, config and token generation, state `leader` epoch 1
-- [ ] 10.2 `synha join`: token validation, base backup, sync credential, config pull, state `standby`
-- [ ] 10.3 `synha status`: local and peer view, warnings, JSON output, exit codes
-- [ ] 10.4 `synha switchover`: preflight, the seven steps from D7, abort and restore before the point of no return
-- [ ] 10.5 `synha promote`: lag display, fence, confirmation, epoch bump
-- [ ] 10.6 `synha rejoin`: leader discovery, discard warning, confirmation, rewind or base backup
-- [ ] 10.7 Shared confirmation helper that fails when non-interactive without a flag
+- [x] 10.1 `synha init`: prerequisite checks, Postgres preparation, config and token generation, state `leader` epoch 1
+- [x] 10.2 `synha join`: token validation, base backup, sync credential, config pull, state `standby`
+- [x] 10.3 `synha status`: local and peer view, warnings, JSON output, exit codes
+- [x] 10.4 `synha switchover`: preflight, the seven steps from D7, abort and restore before the point of no return
+- [x] 10.5 `synha promote`: lag display, fence, confirmation, epoch bump
+- [x] 10.6 `synha rejoin`: leader discovery, discard warning, confirmation, rewind or base backup
+- [x] 10.7 Shared confirmation helper that fails when non-interactive without a flag
 
 ## 11. Deployment and docs
 

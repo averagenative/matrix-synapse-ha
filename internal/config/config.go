@@ -64,6 +64,11 @@ type Listen struct {
 	Peer string `yaml:"peer"`
 	// Control is the Unix socket the CLI uses to reach the local agent.
 	Control string `yaml:"control"`
+	// Advertise is the host:port at which the peer reaches this node's
+	// inter-agent API. Set it when Peer binds every interface (0.0.0.0, as
+	// in a container, where the private address does not exist). Empty
+	// means Peer.
+	Advertise string `yaml:"advertise"`
 }
 
 // Peer describes the other data node.
@@ -73,6 +78,9 @@ type Peer struct {
 	Address string `yaml:"address"`
 	// Timeout bounds each request to the peer.
 	Timeout time.Duration `yaml:"timeout"`
+	// OperationTimeout bounds a request that makes the peer do work, such
+	// as stopping Synapse and Postgres or promoting its database.
+	OperationTimeout time.Duration `yaml:"operation_timeout"`
 }
 
 // Runtime selects the container engine.
@@ -155,6 +163,23 @@ type Sync struct {
 	KeyFile string `yaml:"key_file"`
 	// WarnAfter raises a warning when no cycle has succeeded for this long.
 	WarnAfter time.Duration `yaml:"warn_after"`
+	// Root is the sync root: every synced path is inside it, and the peer's
+	// sidecar mounts the same volume at the same path.
+	Root string `yaml:"root"`
+	// AdvertiseAddress is where the peer reaches this node's sync sidecar,
+	// host:port. Empty means the host of this node's API address and port
+	// 2222.
+	AdvertiseAddress string `yaml:"advertise_address"`
+	// HostKeyFile is this node's sidecar public host key as the agent sees
+	// it; it is given to the peer at join so the peer can pin it.
+	HostKeyFile string `yaml:"host_key_file"`
+	// AuthorizedKeysFile is where the agent writes the restricted key line
+	// that the sidecar mounts. Empty means sync_authorized_keys in the
+	// state directory.
+	AuthorizedKeysFile string `yaml:"authorized_keys_file"`
+	// KnownHostsFile pins the peer sidecar's host key. Empty means
+	// sync_known_hosts in the state directory.
+	KnownHostsFile string `yaml:"known_hosts_file"`
 }
 
 // Fencing configures the single-writer safety checks.
@@ -189,7 +214,7 @@ func Default() Config {
 		Listen: Listen{
 			Control: "/run/synha/control.sock",
 		},
-		Peer:    Peer{Timeout: 5 * time.Second},
+		Peer:    Peer{Timeout: 5 * time.Second, OperationTimeout: 5 * time.Minute},
 		Runtime: Runtime{Engine: EngineAuto},
 		Synapse: Synapse{
 			ContainerRef:   ContainerRef{Container: "synapse"},
@@ -216,6 +241,7 @@ func Default() Config {
 			MaxDelete: 1000,
 			KeyFile:   "/etc/synha/sync_ed25519",
 			WarnAfter: 10 * time.Minute,
+			Root:      "/data",
 		},
 		Fencing: Fencing{
 			OnUnconfirmedStart: UnconfirmedStayDown,
@@ -318,6 +344,14 @@ func (c Config) Validate() error {
 	if c.Peer.Timeout <= 0 {
 		add("peer.timeout must be positive")
 	}
+	if c.Peer.OperationTimeout <= 0 {
+		add("peer.operation_timeout must be positive")
+	}
+	if c.Listen.Advertise != "" {
+		if err := checkAdvertised(c.Listen.Advertise); err != nil {
+			add("listen.advertise: %w", err)
+		}
+	}
 
 	switch c.Runtime.Engine {
 	case EngineAuto, EngineDocker, EnginePodman:
@@ -380,6 +414,14 @@ func (c Config) Validate() error {
 			add("sync.target: %w", err)
 		}
 	}
+	if c.Sync.AdvertiseAddress != "" {
+		if err := checkAdvertised(c.Sync.AdvertiseAddress); err != nil {
+			add("sync.advertise_address: %w", err)
+		}
+	}
+	if !strings.HasPrefix(c.Sync.Root, "/") {
+		add("sync.root %q must be an absolute path", c.Sync.Root)
+	}
 
 	switch c.Fencing.OnUnconfirmedStart {
 	case UnconfirmedStayDown, UnconfirmedStart:
@@ -412,6 +454,30 @@ func (r ContainerRef) validate() error {
 		return fmt.Errorf("label %q must have the form key=value", r.Label)
 	}
 	return nil
+}
+
+// checkAdvertised accepts "host:port" where host is an address another
+// machine can connect to: not empty and not a wildcard such as 0.0.0.0.
+func checkAdvertised(addr string) error {
+	if err := checkHostPort(addr); err != nil {
+		return err
+	}
+	if IsWildcardHost(addr) {
+		return fmt.Errorf("%q has no specific host; give the address the peer connects to", addr)
+	}
+	return nil
+}
+
+// IsWildcardHost reports whether the host of addr ("host:port") is empty or
+// an unspecified address such as 0.0.0.0 or ::, which can be listened on but
+// not connected to.
+func IsWildcardHost(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return host == "" || (ip != nil && ip.IsUnspecified())
 }
 
 // checkHostPort accepts "host:port" and ":port".

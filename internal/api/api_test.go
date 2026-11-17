@@ -525,3 +525,74 @@ func TestServeUnixRefusesRegularFile(t *testing.T) {
 		t.Fatal("regular file was modified")
 	}
 }
+
+func TestPeerClientJoinAndSwitchoverPromote(t *testing.T) {
+	s := NewPeerHandler(testToken, newNode())
+	s.Handle("POST /v1/join", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req JoinRequest
+		if DecodeJSON(w, r, &req) {
+			WriteJSON(w, 200, JoinResponse{NodeID: "n1", Epoch: 4, PostgresAddress: "10.0.0.1:5432",
+				ReplicationPassword: "pw", ProtocolVersion: req.ProtocolVersion})
+		}
+	}))
+	s.Handle("POST /v1/switchover/promote", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req SwitchoverPromoteRequest
+		if DecodeJSON(w, r, &req) {
+			WriteJSON(w, 200, NodeState{NodeID: "n1", Role: "leader", Epoch: req.Epoch + 1, WALPosition: req.LSN})
+		}
+	}))
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	c := NewPeerClient(ts.URL, testToken, time.Second)
+	jr, err := c.Join(context.Background(), JoinRequest{NodeID: "n2", APIAddress: ":7480", PostgresAddress: ":5432", ProtocolVersion: ProtocolVersion})
+	if err != nil || jr.Epoch != 4 || jr.ReplicationPassword != "pw" || jr.ProtocolVersion != ProtocolVersion {
+		t.Fatalf("Join = %+v, %v", jr, err)
+	}
+	st, err := c.SwitchoverPromote(context.Background(), SwitchoverPromoteRequest{FromNodeID: "n2", Epoch: 4, LSN: "0/3000060"})
+	if err != nil || st.Epoch != 5 || st.WALPosition != "0/3000060" {
+		t.Fatalf("SwitchoverPromote = %+v, %v", st, err)
+	}
+}
+
+func TestNewUnixClientTimeout(t *testing.T) {
+	sock := filepath.Join(shortDir(t), "ctl.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	ts.Listener = ln
+	ts.Start()
+	defer ts.Close()
+	defer close(release)
+	err = NewUnixClientTimeout(sock, 50*time.Millisecond).Do(context.Background(), "GET", "/", nil, nil)
+	if !IsUnreachable(err) {
+		t.Fatalf("err = %v, want a timeout", err)
+	}
+}
+
+func TestErrorCodeRoundTrip(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/coded" {
+			WriteErrorCode(w, 428, "confirm_old_leader_down", "say it is down")
+			return
+		}
+		WriteError(w, 409, "plain")
+	}))
+	defer ts.Close()
+	c := NewPeerClient(ts.URL, testToken, time.Second)
+	var he *Error
+	if err := c.Do(context.Background(), "GET", "/coded", nil, nil); !errors.As(err, &he) ||
+		he.Status != 428 || he.Code != "confirm_old_leader_down" || he.Message != "say it is down" {
+		t.Fatalf("coded: %#v", err)
+	}
+	if err := c.Do(context.Background(), "GET", "/plain", nil, nil); !errors.As(err, &he) || he.Code != "" || he.Message != "plain" {
+		t.Fatalf("plain: %#v", err)
+	}
+}

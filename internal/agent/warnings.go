@@ -1,0 +1,99 @@
+package agent
+
+import (
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Warning is one active operator-facing problem.
+type Warning struct {
+	Key     string    `json:"key"`
+	Message string    `json:"message"`
+	Since   time.Time `json:"since"`
+}
+
+// Warning keys. A key names one source of warnings; setting it replaces
+// that source's previous message.
+const (
+	wState         = "state"
+	wPeerRegistry  = "peer.registry"
+	wFence         = "fence"
+	wOverride      = "fence.override"
+	wSynapse       = "synapse"
+	wMisconfigured = "synapse.misconfigured"
+	wPostgres      = "postgres"
+	wAnomaly       = "postgres.anomaly"
+	wReplication   = "replication"
+	wSlot          = "replication.slot"
+	wSync          = "sync"
+	wLinger        = "engine.linger"
+	wPeer          = "peer"
+	wPeerVersion   = "peer.version"
+	wTraffic       = "traffic"
+	wAdvertise     = "listen.advertise"
+)
+
+// warnings is the registry that feeds status.
+type warnings struct {
+	now func() time.Time
+
+	mu sync.Mutex
+	m  map[string]Warning
+}
+
+func newWarnings(now func() time.Time) *warnings {
+	return &warnings{now: now, m: map[string]Warning{}}
+}
+
+// set records msg under key. An empty msg clears the key. Since is kept
+// while the message stays the same.
+func (w *warnings) set(key, msg string) {
+	if msg == "" {
+		w.clear(key)
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if old, ok := w.m[key]; ok && old.Message == msg {
+		return
+	}
+	since := w.now()
+	if old, ok := w.m[key]; ok {
+		since = old.Since
+	}
+	w.m[key] = Warning{Key: key, Message: msg, Since: since}
+}
+
+// setAll records msgs joined under key; none clears it.
+func (w *warnings) setAll(key string, msgs []string) {
+	w.set(key, strings.Join(msgs, "; "))
+}
+
+func (w *warnings) clear(key string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.m, key)
+}
+
+// list returns the active warnings sorted by key.
+func (w *warnings) list() []Warning {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([]Warning, 0, len(w.m))
+	for _, v := range w.m {
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+func (w *warnings) messages() []string {
+	l := w.list()
+	out := make([]string, len(l))
+	for i, v := range l {
+		out[i] = v.Message
+	}
+	return out
+}

@@ -11,16 +11,24 @@ state_dir: /var/lib/synha
 cluster_token_file: /etc/synha/cluster-token
 
 listen:
-  # Inside the container the agent listens on every interface; compose.yaml
-  # publishes the port on PRIVATE_ADDR only, so it is not reachable elsewhere.
+  # Inside the container the agent listens on every interface (the private
+  # address does not exist there); compose.yaml publishes the port on
+  # PRIVATE_ADDR only, so it is not reachable elsewhere.
   peer: 0.0.0.0:7480
+  # What the peer is told to connect to: this node's PRIVATE_ADDR:API_PORT.
+  # Required with the wildcard above.
+  advertise: 100.64.0.1:7480
   control: /run/synha/control.sock
 
 peer:
-  # The other node's PRIVATE_ADDR:API_PORT. Empty on the first node until a
-  # standby joins.
+  # Only the bootstrap address for `synha join`: the other node's
+  # PRIVATE_ADDR:API_PORT. What a node learns about its peer at join is kept
+  # in state_dir/peer.json, not here. May stay empty.
   address: ""
   timeout: 5s
+  # Bound on requests that make the peer do work (stop Synapse and Postgres,
+  # promote its database).
+  operation_timeout: 5m
 
 runtime:
   # auto probes the sockets; compose.yaml mounts the engine socket here.
@@ -53,6 +61,9 @@ replication:
 
 sync:
   interval: 30s
+  # The synced volume: synapse-data, mounted at /data in the agent, Synapse
+  # and the sidecar alike. Every synced path is inside it.
+  root: /data
   # Synced first on every cycle. Paths must be literal (no wildcards) and
   # inside /data. Replace example.org with your server_name.
   config_paths:
@@ -61,9 +72,22 @@ sync:
     - /data/example.org.log.config
   media_path: /data/media_store
   max_delete: 1000
-  # The peer's sync endpoint (its PRIVATE_ADDR:SSHD_PORT). Set by join.
+  # Where the peer reaches this node's sync-sshd sidecar: this node's
+  # PRIVATE_ADDR:SSHD_PORT. It is given to the peer at join.
+  advertise_address: 100.64.0.1:2222
+  # The peer's sidecar is learned at join (peer.json); set this only to
+  # override it.
   target: ""
+  # This node's sync key pair, created by init or join (the .pub next to it).
   key_file: /etc/synha/sync_ed25519
+  # The sshd-keys volume, shared with the sidecar at /etc/synha-sshd: the
+  # sidecar writes its host key there (given to the peer at join so it can
+  # pin it), and reads the peer's restricted key line from authorized_keys,
+  # picking up a change within seconds.
+  host_key_file: /etc/synha-sshd/ssh_host_ed25519_key.pub
+  authorized_keys_file: /etc/synha-sshd/authorized_keys
+  # The peer sidecar's pinned host key.
+  known_hosts_file: /var/lib/synha/sync_known_hosts
   warn_after: 10m
 
 fencing:

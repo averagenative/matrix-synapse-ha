@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -142,5 +144,102 @@ func TestMarshalRoundTrip(t *testing.T) {
 	}
 	if again.NodeID != cfg.NodeID || again.Synapse != cfg.Synapse || again.Sync.Interval != cfg.Sync.Interval {
 		t.Errorf("round trip changed the config:\n%+v\n%+v", cfg, again)
+	}
+}
+
+func TestAgentFieldsDefaultsAndValidation(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Peer.OperationTimeout != 5*time.Minute || cfg.Sync.Root != "/data" || cfg.Listen.Advertise != "" {
+		t.Fatalf("defaults: %+v %+v", cfg.Peer, cfg.Sync)
+	}
+	cfg, err = Parse([]byte(`
+node_id: home
+listen:
+  peer: 0.0.0.0:7480
+  advertise: 100.64.0.1:7480
+postgres:
+  advertise_address: 100.64.0.1:5432
+peer:
+  operation_timeout: 10m
+sync:
+  root: /srv/synapse
+  advertise_address: 100.64.0.1:2222
+  host_key_file: /etc/synha-sshd/ssh_host_ed25519_key.pub
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Peer.OperationTimeout != 10*time.Minute || cfg.Listen.Advertise != "100.64.0.1:7480" || cfg.Listen.Peer != "0.0.0.0:7480" {
+		t.Fatalf("parsed: %+v %+v", cfg.Peer, cfg.Sync)
+	}
+	for _, bad := range []string{
+		"peer:\n  operation_timeout: 0s\n",
+		"sync:\n  root: relative\n",
+		"sync:\n  advertise_address: nope\n",
+		"sync:\n  advertise_address: 0.0.0.0:2222\n",
+	} {
+		if _, err := Parse([]byte(minimal + bad)); err == nil {
+			t.Errorf("accepted:\n%s", bad)
+		}
+	}
+	for _, bad := range []string{"nope", "0.0.0.0:7480", ":7480", "[::]:7480"} {
+		yml := "node_id: home\npostgres:\n  advertise_address: 100.64.0.1:5432\nlisten:\n  peer: 0.0.0.0:7480\n  advertise: " + bad + "\n"
+		if _, err := Parse([]byte(yml)); err == nil {
+			t.Errorf("accepted:\n%s", bad)
+		}
+	}
+}
+
+// The example config's agent paths must be ones compose.yaml mounts into the
+// agent container, and its advertised addresses must be connectable.
+func TestComposeExampleMatchesComposeMounts(t *testing.T) {
+	dir := filepath.Join("..", "..", "deploy", "compose")
+	cfg, err := Load(filepath.Join(dir, "config.example.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compose, err := os.ReadFile(filepath.Join(dir, "compose.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounts := map[string]string{ // agent mount point -> compose volume line
+		"/data":           "synapse-data:/data",
+		"/etc/synha":      "./config:/etc/synha",
+		"/var/lib/synha":  "synha-state:/var/lib/synha",
+		"/etc/synha-sshd": "sshd-keys:/etc/synha-sshd",
+	}
+	for mount, line := range mounts {
+		if !strings.Contains(string(compose), line) {
+			t.Errorf("compose.yaml no longer mounts %s at %s", line, mount)
+		}
+	}
+	under := func(name, path, mount string) {
+		if !strings.HasPrefix(path, mount+"/") && path != mount {
+			t.Errorf("%s = %q, want a path under %s", name, path, mount)
+		}
+	}
+	under("sync.root", cfg.Sync.Root, "/data")
+	under("sync.media_path", cfg.Sync.MediaPath, "/data")
+	under("state_dir", cfg.StateDir, "/var/lib/synha")
+	under("cluster_token_file", cfg.ClusterTokenFile, "/etc/synha")
+	under("sync.key_file", cfg.Sync.KeyFile, "/etc/synha")
+	under("sync.known_hosts_file", cfg.Sync.KnownHostsFile, "/var/lib/synha")
+	if cfg.Sync.HostKeyFile != "/etc/synha-sshd/ssh_host_ed25519_key.pub" {
+		t.Errorf("sync.host_key_file = %q; the sidecar writes ssh_host_ed25519_key.pub in /etc/synha-sshd", cfg.Sync.HostKeyFile)
+	}
+	if cfg.Sync.AuthorizedKeysFile != "/etc/synha-sshd/authorized_keys" {
+		t.Errorf("sync.authorized_keys_file = %q; the sidecar reads /etc/synha-sshd/authorized_keys", cfg.Sync.AuthorizedKeysFile)
+	}
+	if !IsWildcardHost(cfg.Listen.Peer) {
+		t.Errorf("listen.peer = %q; inside the container it must bind every interface", cfg.Listen.Peer)
+	}
+	for name, addr := range map[string]string{"listen.advertise": cfg.Listen.Advertise,
+		"postgres.advertise_address": cfg.Postgres.AdvertiseAddress, "sync.advertise_address": cfg.Sync.AdvertiseAddress} {
+		if addr == "" || IsWildcardHost(addr) {
+			t.Errorf("%s = %q, want this node's private address", name, addr)
+		}
 	}
 }

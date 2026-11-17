@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: init adopts the first node
-`synha init` SHALL turn an existing single-node Synapse deployment into the first cluster node: verify prerequisites, prepare Postgres for replication, verify the Synapse restart policy, generate the node configuration and cluster token, and persist role `leader` at epoch 1. It SHALL make no change when a prerequisite check fails.
+`synha init` SHALL turn an existing single-node Synapse deployment into the first cluster node: verify prerequisites, prepare Postgres for replication, verify the Synapse restart policy, validate the node configuration, generate the cluster token and other secrets, and persist role `leader` at epoch 1. It SHALL make no change when a prerequisite check fails.
 
 #### Scenario: Healthy existing deployment
 - **WHEN** `init` runs on a server with a working Compose-based Synapse and Postgres
@@ -49,11 +49,15 @@
 - **THEN** the command restarts Synapse on the original leader and reports the failure
 
 ### Requirement: promote performs a manual failover
-`synha promote` SHALL make a standby the leader, subject to the fencing requirements. It SHALL display the replication lag at last contact with the old leader before asking for confirmation.
+`synha promote` SHALL make a standby the leader, subject to the fencing requirements. It SHALL display the replication lag at last contact with the old leader before asking for confirmation. When the current leader is reachable, it SHALL refuse unless this node is an up-to-date streaming replica of that leader.
 
 #### Scenario: Promotion after leader loss
 - **WHEN** the leader is down and an operator runs `promote` on the standby and confirms
 - **THEN** the standby becomes leader at epoch N+1 and starts Synapse
+
+#### Scenario: Stale node against a healthy leader
+- **WHEN** `promote` runs on a node that is not an up-to-date streaming replica while the leader is reachable and healthy
+- **THEN** it refuses, the leader keeps serving, and the message points to `switchover` and `rejoin`
 
 #### Scenario: Promote on the leader
 - **WHEN** `promote` runs on a node that is already leader

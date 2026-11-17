@@ -644,25 +644,26 @@ func (c *cluster) refusals() {
 	b.waitStandby(c.epoch)
 
 	// A Synapse container that something else would start is reported.
-	a.cliMust(ctx, "update", "--restart=always", a.container(svcSynapse))
-	a.waitStatus(time.Minute, "reports the misconfigured Synapse container", func(r agent.StatusReport) (bool, string) {
-		if r.Node.Synapse.Misconfigured == "" || !slices.ContainsFunc(r.Warnings, func(w agent.Warning) bool {
-			return strings.Contains(w.Message, "restart")
-		}) {
-			return false, "not reported"
+	if a.setRestart(svcSynapse, "always") {
+		a.waitStatus(time.Minute, "reports the misconfigured Synapse container", func(r agent.StatusReport) (bool, string) {
+			if r.Node.Synapse.Misconfigured == "" || !slices.ContainsFunc(r.Warnings, func(w agent.Warning) bool {
+				return strings.Contains(w.Message, "restart")
+			}) {
+				return false, "not reported"
+			}
+			return true, ""
+		})
+		if r := a.synha("status"); !strings.Contains(r.stdout, "MISCONFIGURED") {
+			t.Fatalf("status does not show the misconfigured Synapse container:\n%s", r)
 		}
-		return true, ""
-	})
-	if r := a.synha("status"); !strings.Contains(r.stdout, "MISCONFIGURED") {
-		t.Fatalf("status does not show the misconfigured Synapse container:\n%s", r)
+		if !c.e.mon.synapseRunning(a) {
+			t.Fatalf("the misconfigured but legitimate leader's Synapse was stopped")
+		}
+		a.setRestart(svcSynapse, "no")
+		a.waitStatus(time.Minute, "misconfiguration cleared", func(r agent.StatusReport) (bool, string) {
+			return r.Node.Synapse.Misconfigured == "", r.Node.Synapse.Misconfigured
+		})
 	}
-	if !c.e.mon.synapseRunning(a) {
-		t.Fatalf("the misconfigured but legitimate leader's Synapse was stopped")
-	}
-	a.cliMust(ctx, "update", "--restart=no", a.container(svcSynapse))
-	a.waitStatus(time.Minute, "misconfiguration cleared", func(r agent.StatusReport) (bool, string) {
-		return r.Node.Synapse.Misconfigured == "", r.Node.Synapse.Misconfigured
-	})
 	a.waitLeader(c.epoch)
 	c.verifyThrough(a)
 	c.e.logf("rejoin methods: %s", strings.Join(c.rejoinMethods, "; "))

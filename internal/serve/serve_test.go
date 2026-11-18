@@ -1186,6 +1186,22 @@ func TestHoldEndsWhenTheLockLeaves(t *testing.T) {
 			}
 		})
 	}
+	// Seen in the end-to-end suite (PlannedSwitchover under load): Patroni
+	// stops Postgres for the switchover, and says no, while it still holds
+	// the lock. That is not the lock leaving: the hold stays until it does.
+	r := newRig(t)
+	r.start(Persisted{}, false)
+	c := r.claimed(nil, 0, 1)
+	r.step(GiveUp{Why: "switchover", HoldUntil: r.now.Mono + time.Hour})
+	r.step(Patroni{Answer: No, Holds: true, Why: "state stopping"})
+	r.read(&c.Record, 1, "a")
+	if !r.s.Status(r.now).Holding {
+		t.Fatal("a no from a Patroni that still holds the lock ended the hold")
+	}
+	r.read(&c.Record, 1, "b")
+	if r.s.Status(r.now).Holding {
+		t.Fatal("the hold outlived the lock")
+	}
 }
 
 // Claims need a fresh read and a fresh yes, and none is made while a write

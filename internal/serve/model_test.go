@@ -293,6 +293,32 @@ func TestModelFindsMutations(t *testing.T) {
 	if testing.Short() {
 		t.Skip("model checker")
 	}
+	for _, tc := range mutationCases() {
+		t.Run(tc.kind, func(t *testing.T) {
+			found, _ := runMutation(t, tc, scaled, 0, 20*time.Second)
+			switch {
+			case tc.safe && found != "":
+				t.Errorf("a mutation held to be safe has a violation: %s", found)
+			case !tc.safe && found == "":
+				t.Errorf("the model did not find the planted bug %q", tc.kind)
+			}
+		})
+	}
+}
+
+// mutationCase is one planted bug: the mutant, a root and a scripted prefix
+// that reach the shape it needs, and the faults searched from there.
+type mutationCase struct {
+	kind   string
+	root   func(md *model) *world
+	prefix func(s *script)
+	faults uint32
+	F, K   int // more of them than the prefix used
+	// safe: not a bug in this design; the search must find nothing.
+	safe bool
+}
+
+func mutationCases() []mutationCase {
 	fresh := func(md *model) *world { return md.fresh(0) }
 	claimAndStart := func(s *script) {
 		s.do("a:poll")
@@ -302,17 +328,11 @@ func TestModelFindsMutations(t *testing.T) {
 		s.do("a:eval", "a:commit")
 		s.do("a:deliver-w")
 	}
-	for _, tc := range []struct {
-		kind   string
-		root   func(md *model) *world
-		prefix func(s *script)
-		faults uint32
-		F, K   int // more of them than the prefix used
-		// safe: not a bug in this design; the search must find nothing.
-		safe   bool
-		noMask bool
-	}{
-		{kind: "skip-wait", root: fresh, faults: menu(fReadFail, fPatHung, fCrash), F: 2, K: 1},
+	return []mutationCase{
+		{kind: "skip-wait", root: aServing, prefix: func(s *script) {
+			s.do("a:freeze", "label:frozen for 9")
+			s.do("lock:b")
+		}},
 		{kind: "keep-on-restart", root: aServing, prefix: func(s *script) {
 			s.do("a:crash")
 			s.do("lock:b")
@@ -360,46 +380,42 @@ func TestModelFindsMutations(t *testing.T) {
 		// releases a record whose Synapse is down. It costs liveness (a
 		// wait), not safety.
 		{kind: "indoubt-as-rejected", root: fresh, faults: menu(fWriteLost, fWriteStray, fPatNo), F: 2, K: 1, safe: true},
-	} {
-		t.Run(tc.kind, func(t *testing.T) {
-			s := newScript(t, scaled, tc.root)
-			// The mutant from here on, for restarts in the prefix too; a
-			// violation the prefix reaches is found.
-			s.md.cfg.mk, s.calm.cfg.mk, s.expect = mutation(tc.kind), mutation(tc.kind), "*"
-			for i := range s.w.n {
-				if s.w.n[i].alive {
-					s.w.n[i].m = s.md.wrap(s.w.n[i].m)
-				}
-			}
-			if tc.prefix != nil {
-				tc.prefix(s)
-			}
-			if s.got != "" {
-				if tc.safe {
-					t.Errorf("a mutation held to be safe has a violation: %s", s.got)
-				}
-				t.Logf("found by the script: %s", s.got)
-				return
-			}
-			root := s.w.clone()
-			root.tags, root.viol, root.steps = nil, "", 0
-			cfg := &config{name: "mutation " + tc.kind, b: scaled, faults: tc.faults, F: root.faults + tc.F, K: root.moves + tc.K,
-				G: root.ops, mk: mutation(tc.kind), first: !tc.safe, liveness: true, tableBits: 23, timeout: 20 * time.Second,
-				masks: masks()}
-			if tc.noMask {
-				cfg.masks = nil
-			}
-			cfg.roots = []*world{root}
-			rep := search(cfg)
-			logReport(t, rep)
-			switch {
-			case tc.safe && len(rep.viol) > 0:
-				t.Errorf("a mutation held to be safe has a violation")
-			case !tc.safe && len(rep.viol) == 0:
-				t.Errorf("the model did not find the planted bug %q", tc.kind)
-			}
-		})
 	}
+}
+
+// runMutation plants tc's bug, runs its prefix and searches every
+// continuation with bounds b; it returns the first violation found ("" none)
+// and the search's report (nil when the prefix found it).
+func runMutation(t *testing.T, tc mutationCase, b bounds, workers int, timeout time.Duration) (string, *report) {
+	t.Helper()
+	s := newScript(t, scaled, tc.root)
+	// The mutant from here on, for restarts in the prefix too; a violation
+	// the prefix reaches is found.
+	s.md.cfg.mk, s.calm.cfg.mk, s.expect = mutation(tc.kind), mutation(tc.kind), "*"
+	for i := range s.w.n {
+		if s.w.n[i].alive {
+			s.w.n[i].m = s.md.wrap(s.w.n[i].m)
+		}
+	}
+	if tc.prefix != nil {
+		tc.prefix(s)
+	}
+	if s.got != "" {
+		t.Logf("found by the script: %s", s.got)
+		return s.got, nil
+	}
+	root := s.w.clone()
+	root.tags, root.viol, root.steps = nil, "", 0
+	cfg := &config{name: "mutation " + tc.kind, b: b, faults: tc.faults, F: root.faults + tc.F, K: root.moves + tc.K,
+		G: root.ops, mk: mutation(tc.kind), first: !tc.safe, liveness: true, tableBits: 23, workers: workers,
+		timeout: timeout, masks: masks()}
+	cfg.roots = []*world{root}
+	rep := search(cfg)
+	logReport(t, rep)
+	for _, v := range rep.viol {
+		return v.msg, rep
+	}
+	return "", rep
 }
 
 // wrap puts a running plain machine under the config's mutation.

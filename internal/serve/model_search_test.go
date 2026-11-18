@@ -286,6 +286,10 @@ func search(cfg *config) *report {
 					s.halt(fmt.Sprintf("time limit %s", cfg.timeout))
 					return
 				case <-time.After(100 * time.Millisecond):
+					if !cfg.stopAt.IsZero() && !time.Now().Before(cfg.stopAt) {
+						s.halt(scheduleStop)
+						return
+					}
 					s.mu.Lock()
 					d := s.done
 					s.mu.Unlock()
@@ -394,6 +398,9 @@ func pathOf(prefix []uint16, stack []frame, extra ...uint16) []uint16 {
 	}
 	return append(p, extra...)
 }
+
+// scheduleStop is the reason a search stopped at config.stopAt.
+const scheduleStop = "the sweep's worker schedule"
 
 // keepWindow is how many frames at the top of a stack keep their children's
 // worlds; deeper frames keep the choice indices only and regenerate the

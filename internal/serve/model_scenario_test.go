@@ -253,7 +253,7 @@ func scenarioSwitchoverDuringTheWait(t *testing.T, b bounds, explore bool) {
 		s.fail("a serves at T=%d, before W after its claim committed at T=%d", s.w.T, commit)
 	}
 	if explore {
-		s.explore(menu(fPatHung, fReadFail, fCrash, fWriteLost), 1, 0, 1, 30*time.Second)
+		s.explore(menu(fPatHung, fReadFail, fCrash, fWriteLost), 1, 0, 0, 30*time.Second)
 	}
 }
 

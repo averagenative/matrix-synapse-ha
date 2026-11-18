@@ -102,6 +102,43 @@ func TestAutoSwitchover(t *testing.T) {
 	aw.assertNoViolations(t)
 }
 
+// Seen in the end-to-end suite under load: Patroni's answer to the
+// switchover is lost (its switchover takes longer than the request's
+// timeout), and while it stops Postgres it says no although it still holds
+// the lock. The switchover goes on waiting for the lock to move; it does not
+// report that the lock stayed.
+func TestAutoSwitchoverSlowPatroniAnswerLost(t *testing.T) {
+	fastOps(t)
+	aw := newAutoWorld(t)
+	a, b := peered(aw)
+	serving(t, aw, a)
+	mustAutoTick(t, b)
+	aw.pat("a").set(func(p *fakePatroni) {
+		p.switchoverErr = errTestHung
+		p.onSwitchover = func(_, _ string) {
+			// Stopping Postgres, the lock still held; it moves 300 ms later.
+			aw.pat("a").set(func(p *fakePatroni) { p.state = "stopping" })
+			go func() {
+				time.Sleep(300 * time.Millisecond)
+				aw.makeReplica("a")
+				aw.makeLeader("b")
+			}()
+		}
+	})
+	stopA := background(t, aw, a, 10*time.Millisecond)
+	stopB := background(t, aw, b, 10*time.Millisecond)
+	res, err := a.agent().Switchover(ctx, SwitchoverRequest{})
+	stopA()
+	stopB()
+	if err != nil {
+		t.Fatalf("switchover with a lost answer and a slow Patroni: %v\n%s", err, strings.Join(aw.eventsCopy(), "\n"))
+	}
+	if res.NewLeader != "b" || !b.synapseRunning() || a.synapseRunning() {
+		t.Fatalf("result %+v, b running %v, a running %v", res, b.synapseRunning(), a.synapseRunning())
+	}
+	aw.assertNoViolations(t)
+}
+
 func TestAutoSwitchoverRefusedResumes(t *testing.T) {
 	fastOps(t)
 	aw := newAutoWorld(t)

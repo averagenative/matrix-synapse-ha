@@ -69,10 +69,18 @@ type config struct {
 	// split of the sweep, which turns node symmetry off).
 	caps     *[nFaults]uint8
 	nodeCaps *[nFaults][2]uint8
+	// after, when set: a fault of kind f may strike only once one of kind
+	// after[f] has (-1: any time); the order split of the sweep.
+	after *[nFaults]int8
+	// moveAt, when set: Patroni's lock moves only when exactly that many
+	// faults have struck (the lock-move position split of the sweep).
+	moveAt *int
 	// stop at the first violation (mutation checks).
 	first     bool
 	maxStates int
 	maxDepth  int
+	// stopAt: the search stops then (the sweep's worker schedule), zero none.
+	stopAt    time.Time
 	tableBits int
 	workers   int
 	timeout   time.Duration
@@ -234,7 +242,7 @@ func (md *model) locals(w *world, i int, lab bool, out *[]succ) {
 			t.tag("giveup")
 			t.step(serve.GiveUp{Why: "switchover", HoldUntil: now.Mono + time.Duration(md.b.Hold)*unit})
 		} else {
-			t.w.n[i].gaveUp = false
+			t.w.n[i].gaveUp, t.w.n[i].demoting = false, false
 			t.tag("resume")
 			t.step(serve.Resume{})
 		}
@@ -343,7 +351,10 @@ func (md *model) poll(t *x, pa serve.Answer, faulty bool) {
 		pg = serve.Yes
 	}
 	n.tick = 'r'
-	n.inbox = append(n.inbox, item{evs: []serve.Event{serve.Patroni{Answer: pa, At: now, Why: "not the leader"}, serve.Postgres{Answer: pg, At: now}},
+	// Holds: Patroni still holds the lock (a no while it demotes for a
+	// switchover, or the patroni-no fault while it leads).
+	pat := serve.Patroni{Answer: pa, At: now, Why: "not the leader", Holds: pa != serve.Yes && w.lock == i}
+	n.inbox = append(n.inbox, item{evs: []serve.Event{pat, serve.Postgres{Answer: pg, At: now}},
 		due: w.T, kind: 'p', sent: w.T, tick: !faulty})
 	// The observation is taken when the gate looks, at the tick's end; in
 	// raw mode, when the tick begins (it may then be stepped after a start
@@ -366,12 +377,22 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 		// The agent's poll, and the faults that strike at a unit's start.
 		if w.live(i) && !n.polled {
 			normal := serve.No
-			if n.pleader {
+			if n.pleader && !n.demoting {
 				normal = serve.Yes
 			}
 			t := md.newX(w, i, lab)
 			md.poll(t, normal, false)
 			md.emit(out, t, "poll")
+			if n.gaveUp && n.pleader && !n.demoting && w.lock == i && n.tick == 0 {
+				// A switchover asked after the give-up: Patroni demotes, and
+				// from now answers no while it still holds the lock, until
+				// the lock moves (not a fault).
+				t := md.newX(w, i, lab)
+				t.w.n[i].demoting = true
+				t.logf("Patroni demotes for the switchover")
+				md.poll(t, serve.No, false)
+				md.emit(out, t, "poll")
+			}
 			if md.canOn(w, fPatUnknown, i) && n.tick == 0 {
 				t := md.newX(w, i, lab)
 				md.faulted(t, fPatUnknown)
@@ -396,7 +417,7 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 				md.crash(t.w, i)
 				nn := &t.w.n[i]
 				nn.up, nn.upBy, nn.start, nn.late, nn.stop = false, 0, nil, nil, nil
-				nn.boot, nn.bootOff, nn.pleader = nn.boot+1, 10-w.T, false
+				nn.boot, nn.bootOff, nn.pleader, nn.demoting = nn.boot+1, 10-w.T, false, false
 				md.emit(out, t, "reboot")
 			}
 			if md.canOn(w, fFreeze, i) {
@@ -533,7 +554,7 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 		}
 		md.emit(out, t, "store")
 	}
-	if w.moves < md.cfg.K {
+	if w.moves < md.cfg.K && (md.cfg.moveAt == nil || w.faults == *md.cfg.moveAt) {
 		var targets []int
 		if w.lock >= 0 {
 			targets = []int{-1, 1 - w.lock}
@@ -549,7 +570,7 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 				t := &x{md: md, w: nw, lab: lab, node: max(w.lock, 0), crashAt: -1, failAt: -1}
 				nw.moves++
 				if w.lock >= 0 {
-					nw.n[w.lock].pleader = hung
+					nw.n[w.lock].pleader, nw.n[w.lock].demoting = hung, false
 				}
 				if hung {
 					md.faulted(t, fPatHung)
@@ -799,7 +820,7 @@ func (md *model) heal(w *world, h int) *world {
 	}
 	for i := range w.n {
 		n := &w.n[i]
-		n.pleader = i == w.lock
+		n.pleader, n.demoting = i == w.lock, false
 		n.late = nil
 		if n.frozenTo > w.T || n.suspTo > w.T {
 			n.frozenTo, n.suspTo = min(n.frozenTo, w.T), min(n.suspTo, w.T)
@@ -824,7 +845,7 @@ func (md *model) prompt(w *world) (*world, bool) {
 		case w.live(i) && !n.polled:
 			t := md.newX(w, i, false)
 			pa := serve.No
-			if n.pleader {
+			if n.pleader && !n.demoting {
 				pa = serve.Yes
 			}
 			md.poll(t, pa, false)

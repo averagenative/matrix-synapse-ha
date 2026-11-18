@@ -622,13 +622,11 @@ func (p *fakePatroni) Switchover(_ context.Context, leader, candidate string) er
 	err, hook := p.switchoverErr, p.onSwitchover
 	p.mu.Unlock()
 	p.aw.record(p.node, "patroni.switchover:"+leader+"->"+candidate)
-	if err != nil {
-		return err
-	}
 	if hook != nil {
+		// What Patroni does, also when its answer is then lost (err).
 		hook(leader, candidate)
 	}
-	return nil
+	return err
 }
 
 func (p *fakePatroni) Failover(_ context.Context, candidate string) error {

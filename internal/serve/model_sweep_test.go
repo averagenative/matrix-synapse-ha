@@ -12,25 +12,37 @@ package serve_test
 //	(ulimit -v 5000000; SYNHA_MODEL_SWEEP=<dir> SYNHA_MODEL_MAX_HEAP_GB=4 \
 //	  nice -n 15 go test ./internal/serve/ -run TestModelSweep -timeout 0 -v)
 //
-// Each pair's result is appended to <dir>/results.tsv as it finishes, with
-// the hash of serve.go it ran against; a pair already recorded for the
-// current hash is skipped, so the sweep resumes after an interruption. Pairs
-// whose results are for another hash (stale) run first, the most recently
-// recorded first; then the pairs never run, in a fixed order, the
-// historically dangerous kinds first. When serve.go changes during the
-// sweep, the test stops (its binary is of the old code); run it again. A
-// pair that does not complete is split by the node each fault strikes. When
-// every pair of the dangerous kinds (and its splits) has a result for the
-// current hash it writes <dir>/milestone-dangerous-K<m>G<o>, and when every
+// Each job's result is appended to <dir>/results.tsv as it finishes, with
+// the hash of serve.go it ran against and the reductions it used; a job
+// already recorded for the current hash is skipped, so the sweep resumes
+// after an interruption. Jobs whose results are for another hash (stale) run
+// first, the most recently recorded first; then those never run, in a fixed
+// order, the historically dangerous kinds first. When serve.go changes during
+// the sweep, the test stops (its binary is of the old code); run it again.
+//
+// A job that does not complete is refined, each step an exact split or an
+// exact reduction, until one completes or nothing is left:
+//  1. by the node each fault strikes (node symmetry off);
+//  2. by which of the two kinds strikes first;
+//  3. with the shorter horizon of bounds.shortHorizon, when neither kind is
+//     a wall-clock step (exact by the argument there, cross-checked by
+//     TestModelHorizonCrossCheck);
+//  4. by how many faults have struck when Patroni's lock moves (0, 1, 2).
+//
+// A pair is covered when its job completes or every job it was refined into
+// is covered. <dir>/coverage-K<m>G<o>-<hash>.txt says which pairs are, by
+// what. When every pair of the dangerous kinds has a result (refinements
+// included) it writes <dir>/milestone-dangerous-K<m>G<o>, and when every
 // pair has, <dir>/done-K<m>G<o>.
 //
 //	SYNHA_MODEL_SWEEP_MOVES, _OPS     lock moves and operator commands per pair (default 1, 0)
-//	SYNHA_MODEL_SWEEP_MINUTES         a pair's time limit (default 15)
+//	SYNHA_MODEL_SWEEP_SET             "dangerous": only the pairs of the dangerous kinds
+//	SYNHA_MODEL_SWEEP_MINUTES         a job's time limit (default 15)
 //	SYNHA_MODEL_SWEEP_BITS            its visited table, 2^bits slots (default 27, at most 27)
 //	SYNHA_MODEL_SWEEP_WORKERS         workers (default 8)
+//	SYNHA_MODEL_SWEEP_SCHEDULE        1: workers by the local clock instead (sweepWorkers)
 //	SYNHA_MODEL_SWEEP_MAX             stop after this many jobs (default all)
 //	SYNHA_MODEL_SWEEP_STOP            1: stop after a job that found a violation, and at the milestone
-//	                                  (every pair of the dangerous kinds, and its splits, has a result)
 //	SYNHA_MODEL_SWEEP_FIRST           fault kinds whose pairs run first (comma separated)
 //	SYNHA_MODEL_SWEEP_DEFER           fault kinds whose pairs run last
 
@@ -165,7 +177,7 @@ func TestModelSweep(t *testing.T) {
 	}
 	defer f.Close()
 	if len(recs) == 0 {
-		fmt.Fprintf(f, "# time\tserve.go\tpair/moves/ops[/split]\tstates\tresult\twhy\tviolations\tseconds\theap MB\tdepth\tmax T\tmasks\n")
+		fmt.Fprintf(f, "# time\tserve.go\tpair/moves/ops[/refinements]\tstates\tresult\twhy\tviolations\tseconds\theap MB\tdepth\tmax T\tmasks\treductions\tworkers\n")
 	}
 	maxJobs := envInt("SYNHA_MODEL_SWEEP_MAX", 0)
 	ran := 0
@@ -184,7 +196,8 @@ func TestModelSweep(t *testing.T) {
 		sort.SliceStable(stale, func(i, k int) bool { return recs[stale[i].key].line > recs[stale[k].key].line })
 		todo := append(stale, never...)
 		t.Logf("serve.go %s: %d of %d jobs to run (%d stale, %d never run)", hash, len(todo), len(jobs), len(stale), len(never))
-		for _, j := range todo {
+		for k := 0; k < len(todo); k++ {
+			j := todo[k]
 			if h := serveHash(t); h != hash {
 				t.Logf("serve.go changed (%s, this binary is of %s): stopping; run the sweep again", h, hash)
 				return false
@@ -194,7 +207,17 @@ func TestModelSweep(t *testing.T) {
 				return false
 			}
 			ran++
-			line := runSweepJob(t, dir, hash, j, moves, ops, bits, workers, limit)
+			n, stopAt := workers, time.Time{}
+			if envInt("SYNHA_MODEL_SWEEP_SCHEDULE", 0) != 0 {
+				n, stopAt = sweepWorkers(time.Now(), limit)
+			}
+			line, again := runSweepJob(t, dir, hash, j, moves, ops, bits, n, limit, stopAt)
+			if again {
+				// Stopped by the schedule: run it again with fewer workers.
+				t.Logf("%s: stopped at the end of the night's schedule; again with fewer workers", j.key)
+				todo = append(todo, j)
+				continue
+			}
 			if _, err := fmt.Fprintln(f, line); err != nil {
 				t.Fatal(err)
 			}
@@ -211,13 +234,20 @@ func TestModelSweep(t *testing.T) {
 	// The groups, in order: pairs of the kinds named first (to rerun what a
 	// change touched), the dangerous kinds against each other, the rest;
 	// then, in the same order, the pairs with a deferred kind. Each group's
-	// pairs run, then the splits of those that did not complete.
+	// pairs run, then the refinements of those that did not complete, level
+	// by level.
 	firstKinds := faultMenu(os.Getenv("SYNHA_MODEL_SWEEP_FIRST"))
 	deferKinds := faultMenu(os.Getenv("SYNHA_MODEL_SWEEP_DEFER"))
 	has := func(m uint32, p [2]fault) bool { return m&(1<<p[0]|1<<p[1]) != 0 }
 	danger := func(p [2]fault) bool { return slices.Contains(sweepDanger, p[0]) && slices.Contains(sweepDanger, p[1]) }
-	var groups [5][][2]fault
+	var all [][2]fault
 	for _, p := range sweepPairs() {
+		if os.Getenv("SYNHA_MODEL_SWEEP_SET") != "dangerous" || danger(p) {
+			all = append(all, p)
+		}
+	}
+	var groups [5][][2]fault
+	for _, p := range all {
 		g := 2
 		switch {
 		case has(firstKinds, p):
@@ -231,60 +261,125 @@ func TestModelSweep(t *testing.T) {
 		}
 		groups[g] = append(groups[g], p)
 	}
-	splitsOf := func(ps [][2]fault) []sweepJob {
-		var out []sweepJob
+	// tree is every job the pairs ps lead to given the results so far: the
+	// pairs' jobs and the refinements of those that did not complete.
+	incomplete := func(j sweepJob) bool { r := recs[j.key]; return r.hash == hash && r.status != "complete" }
+	levels := func(ps [][2]fault) [][]sweepJob {
+		var lv [][]sweepJob
+		var frontier []sweepJob
 		for _, p := range ps {
-			if r := recs[key(p)]; r.hash == hash && r.status != "complete" {
-				out = append(out, splitJobs(p, key(p))...)
+			frontier = append(frontier, pairJob(p, key(p)))
+		}
+		for len(frontier) > 0 {
+			lv = append(lv, frontier)
+			var next []sweepJob
+			for _, j := range frontier {
+				if incomplete(j) {
+					next = append(next, refine(j, moves)...)
+				}
+			}
+			frontier = next
+		}
+		return lv
+	}
+	recorded := func(ps [][2]fault) bool {
+		for _, l := range levels(ps) {
+			if !allFresh(recs, hash, l) {
+				return false
 			}
 		}
-		return out
-	}
-	// recorded: every job of the pairs ps (and of their splits) has a result
-	// for hash, complete or not.
-	recorded := func(ps [][2]fault) bool {
-		var jobs []sweepJob
-		for _, p := range ps {
-			jobs = append(jobs, pairJob(p, key(p)))
-		}
-		return allFresh(recs, hash, jobs) && allFresh(recs, hash, splitsOf(ps))
+		return true
 	}
 	var dangerous [][2]fault
-	for _, p := range sweepPairs() {
+	for _, p := range all {
 		if danger(p) {
 			dangerous = append(dangerous, p)
 		}
 	}
 	pass := fmt.Sprintf("K%dG%d", moves, ops)
 	for _, g := range groups {
-		var jobs []sweepJob
-		for _, p := range g {
-			jobs = append(jobs, pairJob(p, key(p)))
+		for depth := 0; ; depth++ {
+			lv := levels(g)
+			if depth >= len(lv) {
+				break
+			}
+			if !run(lv[depth]) {
+				writeCoverage(t, dir, pass, hash, all, recs, moves, key)
+				return
+			}
 		}
-		if !run(jobs) || !run(splitsOf(g)) {
-			return
-		}
+		writeCoverage(t, dir, pass, hash, all, recs, moves, key)
 		marker := filepath.Join(dir, "milestone-dangerous-"+pass)
-		if b, _ := os.ReadFile(marker); strings.TrimSpace(string(b)) != hash && recorded(dangerous) {
+		if b, _ := os.ReadFile(marker); len(dangerous) > 0 && strings.TrimSpace(string(b)) != hash && recorded(dangerous) {
 			_ = os.WriteFile(marker, []byte(hash+"\n"), 0o644)
-			t.Logf("milestone: every pair of the dangerous kinds (and its splits) has a result for serve.go %s", hash)
+			t.Logf("milestone: every pair of the dangerous kinds (and its refinements) has a result for serve.go %s", hash)
 			if envInt("SYNHA_MODEL_SWEEP_STOP", 0) != 0 {
 				return
 			}
 		}
 	}
-	if serveHash(t) == hash && recorded(sweepPairs()) {
+	if serveHash(t) == hash && recorded(all) {
 		_ = os.WriteFile(filepath.Join(dir, "done-"+pass), []byte(hash+"\n"), 0o644)
-		t.Logf("every pair and split has a result for serve.go %s", hash)
+		t.Logf("every pair and refinement has a result for serve.go %s", hash)
 	}
 }
 
-// sweepJob is one search of the sweep: a pair of fault kinds, and for a
-// split, the faults each node may take.
+// coverage says how pair p is covered: "complete" when its job or every job
+// it was refined into completed (recursively), with how; else which jobs
+// are still open.
+func coverage(j sweepJob, recs map[string]sweepRecord, hash string, moves int) (bool, []string) {
+	r, ok := recs[j.key]
+	switch {
+	case !ok || r.hash != hash:
+		return false, []string{j.key + " (not run)"}
+	case r.status == "complete":
+		return true, []string{j.key}
+	}
+	kids := refine(j, moves)
+	if len(kids) == 0 {
+		return false, []string{j.key + " (INCOMPLETE, nothing left to split)"}
+	}
+	done := true
+	var how []string
+	for _, k := range kids {
+		d, h := coverage(k, recs, hash, moves)
+		done = done && d
+		how = append(how, h...)
+	}
+	return done, how
+}
+
+// writeCoverage writes <dir>/coverage-<pass>-<hash>.txt: each pair, covered
+// or not, and the jobs that make it so.
+func writeCoverage(t *testing.T, dir, pass, hash string, ps [][2]fault, recs map[string]sweepRecord, moves int,
+	key func([2]fault) string) {
+	t.Helper()
+	var b strings.Builder
+	n := 0
+	for _, p := range ps {
+		done, how := coverage(pairJob(p, key(p)), recs, hash, moves)
+		st := "open"
+		if done {
+			st = "COVERED"
+			n++
+		}
+		fmt.Fprintf(&b, "%s\t%s\t%s\n", key(p), st, strings.Join(how, " "))
+	}
+	head := fmt.Sprintf("# serve.go %s, pass %s: %d of %d pairs covered (exhaustive, under the reductions recorded in results.tsv)\n",
+		hash, pass, n, len(ps))
+	_ = os.WriteFile(filepath.Join(dir, "coverage-"+pass+"-"+hash+".txt"), []byte(head+b.String()), 0o644)
+}
+
+// sweepJob is one search of the sweep: a pair of fault kinds and the
+// refinements it is under (level: the last refinement step taken, 0 none).
 type sweepJob struct {
 	key      string
 	pair     [2]fault
+	level    int
 	nodeCaps *[nFaults][2]uint8
+	after    *[nFaults]int8
+	h        int  // the encoding's horizon, 0: the bounds'
+	moveAt   *int // the lock-move position split
 }
 
 func pairJob(p [2]fault, key string) sweepJob { return sweepJob{key: key, pair: p} }
@@ -292,10 +387,43 @@ func pairJob(p [2]fault, key string) sweepJob { return sweepJob{key: key, pair: 
 // nodeBound: a fault of kind f strikes one node (a store restore does not).
 func nodeBound(f fault) bool { return f != fRestore }
 
-// splitJobs splits a pair by the node each fault strikes: four ways for two
+// refine is what a job that did not complete is split into: the first step
+// past its level that applies.
+func refine(j sweepJob, moves int) []sweepJob {
+	for lvl := j.level + 1; lvl <= 4; lvl++ {
+		var out []sweepJob
+		switch lvl {
+		case 1:
+			out = splitJobs(j)
+		case 2:
+			out = orderJobs(j)
+		case 3:
+			if j.pair[0] != fWallStep && j.pair[1] != fWallStep {
+				k := j
+				k.key, k.h = j.key+fmt.Sprintf("/H=%d", scaled.shortHorizon()), scaled.shortHorizon()
+				out = []sweepJob{k}
+			}
+		case 4:
+			for n := 0; moves > 0 && n <= 2; n++ {
+				k := j
+				k.key, k.moveAt = j.key+fmt.Sprintf("/move-after=%d", n), &n
+				out = append(out, k)
+			}
+		}
+		if len(out) > 0 {
+			for i := range out {
+				out[i].level = lvl
+			}
+			return out
+		}
+	}
+	return nil
+}
+
+// splitJobs splits a job by the node each fault strikes: four ways for two
 // node-bound kinds, three for a kind with itself (both on a, both on b, one
 // on each), two when only one kind is node-bound, none when neither is.
-func splitJobs(p [2]fault, key string) []sweepJob {
+func splitJobs(j sweepJob) []sweepJob {
 	var out []sweepJob
 	add := func(desc string, set func(c *[nFaults][2]uint8)) {
 		c := new([nFaults][2]uint8)
@@ -303,9 +431,11 @@ func splitJobs(p [2]fault, key string) []sweepJob {
 			c[f] = [2]uint8{2, 2}
 		}
 		set(c)
-		out = append(out, sweepJob{key: key + "/split=" + desc, pair: p, nodeCaps: c})
+		k := j
+		k.key, k.nodeCaps = j.key+"/split="+desc, c
+		out = append(out, k)
 	}
-	a, b := p[0], p[1]
+	a, b := j.pair[0], j.pair[1]
 	switch {
 	case a == b && nodeBound(a):
 		add("aa", func(c *[nFaults][2]uint8) { c[a] = [2]uint8{2, 0} })
@@ -332,20 +462,86 @@ func splitJobs(p [2]fault, key string) []sweepJob {
 	return out
 }
 
-// runSweepJob runs one job and returns its result line.
-func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, workers int, limit time.Duration) string {
+// orderJobs splits a job of two different kinds by which strikes first: in
+// one, the second kind's fault may strike only after the first kind's has,
+// in the other the reverse. Traces with one fault or none are in both.
+func orderJobs(j sweepJob) []sweepJob {
+	a, b := j.pair[0], j.pair[1]
+	if a == b {
+		return nil
+	}
+	var out []sweepJob
+	for _, first := range []fault{a, b} {
+		second := a
+		if first == a {
+			second = b
+		}
+		after := new([nFaults]int8)
+		for f := range after {
+			after[f] = -1
+		}
+		after[second] = int8(first)
+		k := j
+		k.key, k.after = j.key+"/first="+faultNames[first], after
+		out = append(out, k)
+	}
+	return out
+}
+
+// reductions says how a job's search was reduced: the encoding's horizon,
+// node symmetry, and the ample sets (always); splits are in its key.
+func (j sweepJob) reductions() string {
+	h := scaled.H
+	if j.h > 0 {
+		h = j.h
+	}
+	sym := "symmetry"
+	if j.nodeCaps != nil {
+		sym = "no-symmetry"
+	}
+	return fmt.Sprintf("H=%d,%s,ample-sets,reasons-by-emptiness", h, sym)
+}
+
+// sweepWorkers is the sweep's worker count by the local clock (the user's
+// workstation: 8 from midnight to 08:00, 2 otherwise), and when a job begun
+// now must stop to make way for the day: at 08:00, unless it would have less
+// than 10 minutes left by its limit then (zero: no stop).
+func sweepWorkers(now time.Time, limit time.Duration) (int, time.Time) {
+	now = now.Local()
+	if now.Hour() >= 8 {
+		return 2, time.Time{}
+	}
+	morning := time.Date(now.Year(), now.Month(), now.Day(), 8, 0, 0, 0, now.Location())
+	if now.Add(limit).Sub(morning) < 10*time.Minute {
+		return 8, time.Time{}
+	}
+	return 8, morning
+}
+
+// runSweepJob runs one job and returns its result line; again when the
+// schedule stopped it (nothing to record).
+func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, workers int, limit time.Duration,
+	stopAt time.Time) (string, bool) {
 	t.Helper()
 	p := j.pair
 	caps := new([nFaults]uint8)
 	caps[p[0]]++
 	caps[p[1]]++
-	cfg := &config{name: j.key, b: scaled, faults: menu(p[0], p[1]), F: 2, K: moves, G: ops, caps: caps, nodeCaps: j.nodeCaps,
-		mk: newPlain, liveness: true, tableBits: bits, workers: workers, timeout: limit, masks: masks()}
+	b := scaled
+	if j.h > 0 {
+		b.H = j.h
+	}
+	cfg := &config{name: j.key, b: b, faults: menu(p[0], p[1]), F: 2, K: moves, G: ops, caps: caps, nodeCaps: j.nodeCaps,
+		after: j.after, moveAt: j.moveAt, mk: newPlain, liveness: true, tableBits: bits, workers: workers, timeout: limit,
+		masks: masks(), stopAt: stopAt}
 	md := &model{b: cfg.b, cfg: cfg}
 	cfg.roots = []*world{md.fresh(0)}
 	runtime.GC()
 	debug.FreeOSMemory()
 	rep := search(cfg)
+	if rep.stopped == scheduleStop {
+		return "", true
+	}
 	status, why := "complete", "-"
 	if !rep.complete {
 		status, why = "INCOMPLETE", rep.stopped
@@ -376,5 +572,126 @@ func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, w
 	sort.Strings(ms)
 	return strings.Join([]string{time.Now().UTC().Format(time.RFC3339), hash, j.key, strconv.FormatInt(rep.states, 10),
 		status, why, viol, strconv.Itoa(int(rep.elapsed.Seconds())), strconv.FormatUint(rep.heapMax>>20, 10),
-		strconv.Itoa(rep.depth), strconv.Itoa(rep.maxT), strings.Join(ms, ",")}, "\t")
+		strconv.Itoa(rep.depth), strconv.Itoa(rep.maxT), strings.Join(ms, ","), j.reductions(), strconv.Itoa(workers)}, "\t"), false
+}
+
+// TestModelHorizonCrossCheck checks the shorter horizon (bounds.shortHorizon)
+// against the full one: each planted mutant without wall steps must be found
+// with the same kind of violation at both, and each small pair search that
+// completes at both must give the same verdict. Results go to
+// <dir>/xcheck.tsv. Opt in: SYNHA_MODEL_XCHECK=<dir>; SYNHA_MODEL_XCHECK_WORKERS
+// (default 2), _SECONDS a search's limit (default 50), _PAIRS the pairs
+// ("a+b,c+d", default a few small ones).
+func TestModelHorizonCrossCheck(t *testing.T) {
+	dir := os.Getenv("SYNHA_MODEL_XCHECK")
+	if dir == "" {
+		t.Skip("opt in with SYNHA_MODEL_XCHECK=<results directory>")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "xcheck.tsv"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	hash := serveHash(t)
+	workers := envInt("SYNHA_MODEL_XCHECK_WORKERS", 2)
+	limit := time.Duration(envInt("SYNHA_MODEL_XCHECK_SECONDS", 50)) * time.Second
+	hs := []int{scaled.H, scaled.shortHorizon()}
+	kind := func(v string) string {
+		if i := strings.IndexByte(v, ':'); i > 0 {
+			return v[:i]
+		}
+		return v
+	}
+	record := func(name string, h int, rep *report, viol string) {
+		st, n := "found-by-script", int64(0)
+		if rep != nil {
+			st, n = "complete", rep.states
+			if !rep.complete {
+				st = "INCOMPLETE " + rep.stopped
+			}
+		}
+		if viol == "" {
+			viol = "none"
+		}
+		fmt.Fprintf(f, "%s\t%s\t%s\tH=%d\t%d\t%s\t%s\n", time.Now().UTC().Format(time.RFC3339), hash, name, h, n, st, kind(viol))
+	}
+	for _, tc := range mutationCases() {
+		if tc.safe || tc.faults&(1<<fWallStep) != 0 {
+			continue
+		}
+		var got []string
+		for _, h := range hs {
+			b := scaled
+			b.H = h
+			v, rep := runMutation(t, tc, b, workers, limit)
+			record("mutation "+tc.kind, h, rep, v)
+			got = append(got, kind(v))
+		}
+		if got[0] == "" || got[0] != got[1] {
+			t.Errorf("mutation %s: %q at H=%d, %q at H=%d", tc.kind, got[0], hs[0], got[1], hs[1])
+		}
+	}
+	pairs := os.Getenv("SYNHA_MODEL_XCHECK_PAIRS")
+	if pairs == "" {
+		pairs = "patroni-hung+stop-fail,patroni-hung+patroni-hung,persist-fail+patroni-unknown"
+	}
+	for _, name := range strings.Split(pairs, ",") {
+		ks := strings.Split(name, "+")
+		if len(ks) != 2 || faultMenu(ks[0]) == 0 || faultMenu(ks[1]) == 0 {
+			t.Fatalf("bad pair %q", name)
+		}
+		p := [2]fault{}
+		for i, k := range ks {
+			for x := fault(0); x < nFaults; x++ {
+				if faultNames[x] == k {
+					p[i] = x
+				}
+			}
+		}
+		var verdicts []string
+		complete := true
+		for _, h := range hs {
+			j := pairJob(p, name)
+			if h != scaled.H {
+				j.h = h
+			}
+			line, _ := runSweepJob(t, dir, hash, j, 1, 0, 27, workers, limit, time.Time{})
+			fs := strings.Split(line, "\t")
+			fmt.Fprintf(f, "%s\t%s\t%s\tH=%d\t%s\t%s\t%s\n", fs[0], hash, "pair "+name, h, fs[3], fs[4], fs[6])
+			complete = complete && fs[4] == "complete"
+			var ks []string
+			for _, v := range strings.Split(fs[6], ",") {
+				ks = append(ks, kind(strings.SplitN(v, "(", 2)[0]))
+			}
+			verdicts = append(verdicts, strings.Join(ks, ","))
+		}
+		if complete && verdicts[0] != verdicts[1] {
+			t.Errorf("pair %s: %s at H=%d, %s at H=%d", name, verdicts[0], hs[0], verdicts[1], hs[1])
+		}
+	}
+}
+
+func TestSweepWorkers(t *testing.T) {
+	day := func(h, m int) time.Time { return time.Date(2026, 11, 18, h, m, 0, 0, time.Local) }
+	morning := day(8, 0)
+	for _, c := range []struct {
+		at   time.Time
+		n    int
+		stop time.Time
+	}{
+		{day(13, 0), 2, time.Time{}},
+		{day(0, 30), 8, time.Time{}}, // done by its limit long before 08:00
+		{day(7, 50), 8, time.Time{}}, // 5 minutes left at 08:00: it may finish
+		{day(7, 55), 8, morning},     // 10 minutes left: it stops at 08:00
+		{day(7, 59), 8, morning},
+		{day(8, 0), 2, time.Time{}},
+	} {
+		n, stop := sweepWorkers(c.at, 15*time.Minute)
+		if n != c.n || !stop.Equal(c.stop) {
+			t.Errorf("at %s: %d workers, stop %v; want %d, %v", c.at.Format("15:04"), n, stop, c.n, c.stop)
+		}
+	}
 }

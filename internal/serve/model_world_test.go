@@ -84,6 +84,46 @@ type bounds struct {
 
 func (b bounds) W() int { return b.L + b.S }
 
+// shortHorizon is the horizon H of the encoding that is exact for a search
+// whose faults include no wall-clock step; with one, H stays as it is.
+//
+// The encoding writes every stored time relative to now on its own clock and
+// merges those more than H units away into "old" (past) or "far" (future),
+// keeping the sign. That merges states whose behaviour can differ only if
+// something compares a stored time against now with a threshold past H, or
+// compares two stored times both past H. Every such comparison (serve.go,
+// and the world's own; checked against serve.go 837a9de1):
+//   - against now, with a threshold: the lease's stop (L - SB = 5), the
+//     start margin (1), Fresh (1), the wait's end and the hold's end (they
+//     are set at most W = 8 and Hold = 10 ahead of the now they are set at),
+//     a token's boot deadline plus TokenMargin (at most L - SB + 1 = 6
+//     ahead), the delete retry (1), rule 5's age (L - SB - M = 4), and the
+//     world's danger (W ahead), late starts (D = 9 ahead), strays (Dc = 3);
+//   - against now by sign only: a persisted wait's end, a token's write
+//     time;
+//   - between two stored times: a read's start against the last read's,
+//     the confirmation, seenAt and needReadAfter, and the confirmation
+//     against persistedAt just after it was set to a read's start. A read's
+//     start is at most a freeze plus a read's delay (9 + 1 = 10) old when it
+//     is stepped (a suspended node's monotonic clock stands still), so one
+//     side is always within 10 of now, and the comparison is the same for
+//     every value of the other past H.
+//
+// Without wall steps a stored wall time is as far from now as the same
+// moment on the monotonic or boot clock (a suspend moves wall and boot clock
+// with real time, and the machine compares each only with itself), so all
+// of these lie within max(Hold, D, W, Freeze+Dr, Rmax) = 10 of now, and
+// H = 11 is exact. A wall step of +-7 shifts stored wall times by 7 (twice
+// with two steps), which is why H is 20 otherwise. A new duration in
+// serve.go, or larger bounds, must be checked against this list.
+func (b bounds) shortHorizon() int {
+	h := max(b.Hold, b.D, b.W(), b.Rmax, b.L-b.SB+b.TM)
+	for _, f := range b.Freeze {
+		h = max(h, f+b.Dr)
+	}
+	return h + 1
+}
+
 func (b bounds) params(node string) serve.Params {
 	return serve.Params{Node: node, Lease: time.Duration(b.L) * unit, Slack: time.Duration(b.S) * unit,
 		StopBudget: time.Duration(b.SB) * unit, StartMargin: time.Duration(b.M) * unit,
@@ -270,6 +310,7 @@ type wnode struct {
 	tick             byte // the tick's next delivery: 'r' its read, 'p' Patroni, 'o' the observation; 0 done
 	guarded          bool // the lease guard stopped Synapse in this unit (it acts at most once a second)
 	pleader          bool // n's Patroni takes itself for the leader and primary
+	demoting         bool // n's Patroni demotes for a switchover: it answers no while it holds the lock
 	inbox            []item
 	reads            []rreq // reads sent and not linearized yet
 	readWanted       bool
@@ -756,6 +797,7 @@ func (e *enc) event(ev serve.Event) {
 	switch v := ev.(type) {
 	case serve.Patroni:
 		e.b = append(e.b, 'P', byte(v.Answer))
+		e.bit(v.Holds)
 		e.clock(v.At)
 	case serve.Postgres:
 		e.b = append(e.b, 'G', byte(v.Answer))
@@ -890,6 +932,7 @@ func (md *model) encode(e *enc, w *world) {
 		e.b = append(e.b, n.tick)
 		e.bit(n.guarded)
 		e.bit(n.pleader)
+		e.bit(n.demoting)
 		e.u(uint64(len(n.inbox)))
 		for _, it := range n.inbox {
 			e.b = append(e.b, it.kind)
@@ -1004,6 +1047,9 @@ func evStr(ev serve.Event, now serve.Clock) string {
 	case serve.TokenDeleted:
 		return fmt.Sprintf("TokenDeleted(gen %d ok %v)", v.Gen, v.OK)
 	case serve.Patroni:
+		if v.Answer == serve.No && v.Holds {
+			return fmt.Sprintf("Patroni(no, still holding the lock, asked %s)", monoRel(v.At.Mono, now))
+		}
 		return fmt.Sprintf("Patroni(%s, asked %s)", ans(v.Answer), monoRel(v.At.Mono, now))
 	case serve.Postgres:
 		return fmt.Sprintf("Postgres(%s)", ans(v.Answer))
@@ -1156,7 +1202,9 @@ func (md *model) canOn(w *world, f fault, i int) bool {
 }
 
 func (md *model) can(w *world, f fault) bool {
-	return md.cfg.faults&(1<<f) != 0 && w.faults < md.cfg.F && (md.cfg.caps == nil || w.fk[f] < md.cfg.caps[f])
+	c := md.cfg
+	return c.faults&(1<<f) != 0 && w.faults < c.F && (c.caps == nil || w.fk[f] < c.caps[f]) &&
+		(c.after == nil || c.after[f] < 0 || w.fk[c.after[f]] > 0)
 }
 
 // x is one transition in progress: the world it changes and, for traces,

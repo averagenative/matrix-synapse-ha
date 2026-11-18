@@ -240,11 +240,13 @@ const (
 )
 
 // Patroni is Patroni's answer to "does this node hold the lock as the running
-// primary", asked at At.
+// primary", asked at At. Holds, with a no, says that Patroni still holds the
+// lock (it is stopping or starting Postgres, or not yet primary).
 type Patroni struct {
 	Answer Answer
 	At     Clock
 	Why    string
+	Holds  bool
 }
 
 // Postgres is Postgres's answer to "do you accept writes", asked at At.
@@ -734,10 +736,15 @@ func Step(s State, now Clock, e Event) (State, []Action) {
 		case Yes:
 			s.lastAnswer, s.yesAt = Yes, e.At.Mono
 		case No:
-			// An explicit no: the lock is not this node's (D23). Unknown
-			// changes nothing: a running Synapse rides its lease. A hold
-			// has done its work once the lock is not this node's.
-			s.lastAnswer, s.hold = No, 0
+			// An explicit no: Synapse may not run on Patroni's word (D23).
+			// Unknown changes nothing: a running Synapse rides its lease. A
+			// hold has done its work once the lock is not this node's, not
+			// while Patroni still holds it (it stops Postgres for the
+			// switchover before it lets the lock go).
+			s.lastAnswer = No
+			if !e.Holds {
+				s.hold = 0
+			}
 			acts = s.giveUp(now, "Patroni: "+e.Why)
 		}
 	case Postgres:

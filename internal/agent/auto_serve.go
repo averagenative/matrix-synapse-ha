@@ -302,7 +302,9 @@ func (a *Agent) patroniEvent(v patroniView) serve.Patroni {
 	case v.leader:
 		e.Answer = serve.Yes
 	case v.no:
-		e.Answer = serve.No
+		// Still the lock's holder (stopping Postgres for a switchover, say):
+		// a give-up's hold goes on until the lock leaves.
+		e.Answer, e.Holds = serve.No, v.holdsLock && v.status.Name == a.cfg.NodeID
 	}
 	return e
 }

@@ -5,8 +5,10 @@
 #
 # Only the agent may start Synapse, so Synapse has restart "no" and nothing
 # depends on it. Never run a bare `compose up`; see README.md for the exact
-# commands and their order. The etcd service reads config/auto/etcd.env, which
-# `synha auto init` or `synha auto join` creates: until then, do not start it.
+# commands and their order. The etcd and postgres services read files from
+# config/auto/ (etcd.env, the certificates, patroni/), which `synha auto init`
+# or `synha auto join` creates: compose cannot create those two containers
+# before that, so create and start them only afterwards.
 name: synha
 
 services:

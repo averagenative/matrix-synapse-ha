@@ -18,6 +18,18 @@ package e2e
 // that did not see one finished. Polling cannot see a writable period
 // shorter than the poll interval, so the monitor complements, and does not
 // replace, the ordering the agents' own tests check.
+//
+// In automatic mode the same monitor follows the two data nodes; the
+// witness's containers only appear on the timeline. The automatic suite
+// declares no expected windows, so any overlap above pgResolution fails.
+// There Postgres can be down inside a running container (Patroni waiting,
+// cloning or rewinding). psql cannot connect then, and the session retries
+// with a backoff of up to 5 s, so a Postgres that comes up writable after
+// such a period is seen up to that late. A replica that Patroni promotes
+// keeps its session and is seen within a sample. Each retry is one API exec,
+// which on Podman leaves two helper processes for five minutes: about 0.4
+// per second for every node whose Postgres is down that way, which the
+// watchdog's limit leaves room for.
 
 import (
 	"context"
@@ -113,6 +125,7 @@ type monitor struct {
 	writable  map[string]*track
 	pgRunning map[string]bool
 	starts    map[string][]time.Time // container name -> start events
+	dies      map[string][]time.Time // container name -> die events
 	expected  []*window
 	reported  map[string]bool
 	blind     []string
@@ -125,22 +138,24 @@ func newMonitor(e *env) *monitor {
 	m := &monitor{
 		e: e, start: time.Now(),
 		synapse: map[string]*track{}, writable: map[string]*track{},
-		pgRunning: map[string]bool{}, starts: map[string][]time.Time{}, reported: map[string]bool{},
+		pgRunning: map[string]bool{}, starts: map[string][]time.Time{}, dies: map[string][]time.Time{}, reported: map[string]bool{},
 	}
-	for _, n := range []*node{e.a, e.b} {
+	for _, n := range e.dataNodes() {
 		m.synapse[n.name] = &track{}
 		m.writable[n.name] = &track{}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	seen := map[*engineHandle]bool{}
-	for _, n := range []*node{e.a, e.b} {
+	for _, n := range e.nodes() {
 		if !seen[n.h] {
 			seen[n.h] = true
 			events, errs := n.h.eng.Events(ctx)
 			m.wg.Add(1)
 			go m.follow(ctx, events, errs)
 		}
+	}
+	for _, n := range e.dataNodes() {
 		m.wg.Add(1)
 		go m.poll(ctx, n)
 	}
@@ -164,7 +179,7 @@ func (m *monitor) note(format string, args ...any) {
 }
 
 func (m *monitor) nodeOf(container string) (*node, string) {
-	for _, n := range []*node{m.e.a, m.e.b} {
+	for _, n := range m.e.nodes() {
 		for svc := range containerSuffix {
 			if n.container(svc) == container {
 				return n, svc
@@ -184,6 +199,7 @@ func (m *monitor) follow(ctx context.Context, events <-chan engine.Event, errs <
 		m.mu.Lock()
 		m.addLocked(ev.Time, "%s %s %s", n.id, svc, ev.Action)
 		switch {
+		case !n.data:
 		case svc == svcSynapse && ev.Action == "start":
 			m.synapse[n.name].begin(ev.Time)
 		case svc == svcSynapse:
@@ -197,6 +213,8 @@ func (m *monitor) follow(ctx context.Context, events <-chan engine.Event, errs <
 		}
 		if ev.Action == "start" {
 			m.starts[ev.Name] = append(m.starts[ev.Name], ev.Time)
+		} else {
+			m.dies[ev.Name] = append(m.dies[ev.Name], ev.Time)
 		}
 		m.mu.Unlock()
 	}
@@ -404,6 +422,19 @@ func (m *monitor) startsSince(container string, since time.Time) []time.Time {
 	return out
 }
 
+// diesSince returns the die events of a container since t.
+func (m *monitor) diesSince(container string, since time.Time) []time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []time.Time
+	for _, at := range m.dies[container] {
+		if !at.Before(since) {
+			out = append(out, at)
+		}
+	}
+	return out
+}
+
 // lastSynapseEnd returns when the node's Synapse last stopped, if it is
 // not running now.
 func (m *monitor) synapseStoppedAt(n *node) (time.Time, bool) {
@@ -422,6 +453,59 @@ func (m *monitor) synapseRunning(n *node) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.synapse[n.name].cur != nil
+}
+
+// synapseStartsSince returns when the node's Synapse started since t, from
+// the engine's events.
+func (m *monitor) synapseStartsSince(n *node, since time.Time) []time.Time {
+	return m.startsSince(n.container(svcSynapse), since)
+}
+
+// synapseStopsSince returns when the node's Synapse stopped since t.
+func (m *monitor) synapseStopsSince(n *node, since time.Time) []time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []time.Time
+	for _, iv := range m.synapse[n.name].done {
+		if !iv.to.Before(since) {
+			out = append(out, iv.to)
+		}
+	}
+	return out
+}
+
+// writableSince returns when the node's Postgres was seen to become
+// writable, and to stop being writable, since t. The times are the widened
+// interval bounds described at the top of this file.
+func (m *monitor) writableSince(n *node, since time.Time) (began, ended []time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tr := m.writable[n.name]
+	ivs := slices.Clone(tr.done)
+	if tr.cur != nil {
+		ivs = append(ivs, interval{from: tr.cur.from, open: true})
+	}
+	for _, iv := range ivs {
+		if !iv.from.Before(since) {
+			began = append(began, iv.from)
+		}
+		if !iv.open && !iv.to.Before(since) {
+			ended = append(ended, iv.to)
+		}
+	}
+	return began, ended
+}
+
+// writableEndedAt returns when the node's Postgres last stopped being
+// writable, if it is not writable now.
+func (m *monitor) writableEndedAt(n *node) (time.Time, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tr := m.writable[n.name]
+	if tr.cur != nil || len(tr.done) == 0 {
+		return time.Time{}, false
+	}
+	return tr.done[len(tr.done)-1].to, true
 }
 
 func (m *monitor) rel(t time.Time) string {

@@ -82,8 +82,10 @@ only node that can enroll members, so keep its `config/auto/ca.key` safe.
 
 Use `compose.yaml` exactly as it is on both data nodes. Never run a bare
 `compose up`: it would start Synapse, and only the agent may start Synapse.
-The etcd service reads `config/auto/etcd.env`, which does not exist until
-`auto init` or `auto join` has run, so you start etcd only after that.
+The etcd and Postgres services read files from `config/auto/` (`etcd.env`,
+the certificates, `patroni/`), which do not exist until `auto init` or
+`auto join` has run. Compose cannot even create those two containers before
+that, so you create and start them only after it, with `compose up -d`.
 
 ### 1. First data node (home)
 
@@ -103,10 +105,11 @@ The etcd service reads `config/auto/etcd.env`, which does not exist until
 2. Generate Synapse's configuration as in `../README.md`, steps 3 and 4. The
    `host:` in the database block is `postgres`.
 
-3. Start the agent and create the other containers without starting them:
+3. Create the Synapse container without starting it, and start the agent
+   and the sync sidecar:
 
    ```sh
-   compose up --no-start synapse postgres etcd
+   compose up --no-start synapse
    compose up -d synha sync-sshd
    ```
 
@@ -117,8 +120,9 @@ The etcd service reads `config/auto/etcd.env`, which does not exist until
    ```
 
    It creates the CA, this node's certificate, the passwords, `etcd.env` and
-   `patroni.yml`, and the cluster token if there is none. It refuses to run
-   twice.
+   `patroni.yml`, and the cluster token if there is none. It also marks the
+   Synapse volume as the root of file sync, as `synha init` does in manual
+   mode. It refuses to run twice.
 
 5. Restart the agent so it reads the token and the material, then start etcd:
 
@@ -133,10 +137,10 @@ The etcd service reads `config/auto/etcd.env`, which does not exist until
 
 1. Create `.env` and `config/config.yaml` as above, with this node's values.
    `auto.members` is identical to the first node's.
-2. Start the agent and create the other containers:
+2. Create the Synapse container and start the agent and the sync sidecar:
 
    ```sh
-   compose up --no-start synapse postgres etcd
+   compose up --no-start synapse
    compose up -d synha sync-sshd
    ```
 
@@ -202,8 +206,8 @@ and takes the leader lock. The second node finds a leader, copies its data and
 becomes the standby.
 
 ```sh
-compose up -d postgres        # first node, then wait
-../synha auto check --patroni
+compose up -d postgres        # first node
+../synha auto check --patroni # first node, until it shows role primary, state running
 compose up -d postgres        # second node
 ```
 

@@ -4,7 +4,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 LDFLAGS := -s -w -X $(PKG)/internal/version.Version=$(VERSION) -X $(PKG)/internal/version.Commit=$(COMMIT)
 
-.PHONY: build test integration e2e lint vet fmt clean image image-sshd
+.PHONY: build test integration e2e e2e-auto lint vet fmt clean image image-sshd image-patroni
 
 # Container engine: whichever of podman or docker is installed (override with
 # ENGINE=docker). -f is explicit because Docker does not look for Containerfile.
@@ -15,6 +15,10 @@ ENGINE ?= $(shell command -v podman >/dev/null 2>&1 && echo podman || echo docke
 # localhost/synha-agent:latest from a registry.
 AGENT_IMAGE ?= localhost/synha-agent
 SSHD_IMAGE  ?= localhost/synha-sync-sshd
+# Patroni on top of a Postgres image: by default the one deploy/compose uses.
+# Use the image (and so the major version) of your existing data directory.
+PATRONI_IMAGE ?= localhost/synha-postgres-patroni:latest
+BASE_IMAGE    ?= docker.io/library/postgres:17-alpine
 
 
 build:
@@ -29,9 +33,17 @@ integration:
 
 # End to end: two complete nodes (Synapse, Postgres, agent, sidecar) from
 # deploy/compose on this host's engine; see test/e2e. Builds the images first.
+# The automatic-mode suite has its own target.
 E2E_TIMEOUT ?= 40m
 e2e: image image-sshd
-	SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_TIMEOUT) -v -run E2E ./test/e2e/
+	SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_TIMEOUT) -v -run E2E -skip E2EAuto ./test/e2e/
+
+# End to end in automatic mode: two data sites and a witness from
+# deploy/compose/auto (see test/e2e/auto_e2e_test.go). On a development
+# machine run it through test/tools/guarded-run.sh.
+E2E_AUTO_TIMEOUT ?= 60m
+e2e-auto: image image-sshd image-patroni
+	SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_AUTO_TIMEOUT) -v -run E2EAuto ./test/e2e/
 
 vet:
 	go vet -tags "integration e2e" ./...
@@ -50,6 +62,11 @@ image:
 image-sshd:
 	$(ENGINE) build -f deploy/images/sync-sshd/Containerfile \
 		-t $(SSHD_IMAGE) deploy/images/sync-sshd
+
+image-patroni:
+	$(ENGINE) build -f deploy/images/postgres-patroni/Containerfile \
+		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
+		-t $(PATRONI_IMAGE) deploy/images/postgres-patroni
 
 clean:
 	rm -rf bin dist

@@ -18,6 +18,7 @@ import (
 	"github.com/averagenative/matrix-synapse-ha/internal/api"
 	"github.com/averagenative/matrix-synapse-ha/internal/auto"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
+	"github.com/averagenative/matrix-synapse-ha/internal/filesync"
 	"github.com/averagenative/matrix-synapse-ha/internal/pki"
 )
 
@@ -101,6 +102,11 @@ func TestAutoInit(t *testing.T) {
 	}
 	if _, err := auto.LoadRuntime(n.cfg.Auto.Dir); err != nil {
 		t.Fatal(err)
+	}
+	// The first node pushes files after enrolment: without the sync root's
+	// sentinel every sync cycle is refused.
+	if _, err := os.Stat(filepath.Join(n.cfg.Sync.Root, filesync.SentinelName)); err != nil {
+		t.Fatalf("auto init did not create the sync sentinel: %v", err)
 	}
 	_, _, err = run(t, false, "", "--config", n.path, "auto", "init")
 	if err == nil || !strings.Contains(err.Error(), "already exists") {

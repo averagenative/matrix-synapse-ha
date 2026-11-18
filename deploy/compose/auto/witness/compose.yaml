@@ -3,8 +3,9 @@
 # data besides etcd's and the agent's state. Works with `docker compose`,
 # `podman compose` and rootless Podman.
 #
-# The etcd service reads config/auto/etcd.env, which `synha witness init`
-# creates: until then, start only the synha service. See ../README.md.
+# The etcd service reads config/auto/etcd.env and the certificates, which
+# `synha witness init` creates: compose cannot create the etcd container before
+# that, so until then create and start only the synha service. See ../README.md.
 name: synha-witness
 
 services:

@@ -113,6 +113,41 @@ Between steps 3 and 4 the cluster has a leader and no replica. Patroni rewrites 
 ### D19. First deliverable
 In order: the packages (`pki`, `etcdgw`, `patroni`) and the image; the auto loop, `auto init`, `auto join`, `witness init`, `status`; a three-site end-to-end suite that takes down the leader, the standby and the witness in turn and partitions the leader; then `switchover`, `promote`, `rejoin`, the migration procedure and the handover on persistent Synapse failure. The watchdog is reported in `status` but not required.
 
+## Decisions after the first adversarial review
+
+A line-by-line review of the first implementation against Patroni 4.1.5's source found that following Patroni's lock is not enough to keep Synapse on one node. Patroni releases the lock about one second after a planned demote, long before the old agent has stopped Synapse; a hung Patroni loop keeps answering "leader" past the lock's expiry; a paused Patroni never demotes; and the timing inequality in D15 left out several terms. D20 to D23 replace D15's argument.
+
+### D20. The agent holds its own serving lease
+Synapse safety no longer rests on Patroni's timing. It rests on the leader record in etcd and one duration, `auto.serve_lease` (L, default 15 s).
+
+- **Leader.** Every poll the leader's agent reads the record with a linearizable read. If it names this node at the current epoch, the serving deadline becomes the read's start time plus L, on the monotonic clock. Synapse must be stopped by the deadline, so a timer independent of the tick starts the stop at `deadline - stop_timeout - 2 s`. The stop cannot be cancelled by the tick's context. Any explicit "not leader" from Patroni still stops Synapse at once.
+- **Release.** After a node that the record names has confirmed its Synapse is stopped, it marks the record `released` by compare-and-swap, only while the record still names it at that epoch.
+- **Claim.** A node claims only in one transaction that compares the record's revision and that Patroni's leader key names this node. If the record it replaced named another node and was not released, the claimant waits L plus 2 s from the acknowledgement of its own write before it starts Synapse. A released record, or one that named this node, needs no wait.
+- **Why it holds.** The old leader can extend its deadline only with a read that began before the claim committed. So its Synapse is stopped before the claim time plus L, and the new one starts after that. This holds for a planned release, a hung or paused Patroni, clock steps and a stuck tick.
+- **What it does not cover.** An agent process that is frozen cannot stop anything. In that case Patroni still fences the database, so the old Synapse cannot write. This is documented as a known limit.
+- **Cost.** An unplanned failover takes L plus 2 s longer. A planned one does not.
+- **Validation.** `synapse.stop_timeout` (rounded up to a whole second) plus 4 s must be less than L. The inequality against Patroni's ttl is dropped.
+
+### D21. The agent is the database's software watchdog
+A container cannot rely on `/dev/watchdog`, and without one a frozen or hung Patroni leaves Postgres writable after the other node has promoted.
+
+- With each poll the agent reads Patroni's leader key and the remaining time of its lease from etcd. The database deadline is the read's start plus the remaining time, on the monotonic clock.
+- If the key names another node, or the deadline is less than 2 s away, and the local Postgres is not confirmed to be in recovery, the agent kills the Postgres container. The container's restart policy brings Patroni back, and it rejoins as a replica.
+- A healthy Patroni that loses etcd demotes about 10 s before the deadline, so the watchdog does not fire in that case.
+- `auto.fence_postgres` (default true) turns this off. `auto.patroni.watchdog` (`off`, `automatic`, `required`; default `off`) renders Patroni's own watchdog section for hosts that have a device. Status reports both.
+- A freeze of the whole node for longer than the ttl is not covered: on thaw, the old primary accepts commits for up to about two seconds before anything runs. Only synchronous replication or a hardware watchdog closes that. It is documented.
+
+### D22. Patroni's effective settings are checked, not assumed
+The agent reads Patroni's dynamic configuration at the start of a term and every few minutes. A ttl, loop_wait or retry_timeout that differs from the configuration, or pause mode, is reported as a problem in status. Neither affects Synapse safety any more (D20), so neither stops Synapse.
+
+### D23. A blip must not restart Synapse
+- One request to Patroni per poll (`GET /leader`), which carries the role, state and lock answer together.
+- An explicit "no" stops Synapse at once. A transport error or timeout is "unknown": Synapse keeps running until the serving deadline of D20 says otherwise.
+- The database "writable" check gates a start only. While Synapse runs, only an explicit "in recovery" answer counts.
+- A failed write of the local state file after the etcd write succeeded is a loud warning, not a refusal to serve.
+- The gate publishes its status without waiting for a reconcile in progress, so the proxy's leader endpoint always answers.
+- In the "record changed" path Synapse is stopped first, then state is written and etcd re-read.
+
 ## Risks / Trade-offs
 
 - **Witness shares a failure domain with a data node** → One outage removes quorum from the surviving node and service stops. Mitigation: placement rule in docs and in `witness init`, which warns when the witness and a data node have addresses in the same network.

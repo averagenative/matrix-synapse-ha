@@ -106,6 +106,13 @@ func (a *app) autoInitCommand() *cobra.Command {
 			}
 			out := &printer{w: cmd.OutOrStdout()}
 			roleNote := a.rewindRoleNote(cmd, cfg)
+			// File sync refuses to push from a root without its sentinel, and
+			// in manual mode `synha init` creates it on the first node. Here
+			// this command is the only setup step the first node has.
+			var warnings []string
+			if err := agent.NewFileCredentials(cfg).EnsureSentinel(); err != nil {
+				warnings = append(warnings, "sync sentinel not created, so this node cannot push files to the other data node: "+err.Error())
+			}
 			out.f("Created the cluster material for %s in %s:\n", self.NodeID, cfg.Auto.Dir)
 			for _, f := range []string{auto.FileCACert + " and " + auto.FileCAKey + " (the key stays on this node)",
 				auto.FileCert + " and " + auto.FileKey, auto.FileSecrets, auto.FileEtcdEnv,
@@ -113,6 +120,7 @@ func (a *app) autoInitCommand() *cobra.Command {
 				out.f("  %s\n", f)
 			}
 			out.f("%s", roleNote)
+			out.warnings(warnings)
 			if created {
 				out.f("Created the cluster token in %s.\n", cfg.ClusterTokenFile)
 			}

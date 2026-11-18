@@ -83,6 +83,48 @@ jobs:
           path: e2e-logs
           if-no-files-found: ignore
 
+  # Automatic mode: two data sites and a witness from deploy/compose/auto, on
+  # one engine, through the loss of each site, a partition of the leader and
+  # the loss of quorum (test/e2e/auto_e2e_test.go). NEW: allowed to fail until
+  # it has passed on both engines in CI.
+  e2e-auto:
+    name: e2e auto (${{ matrix.engine }}, new)
+    continue-on-error: true
+    timeout-minutes: 75
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [docker, podman]
+    env:
+      SYNHA_TEST_ENGINE: ${{ matrix.engine }}
+      SYNHA_E2E_LOG_DIR: ${{ github.workspace }}/e2e-logs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install podman-compose
+        if: matrix.engine == 'podman'
+        run: pipx install podman-compose
+      - run: ${{ matrix.engine }} version
+      - name: Pull the third-party images
+        run: |
+          for i in docker.io/matrixdotorg/synapse:v1.130.0 docker.io/library/postgres:17-alpine docker.io/library/alpine:3.22 quay.io/coreos/etcd:v3.5.21; do
+            ${{ matrix.engine }} pull -q "$i"
+          done
+      - name: Build the agent, sidecar and Patroni images
+        run: make image image-sshd image-patroni ENGINE=${{ matrix.engine }}
+      - name: End-to-end test
+        run: make e2e-auto ENGINE=${{ matrix.engine }}
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-auto-logs-${{ matrix.engine }}
+          path: e2e-logs
+          if-no-files-found: ignore
+
   # Task 12.1a: node A on Docker, node B on rootless Podman, linked through
   # ports published on the runner's address. UNTESTED: written without a
   # machine that has both engines; allowed to fail until it has passed once.

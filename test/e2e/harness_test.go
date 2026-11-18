@@ -115,7 +115,12 @@ type env struct {
 	hostAddr string
 	engines  []*engineHandle
 	a, b     *node
-	mon      *monitor
+	// w is the witness of the automatic-mode suite; nil in manual mode.
+	w   *node
+	mon *monitor
+	// etcdClientPort and etcdPeerPort are shared by every member in
+	// automatic mode, as auto.etcd requires.
+	etcdClientPort, etcdPeerPort int
 
 	transcriptMu sync.Mutex
 	transcript   bytes.Buffer
@@ -123,15 +128,8 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	root, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dir, err := os.MkdirTemp("", "synha-e2e-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := &env{t: t, root: root, dir: dir, logDir: os.Getenv("SYNHA_E2E_LOG_DIR"), topology: os.Getenv("SYNHA_E2E_TOPOLOGY")}
+	e := baseEnv(t)
+	e.topology = os.Getenv("SYNHA_E2E_TOPOLOGY")
 	if e.topology == "" {
 		e.topology = "link"
 	}
@@ -145,20 +143,6 @@ func newEnv(t *testing.T) *env {
 	if e.topology != "link" && e.topology != "host" {
 		t.Fatalf("SYNHA_E2E_TOPOLOGY=%q must be link or host", e.topology)
 	}
-
-	// Cleanups run last-registered first: the temporary directory and the
-	// Podman services go last, after the containers that use them.
-	t.Cleanup(func() {
-		for _, h := range e.engines {
-			if h.svc != nil {
-				_ = h.svc.Process.Kill()
-				_, _ = h.svc.Process.Wait()
-			}
-		}
-		if err := os.RemoveAll(dir); err != nil {
-			t.Errorf("remove %s: %v", dir, err)
-		}
-	})
 
 	var engA, engB *engineHandle
 	if mixed == "docker-podman" {
@@ -195,6 +179,57 @@ func newEnv(t *testing.T) *env {
 	}
 	e.mon = newMonitor(e)
 	return e
+}
+
+// baseEnv creates the run's temporary directory and registers the cleanup
+// that removes it and stops any Podman API service the run started.
+// Cleanups run last-registered first, so these go last, after the
+// containers that use them.
+func baseEnv(t *testing.T) *env {
+	t.Helper()
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.MkdirTemp("", "synha-e2e-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &env{t: t, root: root, dir: dir, logDir: os.Getenv("SYNHA_E2E_LOG_DIR")}
+	t.Cleanup(func() {
+		for _, h := range e.engines {
+			if h.svc != nil {
+				_ = h.svc.Process.Kill()
+				_, _ = h.svc.Process.Wait()
+			}
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("remove %s: %v", dir, err)
+		}
+	})
+	return e
+}
+
+// nodes returns every node of the run: the data nodes, then the witness.
+func (e *env) nodes() []*node {
+	out := []*node{}
+	for _, n := range []*node{e.a, e.b, e.w} {
+		if n != nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// dataNodes returns the nodes that run Synapse and Postgres.
+func (e *env) dataNodes() []*node {
+	var out []*node
+	for _, n := range e.nodes() {
+		if n.data {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // openEngine connects to an engine, starting a temporary Podman API service
@@ -340,9 +375,25 @@ type node struct {
 	envVars []string
 	h       *engineHandle
 	peer    *node
+	// composeFile is the shipped compose file the node is made from,
+	// relative to the repository root.
+	composeFile string
+	// services are the node's compose services, for logs.
+	services []string
+	// data is set on nodes with Synapse and Postgres (not the witness).
+	data bool
 
 	portSynapse, portPostgres, portAPI, portLeader, portSSHD int
 	privateAddr                                              string
+
+	// Automatic mode only: the member address in auto.members (a name on
+	// the link network), the Patroni REST host port, and each service's
+	// addresses on the link and on the site's own address network.
+	member      string
+	portPatroni int
+	linkIPs     map[string]string
+	addrIPs     map[string]string
+	addrNet     string
 }
 
 // Services of a node, by compose service name.
@@ -351,6 +402,8 @@ const (
 	svcPostgres = "postgres"
 	svcAgent    = "synha"
 	svcSSHD     = "sync-sshd"
+	// svcEtcd exists in automatic mode only.
+	svcEtcd = "etcd"
 )
 
 var containerSuffix = map[string]string{
@@ -358,6 +411,7 @@ var containerSuffix = map[string]string{
 	svcPostgres: "synapse-postgres",
 	svcAgent:    "synha-agent",
 	svcSSHD:     "synha-sshd",
+	svcEtcd:     "synha-etcd",
 }
 
 func (e *env) newNode(name string, h *engineHandle) *node {
@@ -366,6 +420,10 @@ func (e *env) newNode(name string, h *engineHandle) *node {
 		project: runPrefix + "-" + name,
 		prefix:  runPrefix + "-" + name + "-",
 		dir:     filepath.Join(e.dir, name),
+
+		composeFile: "deploy/compose/compose.yaml",
+		services:    []string{svcAgent, svcSynapse, svcPostgres, svcSSHD},
+		data:        true,
 	}
 	n.envFile = filepath.Join(n.dir, "node.env")
 	n.privateAddr = "127.0.0.1"
@@ -404,7 +462,15 @@ func (n *node) advertised(svc string) string {
 	return net.JoinHostPort(n.privateAddr, strconv.Itoa(port))
 }
 
-func (n *node) synapseURL() string { return fmt.Sprintf("http://127.0.0.1:%d", n.portSynapse) }
+// synapseURL is the node's Synapse through its published port: on
+// 127.0.0.1 in manual mode, on the site's own address in automatic mode.
+func (n *node) synapseURL() string {
+	host := "127.0.0.1"
+	if n.member != "" {
+		host = n.privateAddr
+	}
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(n.portSynapse))
+}
 
 func (n *node) leaderURL() string {
 	return "http://" + net.JoinHostPort(n.privateAddr, strconv.Itoa(n.portLeader)) + "/leader"
@@ -482,7 +548,9 @@ func randomHex(t *testing.T, n int) string {
 
 // nodeConfig sets values in the example configuration, keeping its layout
 // and comments. Keys are dotted paths; a key ending in [] names a sequence
-// whose scalar items get the replacements in the map value.
+// whose scalar items get the replacements in the map value. A value is a
+// string, an int, such a replacement map, or a *yaml.Node that replaces the
+// whole value (a list of mappings, say).
 func nodeConfig(example []byte, set map[string]any) ([]byte, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(example, &doc); err != nil {
@@ -524,6 +592,16 @@ func nodeConfig(example []byte, set map[string]any) ([]byte, error) {
 				return nil, fmt.Errorf("%s is not a scalar", key)
 			}
 			cur.Value, cur.Tag, cur.Style = v, "!!str", 0
+		case int:
+			if cur.Kind != yaml.ScalarNode {
+				return nil, fmt.Errorf("%s is not a scalar", key)
+			}
+			cur.Value, cur.Tag, cur.Style = strconv.Itoa(v), "!!int", 0
+		case *yaml.Node:
+			if cur.Kind != v.Kind {
+				return nil, fmt.Errorf("%s: the example has a different kind of value", key)
+			}
+			*cur = *v
 		case map[string]string:
 			if !seq || cur.Kind != yaml.SequenceNode {
 				return nil, fmt.Errorf("%s is not a sequence", key)
@@ -555,7 +633,7 @@ func (n *node) processEnv() []string {
 // compose runs a compose subcommand for this node's project.
 func (n *node) compose(ctx context.Context, args ...string) (cmdResult, error) {
 	full := append([]string{}, n.h.compose[1:]...)
-	full = append(full, "-p", n.project, "-f", filepath.Join(n.e.root, "deploy/compose/compose.yaml"))
+	full = append(full, "-p", n.project, "-f", filepath.Join(n.e.root, n.composeFile))
 	if n.envFile != "" {
 		if _, err := os.Stat(n.envFile); err == nil {
 			full = append(full, "--env-file", n.envFile)
@@ -627,6 +705,13 @@ func (n *node) cliMust(ctx context.Context, args ...string) cmdResult {
 // would, without a terminal.
 func (n *node) synha(args ...string) cmdResult {
 	n.e.t.Helper()
+	return n.synhaLog(len(args) == 0 || args[0] != "status", args...)
+}
+
+// synhaLog is synha, writing the command and its output to the transcript
+// only when log is set (polling loops do not).
+func (n *node) synhaLog(log bool, args ...string) cmdResult {
+	n.e.t.Helper()
 	ctx, cancel := ctxFor(10 * time.Minute)
 	defer cancel()
 	env := append(os.Environ(), "SYNHA_CONTAINER="+n.container(svcAgent), "SYNHA_ENGINE="+n.h.cli)
@@ -634,7 +719,7 @@ func (n *node) synha(args ...string) cmdResult {
 	if err != nil {
 		n.e.t.Fatalf("%s: synha %s: %v\n%s", n, strings.Join(args, " "), err, r)
 	}
-	if len(args) == 0 || args[0] != "status" {
+	if log {
 		n.e.logf("%s: %s", n, r)
 	}
 	return r
@@ -949,8 +1034,8 @@ func (e *env) captureLogs() {
 			t.Logf("create log dir: %v", err)
 		}
 	}
-	for _, n := range []*node{e.a, e.b} {
-		for _, svc := range []string{svcAgent, svcSynapse, svcPostgres, svcSSHD} {
+	for _, n := range e.nodes() {
+		for _, svc := range n.services {
 			ctx, cancel := ctxFor(30 * time.Second)
 			r, err := n.cli(ctx, "logs", "-t", n.container(svc))
 			cancel()
@@ -990,7 +1075,7 @@ func (e *env) teardown(verify bool) {
 	t := e.t
 	ctx, cancel := ctxFor(5 * time.Minute)
 	defer cancel()
-	for _, n := range []*node{e.a, e.b} {
+	for _, n := range e.nodes() {
 		// Agents may have left one-shot helpers behind (the agent was
 		// killed while one ran); they hold the Postgres volumes.
 		n.removeOneShots(ctx)
@@ -1010,6 +1095,7 @@ func (e *env) teardown(verify bool) {
 	for _, h := range e.engines {
 		e.removeByPrefix(ctx, h)
 	}
+	e.unsealNetworks()
 	if !verify {
 		return
 	}

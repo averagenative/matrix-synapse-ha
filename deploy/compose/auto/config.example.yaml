@@ -65,8 +65,13 @@ auto:
     # The host port in compose.yaml (PATRONI_REST_PORT).
     rest_port: 8009
     # Patroni requires loop_wait + 2 x retry_timeout <= ttl. A leader that
-    # loses etcd stops writing about ttl - loop_wait seconds after its last
-    # renewal, and the other side promotes after ttl at the latest.
+    # loses etcd demotes Postgres up to loop_wait + retry_timeout +
+    # retry_timeout / 3 seconds after its last renewal (Patroni's last etcd
+    # request may run one per-member timeout past retry_timeout; 23 s with
+    # these values). The other side can take the lock only once ttl has passed
+    # since that renewal, and later when the lost node was also etcd's leader:
+    # etcd then elects a new leader and gives the lock a full ttl again. With
+    # these values a failover took 30 to 50 seconds in the end-to-end test.
     ttl: 30s
     loop_wait: 10s
     retry_timeout: 10s

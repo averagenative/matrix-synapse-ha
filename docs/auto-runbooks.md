@@ -1096,8 +1096,13 @@ members.
   [A replica cannot catch up](#a-replica-cannot-catch-up).
 - **The switchover is refused.** The standby is not caught up, or etcd has no
   quorum. Read the message, and wait for the lag to drop.
-- **You started Synapse on the standby by mistake.** Stop it at once
-  (`compose stop synapse`). Only the agent may start Synapse.
+- **You started Synapse on the standby by mistake.** synha's start gate
+  refuses it: the container prints `synha did not authorise this start of
+  Synapse` and exits with status 77 before Synapse runs (design D33). If it
+  runs anyway, the container was created without the gate: stop it at once
+  (`compose stop synapse`) and recreate it from this release's compose file
+  (`compose up --no-start --force-recreate synapse`). Only the agent may start
+  Synapse.
 
 ## Start over
 

@@ -29,10 +29,6 @@ import (
 )
 
 const (
-	// startDoubtWindow is how long after a start request returned an error
-	// the engine may still carry it out (P2 of the third review: the gate's
-	// whole budget rather than 10 s).
-	startDoubtWindow = 30 * time.Second
 	// servePersistEvery is how often a renewed confirmation is written.
 	servePersistEvery = 5 * time.Second
 	// serveRounds bounds how many rounds of actions one event leads to.
@@ -67,7 +63,7 @@ func procBootClock() (string, time.Duration, error) {
 
 func (a *Agent) serveParams() serve.Params {
 	return serve.Params{Node: a.cfg.NodeID, Lease: a.cfg.Auto.ServeLease, Slack: config.ServeLeaseSlack,
-		StopBudget: a.stopBudget(), StartMargin: startMargin, Fresh: autoYesFresh, DoubtWindow: startDoubtWindow,
+		StopBudget: a.stopBudget(), StartMargin: startMargin, Fresh: autoYesFresh, TokenMargin: startTokenMargin,
 		PersistEvery: servePersistEvery, ManualFloor: a.am.manualEpoch}
 }
 
@@ -99,6 +95,16 @@ func (a *Agent) monoTime(m time.Duration) time.Time { return a.am.procStart.Add(
 func (a *Agent) serveStart() {
 	am := a.am
 	am.sm = serve.New(a.serveParams())
+	// Before anything else, the start token an earlier process may have left
+	// is deleted (D33): once it is gone, no start brings Synapse up, so what
+	// the engine reports after it is all there is.
+	ev := serve.Start{TokenGone: true}
+	if err := a.deleteStartToken(); err != nil {
+		ev.TokenGone = false
+		ev.TokenUntil, _ = a.startTokenUntil()
+		a.log.Error("the start token of the previous agent process could not be deleted; a start may bring Synapse up "+
+			"until it is deleted or its time has passed", "error", err, "until", ev.TokenUntil)
+	}
 	running := true // unknown counts as running: it is stopped unless kept
 	fctx, cancel := context.WithTimeout(context.Background(), autoQueryTimeout)
 	if ct, err := a.eng.Find(fctx, a.synapseRef); err == nil {
@@ -107,7 +113,8 @@ func (a *Agent) serveStart() {
 	cancel()
 	var tok [6]byte
 	_, _ = rand.Read(tok[:])
-	acts := a.serveApply(serve.Start{Disk: am.disk.Serve, Token: hex.EncodeToString(tok[:]), SynapseRunning: running})
+	ev.Disk, ev.Token, ev.SynapseRunning = am.disk.Serve, hex.EncodeToString(tok[:]), running
+	acts := a.serveApply(ev)
 	if st := a.serveState().Status(a.serveClock()); st.Kept {
 		a.log.Info("Synapse runs under this node's record of the previous agent process; it is kept on that record's lease "+
 			"while the record is claimed again", "epoch", st.Rec.Epoch)
@@ -166,6 +173,8 @@ func (a *Agent) serveRun(ctx context.Context, acts []serve.Action) {
 				a.kickGuard()
 			case serve.CancelStart:
 				a.cancelStart()
+			case serve.DeleteToken:
+				next = append(next, a.serveApply(a.serveDeleteToken(x.Gen))...)
 			}
 		}
 		acts = next
@@ -188,9 +197,24 @@ func (a *Agent) serveRun(ctx context.Context, acts []serve.Action) {
 			a.kickGuard()
 		case serve.CancelStart:
 			a.cancelStart()
+		case serve.DeleteToken:
+			// Answered, or no start would be granted again.
+			a.serveApply(a.serveDeleteToken(x.Gen))
 		}
 	}
 	_ = a.servePersist()
+}
+
+// serveDeleteToken deletes the start token and tells the machine how it went.
+func (a *Agent) serveDeleteToken(gen uint64) serve.TokenDeleted {
+	if err := a.deleteStartToken(); err != nil {
+		a.log.Error("could not delete Synapse's start token; trying again in a second", "error", err)
+		a.warn.set(wStartTokenDel, "Synapse's start token could not be deleted ("+err.Error()+"); until it is, or its time has "+
+			"passed, a start may still bring Synapse up, so nothing is released or claimed")
+		return serve.TokenDeleted{Gen: gen}
+	}
+	a.warn.clear(wStartTokenDel)
+	return serve.TokenDeleted{Gen: gen, OK: true}
 }
 
 // servePersist writes the machine's current disk state.
@@ -331,6 +355,16 @@ func (a *Agent) serveSynapse(ctx context.Context) (synapse.Status, error) {
 // old by the time both have answered (C6, P6). The start is on disk before
 // it is made (rule 4); its context ends at the lease's stop or on a cancel.
 func (a *Agent) autoStartGuard(ctx context.Context) (context.Context, func(error), error) {
+	// D33: only a container that runs the start gate keeps a start that the
+	// engine carries out late, or that another made, from running Synapse.
+	if problem, err := a.synapseStartGate(ctx); err != nil || problem != "" {
+		if err != nil {
+			return nil, nil, fmt.Errorf("the Synapse container's start gate could not be checked: %w", err)
+		}
+		a.warn.set(wStartGate, startGateMessage(problem, true))
+		return nil, nil, errors.New("the Synapse container does not run synha's start gate: " + problem)
+	}
+	a.warn.clear(wStartGate)
 	a.refreshStartAnswers(ctx)
 	var allow *serve.AllowStart
 	for _, act := range a.serveApply(serve.StartRequest{}) {
@@ -348,6 +382,13 @@ func (a *Agent) autoStartGuard(ctx context.Context) (context.Context, func(error
 		a.serveStep(ctx, serve.StartResult{Op: allow.Op, NotSent: true})
 		return nil, nil, fmt.Errorf("the start could not be recorded in the local state file: %w", err)
 	}
+	// The token last, right before the engine is asked (D33).
+	if err := a.writeStartToken(allow.NotAfter, allow.Epoch, allow.Nonce); err != nil {
+		a.warn.set(wStartToken, "Synapse's start token could not be written ("+err.Error()+"), so Synapse is not started")
+		a.serveStep(ctx, serve.StartResult{Op: allow.Op, NotSent: true})
+		return nil, nil, err
+	}
+	a.warn.clear(wStartToken)
 	sctx, cancel := context.WithDeadline(ctx, a.monoTime(allow.Until))
 	a.am.mu.Lock()
 	a.am.startCancel = cancel

@@ -17,12 +17,18 @@ type Warning struct {
 // Warning keys. A key names one source of warnings; setting it replaces
 // that source's previous message.
 const (
-	wState           = "state"
-	wPeerRegistry    = "peer.registry"
-	wFence           = "fence"
-	wOverride        = "fence.override"
-	wSynapse         = "synapse"
-	wMisconfigured   = "synapse.misconfigured"
+	wState         = "state"
+	wPeerRegistry  = "peer.registry"
+	wFence         = "fence"
+	wOverride      = "fence.override"
+	wSynapse       = "synapse"
+	wMisconfigured = "synapse.misconfigured"
+	// wStartGate: the Synapse container does not run the start gate (D33);
+	// wStartToken and wStartTokenDel: the start token could not be written,
+	// or deleted.
+	wStartGate       = "synapse.start_gate"
+	wStartToken      = "synapse.start_token"
+	wStartTokenDel   = "synapse.start_token_delete"
 	wPostgres        = "postgres"
 	wPGMisconfigured = "postgres.misconfigured"
 	wAnomaly         = "postgres.anomaly"

@@ -27,10 +27,10 @@
 //     this node knows of, over no record at all.
 //  4. A release is a CAS over this node's own record, written only when
 //     Synapse is confirmed stopped (a stop or an observation that began
-//     after the last start's result and after the doubt window of a start
-//     that returned an error had closed: a stop inside the window does not
-//     show that the engine will not carry the start out after it), no start
-//     is in flight or in doubt, and the record's wait is over. A record that was given up is never
+//     after the last start's result and after the start token was gone: a
+//     stop made while a token exists does not show that no start comes up
+//     after it), no start is in flight or in doubt, and the record's wait is
+//     over. A record that was given up is never
 //     served under again; serving again takes a new claim.
 //  5. A Synapse found running at process start is kept only if the state
 //     file shows this node's record, confirmed recently enough on the boot
@@ -47,6 +47,21 @@
 // The lease (D20): a record this node holds may be served until
 // confirmed + L - stop budget, on the monotonic and on the wall clock, where
 // confirmed is the start of the last read or write that showed it.
+//
+// The start token (D33): a granted start comes with a token, which the caller
+// writes right before it asks the engine to start Synapse. It allows a start
+// until the lease's stop at the grant (NotAfter, wall clock), and Synapse's
+// container starts Synapse only while a token exists whose time has not
+// passed. So any start, the engine's late one of a request that returned an
+// error or one made by anything else, brings Synapse up only while this
+// node's lease allowed a start. A start is in doubt while one is in flight or
+// a token may exist: until the caller confirms the token deleted, or a step
+// finds its time past (plus TokenMargin). The token is deleted, with no start
+// in flight, when its start failed or was not made, and whenever Synapse may
+// not run; a delete that fails is tried again a second later, and the time in
+// the token is the backstop. No start is granted while a delete is asked
+// for. What was learnt of Synapse while a token existed does not count once
+// it is gone (startSeq advances, "down" is forgotten).
 package serve
 
 import (
@@ -71,9 +86,10 @@ type Params struct {
 	// how old Patroni's yes and Postgres's "accepts writes" may be at a start
 	// or a claim.
 	StartMargin, Fresh time.Duration
-	// DoubtWindow is how long after a start request returned an error the
-	// engine may still carry it out.
-	DoubtWindow time.Duration
+	// TokenMargin is how long after a start token's time a start that read
+	// it may still be coming up (the container reads the token once, at its
+	// start, with the same wall clock).
+	TokenMargin time.Duration
 	// PersistEvery is how often a renewed confirmation is written.
 	PersistEvery time.Duration
 	// ManualFloor is the epoch of a manual-mode state file (a migrated node).
@@ -145,8 +161,8 @@ type Persisted struct {
 	// for the next one. Known: a record existed that this node knows of.
 	Highest uint64 `json:"highest,omitempty"`
 	Known   bool   `json:"known,omitempty"`
-	// StartInDoubt: a start of Synapse is in flight or may still be carried
-	// out by the engine.
+	// StartInDoubt: a start of Synapse is in flight, or failed and its start
+	// token may still exist (D33).
 	StartInDoubt bool `json:"start_in_doubt,omitempty"`
 	// Lost says why the store is held as lost, since LostAt.
 	Lost   string    `json:"lost,omitempty"`
@@ -159,11 +175,16 @@ type Persisted struct {
 type Event interface{ event() }
 
 // Start is the process's start, with the persisted state, a token unique to
-// the process (the nonces' prefix), and whether Synapse runs now.
+// the process (the nonces' prefix), and whether Synapse runs now. Before it,
+// the caller deletes any start token an earlier process left: TokenGone when
+// that was confirmed (and only then is SynapseRunning observed), else
+// TokenUntil is the token's time when it could be read (zero: not known).
 type Start struct {
 	Disk           Persisted
 	Token          string
 	SynapseRunning bool
+	TokenGone      bool
+	TokenUntil     time.Time
 }
 
 // Read is a linearizable read of the record and Patroni's lock, begun at At.
@@ -227,8 +248,8 @@ type Postgres struct {
 
 // Synapse is an observation of the engine, begun when StartSeq was Seq. One
 // that began before a start was granted, before its result came in, or before
-// a doubt window closed says nothing about Synapse after that (Seq no longer
-// matches).
+// the start token was gone says nothing about Synapse after that (Seq no
+// longer matches).
 type Synapse struct {
 	Running bool
 	Seq     uint64
@@ -267,6 +288,13 @@ type StoreLost struct{ Why string }
 // Floor is the highest epoch any data node knew.
 type StoreAccepted struct{ Floor uint64 }
 
+// TokenDeleted is the outcome of DeleteToken Gen: OK when the token is
+// confirmed gone (deleted, or not there) and the deletion is durable.
+type TokenDeleted struct {
+	Gen uint64
+	OK  bool
+}
+
 // Tick is time passing.
 type Tick struct{}
 
@@ -283,6 +311,7 @@ func (GiveUp) event()        {}
 func (Resume) event()        {}
 func (StoreLost) event()     {}
 func (StoreAccepted) event() {}
+func (TokenDeleted) event()  {}
 func (Tick) event()          {}
 
 // --- actions ------------------------------------------------------------------
@@ -319,10 +348,15 @@ type ReadStore struct{}
 // StopSynapse asks for Synapse to be stopped now.
 type StopSynapse struct{ Why string }
 
-// AllowStart grants the start Op, to be cancelled at Until (mono).
+// AllowStart grants the start Op, to be cancelled at Until (mono). The caller
+// writes the start token (NotAfter, Epoch, Nonce) before it asks the engine;
+// when that fails, it does not ask and reports StartResult NotSent.
 type AllowStart struct {
-	Op    uint64
-	Until time.Duration
+	Op       uint64
+	Until    time.Duration
+	NotAfter time.Time
+	Epoch    uint64
+	Nonce    string
 }
 
 // RefuseStart refuses a start.
@@ -330,6 +364,10 @@ type RefuseStart struct{ Why string }
 
 // CancelStart asks for a start in flight to be cancelled.
 type CancelStart struct{}
+
+// DeleteToken asks for the start token to be deleted durably; the outcome
+// comes back as TokenDeleted Gen.
+type DeleteToken struct{ Gen uint64 }
 
 func (Persist) action()     {}
 func (Claim) action()       {}
@@ -339,6 +377,7 @@ func (StopSynapse) action() {}
 func (AllowStart) action()  {}
 func (RefuseStart) action() {}
 func (CancelStart) action() {}
+func (DeleteToken) action() {}
 
 // --- state --------------------------------------------------------------------
 
@@ -414,22 +453,33 @@ type State struct {
 	// hold: no claim before then (mono).
 	hold time.Duration
 	// startSeq advances when a start is granted, when its result comes in
-	// and when a doubt window closes: an observation or a stop counts only
+	// and when the start token is gone: an observation or a stop counts only
 	// when none of these happened after it began. starting is set while a
-	// start is in flight (startOp). window: a doubt window is open, in which
-	// the engine may still carry out a start whose request returned an error
-	// (or one an earlier process left in doubt); it closes at the first step
-	// at or after doubtUntil (mono).
-	startSeq   uint64
-	starting   bool
-	startOp    uint64
-	window     bool
-	doubtUntil time.Duration
+	// start is in flight (startOp).
+	startSeq uint64
+	starting bool
+	startOp  uint64
+	// tok is the start token this node may have on disk (D33).
+	tok token
 	// down: Synapse was confirmed down by a stop or an observation that
-	// began after the last start's result and after the last doubt window.
+	// began after the last start's result and after the token was gone.
 	down bool
 	// persistedAt is the mono time of the confirmation last persisted.
 	persistedAt time.Duration
+}
+
+// token is a start token that may exist: from a grant, or found at process
+// start, until confirmed deleted or past its time.
+type token struct {
+	live bool
+	gen  uint64
+	// until is the token's time (wall); zero when not known.
+	until time.Time
+	// dead: its start failed or was not made, so it is to be deleted.
+	dead bool
+	// asked: a DeleteToken is out; retryAt: when a failed one is asked again.
+	asked   bool
+	retryAt time.Duration
 }
 
 func (s State) clone() State {
@@ -535,9 +585,13 @@ func (s State) NeedStop(now Clock) bool {
 	return s.started && !s.MayRun(now) && (!s.down || s.InDoubt(now))
 }
 
-// InDoubt reports whether a start is in flight or may still be carried out:
-// until a step at or after the doubt window's end has closed it.
-func (s State) InDoubt(now Clock) bool { return s.starting || s.window || now.Mono < s.doubtUntil }
+// InDoubt reports whether a start is in flight or may still bring Synapse up:
+// while a start token may exist, until it is confirmed deleted or a step
+// finds its time past.
+func (s State) InDoubt(now Clock) bool { return s.starting || s.tok.live }
+
+// TokenLive reports whether a start token may exist.
+func (s State) TokenLive() bool { return s.tok.live }
 
 // Next is how long until MayRun or NeedStop can change with time alone (a
 // lease's stop, a wait's end, a doubt's end); an hour when nothing is due.
@@ -556,7 +610,12 @@ func (s State) Next(now Clock) time.Duration {
 		}
 		due(m.wait)
 	}
-	due(s.doubtUntil)
+	if s.tok.live && !s.tok.until.IsZero() {
+		due(now.Mono + s.tok.until.Add(s.p.TokenMargin).Sub(now.Wall.Round(0)))
+	}
+	if s.tok.live && !s.tok.asked {
+		due(s.tok.retryAt)
+	}
 	return next
 }
 
@@ -574,8 +633,8 @@ func (s State) AnswerAge(now Clock) (patroni, postgres time.Duration) {
 }
 
 // StartSeq is what observations and stops carry: the value when they began.
-// It advances when a start is granted, when its result comes in and when a
-// doubt window closes, so that nothing begun before counts after.
+// It advances when a start is granted, when its result comes in and when the
+// start token is gone, so that nothing begun before counts after.
 func (s State) StartSeq() uint64 { return s.startSeq }
 
 // Starting reports whether a start is in flight.
@@ -690,6 +749,15 @@ func Step(s State, now Clock, e Event) (State, []Action) {
 			acts = append(acts, Persist{s.disk})
 		}
 		acts = append(acts, s.giveUp(now, "the coordination store is held as lost: "+e.Why)...)
+	case TokenDeleted:
+		if t := &s.tok; t.live && t.asked && e.Gen == t.gen {
+			t.asked = false
+			if e.OK {
+				s.tokenGone()
+			} else {
+				t.retryAt = now.Mono + time.Second
+			}
+		}
 	case StoreAccepted:
 		// What was read before is of another store: nothing is written
 		// before a read of this one.
@@ -738,10 +806,11 @@ func (s *State) start(now Clock, e Start) []Action {
 			Lost: e.Disk.Lost, LostAt: e.Disk.LostAt}
 	}
 	var acts []Action
-	if s.disk.StartInDoubt {
-		// An earlier process's start may still be carried out: what the
-		// engine reports now does not count after the window either.
-		s.doubtUntil, s.window = now.Mono+s.p.DoubtWindow, true
+	if !e.TokenGone {
+		// An earlier process's start token may still exist: a start may
+		// bring Synapse up until it is deleted or its time has passed, and
+		// what the engine reports now does not count after that.
+		s.tok = token{live: true, until: e.TokenUntil.Round(0), dead: true}
 	}
 	s.down = !e.SynapseRunning
 	if age, ok := s.keepable(now); e.SynapseRunning && ok {
@@ -991,6 +1060,12 @@ func (s *State) giveUp(now Clock, why string) []Action {
 	if s.starting {
 		acts = append(acts, CancelStart{})
 	}
+	if t := &s.tok; t.live && !s.starting && !t.asked && now.Mono >= t.retryAt && !s.MayRun(now) {
+		// The token before the stop (D33): once it is gone, no start brings
+		// Synapse up again after the stop.
+		t.asked = true
+		acts = append(acts, DeleteToken{Gen: t.gen})
+	}
 	if s.NeedStop(now) {
 		acts = append(acts, StopSynapse{why})
 	}
@@ -998,7 +1073,11 @@ func (s *State) giveUp(now Clock, why string) []Action {
 }
 
 func (s *State) onStartRequest(now Clock) (State, []Action) {
-	if why := s.startBlocker(now); why != "" {
+	why := s.startBlocker(now)
+	if why == "" && s.tok.asked {
+		why = "the start token of an earlier start is being deleted"
+	}
+	if why != "" {
 		return *s, []Action{RefuseStart{why}}
 	}
 	// Rule 4's "no start in doubt" needs the start on disk before it is
@@ -1012,7 +1091,13 @@ func (s *State) onStartRequest(now Clock) (State, []Action) {
 	if !wall.IsZero() {
 		until = min(until, now.Mono+wall.Sub(now.Wall.Round(0)))
 	}
-	return *s, []Action{Persist{s.disk}, AllowStart{Op: s.startOp, Until: until}}
+	// The token allows a start until the lease's stop, whichever clock ends
+	// it first, as wall time: the container has only the wall clock.
+	notAfter := now.Wall.Round(0).Add(until - now.Mono)
+	s.tok = token{live: true, gen: s.tok.gen + 1, until: notAfter}
+	m := s.mine
+	return *s, []Action{Persist{s.disk}, AllowStart{Op: s.startOp, Until: until, NotAfter: notAfter,
+		Epoch: m.rec.Epoch, Nonce: m.rec.Nonce}}
 }
 
 func (s *State) onStartResult(now Clock, e StartResult) []Action {
@@ -1024,29 +1109,46 @@ func (s *State) onStartResult(now Clock, e StartResult) []Action {
 	s.startSeq++
 	switch {
 	case e.NotSent:
-		// The engine was not asked: as if never granted.
-		s.down = true
+		// The engine was not asked: as if never granted. The token may
+		// have been written, and is deleted.
+		s.down, s.tok.dead = true, true
 	case !e.Started:
-		// A start that returned an error may still be carried out, at any
-		// time in the window: a stop made in it does not show that Synapse
-		// stays down after it.
-		s.doubtUntil, s.window = max(s.doubtUntil, now.Mono+s.p.DoubtWindow), true
+		// A start that returned an error may still be carried out by the
+		// engine: the token is deleted, after which it cannot bring Synapse
+		// up, and until then a stop does not show that Synapse stays down.
+		s.tok.dead = true
 	}
 	return nil
+}
+
+// tokenGone records that the start token is gone. What was learnt of Synapse
+// while it existed does not count (found by the model check: a start can
+// come up after the last stop made then).
+func (s *State) tokenGone() {
+	s.tok = token{gen: s.tok.gen}
+	s.down = false
+	s.startSeq++
 }
 
 // decide makes the writes the state calls for: a release (rule 4) or a claim
 // (rules 1 to 3), never both, and nothing while a write is in flight.
 func (s *State) decide(now Clock) []Action {
 	var acts []Action
-	if s.window && !s.starting && now.Mono >= s.doubtUntil {
-		// The window closes: the engine can no longer carry the start out.
-		// What was learnt while it could does not count (found by the model
-		// check): the start may have been carried out after the last stop.
-		s.window, s.down = false, false
-		s.startSeq++
+	if t := &s.tok; t.live && !s.starting && !t.until.IsZero() && !now.Wall.Round(0).Before(t.until.Add(s.p.TokenMargin)) {
+		// Its time has passed: no start can bring Synapse up with it now.
+		s.tokenGone()
 	}
-	if s.disk.StartInDoubt && !s.InDoubt(now) {
+	if t := &s.tok; t.live && !s.starting && !t.asked && now.Mono >= t.retryAt && (t.dead || !s.MayRun(now)) {
+		// Never while a start is in flight: its token may not be written
+		// yet, and a delete before the write would prove nothing. A start in
+		// flight is cancelled instead, and its failure leads here.
+		t.asked = true
+		acts = append(acts, DeleteToken{Gen: t.gen})
+	}
+	if s.disk.StartInDoubt && !s.starting && (!s.tok.live || !s.tok.dead) {
+		// The start's outcome is known: it succeeded, or its token is gone.
+		// (A token that lives on after a start that succeeded leaves the
+		// start in doubt for releases and claims, not for rule 5.)
 		s.disk.StartInDoubt = false
 		acts = append(acts, Persist{s.disk})
 	}

@@ -210,6 +210,7 @@ func witnessConfig(t *testing.T) config.Config {
 	cfg := config.Default()
 	cfg.NodeID = "w"
 	cfg.StateDir = filepath.Join(dir, "state")
+	cfg.Synapse.StartTokenDir = filepath.Join(dir, "synapse-start")
 	cfg.ClusterTokenFile = filepath.Join(dir, "cluster-token")
 	cfg.Listen.Control = filepath.Join(dir, "ctl.sock")
 	autoConfig(&cfg, config.ModeWitness)

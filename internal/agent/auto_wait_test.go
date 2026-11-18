@@ -8,7 +8,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -225,10 +227,11 @@ func TestAutoHealthRestartsCountWhenTheCheckTimesOut(t *testing.T) {
 	}
 }
 
-// P1: a start request that returned an error may still be carried out by
-// the engine. For the window after it, the record is not released, a stop
-// is issued whatever the engine reports, and the guard stops a Synapse that
-// comes up late.
+// P1 and D33: a start request that returned an error may still be carried
+// out by the engine. Its start token is deleted at once, so the late start
+// finds none and the container exits before Synapse runs; until the delete
+// is confirmed, nothing is released and a stop is issued whatever the engine
+// reports; after it, the record is released without the fixed 30 s window.
 func TestAutoUncertainStartIsStoppedAndNotReleased(t *testing.T) {
 	aw := newAutoWorld(t)
 	a := aw.addData("a", autoOpts{leader: true})
@@ -245,6 +248,9 @@ func TestAutoUncertainStartIsStoppedAndNotReleased(t *testing.T) {
 	if a.synapseRunning() {
 		t.Fatal("the start was expected to fail")
 	}
+	if _, err := os.Stat(filepath.Join(a.cfg.Synapse.StartTokenDir, startTokenFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the failed start's token is still there: %v", err)
+	}
 	failedAt := aw.clock.now()
 	// Patroni hands the lock to b.
 	aw.makeReplica("a")
@@ -252,27 +258,70 @@ func TestAutoUncertainStartIsStoppedAndNotReleased(t *testing.T) {
 	aw.clock.advance(time.Second)
 	mark := aw.mark()
 	_ = autoTick(t, a)
-	if !hasEvent(aw.eventsSince(mark), "a:synapse.stop") {
-		t.Fatalf("no stop although a start may still be carried out:\n%s", strings.Join(aw.eventsSince(mark), "\n"))
+	// The engine carries out the start now: the gate finds no token.
+	_ = a.eng.Start(ctx, "synapse")
+	if a.synapseRunning() || !hasEvent(aw.eventsSince(mark), "a:synapse.gate-refused") {
+		t.Fatalf("the late start ran Synapse:\n%s", strings.Join(aw.eventsSince(mark), "\n"))
 	}
-	if r := aw.etcd.record(); r.Released {
-		t.Fatal("released while a start of Synapse may still be carried out")
-	}
-	_ = a.fake.Start(ctx, "synapse") // the engine carries out the start
 	a.agent().guardOnce(ctx)
-	if a.synapseRunning() {
-		t.Fatal("the guard did not stop a Synapse that the uncertain start brought up")
-	}
 	released := time.Time{}
-	for i := 0; i < 45 && released.IsZero(); i++ {
+	for i := 0; i < 10 && released.IsZero(); i++ {
 		aw.clock.advance(time.Second)
 		_ = autoTick(t, a)
 		if aw.etcd.record().Released {
 			released = aw.clock.now()
 		}
 	}
-	if released.IsZero() || released.Before(failedAt.Add(startDoubtWindow)) {
-		t.Fatalf("released %v after the failed start, want after %v", released.Sub(failedAt), startDoubtWindow)
+	if released.IsZero() || released.Sub(failedAt) > 5*time.Second {
+		t.Fatalf("released %v after the failed start, want within a few ticks once its token is gone", released.Sub(failedAt))
+	}
+}
+
+// D33: when the failed start's token cannot be deleted, the start stays in
+// doubt until the token's time has passed: no release before then, and the
+// late start still runs Synapse only before that time.
+func TestAutoUndeletableTokenHoldsTheReleaseUntilItsTime(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	aw := newAutoWorld(t)
+	a := aw.addData("a", autoOpts{leader: true})
+	aw.addData("b", autoOpts{})
+	serving(t, aw, a)
+	a.fake.SetRunning("synapse", false)
+	aw.inject("a", "synapse.start", false)
+	dir := a.cfg.Synapse.StartTokenDir
+	// The start's token is written, then the directory becomes read-only:
+	// the delete after the failure fails.
+	a.eng.pre = func(cid, verb string) {
+		if cid == "synapse" && verb == "start" {
+			_ = os.Chmod(dir, 0o500)
+		}
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	aw.clock.advance(time.Second)
+	_ = autoTick(t, a)
+	a.eng.pre = nil
+	until, ok := a.agent().startTokenUntil()
+	if !ok {
+		t.Fatal("setup: no token left behind")
+	}
+	aw.makeReplica("a")
+	aw.makeLeader("b")
+	for aw.clock.now().Before(until.Add(startTokenMargin)) {
+		aw.clock.advance(500 * time.Millisecond)
+		_ = autoTick(t, a)
+		if aw.etcd.record().Released && aw.clock.now().Before(until.Add(startTokenMargin)) {
+			t.Fatalf("released %v before the undeletable token's time", until.Sub(aw.clock.now()))
+		}
+	}
+	_ = os.Chmod(dir, 0o700)
+	for i := 0; i < 5 && !aw.etcd.record().Released; i++ {
+		aw.clock.advance(time.Second)
+		_ = autoTick(t, a)
+	}
+	if !aw.etcd.record().Released {
+		t.Fatal("not released after the token's time")
 	}
 }
 
@@ -487,9 +536,19 @@ func TestAutoGiveUpCancelsAStartInFlight(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("the start's context outlived the give-up")
 	}
+	// D33: while the start is in flight its token is not deleted (it may not
+	// be written yet); once its result is in, it is, and the start is no
+	// longer in doubt: a start the engine carries out now finds no token.
+	if _, ok := ag.startTokenUntil(); !ok || !ag.serveState().InDoubt(ag.serveClock()) {
+		t.Fatal("the token of a start in flight is gone, or the start is not in doubt")
+	}
 	done(sctx.Err())
-	if !ag.serveState().InDoubt(ag.serveClock()) {
-		t.Fatal("a cancelled start is not in doubt")
+	if _, ok := ag.startTokenUntil(); ok || ag.serveState().InDoubt(ag.serveClock()) {
+		t.Fatal("the cancelled start's token is still there, or the start is still in doubt")
+	}
+	_ = a.eng.Start(ctx, "synapse")
+	if a.synapseRunning() {
+		t.Fatal("a start carried out after the cancel ran Synapse")
 	}
 }
 

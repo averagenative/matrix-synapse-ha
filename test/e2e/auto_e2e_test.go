@@ -60,6 +60,7 @@ func TestE2EAutoFailover(t *testing.T) {
 		{"LeaderSiteLost", c.leaderSiteLost},
 		{"OldLeaderReturns", c.oldLeaderReturns},
 		{"TakeoverWaitAgentRestart", c.takeoverWaitAgentRestart},
+		{"OperatorStartsSynapse", c.operatorStartsSynapse},
 		{"StandbySiteLost", c.standbySiteLost},
 		{"WitnessLost", c.witnessLost},
 		{"LeaderIsolated", c.leaderIsolated},

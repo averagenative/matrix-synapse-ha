@@ -150,6 +150,7 @@ func (a *app) runChecks(ctx context.Context, needPatroni bool) []checkRow {
 
 	rows = append(rows, patroniChecks(ctx, cfg, rt.Secrets, needPatroni)...)
 	rows = append(rows, postgresChecks(ctx, cfg, rt.Secrets, manual)...)
+	rows = append(rows, startGateRow(ctx, cfg))
 	return rows
 }
 

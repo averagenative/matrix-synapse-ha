@@ -50,6 +50,8 @@ type Manager struct {
 
 	mu       sync.Mutex
 	sessions map[string]*Session // by database
+	// backoff is shared by the sessions: one Postgres for all of them.
+	backoff sharedBackoff
 	// held, when set, says why queries are not attempted now (see Hold).
 	held string
 }
@@ -256,6 +258,9 @@ func (m *Manager) session(st engine.Streamer, db string) *Session {
 	s := m.sessions[db]
 	if s == nil {
 		s = NewSession(st, m.opts.Superuser, db)
+		// One Postgres: while one session cannot connect, the others do not
+		// try either (each attempt is an exec).
+		s.shared = &m.backoff
 		m.sessions[db] = s
 	}
 	return s

@@ -134,6 +134,12 @@ type Synapse struct {
 	// StartupGrace is how long Synapse may take to become healthy after a
 	// start before failures count.
 	StartupGrace time.Duration `yaml:"startup_grace"`
+	// StartTokenDir is the directory where the agent writes Synapse's start
+	// token (design D33), as the agent sees it. The Synapse container mounts
+	// the same directory, read-only, at the same path, and its entrypoint
+	// (deploy/compose/synapse-start.sh) starts Synapse only with a valid
+	// token.
+	StartTokenDir string `yaml:"start_token_dir"`
 }
 
 // Postgres configures access to the local Postgres container.
@@ -245,6 +251,7 @@ func Default() Config {
 			HealthInterval: 10 * time.Second,
 			HealthFailures: 3,
 			StartupGrace:   2 * time.Minute,
+			StartTokenDir:  "/synha-start",
 		},
 		Postgres: Postgres{
 			ContainerRef:            ContainerRef{Container: "synapse-postgres"},

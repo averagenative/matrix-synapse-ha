@@ -87,6 +87,7 @@ apply.
 | `synapse.health_interval` | `10s` | The time between health checks. |
 | `synapse.health_failures` | `3` | The number of failed checks in a row after which the agent restarts Synapse in place. Must be at least 1. |
 | `synapse.startup_grace` | `2m` | How long Synapse can take to become healthy after a start before failed checks count. |
+| `synapse.start_token_dir` | `/synha-start` | Where the agent writes Synapse's start token, as the agent sees it. The Synapse container mounts the same directory read-only at the same path, and its entrypoint (`deploy/compose/synapse-start.sh`) starts Synapse only with a valid token (design D33). |
 
 ## `postgres`
 

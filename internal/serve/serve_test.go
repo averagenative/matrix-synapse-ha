@@ -8,16 +8,19 @@ import (
 )
 
 var params = Params{Node: "a", Lease: 15 * time.Second, Slack: 2 * time.Second, StopBudget: 3 * time.Second,
-	StartMargin: time.Second, Fresh: 3 * time.Second, DoubtWindow: 30 * time.Second, PersistEvery: 5 * time.Second}
+	StartMargin: time.Second, Fresh: 3 * time.Second, TokenMargin: time.Second, PersistEvery: 5 * time.Second}
 
 // rig drives one machine with a clock. acts are the last step's actions,
-// all every action since the last take.
+// all every action since the last take. Like the agent, it deletes the start
+// token at a process start (Start.TokenGone) and answers every DeleteToken
+// as done, unless rawStart or keepTokens is set.
 type rig struct {
-	t    *testing.T
-	s    State
-	now  Clock
-	acts []Action
-	all  []Action
+	t                    *testing.T
+	s                    State
+	now                  Clock
+	acts                 []Action
+	all                  []Action
+	rawStart, keepTokens bool
 }
 
 func newRig(t *testing.T) *rig {
@@ -33,8 +36,22 @@ func (r *rig) adv(d time.Duration) {
 
 func (r *rig) step(e Event) []Action {
 	r.t.Helper()
+	if st, ok := e.(Start); ok && !r.rawStart {
+		st.TokenGone = true
+		e = st
+	}
 	r.s, r.acts = Step(r.s, r.now, e)
 	r.all = append(r.all, r.acts...)
+	if !r.keepTokens {
+		for _, a := range r.acts {
+			if d, ok := a.(DeleteToken); ok {
+				var more []Action
+				r.s, more = Step(r.s, r.now, TokenDeleted{Gen: d.Gen, OK: true})
+				r.acts = append(r.acts, more...)
+				r.all = append(r.all, more...)
+			}
+		}
+	}
 	return r.acts
 }
 
@@ -323,6 +340,7 @@ func TestReleaseConditions(t *testing.T) {
 	})
 	t.Run("start in doubt", func(t *testing.T) {
 		r := newRig(t)
+		r.keepTokens = true
 		r.start(Persisted{}, false)
 		r.claimed(nil, 0, 1)
 		r.yes()
@@ -330,29 +348,43 @@ func TestReleaseConditions(t *testing.T) {
 		a, _ := find[AllowStart](r.step(StartRequest{}))
 		r.all = nil
 		r.step(Patroni{Answer: No})
+		if _, ok := take[DeleteToken](r); ok {
+			t.Fatal("the token is deleted while its start is in flight (it may not be written yet)")
+		}
 		r.step(Stopped{Seq: r.s.StartSeq()}) // a stop during the start: does not count
 		r.step(StartResult{Op: a.Op, Started: false})
+		d, ok := take[DeleteToken](r)
+		if !ok {
+			t.Fatal("the failed start's token is not deleted")
+		}
 		r.step(Stopped{Seq: r.s.StartSeq()})
 		if !r.s.NeedStop(r.now) {
 			t.Fatal("a failed start in doubt is not stopped again")
 		}
-		r.adv(params.DoubtWindow - time.Second)
-		r.step(Tick{})
 		if _, ok := take[Release](r); ok {
-			t.Fatal("released while a start was in flight or in doubt")
+			t.Fatal("released while the failed start's token may exist")
 		}
-		// The window closes: the stops made in it do not count (the engine
-		// may have carried the start out after the last of them).
+		// The delete fails: tried again a second later; still in doubt.
+		r.step(TokenDeleted{Gen: d.Gen})
+		r.step(Tick{})
+		if _, ok := take[DeleteToken](r); ok {
+			t.Fatal("a failed delete is tried again at once")
+		}
 		r.adv(time.Second)
-		r.step(Tick{})
-		if _, ok := take[Release](r); ok {
-			t.Fatal("released on a stop made in the doubt window")
+		d, ok = find[DeleteToken](r.step(Tick{}))
+		if !ok || !r.s.InDoubt(r.now) {
+			t.Fatalf("no second delete, or not in doubt: %v", r.acts)
 		}
-		if !r.s.NeedStop(r.now) {
-			t.Fatal("not stopped again after the window")
+		// Confirmed gone: the stops made while it existed do not count.
+		r.step(TokenDeleted{Gen: d.Gen, OK: true})
+		if _, ok := take[Release](r); ok {
+			t.Fatal("released on a stop made while the token existed")
+		}
+		if r.s.InDoubt(r.now) || !r.s.NeedStop(r.now) {
+			t.Fatal("still in doubt, or not stopped again, once the token is gone")
 		}
 		if !has[Release](r.step(Stopped{Seq: r.s.StartSeq()})) {
-			t.Fatal("no release after a stop begun after the doubt")
+			t.Fatal("no release after a stop begun after the token was gone")
 		}
 	})
 	t.Run("wait not over", func(t *testing.T) {
@@ -609,14 +641,15 @@ func TestKeptLeaseEndsBeforeTheClaim(t *testing.T) {
 	r.started()
 }
 
-// Found by the model check (TestModelScenarioLateStartAfterTheLastStop): a
-// start that returned an error is carried out by the engine late in its doubt
-// window, after the last stop the guard made in it. A "down" learnt while the
-// engine could still carry the start out does not count after the window: no
-// release before a stop or an observation begun after it, and Synapse is to be
-// stopped until then.
+// Found by the model check (TestModelScenarioLateStartAfterTheLastStop), as
+// D33 has it: a start returns an error, and its token cannot be deleted, so
+// a start the engine carries out late may bring Synapse up until the token's
+// time. A "down" learnt while the token existed does not count after it: no
+// release before a stop or an observation begun after it, and Synapse is to
+// be stopped until then.
 func TestLateStartAfterTheLastStop(t *testing.T) {
 	r := newRig(t)
+	r.keepTokens = true
 	r.start(Persisted{}, false)
 	c := r.claimed(nil, 0, 1)
 	r.yes()
@@ -625,69 +658,181 @@ func TestLateStartAfterTheLastStop(t *testing.T) {
 	if !ok {
 		t.Fatalf("start refused: %v", r.acts)
 	}
-	// The engine's answer is an error: it may still carry the start out.
+	// The token allows a start until the lease's stop.
+	if want := r.now.Wall.Add(params.Lease - params.StopBudget); !a.NotAfter.Equal(want) || a.Epoch != 1 || a.Nonce != c.Record.Nonce {
+		t.Fatalf("token %v epoch %d nonce %q, want until %v under %+v", a.NotAfter, a.Epoch, a.Nonce, want, c.Record)
+	}
 	r.step(StartResult{Op: a.Op, Started: false})
+	failDeletes := func() {
+		for {
+			d, ok := take[DeleteToken](r)
+			if !ok {
+				return
+			}
+			r.step(TokenDeleted{Gen: d.Gen})
+		}
+	}
+	failDeletes()
 	// The lock leaves this node: the record is given up.
 	r.adv(time.Second)
 	r.read(&c.Record, 1, "")
-	if !r.s.NeedStop(r.now) {
-		t.Fatal("not to be stopped after the give-up")
-	}
-	// The guard stops Synapse once a second through the window, and each stop
-	// is reported.
-	var seqInWindow uint64
-	for r.now.Mono < params.DoubtWindow-time.Second {
+	// The guard stops Synapse once a second while the token exists; every
+	// delete fails.
+	var seqBefore uint64
+	for r.now.Wall.Before(a.NotAfter.Add(params.TokenMargin - time.Second)) {
 		r.adv(time.Second)
-		seqInWindow = r.s.StartSeq()
-		r.step(Stopped{Seq: seqInWindow})
+		r.step(Tick{})
+		failDeletes()
+		if !r.s.NeedStop(r.now) {
+			t.Fatalf("not to be stopped at %v while the token exists", r.now.Mono)
+		}
+		seqBefore = r.s.StartSeq()
+		r.step(Stopped{Seq: seqBefore})
 		if _, ok := take[Release](r); ok {
-			t.Fatalf("released during the doubt window, at %s", r.now.Mono)
+			t.Fatalf("released at %v while the token exists", r.now.Mono)
 		}
 	}
-	// The engine carries the start out now, after the last stop: Synapse runs.
-	// The tick's first event after the window is its read.
+	// The engine carried the start out after the last stop, before the
+	// token's time: Synapse runs. The tick's first event after it is a read.
 	r.adv(1500 * time.Millisecond)
 	r.all = nil
 	r.read(&c.Record, 1, "")
 	if _, ok := take[Release](r); ok {
-		t.Fatal("released after the doubt window on a down learnt in it, while the late start may run")
+		t.Fatal("released on a down learnt while the token existed")
 	}
-	if !r.s.NeedStop(r.now) {
-		t.Fatal("not to be stopped after the window, although nothing begun since has shown Synapse down")
+	if r.s.InDoubt(r.now) || !r.s.NeedStop(r.now) {
+		t.Fatal("in doubt after the token's time, or not to be stopped although nothing begun since has shown Synapse down")
 	}
-	// An observation begun in the window and reported after it says nothing.
-	r.step(Synapse{Running: false, Seq: seqInWindow})
+	r.step(Synapse{Running: false, Seq: seqBefore})
 	if _, ok := take[Release](r); ok {
-		t.Fatal("released on an observation begun in the doubt window")
+		t.Fatal("released on an observation begun while the token existed")
 	}
-	// One begun after the window that finds Synapse down allows the release.
 	r.step(Synapse{Running: false, Seq: r.s.StartSeq()})
 	if _, ok := take[Release](r); !ok {
 		t.Fatalf("no release after a fresh observation: %v (%s)", r.all, r.s.WhyNot(r.now))
 	}
 }
 
-// The same after an agent restart that finds a start in doubt in the state
-// file: what the engine reported at the start does not count after the
-// window, so nothing is claimed before an observation begun after it.
+// After an agent restart whose delete of the earlier process's token failed:
+// a start may bring Synapse up until the token's time, so nothing is claimed
+// before that and an observation begun after it. A token whose time could not
+// be read holds the doubt until a delete is confirmed.
 func TestLateStartAfterARestartInDoubt(t *testing.T) {
-	r := newRig(t)
-	r.step(Start{Disk: Persisted{Version: Version, StartInDoubt: true}, Token: "p1", SynapseRunning: false})
-	r.yes()
-	r.read(nil, 0, "a")
-	if _, ok := take[Claim](r); ok {
-		t.Fatal("claimed while the earlier process's start may still be carried out")
+	for _, known := range []bool{true, false} {
+		t.Run(fmt.Sprintf("time known %v", known), func(t *testing.T) {
+			r := newRig(t)
+			r.rawStart, r.keepTokens = true, true
+			st := Start{Disk: Persisted{Version: Version, StartInDoubt: true}, Token: "p1"}
+			if known {
+				st.TokenUntil = r.now.Wall.Add(5 * time.Second)
+			}
+			if _, ok := find[DeleteToken](r.step(st)); !ok {
+				t.Fatal("the earlier process's token is not deleted")
+			}
+			failDeletes := func() {
+				for {
+					d, ok := take[DeleteToken](r)
+					if !ok {
+						return
+					}
+					r.step(TokenDeleted{Gen: d.Gen})
+				}
+			}
+			failDeletes()
+			for i := 0; i < 7; i++ {
+				r.yes()
+				r.read(nil, 0, "a")
+				failDeletes()
+				if _, ok := take[Claim](r); ok {
+					t.Fatalf("claimed %v after the start while the earlier token may exist", r.now.Mono)
+				}
+				r.adv(time.Second)
+				r.step(Tick{})
+				failDeletes()
+			}
+			if !known {
+				if !r.s.InDoubt(r.now) {
+					t.Fatal("a token of unknown time is taken for gone")
+				}
+				r.adv(time.Second)
+				d, ok := find[DeleteToken](r.step(Tick{}))
+				if !ok {
+					t.Fatal("no delete asked again")
+				}
+				r.step(TokenDeleted{Gen: d.Gen, OK: true})
+			}
+			r.all = nil
+			r.yes()
+			r.read(nil, 0, "a")
+			if _, ok := take[Claim](r); ok {
+				t.Fatal("claimed on what the engine reported at the start")
+			}
+			r.step(Synapse{Running: false, Seq: r.s.StartSeq()})
+			if _, ok := take[Claim](r); !ok {
+				t.Fatalf("no claim after a fresh observation: %v (%s)", r.all, r.s.WhyNot(r.now))
+			}
+		})
 	}
-	r.adv(params.DoubtWindow + time.Second)
-	r.all = nil
+}
+
+// D33: the token of a start that succeeded is kept while Synapse may run and
+// lapses at its time; it is deleted, before anything is released, when the
+// record is given up, and no start is granted while that delete is out.
+func TestStartTokenLifecycle(t *testing.T) {
+	r := newRig(t)
+	r.keepTokens = true
+	r.start(Persisted{}, false)
+	c := r.claimed(nil, 0, 1)
+	r.started()
+	if _, ok := take[DeleteToken](r); ok || !r.s.TokenLive() {
+		t.Fatal("the token of a start that succeeded is deleted while Synapse may run")
+	}
+	// It lapses at its time; Synapse keeps serving.
+	for i := 0; i < int((params.Lease-params.StopBudget+params.TokenMargin)/time.Second)+1; i++ {
+		r.adv(time.Second)
+		r.read(&c.Record, 1, "a")
+	}
+	if r.s.TokenLive() || !r.s.MayRun(r.now) {
+		t.Fatalf("token live %v, serving %v after its time", r.s.TokenLive(), r.s.MayRun(r.now))
+	}
+	// A restart in place after health failures: a new token.
 	r.yes()
-	r.read(nil, 0, "a")
-	if _, ok := take[Claim](r); ok {
-		t.Fatal("claimed after the doubt window on what the engine reported at the start")
+	r.writable()
+	a, ok := find[AllowStart](r.step(StartRequest{}))
+	if !ok {
+		t.Fatalf("start refused: %v", r.acts)
+	}
+	r.step(StartResult{Op: a.Op, Started: true})
+	// Given up: the token is deleted first, before the stop.
+	r.all = nil
+	acts := r.step(Patroni{Answer: No, Why: "test"})
+	di, si := -1, -1
+	for i, x := range acts {
+		switch x.(type) {
+		case DeleteToken:
+			di = i
+		case StopSynapse:
+			si = i
+		}
+	}
+	if di < 0 || si < 0 || di > si {
+		t.Fatalf("give-up actions %v: want the token deleted before the stop", acts)
+	}
+	d, ok := take[DeleteToken](r)
+	if !ok {
+		t.Fatal("the token is not deleted when the record is given up")
+	}
+	if a, ok := find[RefuseStart](r.step(StartRequest{})); !ok {
+		t.Fatalf("a start is granted while the token's delete is out: %v", a)
 	}
 	r.step(Synapse{Running: false, Seq: r.s.StartSeq()})
-	if _, ok := take[Claim](r); !ok {
-		t.Fatalf("no claim after a fresh observation: %v (%s)", r.all, r.s.WhyNot(r.now))
+	if _, ok := take[Release](r); ok {
+		t.Fatal("released before the token's delete was confirmed")
+	}
+	r.step(TokenDeleted{Gen: d.Gen, OK: true})
+	r.step(Synapse{Running: false, Seq: r.s.StartSeq()})
+	if _, ok := take[Release](r); !ok {
+		t.Fatalf("no release once the token is gone and Synapse is down: %v", r.all)
 	}
 }
 
@@ -785,23 +930,30 @@ func TestStartRequest(t *testing.T) {
 
 // The doubt over a start survives a restart.
 func TestStartInDoubtAcrossRestart(t *testing.T) {
+	// The earlier process's token was deleted before the start: what the
+	// engine reports counts, and the flag is cleared.
 	r := newRig(t)
-	r.start(Persisted{Version: Version, StartInDoubt: true}, false)
-	r.step(Stopped{Seq: 0})
-	if !r.s.NeedStop(r.now) {
-		t.Fatal("a start an earlier process left in doubt is not stopped")
+	if p, ok := find[Persist](r.start(Persisted{Version: Version, StartInDoubt: true}, false)); !ok || p.Disk.StartInDoubt ||
+		r.s.InDoubt(r.now) || r.s.NeedStop(r.now) {
+		t.Fatalf("after a confirmed delete: %v, in doubt %v", r.acts, r.s.InDoubt(r.now))
 	}
-	r.adv(params.DoubtWindow)
-	if p, ok := find[Persist](r.step(Tick{})); !ok || p.Disk.StartInDoubt || r.s.InDoubt(r.now) {
+	// It was not: in doubt and stopped until the delete is confirmed; then
+	// what was reported at the start does not count.
+	r = newRig(t)
+	r.rawStart, r.keepTokens = true, true
+	d, ok := find[DeleteToken](r.step(Start{Disk: Persisted{Version: Version, StartInDoubt: true}, Token: "p1"}))
+	if !ok || !r.s.InDoubt(r.now) || !r.s.NeedStop(r.now) {
+		t.Fatalf("a start an earlier process left in doubt is not stopped: %v", r.acts)
+	}
+	if p, ok := find[Persist](r.step(TokenDeleted{Gen: d.Gen, OK: true})); !ok || p.Disk.StartInDoubt || r.s.InDoubt(r.now) {
 		t.Fatalf("doubt not over: %v", r.acts)
 	}
-	// The stop made in the window does not count after it.
 	if !r.s.NeedStop(r.now) {
-		t.Fatal("a stop made in the doubt window counts after it")
+		t.Fatal("what the engine reported while the token existed counts after it")
 	}
 	r.step(Synapse{Running: false, Seq: r.s.StartSeq()})
 	if r.s.NeedStop(r.now) {
-		t.Fatal("still to be stopped after an observation begun after the window")
+		t.Fatal("still to be stopped after an observation begun after the delete")
 	}
 }
 

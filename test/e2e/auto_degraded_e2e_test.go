@@ -442,10 +442,13 @@ func (c *autoCluster) wipeEtcdMember(scenario string, n *node, lead bool) {
 	})
 	for _, o := range append([]*node{ld}, n) {
 		status, check, rep := c.degradedReport(scenario, o)
-		if !strings.Contains(status.stdout, "tolerates no further failure") || !strings.Contains(status.stdout, n.id) {
+		if status.code != 0 || !strings.Contains(status.stdout, "tolerates no further failure") || !strings.Contains(status.stdout, n.id) {
 			t.Errorf("%s: `synha status` on %s does not warn that %s's member is down and nothing more may fail:\n%s", scenario, o, n, status)
 		}
-		if check.code != 1 || !containsAll(check.stdout, "2 of 3 members; the cluster cannot lose another member", n.member) {
+		// The cluster works: an unreachable member and the lost tolerance
+		// are warnings, and the check passes.
+		if check.code != 0 || !regexp.MustCompile(`etcd `+regexp.QuoteMeta(n.member)+`:\d+\s+warn\s+not reachable`).MatchString(check.stdout) ||
+			!regexp.MustCompile(`etcd quorum\s+warn\s+2 of 3 members; the cluster cannot lose another member`).MatchString(check.stdout) {
 			t.Errorf("%s: `synha auto check` on %s does not say that %s's member is unreachable and quorum cannot lose another:\n%s", scenario, o, n, check)
 		}
 		if strings.Contains(check.stdout, "members report different clusters") {
@@ -964,9 +967,9 @@ func (c *autoCluster) frozenWholeNode() {
 	// What the new leader reports while the old site is frozen: its etcd
 	// member is unreachable, and nothing more may fail.
 	if st, check, rep := c.degradedReport("FrozenWholeNode", nw); !hasWarning(rep, "tolerates no further failure") ||
-		check.code != 1 || !strings.Contains(check.stdout, "2 of 3 members; the cluster cannot lose another member") {
+		!regexp.MustCompile(`etcd quorum\s+warn\s+2 of 3 members; the cluster cannot lose another member`).MatchString(check.stdout) {
 		t.Errorf("FrozenWholeNode: with %s frozen, `synha status` on %s must warn that the store tolerates no further failure, and "+
-			"`synha auto check` must FAIL on the frozen member and say 2 of 3:\n%s\n%s", old, nw, st, check)
+			"`synha auto check` must warn that 2 of 3 members answer:\n%s\n%s", old, nw, st, check)
 	}
 	// Frozen past ttl + lease, and a little after the new leader serves.
 	until := paused.Add(c.ttl + lease + 5*time.Second)

@@ -108,6 +108,13 @@ change your Synapse and Postgres services to meet these requirements:
    superuser role. The agent connects as that role through the local socket
    inside the Postgres container. The reference stack uses `synapse`, the
    role that `POSTGRES_USER` creates.
+9. Recommended: run Synapse through synha's start gate, as the reference
+   stack does (the Synapse service's `entrypoint:` and its two
+   `synapse-start` mounts, and the `synapse-start` mount of the `synha`
+   service; see "Synapse's start gate" in the node stack README). Then a start
+   the agent did not make exits before Synapse runs. With the gate, Synapse
+   does not start when you recreate it below; the agent starts it after
+   `synha init`.
 
 Recreate the changed containers. This restarts Synapse and Postgres once, so
 users see a short outage:

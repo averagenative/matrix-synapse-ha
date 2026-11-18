@@ -578,6 +578,30 @@ func (m *migrationRun) beforeYouStart() {
 	}
 	m.reportf("Migrate: backup of %s taken with pg_dumpall: %d bytes", l, len(r.stdout))
 
+	// "Both data nodes' Synapse containers run synha's start gate ... A
+	// container created from an older compose.yaml does not: recreate it from
+	// ../compose.yaml of this release without starting it, on S and then on
+	// L". The harness's containers come from this release's file already;
+	// the test runs the recreate anyway, because a live homeserver migrated
+	// from an older release has to, and measures what it costs on L ("the
+	// manual-mode agent starts it again within seconds").
+	for _, n := range []*node{s, l} {
+		since := time.Now()
+		n.composeIn(manualCompose, "up", "--no-start", "--force-recreate", svcSynapse)
+		if n == s {
+			if n.running(svcSynapse) {
+				t.Fatalf("%s: Synapse runs on the standby after the recreate", n)
+			}
+			continue
+		}
+		l.waitLeader(m.manualEpoch)
+		stop, _ := first(m.e.mon.synapseStopsSince(l, since))
+		start, _ := first(m.e.mon.synapseStartsSince(l, since))
+		m.reportf("Migrate: before you start: recreating %s's Synapse container from ../compose.yaml stopped Synapse for %v "+
+			"until the manual agent started it again", l, start.Sub(stop).Round(100*time.Millisecond))
+	}
+	s.waitStandby(m.manualEpoch)
+
 	// The boot helper (`compose --profile boot-helper stop boot-helper`) does
 	// not run in the harness: there is nothing to stop.
 

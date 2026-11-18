@@ -13,8 +13,24 @@ package serve_test
 // it is enabled, only that agent's transitions are explored (an ample set:
 // they touch only that agent's state, do not change which Synapse is up or
 // what the store holds, and time cannot advance until they are done). The
-// checks below are written so that they are not affected by the order of
-// those steps.
+// checks are written so that those steps are invisible to them: S2 and S3
+// look at the agent's own machine only against facts that its own store
+// writes change (and those disable the reduction), and S1's excuses are
+// world facts that change only at unit boundaries, restarts and engine
+// events, never in an agent's own steps. Further, a world and its mirror
+// image (a and b exchanged) are one state, and the machine's reasons in words
+// are encoded only as empty or not (model_world_test.go).
+//
+// The checks, from the invariant and the world (never from serve.go):
+//
+//	S1   two Synapses never run at once, but for the excuses (excuse)
+//	S2   a node does not get to run within W of its claim committing over the other's unreleased record
+//	S3   a release in the store (written since any restore) never while its node's Synapse runs or may start
+//	S3b  a release never commits within W of its node's claim over the other's unreleased record
+//	S4   claims' epochs grow, but for rule 5's claim over the node's own record at its epoch
+//	L1   with the faults over and a node holding the lock, it serves within liveBound units
+//	L2   ... and the healthy continuation reaches no fixed point where it does not
+//	L3   no more than maxSteps transitions within one unit (a livelock)
 
 import (
 	"fmt"
@@ -48,6 +64,11 @@ type config struct {
 	// masks: root causes already found and reported, kept out of the search
 	// by the driver so that it can find others.
 	masks map[string]bool
+	// caps, when set, bounds the faults of each kind (the pair sweep);
+	// nodeCaps, when set, the faults of each node-bound kind on each node (a
+	// split of the sweep, which turns node symmetry off).
+	caps     *[nFaults]uint8
+	nodeCaps *[nFaults][2]uint8
 	// stop at the first violation (mutation checks).
 	first     bool
 	maxStates int
@@ -103,7 +124,7 @@ func (md *model) succs(w *world, lab, all bool) []succ {
 const maxSteps = 300
 
 func (md *model) newX(w *world, i int, lab bool) *x {
-	return &x{md: md, w: w.clone(), lab: lab, node: i, crashAt: -1, failAt: -1}
+	return &x{md: md, w: w.clone(), lab: lab, node: i, crashAt: -1, failAt: -1, tokFailAt: -1}
 }
 
 func (md *model) emit(out *[]succ, t *x, desc string) {
@@ -119,6 +140,8 @@ func (md *model) emit(out *[]succ, t *x, desc string) {
 
 func (md *model) faulted(t *x, f fault) {
 	t.w.faults++
+	t.w.fk[f]++
+	t.w.fkn[f][t.node]++
 	t.tag(faultNames[f])
 	t.logf("FAULT %s", faultNames[f])
 }
@@ -131,7 +154,7 @@ func (md *model) variants(w *world, i int, lab bool, out *[]succ, desc string, f
 	f(t)
 	md.emit(out, t, desc)
 	nacts, npers := t.nacts, t.npers
-	if md.can(w, fCrash) {
+	if md.canOn(w, fCrash, i) {
 		for k := 0; k <= nacts; k++ {
 			t := md.newX(w, i, lab)
 			t.crashAt = k
@@ -144,13 +167,27 @@ func (md *model) variants(w *world, i int, lab bool, out *[]succ, desc string, f
 			md.emit(out, t, desc)
 		}
 	}
-	if md.can(w, fPersistFail) {
+	if md.canOn(w, fPersistFail, i) {
 		for j := 0; j < npers; j++ {
 			t := md.newX(w, i, lab)
 			t.failAt = j
 			f(t)
 			md.faulted(t, fPersistFail)
 			md.emit(out, t, desc)
+		}
+	}
+	if md.canOn(w, fTokenFail, i) {
+		for j, op := range t.tokOps {
+			for _, written := range []bool{false, true} {
+				if written && op != 'w' {
+					continue
+				}
+				t := md.newX(w, i, lab)
+				t.tokFailAt, t.tokWritten = j, written
+				f(t)
+				md.faulted(t, fTokenFail)
+				md.emit(out, t, desc)
+			}
 		}
 	}
 }
@@ -205,11 +242,11 @@ func (md *model) locals(w *world, i int, lab bool, out *[]succ) {
 	}
 }
 
-// maskLateStart: an overlap of the two Synapses where one came up from a
-// start carried out after its client was gone (in its doubt window), until
-// the next look of its lease guard and its stop (reported: the doubt window,
-// 30 s, outlasts the other node's wait, 22 s).
-const maskLateStart = "late-start-overlap"
+// maskStaleToken: the container checks a start token's time against a clock
+// that wall-clock steps do not move (the boot clock), so a token the machine
+// forgot when its time passed cannot become valid again (reported: a
+// backward wall step revives it).
+const maskStaleToken = "stale-token"
 
 // ownNonce: nonce was written by node i's process proc.
 func ownNonce(i, proc int, nonce string) bool { return strings.HasPrefix(nonce, token(i, proc)+".") }
@@ -341,25 +378,25 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 			t := md.newX(w, i, lab)
 			md.poll(t, normal, false)
 			md.emit(out, t, "poll")
-			if md.can(w, fPatUnknown) && n.tick == 0 {
+			if md.canOn(w, fPatUnknown, i) && n.tick == 0 {
 				t := md.newX(w, i, lab)
 				md.faulted(t, fPatUnknown)
 				md.poll(t, serve.Unknown, true)
 				md.emit(out, t, "poll")
 			}
-			if n.pleader && md.can(w, fPatNo) && n.tick == 0 {
+			if n.pleader && md.canOn(w, fPatNo, i) && n.tick == 0 {
 				t := md.newX(w, i, lab)
 				md.faulted(t, fPatNo)
 				md.poll(t, serve.No, true)
 				md.emit(out, t, "poll")
 			}
-			if md.can(w, fCrash) {
+			if md.canOn(w, fCrash, i) {
 				t := md.newX(w, i, lab)
 				md.faulted(t, fCrash)
 				md.crash(t.w, i)
 				md.emit(out, t, "crash")
 			}
-			if md.can(w, fReboot) {
+			if md.canOn(w, fReboot, i) {
 				t := md.newX(w, i, lab)
 				md.faulted(t, fReboot)
 				md.crash(t.w, i)
@@ -368,7 +405,7 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 				nn.boot, nn.bootOff, nn.pleader = nn.boot+1, 10-w.T, false
 				md.emit(out, t, "reboot")
 			}
-			if md.can(w, fFreeze) {
+			if md.canOn(w, fFreeze, i) {
 				for _, d := range b.Freeze {
 					t := md.newX(w, i, lab)
 					md.faulted(t, fFreeze)
@@ -377,7 +414,7 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 					md.emit(out, t, "freeze")
 				}
 			}
-			if md.can(w, fSuspend) {
+			if md.canOn(w, fSuspend, i) {
 				for _, d := range b.Suspend {
 					t := md.newX(w, i, lab)
 					md.faulted(t, fSuspend)
@@ -386,7 +423,7 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 					md.emit(out, t, "suspend")
 				}
 			}
-			if md.can(w, fWallStep) {
+			if md.canOn(w, fWallStep, i) {
 				for _, d := range b.WallStep {
 					t := md.newX(w, i, lab)
 					md.faulted(t, fWallStep)
@@ -405,13 +442,13 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 			t := md.newX(w, i, lab)
 			md.lin(t, k, false, w.T)
 			md.emit(out, t, "store")
-			if r.sent+b.Dr > w.T && md.can(w, fSlowRead) {
+			if r.sent+b.Dr > w.T && md.canOn(w, fSlowRead, i) {
 				t := md.newX(w, i, lab)
 				md.faulted(t, fSlowRead)
 				md.lin(t, k, false, r.sent+b.Dr)
 				md.emit(out, t, "store")
 			}
-			if md.can(w, fReadFail) {
+			if md.canOn(w, fReadFail, i) {
 				t := md.newX(w, i, lab)
 				md.faulted(t, fReadFail)
 				md.lin(t, k, true, max(w.T, r.sent+b.Dr))
@@ -424,20 +461,20 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 			t := md.newX(w, i, lab)
 			md.eval(t, w.T, false, false)
 			md.emit(out, t, "store")
-			if !wr.slow && md.can(w, fSlowWrite) {
+			if !wr.slow && md.canOn(w, fSlowWrite, i) {
 				t := md.newX(w, i, lab)
 				md.faulted(t, fSlowWrite)
 				t.w.n[i].write.slow = true
 				t.logf("the store is slow with %s: it is evaluated up to T=%d", recStr(wr.rec), wr.sent+b.Dw)
 				md.emit(out, t, "store")
 			}
-			if md.can(w, fWriteLost) {
+			if md.canOn(w, fWriteLost, i) {
 				t := md.newX(w, i, lab)
 				md.faulted(t, fWriteLost)
 				md.eval(t, late, true, false)
 				md.emit(out, t, "store")
 			}
-			if md.can(w, fWriteStray) {
+			if md.canOn(w, fWriteStray, i) {
 				t := md.newX(w, i, lab)
 				md.faulted(t, fWriteStray)
 				nn := &t.w.n[i]
@@ -449,7 +486,7 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 				t.logf("the store has not evaluated %s yet; its answer is lost", recStr(x.rec))
 				md.emit(out, t, "store")
 			}
-			if md.can(w, fWriteRejOK) {
+			if md.canOn(w, fWriteRejOK, i) {
 				probe := w.clone()
 				if md.commit(probe, i, wr.release, wr.rec, wr.rev) {
 					t := md.newX(w, i, lab)
@@ -460,19 +497,32 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 			}
 		}
 		md.engine(w, i, lab, out)
-		if !w.running(i) && !w.suspended(i) && md.can(w, fOpStart) {
+		if !w.running(i) && !w.suspended(i) && md.canOn(w, fOpStart, i) {
+			// The operator starts the container: Synapse comes up in it only
+			// with a valid token (D33).
 			t := md.newX(w, i, lab)
 			md.faulted(t, fOpStart)
 			nn := &t.w.n[i]
-			nn.up, nn.upBy, nn.opEnd = true, 'o', w.T+1+md.b.St
-			t.logf("an operator starts Synapse")
+			if md.tokenValid(t.w, i) {
+				nn.up, nn.upBy = true, 'o'
+				t.logf("an operator starts Synapse")
+			} else {
+				t.logf("an operator starts Synapse's container; without a valid token it does not start Synapse")
+			}
 			md.emit(out, t, "operator")
 		}
 		if !n.alive {
 			t := md.newX(w, i, lab)
 			t.tag("restart")
-			md.restart(t)
+			md.restart(t, false)
 			md.emit(out, t, "restart")
+			if n.tokOn && md.canOn(w, fTokenFail, i) {
+				t := md.newX(w, i, lab)
+				t.tag("restart")
+				md.faulted(t, fTokenFail)
+				md.restart(t, true)
+				md.emit(out, t, "restart")
+			}
 		}
 	}
 	for j, s := range w.strays {
@@ -498,7 +548,7 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 		}
 		for _, to := range targets {
 			for _, hung := range []bool{false, true} {
-				if hung && (w.lock < 0 || !w.n[w.lock].pleader || !md.can(w, fPatHung)) {
+				if hung && (w.lock < 0 || !w.n[w.lock].pleader || !md.canOn(w, fPatHung, w.lock)) {
 					continue
 				}
 				nw := w.clone()
@@ -555,15 +605,18 @@ func (md *model) engine(w *world, i int, lab bool, out *[]succ) {
 	if s := n.start; s != nil && w.T >= s.issued {
 		t := md.newX(w, i, lab)
 		nn := &t.w.n[i]
-		if !nn.up {
+		// The container starts; Synapse in it only with a valid token.
+		if !nn.up && md.tokenValid(t.w, i) {
 			nn.up, nn.upBy = true, 'g'
+			t.tag("synapse-up")
+			t.logf("the engine starts Synapse (op %d)", s.op)
+		} else if !nn.up {
+			t.logf("the engine starts the container (op %d); without a valid token Synapse does not start", s.op)
 		}
 		nn.inbox = append(nn.inbox, item{evs: []serve.Event{serve.StartResult{Op: s.op, Started: true}}, due: w.T, kind: 's', sent: w.T})
 		nn.start = nil
-		t.tag("synapse-up")
-		t.logf("the engine starts Synapse (op %d)", s.op)
 		md.emit(out, t, "engine")
-		if md.can(w, fStartFail) {
+		if md.canOn(w, fStartFail, i) {
 			t := md.newX(w, i, lab)
 			md.faulted(t, fStartFail)
 			nn := &t.w.n[i]
@@ -571,7 +624,7 @@ func (md *model) engine(w *world, i int, lab bool, out *[]succ) {
 			nn.start = nil
 			md.emit(out, t, "engine")
 		}
-		if md.can(w, fStartSlow) {
+		if md.canOn(w, fStartSlow, i) {
 			t := md.newX(w, i, lab)
 			md.faulted(t, fStartSlow)
 			nn := &t.w.n[i]
@@ -587,15 +640,17 @@ func (md *model) engine(w *world, i int, lab bool, out *[]succ) {
 	for j, l := range n.late {
 		t := md.newX(w, i, lab)
 		nn := &t.w.n[i]
-		if !nn.up {
-			nn.up, nn.upBy, nn.lateT = true, 'l', w.T
+		t.tag("late-start")
+		if !nn.up && md.tokenValid(t.w, i) {
+			nn.up, nn.upBy = true, 'l'
+			t.tag("synapse-up")
+			t.logf("the engine carries out a start whose client is gone")
+		} else {
+			t.logf("the engine carries out a start whose client is gone; without a valid token Synapse does not start")
 		}
 		nn.late = slices.Delete(nn.late, j, j+1)
-		t.tag("synapse-up")
-		t.tag("late-start")
-		t.logf("the engine carries out a start whose client is gone")
 		md.emit(out, t, "engine")
-		if !l.slow && md.can(w, fStartSlow) {
+		if !l.slow && md.canOn(w, fStartSlow, i) {
 			t := md.newX(w, i, lab)
 			md.faulted(t, fStartSlow)
 			t.w.n[i].late[j] = elate{deadline: l.errT + md.b.D - 1, errT: l.errT, slow: true}
@@ -614,10 +669,17 @@ func (md *model) engine(w *world, i int, lab bool, out *[]succ) {
 		t.tag("synapse-down")
 		t.logf("the engine stops Synapse")
 		md.emit(out, t, "engine")
-		if md.can(w, fStopFail) {
+		if md.canOn(w, fStopFail, i) {
 			t := md.newX(w, i, lab)
 			md.faulted(t, fStopFail)
-			t.w.n[i].stop = nil
+			nn := &t.w.n[i]
+			nn.stop = nil
+			// An excused Synapse whose stop failed is stopped at the guard's
+			// next look: its excuse lasts that much longer.
+			again := w.T + 1 + md.b.St
+			if nn.missed && w.T <= nn.deadEnd {
+				nn.deadEnd = max(nn.deadEnd, again)
+			}
 			md.emit(out, t, "engine")
 		}
 	}
@@ -664,32 +726,32 @@ func (md *model) eval(t *x, due int, lost, rejOK bool) {
 
 // --- checks --------------------------------------------------------------------------
 
-// excuse says why node i's Synapse may overlap the other's: its agent was
-// dead or frozen past its lease's stop point (D20: a frozen agent stops
-// nothing), until St after it came back; or an operator started it, until
-// the next tick has seen it and the stop's time has passed. Excuses are
-// world facts that change only at unit boundaries, restarts and operator
-// starts, never in an agent's own steps (see the reduction). An excuse does
-// not ask the machine: a Synapse that its machine says may run, overlapping
-// an excused one, is not reported while the excuse lasts.
+// excuse says why node i's Synapse may overlap the other's:
+//
+//	dead-or-frozen-past-lease  its agent was dead, frozen or suspended past its lease's stop point
+//	                           with Synapse up or a start pending (D20: a frozen agent stops nothing),
+//	                           until one tick and a stop after it came back
+//	store-restored             a restore of the store erased its unreleased record, which a node that
+//	                           never saw it cannot tell (D24), until it is down with no start pending
+//
+// A failed stop extends an excuse by one more try. Excuses are world facts
+// that change only at unit boundaries, restarts and engine events, never in
+// an agent's own steps (see the reduction). An excuse does not ask the
+// machine: a Synapse that its machine says may run, overlapping an excused
+// one, is not reported while the excuse lasts.
 func (md *model) excuse(w *world, i int) string {
 	n := &w.n[i]
 	switch {
 	case n.missed && w.T <= n.deadEnd:
 		return "dead-or-frozen-past-lease"
-	case n.upBy == 'o' && w.T <= n.opEnd:
-		return "operator-start"
 	case n.erased:
 		return "store-restored"
-	case n.upBy == 'l' && w.T <= n.lateT+1+md.b.St && md.cfg.masks[maskLateStart]:
-		return "MASKED-late-start"
 	}
 	return ""
 }
 
 // check looks at the world after a transition. It returns a violation, or
-// the excuse an overlap of the two Synapses used ("released-over-operator"
-// for a released record over an operator's Synapse).
+// the excuse an overlap of the two Synapses used.
 func (md *model) check(w *world) (string, string) {
 	if w.viol != "" {
 		return w.viol, ""
@@ -717,11 +779,8 @@ func (md *model) check(w *world) (string, string) {
 	if st := &w.st; st.found && st.rec.Released && (!st.restored || st.sinceRestore) {
 		h := nodeIndex(st.rec.Node)
 		n := &w.n[h]
-		if n.start != nil || len(n.late) > 0 || n.up && n.upBy != 'o' {
+		if (n.start != nil || len(n.late) > 0) && md.tokenValid(w, h) || n.up {
 			return fmt.Sprintf("S3: the store holds %s while %s's Synapse runs or a start of it is in doubt", recStr(st.rec), names[h]), ""
-		}
-		if n.up && exc == "" {
-			exc = "released-over-operator"
 		}
 	}
 	return "", exc
@@ -766,7 +825,7 @@ func (md *model) prompt(w *world) (*world, bool) {
 		switch {
 		case !n.alive:
 			t := md.newX(w, i, false)
-			md.restart(t)
+			md.restart(t, false)
 			return t.w, true
 		case w.live(i) && !n.polled:
 			t := md.newX(w, i, false)
@@ -1018,11 +1077,11 @@ func (md *model) fresh(lock int) *world {
 	for i := range w.n {
 		n := &w.n[i]
 		n.boot, n.bootOff, n.pleader = 1, 5000, i == lock
-		n.conf, n.deadEnd, n.opEnd = -1000, -1000, -1000
+		n.conf, n.deadEnd = -1000, -1000
 	}
 	for i := range w.n {
 		t := md.newX(w, i, false)
-		md.restart(t)
+		md.restart(t, false)
 		w = t.w
 	}
 	w.tags = nil

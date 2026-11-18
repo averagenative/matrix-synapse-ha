@@ -1,18 +1,26 @@
 package serve_test
 
 // Entry points of the model checker (model_world_test.go, model_check_test.go,
-// model_search_test.go). Always under a memory cap:
+// model_search_test.go, model_scenario_test.go). Always under a memory cap:
 //
 //	(ulimit -v 6000000; go test ./internal/serve/ -run Model -v)
 //
-// The default bounds finish in well under the package's five minutes, with a
-// fixed visited table of 2^24 slots (128 MB). Deeper runs, opt in:
+// The default run (about three minutes for the package, a heap under
+// 1.2 GB) is three complete exhaustive searches (exhaustivePlan), the
+// scripted scenarios with every continuation searched, the mutation checks
+// and a random walk. Deeper runs, opt in:
 //
-//	SYNHA_MODEL_FAULTS, SYNHA_MODEL_MOVES, SYNHA_MODEL_OPS   the budgets (default 2, 2, 1)
-//	SYNHA_MODEL_TABLE_BITS   visited table size, 2^bits slots of 8 bytes (default 24, at most 28)
-//	SYNHA_MODEL_MINUTES      the exhaustive search's time limit (default 3)
+//	SYNHA_MODEL_DEPTH        1: every fault kind with a failover, one search each (half an hour, 2 GB);
+//	                         2: two faults of every kind with a failover, as far as the time limit allows
+//	SYNHA_MODEL_FAULTS, _MOVES, _OPS, _MENU   one search with these budgets (and fault kinds, comma separated)
+//	SYNHA_MODEL_TABLE_BITS   visited table size, 2^bits slots of 8 bytes (default 26 = 512 MB, at most 28)
+//	SYNHA_MODEL_MINUTES      each exhaustive search's time limit (default 3; 6 at depth 1, 60 at depth 2)
 //	SYNHA_MODEL_STATES       a state limit (default none but the table's)
-//	SYNHA_MODEL_WALK_STEPS   random walk steps (default 1e7), _WALK_SECONDS its time (20), _SEED its seed
+//	SYNHA_MODEL_FIRST        stop at the first violation
+//	SYNHA_MODEL_NOMASK       masks of reported root causes to turn off ("all", or names)
+//	SYNHA_MODEL_WALK_STEPS   random walk steps (default 1e7), _WALK_SECONDS its time (15), _SEED its seed
+//	SYNHA_MODEL_RAW_OBS      1: run TestModelRawObservations
+//	SYNHA_MODEL_PROGRESS     print the search's progress every ten seconds (and SYNHA_MODEL_HEAPPROF a heap profile)
 //	SYNHA_MODEL_MAX_HEAP_GB  the heap guard (model_memguard_test.go, default 3)
 //
 // A run that stops at a limit says INCOMPLETE and how far it got.
@@ -30,15 +38,13 @@ import (
 func tableBits(def int) int { return min(max(envInt("SYNHA_MODEL_TABLE_BITS", def), 16), 28) }
 
 // cheapFaults are the fault kinds whose search with a failover is small
-// enough for the default run (a few million states each); the others (crash,
-// store-restore, write-stray, start-slow, operator-start, patroni-no) have
-// one each at SYNHA_MODEL_DEPTH=1.
-var cheapFaults = menu(fReadFail, fWriteLost, fWriteRejOK, fSlowRead, fSlowWrite, fPatUnknown, fPatHung,
-	fPersistFail, fWallStep, fStartFail, fStopFail, fReboot, fFreeze, fSuspend)
+// enough for the default run (a few million states each); every kind has a
+// search of its own at SYNHA_MODEL_DEPTH=1.
+var cheapFaults = menu(fReadFail, fWriteLost, fSlowWrite, fPatUnknown, fPatHung, fPersistFail, fStopFail)
 
 // exhaustivePlan is the list of exhaustive searches of a run: by
-// SYNHA_MODEL_DEPTH (0, the default, well inside five minutes; 1, every fault
-// kind with a failover, some ten minutes; 2, two faults of every kind with a
+// SYNHA_MODEL_DEPTH (0, the default, inside five minutes; 1, every fault kind
+// with a failover, about half an hour; 2, two faults of every kind with a
 // failover, as far as SYNHA_MODEL_MINUTES allows), or one search set by
 // SYNHA_MODEL_FAULTS, _MOVES, _OPS and _MENU.
 func exhaustivePlan() []*config {
@@ -66,6 +72,11 @@ func exhaustivePlan() []*config {
 		for f := fault(0); f < nFaults; f++ {
 			plan = append(plan, mk("one "+faultNames[f]+" fault and a failover", menu(f), 1, 1, 0))
 		}
+		for _, c := range plan {
+			// The largest of these pass 2^26 states: 1 GB of table, and
+			// time for it.
+			c.tableBits, c.timeout = tableBits(27), 6*time.Minute
+		}
 	case envInt("SYNHA_MODEL_DEPTH", 0) >= 2:
 		c := mk("two faults of every kind and a failover", allFaults(), 2, 1, 0)
 		c.tableBits, c.timeout = tableBits(27), 60*time.Minute
@@ -91,7 +102,7 @@ func exhaustivePlan() []*config {
 // search keeps out. SYNHA_MODEL_NOMASK names masks to turn off (comma
 // separated; "all" for every one).
 func masks() map[string]bool {
-	m := map[string]bool{maskLateStart: true}
+	m := map[string]bool{maskStaleToken: true}
 	for _, name := range strings.Split(os.Getenv("SYNHA_MODEL_NOMASK"), ",") {
 		switch name = strings.TrimSpace(name); name {
 		case "all":
@@ -150,7 +161,7 @@ func TestModelRandomWalk(t *testing.T) {
 	}
 	cfg := &config{name: "random walk", b: scaled, faults: allFaults() &^ menu(fWriteRejOK), F: 5, K: 4, G: 2,
 		mk: newPlain, liveness: true, masks: masks(),
-		timeout: time.Duration(envInt("SYNHA_MODEL_WALK_SECONDS", 20)) * time.Second}
+		timeout: time.Duration(envInt("SYNHA_MODEL_WALK_SECONDS", 15)) * time.Second}
 	md := &model{b: cfg.b, cfg: cfg}
 	cfg.roots = []*world{md.fresh(0), md.fresh(-1)}
 	seed := uint64(envInt("SYNHA_MODEL_SEED", int(time.Now().UnixNano()%1_000_000)))
@@ -203,8 +214,8 @@ func (m mutant) Step(now serve.Clock, e serve.Event) (machine, []serve.Action) {
 			e = s
 		}
 	case "lease-mono-only":
-		// The lease is kept on the monotonic clock only.
-		now = noWall(now)
+		// The lease is kept on the monotonic clock only: the reads and
+		// answers that confirm it carry no wall time.
 		switch v := e.(type) {
 		case serve.Read:
 			v.At = noWall(v.At)
@@ -220,6 +231,19 @@ func (m mutant) Step(now serve.Clock, e serve.Event) (machine, []serve.Action) {
 		if w, ok := e.(serve.Wrote); ok && w.Result == serve.InDoubt {
 			w.Result = serve.Rejected
 			e = w
+		}
+	case "ignore-token-delete-failure":
+		// A start token's failed delete is taken as done.
+		if d, ok := e.(serve.TokenDeleted); ok && !d.OK {
+			d.OK = true
+			e = d
+		}
+	case "token-gone-on-restart":
+		// At start, an earlier process's token is taken as gone, whether
+		// the delete worked or not.
+		if s, ok := e.(serve.Start); ok && !s.TokenGone {
+			s.TokenGone = true
+			e = s
 		}
 	case "indoubt-as-acked":
 		// A write whose answer was lost is taken as written.
@@ -244,12 +268,7 @@ func (m mutant) Step(now serve.Clock, e serve.Event) (machine, []serve.Action) {
 	return m, out
 }
 
-func (m mutant) q(now serve.Clock) serve.Clock {
-	if m.kind == "lease-mono-only" {
-		return noWall(now)
-	}
-	return now
-}
+func (m mutant) q(now serve.Clock) serve.Clock { return now }
 
 func (m mutant) MayRun(now serve.Clock) bool   { return m.keep || m.in.MayRun(m.q(now)) }
 func (m mutant) MayStart(now serve.Clock) bool { return m.in.MayStart(m.q(now)) }
@@ -290,23 +309,38 @@ func TestModelFindsMutations(t *testing.T) {
 		faults uint32
 		F, K   int // more of them than the prefix used
 		// safe: not a bug in this design; the search must find nothing.
-		safe bool
+		safe   bool
+		noMask bool
 	}{
 		{kind: "skip-wait", root: fresh, faults: menu(fReadFail, fPatHung, fCrash), F: 2, K: 1},
 		{kind: "keep-on-restart", root: aServing, prefix: func(s *script) {
 			s.do("a:crash")
 			s.do("lock:b")
 		}},
+		// A start that returned an error taken as never made: its token
+		// (D33) is still deleted before anything counts Synapse down, and a
+		// start carried out late finds no token.
 		{kind: "forget-start-error", root: fresh, prefix: func(s *script) {
 			claimAndStart(s)
 			s.do("a:start-request")
 			s.do("a:start-slow")
-		}, K: 1},
-		{kind: "forget-persisted-doubt", root: fresh, prefix: func(s *script) {
+		}, K: 1, safe: true},
+		{kind: "ignore-token-delete-failure", root: fresh, prefix: func(s *script) {
+			claimAndStart(s)
+			s.do("a:start-request")
+			s.do("a:start-slow")
+		}, faults: menu(fTokenFail), F: 1, K: 1},
+		// Found only through the stale token (TestModelScenarioStaleTokenAfterAWallStep),
+		// so it runs without that mask: once the token's deadline cannot move,
+		// a restart's new claim waits past it, and this lie is harmless.
+		{kind: "token-gone-on-restart", root: fresh, noMask: true, prefix: func(s *script) {
 			claimAndStart(s)
 			s.do("a:start-request", "a:crash", "label:; CRASH; FAULT")
-		}, faults: menu(fStartSlow), F: 1, K: 1},
+			s.do("a:restart", "a:token-fail")
+			s.do("a:start-slow")
+		}, faults: menu(fWallStep), F: 1, K: 1},
 		{kind: "lease-mono-only", root: aServing, prefix: func(s *script) {
+			s.tick() // a renews its lease under the mutant
 			s.do("a:suspend", "label:suspended for 9")
 			s.do("lock:b", "a:patroni-hung")
 		}, faults: menu(fReadFail), F: 2},
@@ -326,19 +360,31 @@ func TestModelFindsMutations(t *testing.T) {
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			s := newScript(t, scaled, tc.root)
+			// The mutant from here on, for restarts in the prefix too; a
+			// violation the prefix reaches is found.
+			s.md.cfg.mk, s.calm.cfg.mk, s.expect = mutation(tc.kind), mutation(tc.kind), "*"
+			for i := range s.w.n {
+				if s.w.n[i].alive {
+					s.w.n[i].m = s.md.wrap(s.w.n[i].m)
+				}
+			}
 			if tc.prefix != nil {
 				tc.prefix(s)
+			}
+			if s.got != "" {
+				if tc.safe {
+					t.Errorf("a mutation held to be safe has a violation: %s", s.got)
+				}
+				t.Logf("found by the script: %s", s.got)
+				return
 			}
 			root := s.w.clone()
 			root.tags, root.viol, root.steps = nil, "", 0
 			cfg := &config{name: "mutation " + tc.kind, b: scaled, faults: tc.faults, F: root.faults + tc.F, K: root.moves + tc.K,
 				G: root.ops, mk: mutation(tc.kind), first: !tc.safe, liveness: true, tableBits: 23, timeout: 20 * time.Second,
 				masks: masks()}
-			md := &model{b: cfg.b, cfg: cfg}
-			for i := range root.n {
-				if root.n[i].alive {
-					root.n[i].m = md.wrap(root.n[i].m)
-				}
+			if tc.noMask {
+				cfg.masks = nil
 			}
 			cfg.roots = []*world{root}
 			rep := search(cfg)
@@ -396,7 +442,7 @@ func TestModelEncodingSeesTheMachine(t *testing.T) {
 	walk(reflect.TypeOf(serve.State{}), "State")
 	// Shift invariance: a serving world in its steady state encodes the same
 	// one unit later, so the search's state space is finite.
-	w3 := md.settled(w2, 0, 2*md.W())
+	w3 := md.settled(w2, 0, 2*md.W()+md.b.H)
 	w4 := md.settled(w3, 0, 2)
 	if md.key(w3) != md.key(w4) {
 		t.Errorf("a steady world encodes differently a unit later:\n%s\n%s", md.summary(w3), md.summary(w4))

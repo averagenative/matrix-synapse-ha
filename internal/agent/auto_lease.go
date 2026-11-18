@@ -18,19 +18,20 @@ package agent
 // Kill and Inspect, so neither a stuck tick, a long gate call nor the
 // watchdog's checks hold it up. What it stopped, the tick and the commands
 // tell the machine when they next look (an observation counts as "down"
-// only when no start was granted since it began). It also cancels a start
+// only when no start was granted, no start's result came in and no start
+// token ended since it began). It also cancels a start
 // in flight under a lease that has ended; the start's own context ends at
 // the lease's stop.
 //
 // Why two Synapses never overlap, and why a release is safe: see
-// internal/serve. What this does not cover: an agent process that is frozen
-// or dead stops nothing (Patroni still fences the database); a start the
-// engine carries out more than the doubt window (30 s) after its request
-// returned is stopped by the next look, not prevented, and the release that
-// rule 4 allowed once the window was over may already be written, so the
-// other node may start without a wait while that late start runs, until the
-// tick's next look finds it running (about a poll interval plus the stop;
-// this guard acts only on what the machine was told).
+// internal/serve. A start that the engine carries out late, or one that
+// anything else makes, runs Synapse only while the start token allows it
+// (D33, start_token.go): every Synapse that exists was started while this
+// node's lease allowed a start, so the lease bounds it whatever the engine
+// does. What this does not cover: an agent process that is frozen or dead
+// stops nothing (Patroni still fences the database); and D33's case of a
+// token whose delete failed while the host's wall clock is stepped back
+// past its time.
 
 import (
 	"context"

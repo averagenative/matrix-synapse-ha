@@ -14,25 +14,31 @@ package serve_test
 //
 // The driver is the agent's (internal/agent/auto*.go), as far as it matters
 // here:
-//   - Each unit the tick asks Patroni and Postgres and reads the store; the
-//     answers are stepped in any order (the tick's watcher can step a no at
-//     any time, the start guard asks again).
-//   - Reads and writes are separate channels. A read is sent at once when the
-//     machine asks (another goroutine's step can ask while the tick's read is
-//     out), so two reads can be out at a time and their answers can arrive in
-//     either order. One write is out at a time (the machine's own rule).
-//   - The lease guard never steps the machine: whenever NeedStop is true and
-//     this process has no stop going, it stops Synapse (an obligation: it
-//     happens before time moves on). A stop reports back (Stopped) only when
-//     no start was in flight when it began.
-//   - The gate serializes observations and starts: an observation is not
-//     taken while a start is in flight (Config.rawObs turns that off, to show
-//     what the machine does with one that is).
+//   - Each unit the tick asks Patroni and reads the store at once, then steps
+//     the read, then Patroni's and Postgres's answers, then the gate's
+//     observation of the engine, in that order. The next tick begins only
+//     when this one is done (a slow read holds it). A faulty answer from
+//     Patroni (no, or none) is not part of that order: the tick's watcher can
+//     step a no at any time.
+//   - Reads and writes are separate channels. A read the machine asks for is
+//     sent at once beside the tick's own, so two reads can be out at a time
+//     and their answers arrive in either order. One write is out at a time
+//     (the machine's own rule). A read is linearized, and a write evaluated,
+//     in the unit it is sent, unless the store is slow (a fault).
+//   - The lease guard never steps the machine: when NeedStop is true and this
+//     process has no stop going, it stops Synapse, at most once a unit (once
+//     a second in the agent), before time moves on. A stop reports back
+//     (Stopped) only when no start was in flight when it began.
+//   - The gate serializes observations and starts: the observation is taken
+//     when the gate looks, and not while a start is in flight (config.rawObs
+//     takes it when the tick begins instead, to show what the machine does
+//     with one stepped after a start it did not see).
 //   - The driver holds the store as lost when a read shows no record, or an
 //     older epoch, than one it saw in a read that ended before this one
 //     began; such a read reaches the machine as failed (auto_store.go).
 //   - A start is made only when the driver believes Synapse is down and
-//     MayStart says yes; a start whose persist failed is not made.
+//     MayStart says yes; a start whose persist failed is not made. A claim is
+//     sent even when the persist before it failed (D23).
 
 import (
 	"encoding/binary"
@@ -67,8 +73,9 @@ type bounds struct {
 	// Dw units later. Dc: a write whose answer was lost may still commit up
 	// to Dc units after it was sent.
 	St, Ds, Dr, Dw, Dc int
-	// Hold is GiveUp's hold; Rmax the longest an agent stays dead.
-	Hold, Rmax int
+	// Hold is GiveUp's hold; Rmax the longest an agent stays dead. TM is the
+	// machine's TokenMargin (D33).
+	Hold, Rmax, TM int
 	// Fault sizes: freeze and suspend durations, wall clock steps.
 	Freeze, Suspend, WallStep []int
 	// H: relative times older than H units are encoded as "old".
@@ -80,7 +87,7 @@ func (b bounds) W() int { return b.L + b.S }
 func (b bounds) params(node string) serve.Params {
 	return serve.Params{Node: node, Lease: time.Duration(b.L) * unit, Slack: time.Duration(b.S) * unit,
 		StopBudget: time.Duration(b.SB) * unit, StartMargin: time.Duration(b.M) * unit,
-		Fresh: time.Duration(b.Fresh) * unit, DoubtWindow: time.Duration(b.D) * unit,
+		Fresh: time.Duration(b.Fresh) * unit, TokenMargin: time.Duration(b.TM) * unit,
 		PersistEvery: time.Duration(b.Pe) * unit}
 }
 
@@ -101,13 +108,13 @@ func (b bounds) params(node string) serve.Params {
 //	Freeze, Suspend     short (well inside a lease) and long (past the wait)
 //	WallStep            plus and minus a lease
 var scaled = bounds{L: 7, S: 1, SB: 2, M: 1, Fresh: 1, D: 9, Pe: 2,
-	St: 1, Ds: 1, Dr: 1, Dw: 1, Dc: 3, Hold: 10, Rmax: 10,
+	St: 1, Ds: 1, Dr: 1, Dw: 1, Dc: 3, Hold: 10, Rmax: 10, TM: 1,
 	Freeze: []int{2, 9}, Suspend: []int{2, 9}, WallStep: []int{-7, 7}, H: 20}
 
 // realBounds are the real defaults at one unit per second, for scripted
 // scenarios.
 var realBounds = bounds{L: 20, S: 2, SB: 7, M: 1, Fresh: 3, D: 30, Pe: 5,
-	St: 5, Ds: 2, Dr: 2, Dw: 2, Dc: 6, Hold: 60, Rmax: 24,
+	St: 5, Ds: 2, Dr: 2, Dw: 2, Dc: 6, Hold: 60, Rmax: 24, TM: 2,
 	Freeze: []int{3, 23}, Suspend: []int{3, 23}, WallStep: []int{-20, 20}, H: 70}
 
 // --- faults --------------------------------------------------------------------
@@ -135,13 +142,14 @@ const (
 	fRestore                  // the store is restored to its previous record (a backup)
 	fSlowRead                 // a read is answered only at the store's timeout (Dr), not in the unit it was sent
 	fSlowWrite                // a write is evaluated (and answered) only up to the store's timeout (Dw) later
+	fTokenFail                // a start token's write fails (written or not), or its delete fails (D33)
 	nFaults
 )
 
 var faultNames = [nFaults]string{"read-fail", "write-lost", "write-stray", "write-rejected-committed",
 	"patroni-unknown", "patroni-no", "patroni-hung", "crash", "reboot", "freeze", "persist-fail",
 	"wall-step", "suspend", "start-fail", "start-slow", "stop-fail", "operator-start", "store-restore",
-	"slow-read", "slow-write"}
+	"slow-read", "slow-write", "token-fail"}
 
 func menu(fs ...fault) uint32 {
 	var m uint32
@@ -269,7 +277,6 @@ type wnode struct {
 	sawUp            bool // the driver's view: Synapse runs
 	up               bool
 	upBy             byte // g: a granted start, l: a start carried out after its client was gone, o: an operator
-	lateT            int  // when a start whose client was gone was carried out
 	start            *estart
 	late             []elate
 	stop             *estop
@@ -278,19 +285,24 @@ type wnode struct {
 	// driver saw in a read (auto_store.go).
 	disk serve.Persisted
 	seen uint64
+	// The start token (D33), a file on the node that outlives the agent and
+	// a reboot: Synapse's container starts Synapse only while it exists and
+	// the node's wall clock is before tokUntil.
+	tokOn    bool
+	tokUntil time.Time
+	tokBoot  int // with the stale-token mask: the same deadline on the boot clock (real time here)
 	// What the world knows of this node, for the excuses of S1. conf is the
 	// start of the last read or claim that showed one of this node's agent
 	// processes its own record (not released): the lease's stop point is
 	// conf + L - SB. missed: Synapse ran past that point while the agent was
 	// dead or frozen; deadEnd is when that excuse ends (St after the agent
-	// was last seen not live, or came back). opEnd ends an operator's
-	// start's excuse (the next tick sees it, the stop takes St). They change
-	// only at unit boundaries, restarts and operator starts, never in an
-	// agent's own steps, so that the reduction's ample sets stay invisible.
+	// was last seen not live, or came back). They change only at unit
+	// boundaries, restarts and engine events, never in an agent's own steps,
+	// so that the reduction's ample sets stay invisible. (An operator's start
+	// has no excuse: Synapse comes up only under a valid start token, D33.)
 	conf    int
 	missed  bool
 	deadEnd int
-	opEnd   int
 	// erased: a restore of the store erased this node's unreleased record.
 	// A node that never saw that record cannot tell (D24), so the holder's
 	// Synapse may overlap until it is down with no start pending (checked at
@@ -320,6 +332,10 @@ type world struct {
 	strays []stray
 	// budgets used
 	faults, moves, ops int
+	// fk counts the faults used by kind (for config.caps), fkn by kind and
+	// node (for config.nodeCaps).
+	fk  [nFaults]uint8
+	fkn [nFaults][2]uint8
 	// danger[i]: node i's Synapse may still run under a record that a claim
 	// replaced while it was not released, until this time (D20).
 	danger [2]int
@@ -414,19 +430,11 @@ func (md *model) revive(w *world, i int) {
 	if n.missed {
 		n.deadEnd = max(n.deadEnd, w.T+1+md.b.St)
 	}
-	if n.up && n.upBy == 'o' {
-		n.opEnd = max(n.opEnd, w.T+1+md.b.St)
-	}
 }
 
 // unitStart updates the excuses at the start of a unit.
 func (md *model) unitStart(w *world, i int) {
 	n := &w.n[i]
-	if n.up && n.upBy == 'o' && n.tick != 0 && n.opEnd >= w.T-1 {
-		// A tick still runs (a slow read holds it): nothing has seen the
-		// operator's Synapse yet.
-		n.opEnd = max(n.opEnd, w.T+1+md.b.St)
-	}
 	pending := n.start != nil || len(n.late) > 0
 	if !n.up && !pending {
 		n.missed = false
@@ -437,9 +445,6 @@ func (md *model) unitStart(w *world, i int) {
 		}
 		if n.missed {
 			n.deadEnd = w.T + 1 + md.b.St
-		}
-		if n.upBy == 'o' {
-			n.opEnd = w.T + 1 + md.b.St
 		}
 	}
 	if !n.up && n.start == nil && len(n.late) == 0 {
@@ -777,6 +782,10 @@ func (e *enc) event(ev serve.Event) {
 	case serve.Stopped:
 		e.b = append(e.b, 'X')
 		e.u(v.Seq)
+	case serve.TokenDeleted:
+		e.b = append(e.b, 'K')
+		e.u(v.Gen)
+		e.bit(v.OK)
 	default:
 		panic(fmt.Sprintf("model: event %T in an inbox", ev))
 	}
@@ -787,7 +796,7 @@ func (e *enc) event(ev serve.Event) {
 // image's, so that a world and its mirror are one state.
 func (md *model) key(w *world) uint64 {
 	k := md.hash(w, false)
-	if len(md.cfg.milestones) == 0 && !md.cfg.noSymmetry {
+	if len(md.cfg.milestones) == 0 && !md.cfg.noSymmetry && md.cfg.nodeCaps == nil {
 		k = min(k, md.hash(w, true))
 	}
 	return k
@@ -821,6 +830,14 @@ func (md *model) encode(e *enc, w *world) {
 	e.bit(st.sinceRestore)
 	e.node(w.lock)
 	e.i(int64(w.faults))
+	if md.cfg.caps != nil {
+		e.b = append(e.b, w.fk[:]...)
+	}
+	if md.cfg.nodeCaps != nil {
+		for _, c := range w.fkn {
+			e.b = append(e.b, c[0], c[1])
+		}
+	}
 	e.i(int64(w.moves))
 	e.i(int64(w.ops))
 	e.i(int64(w.prog))
@@ -935,16 +952,17 @@ func (md *model) encode(e *enc, w *world) {
 		}
 		e.bit(n.gaveUp)
 		e.u(n.seen)
+		e.bit(n.tokOn)
+		if n.tokOn {
+			e.wallT(n.tokUntil)
+			e.i(int64(min(max(n.tokBoot-w.T, -1), b.H)))
+		}
 		// For the excuses only the lease's stop point and the ends of the
 		// excuses against now matter.
 		e.i(stop(n.conf))
 		e.bit(n.missed)
 		e.i(int64(min(max(n.deadEnd-w.T, -1), b.St+1)))
-		e.i(int64(min(max(n.opEnd-w.T, -1), b.St+2)))
 		e.bit(n.erased)
-		if n.upBy == 'l' {
-			e.i(ago(n.lateT, b.St+1))
-		}
 		d := n.disk
 		e.run(diskPlan, unsafe.Pointer(&d))
 		if n.alive {
@@ -978,7 +996,9 @@ func monoRel(t time.Duration, now serve.Clock) string {
 func evStr(ev serve.Event, now serve.Clock) string {
 	switch v := ev.(type) {
 	case serve.Start:
-		return fmt.Sprintf("Start(token %s, running %v, disk %s)", v.Token, v.SynapseRunning, diskStr(v.Disk, now))
+		return fmt.Sprintf("Start(token %s, running %v, start token gone %v, disk %s)", v.Token, v.SynapseRunning, v.TokenGone, diskStr(v.Disk, now))
+	case serve.TokenDeleted:
+		return fmt.Sprintf("TokenDeleted(gen %d ok %v)", v.Gen, v.OK)
 	case serve.Patroni:
 		return fmt.Sprintf("Patroni(%s, asked %s)", ans(v.Answer), monoRel(v.At.Mono, now))
 	case serve.Postgres:
@@ -1044,7 +1064,9 @@ func actStr(a serve.Action, now serve.Clock) string {
 	case serve.StopSynapse:
 		return "StopSynapse(" + v.Why + ")"
 	case serve.AllowStart:
-		return fmt.Sprintf("AllowStart(op %d until %s)", v.Op, monoRel(v.Until, now))
+		return fmt.Sprintf("AllowStart(op %d until %s, token until %+d)", v.Op, monoRel(v.Until, now), int(v.NotAfter.Sub(now.Wall)/unit))
+	case serve.DeleteToken:
+		return fmt.Sprintf("DeleteToken(gen %d)", v.Gen)
 	case serve.RefuseStart:
 		return "RefuseStart(" + v.Why + ")"
 	case serve.CancelStart:
@@ -1124,8 +1146,13 @@ type model struct {
 
 func (md *model) W() int { return md.b.W() }
 
+// canOn: fault f may strike node i now.
+func (md *model) canOn(w *world, f fault, i int) bool {
+	return md.can(w, f) && (md.cfg.nodeCaps == nil || i < 0 || w.fkn[f][i] < md.cfg.nodeCaps[f][i])
+}
+
 func (md *model) can(w *world, f fault) bool {
-	return md.cfg.faults&(1<<f) != 0 && w.faults < md.cfg.F
+	return md.cfg.faults&(1<<f) != 0 && w.faults < md.cfg.F && (md.cfg.caps == nil || w.fk[f] < md.cfg.caps[f])
 }
 
 // x is one transition in progress: the world it changes and, for traces,
@@ -1137,10 +1164,13 @@ type x struct {
 	log  []string
 	node int
 	// crash before the action numbered crashAt; fail the Persist numbered
-	// failAt (-1: none).
-	crashAt, failAt int
-	nacts, npers    int
-	dead            bool
+	// failAt, the token write or delete numbered tokFailAt (-1: none); a
+	// failed write still wrote the token when tokWritten.
+	crashAt, failAt, tokFailAt int
+	tokWritten                 bool
+	nacts, npers, ntok         int
+	tokOps                     []byte // w: write, d: delete, as the plain run had them
+	dead                       bool
 }
 
 func (t *x) logf(format string, args ...any) {
@@ -1218,8 +1248,32 @@ func (t *x) run(acts []serve.Action) {
 				t.step(serve.StartResult{Op: a.Op, NotSent: true})
 				continue
 			}
+			// The token first; the engine is asked only when it was written.
+			t.tokOps = append(t.tokOps, 'w')
+			if t.ntok == t.tokFailAt {
+				t.ntok++
+				if t.tokWritten {
+					w.writeToken(i, a.NotAfter)
+				}
+				t.logf("the token's write FAILS (written %v)", t.tokWritten)
+				t.step(serve.StartResult{Op: a.Op, NotSent: true})
+				continue
+			}
+			t.ntok++
+			w.writeToken(i, a.NotAfter)
 			n.start = &estart{op: a.Op, issued: w.T, until: a.Until}
 			t.tag("start-granted")
+		case serve.DeleteToken:
+			t.tokOps = append(t.tokOps, 'd')
+			ok := t.ntok != t.tokFailAt
+			t.ntok++
+			if ok {
+				n.tokOn, n.tokUntil = false, time.Time{}
+			} else {
+				t.logf("the token's delete FAILS")
+			}
+			n.inbox = append(n.inbox, item{evs: []serve.Event{serve.TokenDeleted{Gen: a.Gen, OK: ok}}, due: w.T, kind: 'k', sent: w.T})
+			t.tag("token-delete")
 		case serve.CancelStart:
 			if s := n.start; s != nil {
 				n.inbox = append(n.inbox, item{evs: []serve.Event{serve.StartResult{Op: s.op}}, due: w.T, kind: 's', sent: w.T})
@@ -1259,15 +1313,45 @@ func (md *model) crash(w *world, i int) {
 	n.polled = true
 }
 
-// restart starts a new agent process on node i.
-func (md *model) restart(t *x) {
+// restart starts a new agent process on node i. Before the machine's Start,
+// the agent deletes a start token an earlier process left; when that delete
+// fails (tokFail) it passes the token's time, and Synapse counts as running.
+func (md *model) restart(t *x, tokFail bool) {
 	w, i := t.w, t.node
 	n := &w.n[i]
 	n.alive, n.proc, n.monoOff, n.polled = true, n.proc+1, 1000-w.T, false
 	md.revive(w, i)
 	n.m = md.cfg.mk(md.b.params(names[i]))
-	n.sawUp = w.running(i)
-	t.step(serve.Start{Disk: n.disk, Token: token(i, n.proc), SynapseRunning: w.running(i)})
+	e := serve.Start{Disk: n.disk, Token: token(i, n.proc), TokenGone: true, SynapseRunning: w.running(i)}
+	if n.tokOn && tokFail {
+		e.TokenGone, e.TokenUntil, e.SynapseRunning = false, n.tokUntil, true
+		t.logf("the token's delete FAILS")
+	} else {
+		n.tokOn, n.tokUntil = false, time.Time{}
+	}
+	n.sawUp = e.SynapseRunning
+	t.step(e)
+}
+
+// tokenValid: a start on node i would bring Synapse up now. The container
+// checks the token against the node's wall clock; with the stale-token mask
+// also against a deadline on the boot clock, set when it was written, which
+// wall steps do not move.
+func (md *model) tokenValid(w *world, i int) bool {
+	n := &w.n[i]
+	ok := n.tokOn && w.clock(i).Wall.Before(n.tokUntil)
+	if md.cfg.masks[maskStaleToken] {
+		ok = ok && w.T < n.tokBoot
+	}
+	return ok
+}
+
+// writeToken writes node i's start token, valid until until on its wall
+// clock (and on its boot clock as far ahead).
+func (w *world) writeToken(i int, until time.Time) {
+	n := &w.n[i]
+	n.tokOn, n.tokUntil = true, until
+	n.tokBoot = w.T + int(until.Sub(w.clock(i).Wall)/unit)
 }
 
 // commit applies a compare-and-swap in the store, and checks what the world

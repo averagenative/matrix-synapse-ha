@@ -165,6 +165,11 @@ that, so you create and start them only after it, with `compose up -d`.
    compose up -d synha sync-sshd
    ```
 
+   The Synapse container runs synha's start gate (`../synapse-start.sh`; see
+   "Synapse's start gate" in `../README.md`): it starts Synapse only with the
+   agent's start token. `auto init` and `auto join` refuse a Synapse
+   container without it.
+
 4. Create the cluster material:
 
    ```sh
@@ -464,6 +469,13 @@ same on the witness only if its `.env` already exists; it has no manual file.
 - You know the witness's address, and you have read the placement section.
 - Plan for about one minute without Synapse in step 4, and do steps 4 to 6 in
   one sitting.
+- Both data nodes' Synapse containers run synha's start gate, which
+  `auto init` and `auto join` require. A container created from an older
+  `compose.yaml` does not: recreate it from `../compose.yaml` of this release
+  without starting it, on S and then on L, with
+  `compose -f ../compose.yaml up --no-start --force-recreate synapse`. On L
+  this stops Synapse; the manual-mode agent starts it again within seconds,
+  with its token.
 - If you run the boot helper, stop it on both data nodes for the migration,
   and start it again after step 6:
 
@@ -884,6 +896,11 @@ Commands that help on a running cluster:
 
 ## Known limits
 
+- Synapse's start gate (design D33) checks the agent's start token once, when
+  the container starts, against the host's wall clock. A token whose delete
+  failed stays valid until its time (at most the serving lease); if the
+  host's wall clock is stepped back past that time meanwhile, a start that
+  synha did not make could pass the gate. Both would have to happen together.
 - etcd has no role-based access control: any certificate the cluster CA
   issued, the witness's included, may read and write every key and change the
   membership. The witness holds no password and cannot enroll as a data node,

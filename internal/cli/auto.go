@@ -127,6 +127,10 @@ func (a *app) autoInitCommand() *cobra.Command {
 			if newSecrets && !force {
 				return errors.New("--new-secrets only makes sense with --force")
 			}
+			gateWarning, err := refuseUngatedSynapse(cmd.Context(), cfg, "`synha auto init`")
+			if err != nil {
+				return err
+			}
 			if force {
 				if err := refuseWhileEtcdAnswers(cmd.Context(), cfg); err != nil {
 					return err
@@ -159,6 +163,9 @@ func (a *app) autoInitCommand() *cobra.Command {
 			// in manual mode `synha init` creates it on the first node. Here
 			// this command is the only setup step the first node has.
 			var warnings []string
+			if gateWarning != "" {
+				warnings = append(warnings, gateWarning)
+			}
 			if err := agent.NewFileCredentials(cfg).EnsureSentinel(); err != nil {
 				warnings = append(warnings, "sync sentinel not created, so this node cannot push files to the other data node: "+err.Error())
 			}
@@ -354,6 +361,13 @@ func (a *app) autoJoinCommand() *cobra.Command {
 			cfg, _, err := a.loadAuto(config.RoleData)
 			if err != nil {
 				return err
+			}
+			gateWarning, err := refuseUngatedSynapse(cmd.Context(), cfg, "`synha auto join`")
+			if err != nil {
+				return err
+			}
+			if gateWarning != "" {
+				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: "+gateWarning)
 			}
 			return a.enroll(cmd, cfg, peer, token, pin)
 		},

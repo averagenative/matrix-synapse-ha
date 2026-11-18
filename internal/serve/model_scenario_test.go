@@ -21,7 +21,7 @@ type script struct {
 	calm *model // no faults, no moves, no commands
 	w    *world
 	log  []string
-	// expect: the violation the script is to reach ("" none).
+	// expect: the violation the script is to reach ("" none, "*" any).
 	expect string
 	got    string
 }
@@ -57,7 +57,7 @@ func (s *script) checkNow() {
 	if v == "" {
 		return
 	}
-	if s.expect != "" && strings.HasPrefix(v, s.expect) {
+	if s.expect == "*" || s.expect != "" && strings.HasPrefix(v, s.expect) {
 		if s.got == "" {
 			s.got = v
 			s.note("VIOLATION (expected): " + v)
@@ -416,5 +416,38 @@ func TestModelScenarioLateStartAfterTheWait(t *testing.T) {
 	s.do("b:deliver-o")
 	s.do("b:start-request")
 	s.do("b:synapse-up")
+	s.settle()
+}
+
+// D33's start token: a token whose time has passed is forgotten by the
+// machine, but the file stays; the container checks the token only against
+// the wall clock. a's first start returns an error (the engine may still
+// carry it out, start-slow); its token is deleted; a second start works,
+// under a token valid to the lease's stop at that grant. That time passes, a
+// gives up and releases. Then the wall clock steps back a lease: the old
+// token is valid again for the container, and the first start, carried out
+// now, brings Synapse up under a released record (S3; the other node may
+// claim that release without a wait and start, S1). Found by the exhaustive
+// search with two faults (start-slow, wall-step) and one lock move; reported.
+func TestModelScenarioStaleTokenAfterAWallStep(t *testing.T) {
+	s := newScript(t, scaled, func(md *model) *world { return md.fresh(0) })
+	s.do("a:poll")
+	s.do("a:lin")
+	s.do("a:deliver-r")
+	s.do("a:deliver-p", "a:claim-sent")
+	s.do("a:eval", "a:commit")
+	s.do("a:deliver-w")
+	s.do("a:start-request")
+	s.do("a:start-slow")
+	s.settle()
+	s.until("the time of a's second start's token", 12, func(w *world) bool { return w.T >= 5 })
+	s.settle()
+	// The lock leaves after a's tick: a forgets the token at its next step,
+	// as its time has passed, before it learns that it gives up.
+	s.do("lock:")
+	s.until("a releases", 4, func(w *world) bool { return w.st.found && w.st.rec.Released })
+	s.tick()
+	s.do("a:poll", "a:wall-step", "label:steps -7")
+	s.do("a:late-start", "a:synapse-up")
 	s.settle()
 }

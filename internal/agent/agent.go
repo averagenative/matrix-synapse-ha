@@ -398,6 +398,9 @@ func NewWithDeps(d Deps) (*Agent, error) {
 	a.setCluster(tok, info)
 	if am != nil {
 		a.autoStart()
+	} else if a.lead.Current().Role != leadership.RoleUninitialized {
+		// D33: no start token outlives the process that wrote it.
+		a.dropStartToken("the agent starts")
 	}
 	return a, nil
 }

@@ -42,6 +42,7 @@ func (a *Agent) reconcile(ctx context.Context) error {
 			// Possibly a former member whose state was lost: never serve.
 			a.warn.set(wState, "the state file is unusable, so Synapse is kept down: "+err.Error())
 			a.withdraw(ctx)
+			a.dropStartToken("the state file is unusable")
 			gst, gerr := a.gate.Reconcile(ctx, synapse.Conditions{})
 			a.synapseWarnings(gst, gerr)
 			return gerr
@@ -155,10 +156,11 @@ func (a *Agent) reconcileLeader(ctx context.Context, st leadership.State) error 
 		writable = w
 	}
 
-	cond := synapse.Conditions{Leader: true, FencePassed: pass, PostgresWritable: writable}
+	cond := synapse.Conditions{Leader: true, FencePassed: pass, PostgresWritable: writable, StartGuard: a.manualStartGuard(st.Epoch)}
 	if !cond.Allowed() {
-		// Withdraw before the gate stops Synapse.
+		// Withdraw before the gate stops Synapse, and no token (D33).
 		a.withdraw(ctx)
+		a.dropStartToken("Synapse may not run here")
 	}
 	gst, gerr := a.gate.Reconcile(ctx, cond)
 	a.synapseWarnings(gst, gerr)
@@ -190,6 +192,7 @@ func (a *Agent) selfDemote(ctx context.Context, epoch uint64, reason string) err
 	a.log.Warn("superseded: giving up leadership", "higher_epoch", epoch, "reason", reason)
 	st, _, err := a.lead.Observe(epoch)
 	a.cancelSync()
+	a.dropStartToken("superseded")
 	if err != nil {
 		// The demotion is not durable, but this node must still stop
 		// serving now. The next tick tries to persist again.
@@ -324,6 +327,7 @@ func (a *Agent) reconcileStandby(ctx context.Context, st leadership.State) error
 	var errs []error
 	a.warn.clear(wRole)
 	a.clearLeaderState(ctx)
+	a.dropStartToken("this node is a standby")
 	gst, gerr := a.gate.Reconcile(ctx, synapse.Conditions{})
 	a.synapseWarnings(gst, gerr)
 	if gerr != nil {
@@ -343,6 +347,7 @@ func (a *Agent) reconcileDemoting(ctx context.Context, st leadership.State) erro
 	a.warn.set(wRole, "this node is demoting: it has given up leadership and is not yet a standby; "+
 		"run `synha rejoin` to make it a standby, or `synha promote` to make it leader again")
 	a.clearLeaderState(ctx)
+	a.dropStartToken("this node is demoting")
 	gst, gerr := a.gate.Reconcile(ctx, synapse.Conditions{})
 	a.synapseWarnings(gst, gerr)
 	if gerr != nil {

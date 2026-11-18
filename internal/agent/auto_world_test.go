@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -123,6 +124,7 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 	cfg.Listen.Control = filepath.Join(dir, "control.sock")
 	cfg.Postgres.AdvertiseAddress = "pg-" + id + ":5432"
 	cfg.Sync.AdvertiseAddress = "sync-" + id + ":2222"
+	cfg.Synapse.StartTokenDir = filepath.Join(dir, "synapse-start")
 	autoConfig(&cfg, config.ModeAuto)
 	if o.configure != nil {
 		o.configure(&cfg)
@@ -130,7 +132,10 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 
 	n := &node{w: aw.world, id: id, cfg: cfg, logs: &syncBuffer{}}
 	n.fake = enginetest.New(engine.KindDocker)
-	n.fake.Add(engine.Container{Name: "synapse", Running: o.synapseRunning})
+	// Synapse runs synha's start gate (D33).
+	n.fake.Add(engine.Container{Name: "synapse", Running: o.synapseRunning,
+		Entrypoint: []string{"/bin/sh", "/synha/" + startGateScript},
+		Mounts:     []engine.Mount{{Type: "volume", Name: "synapse-start", Destination: cfg.Synapse.StartTokenDir}}})
 	n.fake.Add(engine.Container{Name: "synapse-postgres", Running: true, RestartPolicy: "unless-stopped"})
 	n.eng = &recEngine{Fake: n.fake, n: n}
 	n.pg = &fakePG{w: aw.world, id: id, addr: cfg.Postgres.AdvertiseAddress, running: true, primary: o.leader,
@@ -138,6 +143,15 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 	// The Postgres container under Patroni: a kill ends the database at
 	// once; a start brings Patroni back, which follows the store's lock.
 	n.eng.hook = func(cid, verb string) {
+		if cid == "synapse" && verb == "start" {
+			// The start gate: without a token whose time has not passed on
+			// the (world's) wall clock, the container exits before Synapse.
+			if !n.startTokenValid(aw.clock.now()) {
+				n.fake.SetRunning("synapse", false)
+				aw.record(id, "synapse.gate-refused")
+			}
+			return
+		}
 		if cid != "synapse-postgres" {
 			return
 		}
@@ -199,6 +213,20 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 
 	aw.startAuto(n, o.load)
 	return n
+}
+
+// startTokenValid is the start gate's test (D33): a token exists in n's
+// token directory and its time is after now.
+func (n *node) startTokenValid(now time.Time) bool {
+	data, err := os.ReadFile(filepath.Join(n.cfg.Synapse.StartTokenDir, startTokenFile))
+	if err != nil {
+		return false
+	}
+	var tok startToken
+	if json.Unmarshal(data, &tok) != nil {
+		return false
+	}
+	return float64(now.UnixNano())/1e9 < tok.NotAfter
 }
 
 // startAuto builds a fresh agent process for n from its durable state.

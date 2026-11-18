@@ -426,10 +426,12 @@ stale node.
    compose stop synha sync-sshd
    ```
 
-6. In your Compose file, remove the `synha` and `sync-sshd` services, and
-   restore the restart policy you used before for Synapse and Postgres, such as
-   `restart: unless-stopped`. Then recreate the two containers. This restarts
-   them once:
+6. In your Compose file, remove the `synha` and `sync-sshd` services and
+   synha's start gate from the Synapse service (the `entrypoint:` line and the
+   two `synapse-start` mounts; without the agent no token is ever written, and
+   the gate would refuse every start), and restore the restart policy you used
+   before for Synapse and Postgres, such as `restart: unless-stopped`. Then
+   recreate the two containers. This restarts them once:
 
    ```sh
    compose up -d synapse postgres

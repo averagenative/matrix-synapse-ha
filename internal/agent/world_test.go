@@ -332,6 +332,7 @@ func (w *world) addNode(id string, o nodeOpts) *node {
 	cfg.Listen.Control = filepath.Join(dir, "control.sock")
 	cfg.Postgres.AdvertiseAddress = "pg-" + id + ":5432"
 	cfg.Sync.AdvertiseAddress = "sync-" + id + ":2222"
+	cfg.Synapse.StartTokenDir = filepath.Join(dir, "synapse-start")
 	cfg.Fencing.PollInterval = 5 * time.Second
 	if o.configure != nil {
 		o.configure(&cfg)
@@ -556,8 +557,10 @@ func (s *syncBuffer) String() string {
 type recEngine struct {
 	*enginetest.Fake
 	n *node
-	// hook runs after a successful lifecycle call, before it is recorded.
+	// hook runs after a successful lifecycle call, before it is recorded;
+	// pre before every lifecycle call, before its fault.
 	hook func(id, verb string)
+	pre  func(id, verb string)
 	// onFind, when set, runs at the start of every Find with the name looked
 	// for: something that happens while a caller looks.
 	onFind atomic.Pointer[func(name string)]
@@ -594,6 +597,9 @@ func (e *recEngine) Kill(ctx context.Context, id string) error {
 
 func (e *recEngine) lifecycle(id, verb string, f func() error) error {
 	op := id + "." + verb
+	if e.pre != nil {
+		e.pre(id, verb)
+	}
 	if err := e.n.w.fault(e.n.id, op); err != nil {
 		return err
 	}

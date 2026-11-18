@@ -139,11 +139,14 @@ func (a *Agent) autoSwitchover(ctx context.Context) (SwitchoverResult, error) {
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.switchoverTimeout())
 	err = pc.Switchover(sctx, self, other.NodeID)
 	cancel()
+	asked := time.Now()
 	var refused *patroni.APIError
+	lost := ""
 	switch {
 	case errors.As(err, &refused) && switchoverRefused(refused):
 		return resume("Patroni switchover", err)
 	case err != nil:
+		lost = fmt.Sprintf(" (its answer to the request was lost: %v)", err)
 		res.Warnings = append(res.Warnings, fmt.Sprintf("Patroni's answer to the switchover was lost (%v); waiting for the outcome", err))
 	}
 	a.resumeSync()
@@ -164,7 +167,15 @@ func (a *Agent) autoSwitchover(ctx context.Context) (SwitchoverResult, error) {
 			}
 		}
 		if sv.ok() && sv.lockFound && sv.lockHolder == self && !a.serveStatus().Holding {
-			return res, fmt.Errorf("the lock stayed with %s: Patroni did not switch over, and Synapse is started here again", self)
+			// Only Patroni's own word that it still leads here says the
+			// switchover did not happen; while it stops Postgres it may still
+			// be handing the lock over.
+			if v := a.evalPatroni(ctx, pc); v.leader {
+				return res, fmt.Errorf("the switchover to %s did not happen: Patroni still reports %s as the lock-holding running "+
+					"primary %s after it was asked%s. %s serves again now, without a wait (its leader record is its own); nothing "+
+					"else was changed. See `synha status` and Patroni's log on %s, then run `synha switchover` again",
+					other.NodeID, self, time.Since(asked).Round(time.Second), lost, self, self)
+			}
 		}
 		if time.Now().After(deadline) {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("%s did not report serving within %s; see `synha status` on it", other.NodeID, autoServeWait))

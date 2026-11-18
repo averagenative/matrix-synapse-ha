@@ -139,6 +139,31 @@ func TestAutoSwitchoverSlowPatroniAnswerLost(t *testing.T) {
 	aw.assertNoViolations(t)
 }
 
+// Patroni accepts the switchover but does not carry it out: once the hold
+// is over and Patroni still reports this node the running primary, the
+// command says plainly that the switchover did not happen and that the node
+// serves again, and it does.
+func TestAutoSwitchoverNotCarriedOut(t *testing.T) {
+	fastOps(t)
+	aw := newAutoWorld(t)
+	a, b := peered(aw)
+	serving(t, aw, a)
+	mustAutoTick(t, b)
+	stopA := background(t, aw, a, 200*time.Millisecond)
+	stopB := background(t, aw, b, 200*time.Millisecond)
+	_, err := a.agent().Switchover(ctx, SwitchoverRequest{})
+	stopA()
+	stopB()
+	if err == nil || !strings.Contains(err.Error(), "did not happen") || !strings.Contains(err.Error(), "serves again") {
+		t.Fatalf("switchover that Patroni did not carry out: %v", err)
+	}
+	servingWithin(t, aw, a, 3)
+	if b.synapseRunning() {
+		t.Fatal("b runs Synapse")
+	}
+	aw.assertNoViolations(t)
+}
+
 func TestAutoSwitchoverRefusedResumes(t *testing.T) {
 	fastOps(t)
 	aw := newAutoWorld(t)

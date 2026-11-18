@@ -160,6 +160,10 @@ witness in `deploy/compose/auto/witness`, with `../../synha`.
    compose up -d synha sync-sshd
    ```
 
+   Use this release's `compose.yaml`: its Synapse container runs synha's start
+   gate (see "Synapse's start gate" in the [node stack README](../deploy/compose/README.md)), and `auto join`
+   refuses a Synapse container without it.
+
 5. On the new `X`, run the command from step 3:
 
    ```sh
@@ -433,6 +437,11 @@ The old data stays in the volume, under `/etcd-data` or under the previous
   not broken. Look for another cause. Use `--force` only when you are sure.
 - **`member replace` refuses because there is no quorum.** Another member is
   down too. Fix that one first, or restore etcd.
+- **`member replace` says the outcome of the removal is unknown.** etcd did
+  not answer the membership change in time, usually because a disk is slow
+  (etcd logs `slow fdatasync`). Run `../synha auto member replace <id>`
+  again: it lists the members first, and if the removal went through it only
+  adds the member back.
 - **etcd still loops after the recreate.** Check `compose logs etcd`. A
   certificate that is expired or names another address needs
   [Renew certificates](#renew-certificates).

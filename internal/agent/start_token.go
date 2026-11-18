@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/engine"
+	"github.com/averagenative/matrix-synapse-ha/internal/serve"
 )
 
 const (
@@ -54,9 +55,19 @@ type startToken struct {
 	NotAfter float64 `json:"not_after"`
 	// NotAfterUTC is the same, for people.
 	NotAfterUTC string `json:"not_after_utc"`
-	Node        string `json:"node"`
-	Epoch       uint64 `json:"epoch,omitempty"`
-	Nonce       string `json:"nonce,omitempty"`
+	// BootID is the host's boot ID (/proc/sys/kernel/random/boot_id);
+	// BootUntil the host's uptime (/proc/uptime, seconds, which counts
+	// suspend) until which a start is allowed, and BootWritten its uptime
+	// when the token was written. The gate refuses another boot, an uptime at
+	// or past BootUntil, and one below BootWritten (an uptime that is not the
+	// host's, such as one lxcfs gives each container), whatever the wall
+	// clock says.
+	BootID      string  `json:"boot_id"`
+	BootUntil   float64 `json:"boot_until"`
+	BootWritten float64 `json:"boot_written"`
+	Node        string  `json:"node"`
+	Epoch       uint64  `json:"epoch,omitempty"`
+	Nonce       string  `json:"nonce,omitempty"`
 }
 
 func (a *Agent) startTokenPath() string {
@@ -64,13 +75,22 @@ func (a *Agent) startTokenPath() string {
 }
 
 // writeStartToken writes the token durably (temporary file, sync, rename,
-// sync of the directory). A write that is in place but not durable counts as
-// failed: the start is not made, and the token is deleted.
-func (a *Agent) writeStartToken(notAfter time.Time, epoch uint64, nonce string) error {
+// sync of the directory), allowing a start until notAfter on the wall clock
+// and until bootUntil on the boot clock. A write that is in place but not
+// durable counts as failed: the start is not made, and the token is deleted.
+func (a *Agent) writeStartToken(notAfter time.Time, bootUntil serve.Boot, epoch uint64, nonce string) error {
 	if a.cfg.Synapse.StartTokenDir == "" {
 		return errors.New("synapse.start_token_dir is not set")
 	}
+	id, up, err := a.boot()
+	switch {
+	case err != nil:
+		return fmt.Errorf("the boot clock cannot be read, which the start token needs: %w", err)
+	case bootUntil.ID == "" || bootUntil.ID != id:
+		return fmt.Errorf("the start token's boot deadline is for boot %q, the host is in boot %q", bootUntil.ID, id)
+	}
 	tok := startToken{NotAfter: float64(notAfter.UnixNano()) / 1e9, NotAfterUTC: notAfter.UTC().Format(time.RFC3339Nano),
+		BootID: id, BootUntil: bootUntil.Up.Seconds(), BootWritten: up.Seconds(),
 		Node: a.cfg.NodeID, Epoch: epoch, Nonce: nonce}
 	data, err := json.Marshal(tok)
 	if err != nil {
@@ -113,18 +133,18 @@ func (a *Agent) deleteStartToken() error {
 	return nil
 }
 
-// startTokenUntil is the time of the token on disk, when it can be read.
-func (a *Agent) startTokenUntil() (time.Time, bool) {
+// startTokenBoot is the boot deadline of the token on disk, when it can be
+// read.
+func (a *Agent) startTokenBoot() (serve.Boot, bool) {
 	data, err := os.ReadFile(a.startTokenPath())
 	if err != nil {
-		return time.Time{}, false
+		return serve.Boot{}, false
 	}
 	var tok startToken
-	if err := json.Unmarshal(data, &tok); err != nil || tok.NotAfter <= 0 {
-		return time.Time{}, false
+	if err := json.Unmarshal(data, &tok); err != nil || tok.BootID == "" || tok.BootUntil <= 0 {
+		return serve.Boot{}, false
 	}
-	sec := int64(tok.NotAfter)
-	return time.Unix(sec, int64((tok.NotAfter-float64(sec))*1e9)), true
+	return serve.Boot{ID: tok.BootID, Up: time.Duration(tok.BootUntil * float64(time.Second))}, true
 }
 
 // startGateProblem says why the Synapse container does not run synha's start
@@ -199,7 +219,11 @@ func (a *Agent) manualStartGuard(epoch uint64) func(ctx context.Context) (contex
 	return func(ctx context.Context) (context.Context, func(error), error) {
 		problem, gerr := a.synapseStartGate(ctx)
 		a.noteStartGate(problem, gerr)
-		if err := a.writeStartToken(a.now().Add(manualTokenFor), epoch, ""); err != nil {
+		err := errors.New("the boot clock cannot be read, which the start token needs")
+		if id, up, berr := a.boot(); berr == nil {
+			err = a.writeStartToken(a.now().Add(manualTokenFor), serve.Boot{ID: id, Up: up + manualTokenFor}, epoch, "")
+		}
+		if err != nil {
 			if gerr == nil && problem == "" {
 				a.warn.set(wStartToken, "Synapse's start token could not be written ("+err.Error()+"), so Synapse is not started")
 				return nil, nil, err

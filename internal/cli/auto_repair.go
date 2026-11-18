@@ -216,14 +216,21 @@ func (a *app) memberReplaceCommand() *cobra.Command {
 				return fmt.Errorf("%s's etcd answers and is healthy: replacing it would throw away a working member. If its data "+
 					"really is broken, stop its etcd container and run this again, or give --force; nothing was changed", target.NodeID)
 			}
+			mcl, err := etcdClient(cfg, etcdMemberTimeout)
+			if err != nil {
+				return err
+			}
+			mctx, mcancel := context.WithTimeout(cmd.Context(), 2*etcdMemberTimeout+10*time.Second)
+			defer mcancel()
 			out := &printer{w: cmd.OutOrStdout()}
 			if found {
-				if _, err := cl.MemberRemove(ctx, old.ID); err != nil {
-					return fmt.Errorf("remove %s (member %s): %w", target.NodeID, old.ID, err)
+				if _, err := mcl.MemberRemove(mctx, old.ID); err != nil {
+					return fmt.Errorf("remove %s (member %s): %w. Run this command again: it lists the members first, "+
+						"and if the removal went through it only adds %s back", target.NodeID, old.ID, err, target.NodeID)
 				}
 				out.f("Removed %s (etcd member %s) from the cluster.\n", target.NodeID, old.ID)
 			}
-			added, after, err := cl.MemberAdd(ctx, []string{peerURL})
+			added, after, err := mcl.MemberAdd(mctx, []string{peerURL})
 			if err != nil {
 				return fmt.Errorf("add %s back with peer URL %s: %w; the cluster now has %d members: run this command again", target.NodeID, peerURL, err, n)
 			}
@@ -291,8 +298,14 @@ func (a *app) memberRemoveCommand() *cobra.Command {
 					return err
 				}
 			}
-			if _, err := cl.MemberRemove(ctx, victim.ID); err != nil {
+			mcl, err := etcdClient(cfg, etcdMemberTimeout)
+			if err != nil {
 				return err
+			}
+			mctx, mcancel := context.WithTimeout(cmd.Context(), etcdMemberTimeout+10*time.Second)
+			defer mcancel()
+			if _, err := mcl.MemberRemove(mctx, victim.ID); err != nil {
+				return fmt.Errorf("%w. Run this command again: it says so if the member is gone already", err)
 			}
 			out := &printer{w: cmd.OutOrStdout()}
 			out.f("Removed etcd member %s.\n", victim.ID)

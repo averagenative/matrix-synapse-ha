@@ -101,9 +101,9 @@ func (a *Agent) serveStart() {
 	ev := serve.Start{TokenGone: true}
 	if err := a.deleteStartToken(); err != nil {
 		ev.TokenGone = false
-		ev.TokenUntil, _ = a.startTokenUntil()
+		ev.TokenBoot, _ = a.startTokenBoot()
 		a.log.Error("the start token of the previous agent process could not be deleted; a start may bring Synapse up "+
-			"until it is deleted or its time has passed", "error", err, "until", ev.TokenUntil)
+			"until it is deleted or its time has passed", "error", err, "boot_until", ev.TokenBoot.Up, "boot_id", ev.TokenBoot.ID)
 	}
 	running := true // unknown counts as running: it is stopped unless kept
 	fctx, cancel := context.WithTimeout(context.Background(), autoQueryTimeout)
@@ -383,7 +383,7 @@ func (a *Agent) autoStartGuard(ctx context.Context) (context.Context, func(error
 		return nil, nil, fmt.Errorf("the start could not be recorded in the local state file: %w", err)
 	}
 	// The token last, right before the engine is asked (D33).
-	if err := a.writeStartToken(allow.NotAfter, allow.Epoch, allow.Nonce); err != nil {
+	if err := a.writeStartToken(allow.NotAfter, allow.BootUntil, allow.Epoch, allow.Nonce); err != nil {
 		a.warn.set(wStartToken, "Synapse's start token could not be written ("+err.Error()+"), so Synapse is not started")
 		a.serveStep(ctx, serve.StartResult{Op: allow.Op, NotSent: true})
 		return nil, nil, err

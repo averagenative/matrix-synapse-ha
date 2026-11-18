@@ -648,6 +648,10 @@ type gateway struct {
 	// onTxn, when set, runs (under the lock) before a transaction is
 	// applied: a test changes kv in it to simulate a concurrent writer.
 	onTxn func()
+	// memberDelay is how long a membership change takes to be answered, as
+	// on a slow disk; membership records the member removals and additions.
+	memberDelay time.Duration
+	membership  []string
 }
 
 // modRev is the mod revision of key, 0 when it does not exist.
@@ -805,6 +809,21 @@ func (g *gateway) handler(cfg config.Config, id, node string) http.Handler {
 			})
 		case "/v3/cluster/member/list":
 			api.WriteJSON(w, http.StatusOK, map[string]any{"members": g.members(cfg)})
+		case "/v3/cluster/member/remove", "/v3/cluster/member/add":
+			time.Sleep(g.memberDelay)
+			var req struct {
+				ID       string   `json:"ID"`
+				PeerURLs []string `json:"peerURLs"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			if r.URL.Path == "/v3/cluster/member/remove" {
+				g.membership = append(g.membership, "remove "+req.ID)
+				api.WriteJSON(w, http.StatusOK, map[string]any{"members": g.members(cfg)})
+				break
+			}
+			g.membership = append(g.membership, "add "+strings.Join(req.PeerURLs, ","))
+			api.WriteJSON(w, http.StatusOK, map[string]any{"member": map[string]any{"ID": "77", "peerURLs": req.PeerURLs},
+				"members": g.members(cfg)})
 		case "/v3/maintenance/alarm":
 			var alarms []map[string]any
 			for _, a := range g.alarms {

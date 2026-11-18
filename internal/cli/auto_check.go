@@ -77,6 +77,15 @@ func (a *app) autoCheckCommand() *cobra.Command {
 // etcdCheckTimeout bounds the wait for each etcd member; a variable for tests.
 var etcdCheckTimeout = 5 * time.Second
 
+// etcdMemberTimeout bounds one membership change (member add or remove). etcd
+// answers it only once the change is committed and applied, which needs a
+// disk sync on a majority and can take longer than a read: on a slow disk
+// the end-to-end suite saw a removal answered after more than 5 s, which
+// etcdCheckTimeout had already given up on. etcd's own wait for a proposal
+// is 5 s plus two election timeouts (15 s with auto.etcd's 5 s); this is
+// longer, so that the answer, not a guess, decides. A variable for tests.
+var etcdMemberTimeout = 30 * time.Second
+
 // patroniCheckTimeout bounds the wait for Patroni's REST API; a variable for tests.
 var patroniCheckTimeout = 5 * time.Second
 

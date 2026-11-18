@@ -226,7 +226,9 @@ func (n *node) startTokenValid(now time.Time) bool {
 	if json.Unmarshal(data, &tok) != nil {
 		return false
 	}
-	return float64(now.UnixNano())/1e9 < tok.NotAfter
+	id, up, err := n.agent().boot()
+	return err == nil && tok.BootID == id && up.Seconds() >= tok.BootWritten && up.Seconds() < tok.BootUntil &&
+		float64(now.UnixNano())/1e9 < tok.NotAfter
 }
 
 // startAuto builds a fresh agent process for n from its durable state.

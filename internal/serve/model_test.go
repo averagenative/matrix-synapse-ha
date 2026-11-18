@@ -102,7 +102,7 @@ func exhaustivePlan() []*config {
 // search keeps out. SYNHA_MODEL_NOMASK names masks to turn off (comma
 // separated; "all" for every one).
 func masks() map[string]bool {
-	m := map[string]bool{maskStaleToken: true}
+	m := map[string]bool{}
 	for _, name := range strings.Split(os.Getenv("SYNHA_MODEL_NOMASK"), ",") {
 		switch name = strings.TrimSpace(name); name {
 		case "all":
@@ -330,10 +330,13 @@ func TestModelFindsMutations(t *testing.T) {
 			s.do("a:start-request")
 			s.do("a:start-slow")
 		}, faults: menu(fTokenFail), F: 1, K: 1},
-		// Found only through the stale token (TestModelScenarioStaleTokenAfterAWallStep),
-		// so it runs without that mask: once the token's deadline cannot move,
-		// a restart's new claim waits past it, and this lie is harmless.
-		{kind: "token-gone-on-restart", root: fresh, noMask: true, prefix: func(s *script) {
+		// An earlier process's token taken as gone at a restart whose delete
+		// failed: the token's boot deadline (the lease's stop at its grant)
+		// cannot move, and a release needs a new claim whose wait outlasts
+		// it, so no start can come up under a released record. It was found
+		// only through the stale token of TestModelScenarioStaleTokenAfterAWallStep,
+		// before the boot deadline.
+		{kind: "token-gone-on-restart", root: fresh, safe: true, prefix: func(s *script) {
 			claimAndStart(s)
 			s.do("a:start-request", "a:crash", "label:; CRASH; FAULT")
 			s.do("a:restart", "a:token-fail")

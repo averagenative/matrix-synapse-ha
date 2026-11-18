@@ -658,9 +658,12 @@ func TestLateStartAfterTheLastStop(t *testing.T) {
 	if !ok {
 		t.Fatalf("start refused: %v", r.acts)
 	}
-	// The token allows a start until the lease's stop.
-	if want := r.now.Wall.Add(params.Lease - params.StopBudget); !a.NotAfter.Equal(want) || a.Epoch != 1 || a.Nonce != c.Record.Nonce {
-		t.Fatalf("token %v epoch %d nonce %q, want until %v under %+v", a.NotAfter, a.Epoch, a.Nonce, want, c.Record)
+	// The token allows a start until the lease's stop, on the wall and on
+	// the boot clock.
+	life := params.Lease - params.StopBudget
+	if want := r.now.Wall.Add(life); !a.NotAfter.Equal(want) || a.Epoch != 1 || a.Nonce != c.Record.Nonce ||
+		a.BootUntil != (Boot{ID: r.now.Boot.ID, Up: r.now.Boot.Up + life}) {
+		t.Fatalf("token %v boot %+v epoch %d nonce %q, want until %v under %+v", a.NotAfter, a.BootUntil, a.Epoch, a.Nonce, want, c.Record)
 	}
 	r.step(StartResult{Op: a.Op, Started: false})
 	failDeletes := func() {
@@ -696,7 +699,11 @@ func TestLateStartAfterTheLastStop(t *testing.T) {
 	// token's time: Synapse runs. The tick's first event after it is a read.
 	r.adv(1500 * time.Millisecond)
 	r.all = nil
-	r.read(&c.Record, 1, "")
+	acts := r.read(&c.Record, 1, "")
+	if !has[DeleteToken](acts) {
+		t.Fatalf("the token past its time is forgotten, not deleted: %v", acts)
+	}
+	failDeletes()
 	if _, ok := take[Release](r); ok {
 		t.Fatal("released on a down learnt while the token existed")
 	}
@@ -724,7 +731,7 @@ func TestLateStartAfterARestartInDoubt(t *testing.T) {
 			r.rawStart, r.keepTokens = true, true
 			st := Start{Disk: Persisted{Version: Version, StartInDoubt: true}, Token: "p1"}
 			if known {
-				st.TokenUntil = r.now.Wall.Add(5 * time.Second)
+				st.TokenBoot = Boot{ID: r.now.Boot.ID, Up: r.now.Boot.Up + 5*time.Second}
 			}
 			if _, ok := find[DeleteToken](r.step(st)); !ok {
 				t.Fatal("the earlier process's token is not deleted")
@@ -775,6 +782,81 @@ func TestLateStartAfterARestartInDoubt(t *testing.T) {
 	}
 }
 
+// Found by the model check (TestModelScenarioStaleTokenAfterAWallStep): a
+// token past its time must be deleted, not only forgotten, and its end is
+// judged on the boot clock, so a wall clock that steps back afterwards (the
+// gate checks the boot clock too) brings no doubt back and no start is held.
+func TestStaleTokenAfterAWallStep(t *testing.T) {
+	r := newRig(t)
+	r.keepTokens = true
+	r.start(Persisted{}, false)
+	c := r.claimed(nil, 0, 1)
+	r.started()
+	if _, ok := take[DeleteToken](r); ok {
+		t.Fatal("setup: the token of a start that succeeded is deleted while Synapse may run")
+	}
+	// The lock leaves; the delete on the give-up fails, as does every one
+	// after it.
+	fail := func() {
+		for {
+			d, ok := take[DeleteToken](r)
+			if !ok {
+				return
+			}
+			r.step(TokenDeleted{Gen: d.Gen})
+		}
+	}
+	r.read(&c.Record, 1, "")
+	fail()
+	asked := 0
+	for i := 0; i < int((params.Lease-params.StopBudget+params.TokenMargin)/time.Second)+2; i++ {
+		r.adv(time.Second)
+		for _, a := range r.step(Tick{}) {
+			if _, ok := a.(DeleteToken); ok {
+				asked++
+			}
+		}
+		fail()
+	}
+	if asked == 0 || !r.s.TokenLive() {
+		t.Fatalf("deletes asked %d, file live %v: a token whose delete fails is asked again and not forgotten", asked, r.s.TokenLive())
+	}
+	if r.s.InDoubt(r.now) {
+		t.Fatal("still in doubt after the token's boot deadline")
+	}
+	// The wall clock steps back one lease: nothing comes back.
+	r.now.Wall = r.now.Wall.Add(-params.Lease)
+	r.step(Tick{})
+	if r.s.InDoubt(r.now) {
+		t.Fatal("a wall step back made the expired token count again")
+	}
+	r.step(Synapse{Running: false, Seq: r.s.StartSeq()})
+	if _, ok := take[Release](r); !ok {
+		t.Fatalf("no release after the token's boot deadline and a fresh observation: %v", r.all)
+	}
+	// A reboot (another boot ID) ends a token of the boot before at once.
+	r2 := newRig(t)
+	r2.rawStart, r2.keepTokens = true, true
+	r2.step(Start{Disk: Persisted{Version: Version}, Token: "p1", TokenBoot: Boot{ID: "old-boot", Up: 10 * time.Hour}})
+	if r2.s.InDoubt(r2.now) || !r2.s.TokenLive() || !has[DeleteToken](r2.acts) {
+		t.Fatalf("a token of another boot: in doubt %v, live %v, acts %v", r2.s.InDoubt(r2.now), r2.s.TokenLive(), r2.acts)
+	}
+}
+
+// No start without a reading of the boot clock: the token needs it, and the
+// gate refuses a token without it.
+func TestNoStartWithoutTheBootClock(t *testing.T) {
+	r := newRig(t)
+	r.start(Persisted{}, false)
+	r.claimed(nil, 0, 1)
+	r.now.Boot = Boot{}
+	r.yes()
+	r.writable()
+	if _, ok := find[RefuseStart](r.step(StartRequest{})); !ok {
+		t.Fatalf("a start granted without a boot clock: %v", r.acts)
+	}
+}
+
 // D33: the token of a start that succeeded is kept while Synapse may run and
 // lapses at its time; it is deleted, before anything is released, when the
 // record is given up, and no start is granted while that delete is out.
@@ -787,13 +869,18 @@ func TestStartTokenLifecycle(t *testing.T) {
 	if _, ok := take[DeleteToken](r); ok || !r.s.TokenLive() {
 		t.Fatal("the token of a start that succeeded is deleted while Synapse may run")
 	}
-	// It lapses at its time; Synapse keeps serving.
+	// It lapses at its time, and its file is deleted; Synapse keeps serving.
 	for i := 0; i < int((params.Lease-params.StopBudget+params.TokenMargin)/time.Second)+1; i++ {
 		r.adv(time.Second)
 		r.read(&c.Record, 1, "a")
 	}
-	if r.s.TokenLive() || !r.s.MayRun(r.now) {
-		t.Fatalf("token live %v, serving %v after its time", r.s.TokenLive(), r.s.MayRun(r.now))
+	d, ok := take[DeleteToken](r)
+	if !ok || r.s.InDoubt(r.now) || !r.s.MayRun(r.now) {
+		t.Fatalf("delete asked %v, in doubt %v, serving %v after its time", ok, r.s.InDoubt(r.now), r.s.MayRun(r.now))
+	}
+	r.step(TokenDeleted{Gen: d.Gen, OK: true})
+	if r.s.TokenLive() {
+		t.Fatal("the token is live after its delete was confirmed")
 	}
 	// A restart in place after health failures: a new token.
 	r.yes()
@@ -818,7 +905,7 @@ func TestStartTokenLifecycle(t *testing.T) {
 	if di < 0 || si < 0 || di > si {
 		t.Fatalf("give-up actions %v: want the token deleted before the stop", acts)
 	}
-	d, ok := take[DeleteToken](r)
+	d, ok = take[DeleteToken](r)
 	if !ok {
 		t.Fatal("the token is not deleted when the record is given up")
 	}

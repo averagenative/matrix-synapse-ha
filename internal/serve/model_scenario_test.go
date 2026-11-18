@@ -419,16 +419,16 @@ func TestModelScenarioLateStartAfterTheWait(t *testing.T) {
 	s.settle()
 }
 
-// D33's start token: a token whose time has passed is forgotten by the
-// machine, but the file stays; the container checks the token only against
-// the wall clock. a's first start returns an error (the engine may still
-// carry it out, start-slow); its token is deleted; a second start works,
-// under a token valid to the lease's stop at that grant. That time passes, a
-// gives up and releases. Then the wall clock steps back a lease: the old
-// token is valid again for the container, and the first start, carried out
-// now, brings Synapse up under a released record (S3; the other node may
-// claim that release without a wait and start, S1). Found by the exhaustive
-// search with two faults (start-slow, wall-step) and one lock move; reported.
+// D33's start token after a backward wall step. a's first start returns an
+// error (the engine may still carry it out, start-slow); its token is
+// deleted; a second start works, under a token valid to the lease's stop at
+// that grant. That time passes, a gives up and releases. Then the wall clock
+// steps back a lease, and the engine carries the first start out. Found by
+// the exhaustive search (start-slow, wall-step, one lock move): the machine
+// forgot an expired token without deleting it and the container checked the
+// wall clock only, so Synapse came up under a released record (S3). Fixed:
+// the token carries a boot-clock deadline that the container checks too,
+// and an expired token is deleted. Synapse must stay down.
 func TestModelScenarioStaleTokenAfterAWallStep(t *testing.T) {
 	s := newScript(t, scaled, func(md *model) *world { return md.fresh(0) })
 	s.do("a:poll")
@@ -448,6 +448,9 @@ func TestModelScenarioStaleTokenAfterAWallStep(t *testing.T) {
 	s.until("a releases", 4, func(w *world) bool { return w.st.found && w.st.rec.Released })
 	s.tick()
 	s.do("a:poll", "a:wall-step", "label:steps -7")
-	s.do("a:late-start", "a:synapse-up")
+	s.do("a:late-start")
+	if s.w.n[0].up {
+		s.fail("a start carried out after a backward wall step brought Synapse up under the old token")
+	}
 	s.settle()
 }

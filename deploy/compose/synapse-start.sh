@@ -3,7 +3,10 @@
 #
 # Compose runs this script as the Synapse container's entrypoint, in place of
 # the image's /start.py. It starts Synapse only while the synha agent's start
-# token exists and its time has not passed. The agent writes the token right
+# token exists and its time has not passed, on the host's boot clock (the
+# token names the boot ID and an uptime deadline) and on the wall clock: a
+# wall clock that steps, in either direction, or a reboot, cannot make a
+# token valid again. The agent writes the token right
 # before it asks the container engine to start Synapse, and deletes it when
 # the start fails or Synapse must not run on this node. Any other start (a
 # bare `compose up`, a start the engine carries out late after its request
@@ -19,13 +22,22 @@
 # There is no other way past the token. A one-off shell in the container
 # replaces this script with `--entrypoint`.
 #
-# The token is JSON with not_after (Unix seconds). The script needs only the
-# image's shell and the Python interpreter that start.py names on its first
-# line (matrixdotorg/synapse and element-hq/synapse images).
+# The token is JSON with not_after (Unix seconds), boot_id, boot_until and
+# boot_written (uptime seconds). The boot ID and the uptime are read from
+# /proc/sys/kernel/random/boot_id and /proc/uptime, which a container shares
+# with the host. Anything it cannot read or parse means no start, and so
+# does an uptime below the token's boot_written: that is not the host's
+# uptime (lxcfs gives each container its own), so it cannot be trusted. The
+# script needs only the image's shell and the Python interpreter that
+# start.py names on its first line (matrixdotorg/synapse and
+# element-hq/synapse images).
 set -u
 
 token=${SYNHA_START_TOKEN:-/synha-start/token}
 start=${SYNHA_SYNAPSE_START:-/start.py}
+# Overridable for the tests only.
+boot_id_file=${SYNHA_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}
+uptime_file=${SYNHA_UPTIME_FILE:-/proc/uptime}
 
 # The interpreter from start.py's first line: "#!/usr/local/bin/python", or
 # "#!/usr/bin/env python3".
@@ -75,7 +87,7 @@ esac
 exec "$py" -c '
 import json, os, signal, sys, time
 
-token, start = sys.argv[1], sys.argv[2]
+token, start, boot_id_file, uptime_file = sys.argv[1:5]
 
 
 def stopped(signum, frame):
@@ -105,16 +117,44 @@ except FileNotFoundError:
     refuse("there is no start token at " + token)
 except Exception as e:
     refuse("the start token at %s cannot be read: %s" % (token, e))
-not_after = tok.get("not_after") if isinstance(tok, dict) else None
-if isinstance(not_after, bool) or not isinstance(not_after, (int, float)):
-    refuse("the start token at %s has no valid not_after" % token)
+if not isinstance(tok, dict):
+    refuse("the start token at %s is not an object" % token)
+
+
+def number(key):
+    v = tok.get(key)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        refuse("the start token at %s has no valid %s" % (token, key))
+    return v
+
+
+not_after, boot_until, boot_written = number("not_after"), number("boot_until"), number("boot_written")
+tok_boot = tok.get("boot_id")
+if not isinstance(tok_boot, str) or not tok_boot:
+    refuse("the start token at %s has no boot_id" % token)
+try:
+    with open(boot_id_file) as f:
+        boot_id = f.read().strip()
+    with open(uptime_file) as f:
+        uptime = float(f.read().split()[0])
+except Exception as e:
+    refuse("the boot clock cannot be read (%s)" % e)
+if not boot_id:
+    refuse("the boot ID is empty")
+if boot_id != tok_boot:
+    refuse("the start token was written in another boot of the host")
+if uptime < boot_written:
+    refuse("the uptime here (%.1f s) is below the one the token was written at (%.1f s): it is not the uptime of the host" % (uptime, boot_written))
+if uptime >= boot_until:
+    refuse("the start token expired %.1f s ago on the boot clock" % (uptime - boot_until))
 left = not_after - time.time()
 if left <= 0:
     refuse("the start token expired %.1f s ago" % -left)
+left = min(left, boot_until - uptime)
 sys.stdout.write(
     "synha-start: start authorised by synha (node %s, epoch %s, %.1f s left)\n"
     % (tok.get("node"), tok.get("epoch"), left)
 )
 sys.stdout.flush()
-os.execv(sys.executable, [sys.executable, start] + sys.argv[3:])
-' "$token" "$start" "$@"
+os.execv(sys.executable, [sys.executable, start] + sys.argv[5:])
+' "$token" "$start" "$boot_id_file" "$uptime_file" "$@"

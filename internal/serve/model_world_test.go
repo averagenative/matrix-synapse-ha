@@ -286,11 +286,14 @@ type wnode struct {
 	disk serve.Persisted
 	seen uint64
 	// The start token (D33), a file on the node that outlives the agent and
-	// a reboot: Synapse's container starts Synapse only while it exists and
-	// the node's wall clock is before tokUntil.
-	tokOn    bool
-	tokUntil time.Time
-	tokBoot  int // with the stale-token mask: the same deadline on the boot clock (real time here)
+	// a reboot: Synapse's container starts Synapse only while it exists, the
+	// node's wall clock is before tokUntil, and its boot clock is in the same
+	// boot (tokBootID), at or past the uptime it was written at (tokWritten)
+	// and before tokBootUp (uptimes in units).
+	tokOn                 bool
+	tokUntil              time.Time
+	tokBootID             string
+	tokWritten, tokBootUp int
 	// What the world knows of this node, for the excuses of S1. conf is the
 	// start of the last read or claim that showed one of this node's agent
 	// processes its own record (not released): the lease's stop point is
@@ -955,7 +958,8 @@ func (md *model) encode(e *enc, w *world) {
 		e.bit(n.tokOn)
 		if n.tokOn {
 			e.wallT(n.tokUntil)
-			e.i(int64(min(max(n.tokBoot-w.T, -1), b.H)))
+			e.bootT(n.tokBootID, time.Duration(n.tokWritten)*unit)
+			e.bootT(n.tokBootID, time.Duration(n.tokBootUp)*unit)
 		}
 		// For the excuses only the lease's stop point and the ends of the
 		// excuses against now matter.
@@ -1253,14 +1257,14 @@ func (t *x) run(acts []serve.Action) {
 			if t.ntok == t.tokFailAt {
 				t.ntok++
 				if t.tokWritten {
-					w.writeToken(i, a.NotAfter)
+					w.writeToken(i, a.NotAfter, a.BootUntil)
 				}
 				t.logf("the token's write FAILS (written %v)", t.tokWritten)
 				t.step(serve.StartResult{Op: a.Op, NotSent: true})
 				continue
 			}
 			t.ntok++
-			w.writeToken(i, a.NotAfter)
+			w.writeToken(i, a.NotAfter, a.BootUntil)
 			n.start = &estart{op: a.Op, issued: w.T, until: a.Until}
 			t.tag("start-granted")
 		case serve.DeleteToken:
@@ -1268,7 +1272,7 @@ func (t *x) run(acts []serve.Action) {
 			ok := t.ntok != t.tokFailAt
 			t.ntok++
 			if ok {
-				n.tokOn, n.tokUntil = false, time.Time{}
+				n.tokOn = false
 			} else {
 				t.logf("the token's delete FAILS")
 			}
@@ -1324,34 +1328,33 @@ func (md *model) restart(t *x, tokFail bool) {
 	n.m = md.cfg.mk(md.b.params(names[i]))
 	e := serve.Start{Disk: n.disk, Token: token(i, n.proc), TokenGone: true, SynapseRunning: w.running(i)}
 	if n.tokOn && tokFail {
-		e.TokenGone, e.TokenUntil, e.SynapseRunning = false, n.tokUntil, true
+		e.TokenGone, e.TokenBoot, e.SynapseRunning = false, serve.Boot{ID: n.tokBootID, Up: time.Duration(n.tokBootUp) * unit}, true
 		t.logf("the token's delete FAILS")
 	} else {
-		n.tokOn, n.tokUntil = false, time.Time{}
+		n.tokOn = false
 	}
 	n.sawUp = e.SynapseRunning
 	t.step(e)
 }
 
-// tokenValid: a start on node i would bring Synapse up now. The container
-// checks the token against the node's wall clock; with the stale-token mask
-// also against a deadline on the boot clock, set when it was written, which
-// wall steps do not move.
+// tokenValid: a start on node i would bring Synapse up now: the gate in
+// Synapse's container (deploy/compose/synapse-start.sh) finds the token, in
+// this boot, written at or before the uptime now, before its boot deadline
+// and its wall-clock time.
 func (md *model) tokenValid(w *world, i int) bool {
 	n := &w.n[i]
-	ok := n.tokOn && w.clock(i).Wall.Before(n.tokUntil)
-	if md.cfg.masks[maskStaleToken] {
-		ok = ok && w.T < n.tokBoot
-	}
-	return ok
+	c := w.clock(i)
+	up := int(c.Boot.Up / unit)
+	return n.tokOn && n.tokBootID == c.Boot.ID && up >= n.tokWritten && up < n.tokBootUp && c.Wall.Before(n.tokUntil)
 }
 
 // writeToken writes node i's start token, valid until until on its wall
-// clock (and on its boot clock as far ahead).
-func (w *world) writeToken(i int, until time.Time) {
+// clock and bootUntil on its boot clock.
+func (w *world) writeToken(i int, until time.Time, bootUntil serve.Boot) {
 	n := &w.n[i]
+	c := w.clock(i)
 	n.tokOn, n.tokUntil = true, until
-	n.tokBoot = w.T + int(until.Sub(w.clock(i).Wall)/unit)
+	n.tokBootID, n.tokWritten, n.tokBootUp = bootUntil.ID, int(c.Boot.Up/unit), int(bootUntil.Up/unit)
 }
 
 // commit applies a compare-and-swap in the store, and checks what the world

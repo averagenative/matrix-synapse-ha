@@ -302,26 +302,40 @@ func TestAutoUndeletableTokenHoldsTheReleaseUntilItsTime(t *testing.T) {
 	aw.clock.advance(time.Second)
 	_ = autoTick(t, a)
 	a.eng.pre = nil
-	until, ok := a.agent().startTokenUntil()
+	until, ok := a.agent().startTokenBoot()
 	if !ok {
 		t.Fatal("setup: no token left behind")
 	}
 	aw.makeReplica("a")
 	aw.makeLeader("b")
-	for aw.clock.now().Before(until.Add(startTokenMargin)) {
+	before := func() bool { _, up, _ := aw.bootClock(); return up < until.Up+startTokenMargin }
+	for before() {
 		aw.clock.advance(500 * time.Millisecond)
 		_ = autoTick(t, a)
-		if aw.etcd.record().Released && aw.clock.now().Before(until.Add(startTokenMargin)) {
-			t.Fatalf("released %v before the undeletable token's time", until.Sub(aw.clock.now()))
+		if aw.etcd.record().Released && before() {
+			t.Fatal("released before the undeletable token's time")
 		}
 	}
-	_ = os.Chmod(dir, 0o700)
+	// Past its time (on the boot clock) it lets no start through: the release
+	// follows although the file is still there, and it is deleted once it
+	// can be.
 	for i := 0; i < 5 && !aw.etcd.record().Released; i++ {
 		aw.clock.advance(time.Second)
 		_ = autoTick(t, a)
 	}
 	if !aw.etcd.record().Released {
 		t.Fatal("not released after the token's time")
+	}
+	if _, ok := a.agent().startTokenBoot(); !ok {
+		t.Fatal("setup: the token's file went away although its directory is read-only")
+	}
+	_ = os.Chmod(dir, 0o700)
+	for i := 0; i < 3; i++ {
+		aw.clock.advance(time.Second)
+		_ = autoTick(t, a)
+	}
+	if _, ok := a.agent().startTokenBoot(); ok {
+		t.Fatal("a token past its time is left on disk once it can be deleted")
 	}
 }
 
@@ -539,11 +553,11 @@ func TestAutoGiveUpCancelsAStartInFlight(t *testing.T) {
 	// D33: while the start is in flight its token is not deleted (it may not
 	// be written yet); once its result is in, it is, and the start is no
 	// longer in doubt: a start the engine carries out now finds no token.
-	if _, ok := ag.startTokenUntil(); !ok || !ag.serveState().InDoubt(ag.serveClock()) {
+	if _, ok := ag.startTokenBoot(); !ok || !ag.serveState().InDoubt(ag.serveClock()) {
 		t.Fatal("the token of a start in flight is gone, or the start is not in doubt")
 	}
 	done(sctx.Err())
-	if _, ok := ag.startTokenUntil(); ok || ag.serveState().InDoubt(ag.serveClock()) {
+	if _, ok := ag.startTokenBoot(); ok || ag.serveState().InDoubt(ag.serveClock()) {
 		t.Fatal("the cancelled start's token is still there, or the start is still in doubt")
 	}
 	_ = a.eng.Start(ctx, "synapse")

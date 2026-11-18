@@ -721,6 +721,34 @@ func TestMemberReplaceRefusesAStaleMember(t *testing.T) {
 	}
 }
 
+// A membership change is answered only once etcd has committed and applied
+// it, which on a slow disk takes longer than a read: `member replace` must
+// wait for that answer with its own timeout, not give up after the
+// per-member read timeout and leave the outcome unknown (seen in the
+// end-to-end suite: the removal was answered after 5 s and applied).
+func TestMemberReplaceWaitsForASlowMembershipChange(t *testing.T) {
+	old, oldM := etcdCheckTimeout, etcdMemberTimeout
+	etcdCheckTimeout, etcdMemberTimeout = 300*time.Millisecond, 5*time.Second
+	t.Cleanup(func() { etcdCheckTimeout, etcdMemberTimeout = old, oldM })
+	var g *gateway
+	n := healthyNode(t, func(n autoNode) *gateway {
+		g = newGateway(n)
+		g.memberDelay = time.Second
+		return g
+	}, [3]bool{true, true, true})
+	out, _, err := run(t, false, "", "--config", n.path, "auto", "member", "replace", "vps", "--force")
+	if err != nil {
+		t.Fatalf("member replace with a membership change answered after 1s: %v\n%s", err, out)
+	}
+	g.mu.Lock()
+	got := strings.Join(g.membership, "; ")
+	g.mu.Unlock()
+	if !strings.HasPrefix(got, "remove ") || !strings.Contains(got, "; add https://") ||
+		!strings.Contains(out, "Removed vps") || !strings.Contains(out, "Added vps back") {
+		t.Fatalf("membership changes %q, output:\n%s", got, out)
+	}
+}
+
 func TestAutoCheckEtcdRowsWithoutAnswer(t *testing.T) {
 	old, oldP := etcdCheckTimeout, patroniCheckTimeout
 	etcdCheckTimeout, patroniCheckTimeout = 300*time.Millisecond, 300*time.Millisecond

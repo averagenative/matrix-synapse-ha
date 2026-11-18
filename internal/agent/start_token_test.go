@@ -8,6 +8,7 @@ import (
 
 	"github.com/averagenative/matrix-synapse-ha/internal/engine"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
+	"github.com/averagenative/matrix-synapse-ha/internal/serve"
 )
 
 // startGateProblem: the gate's entrypoint and a read-only mount of the token
@@ -42,19 +43,27 @@ func TestStartTokenFile(t *testing.T) {
 		t.Fatalf("delete without a directory: %v", err)
 	}
 	at := time.Date(2026, 11, 18, 12, 0, 0, 500_000_000, time.UTC)
-	if err := ag.writeStartToken(at, 7, "n.1"); err != nil {
+	id, up, err := ag.boot()
+	if err != nil {
+		t.Skipf("no boot clock: %v", err)
+	}
+	deadline := serve.Boot{ID: id, Up: up + 10*time.Second}
+	if err := ag.writeStartToken(at, deadline, 7, "n.1"); err != nil {
 		t.Fatal(err)
+	}
+	if err := ag.writeStartToken(at, serve.Boot{ID: "another boot", Up: up}, 7, "n.1"); err == nil {
+		t.Fatal("a token for another boot was written")
 	}
 	if fi, err := os.Stat(ag.startTokenPath()); err != nil || fi.Mode().Perm() != 0o644 {
 		t.Fatalf("token %v %v", fi, err)
 	}
-	if got, ok := ag.startTokenUntil(); !ok || got.Sub(at).Abs() > time.Millisecond {
-		t.Fatalf("token time %v %v, want %v", got, ok, at)
+	if got, ok := ag.startTokenBoot(); !ok || got.ID != id || (got.Up-deadline.Up).Abs() > time.Millisecond {
+		t.Fatalf("token boot deadline %+v %v, want %+v", got, ok, deadline)
 	}
 	if err := ag.deleteStartToken(); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ag.startTokenUntil(); ok {
+	if _, ok := ag.startTokenBoot(); ok {
 		t.Fatal("the token is still there")
 	}
 	if err := ag.deleteStartToken(); err != nil {
@@ -91,7 +100,11 @@ func TestManualStartToken(t *testing.T) {
 			t.Fatalf("token at the start %v, running %v, gate warning %q", seen, a.synapseRunning(), warningText(a, wStartGate))
 		}
 		b := w.addNode("b", nodeOpts{pgRunning: true, state: &leadership.State{Role: leadership.RoleStandby, Epoch: 1}})
-		if err := b.agent().writeStartToken(time.Now().Add(time.Minute), 1, ""); err != nil {
+		id, up, err := b.agent().boot()
+		if err != nil {
+			t.Skipf("no boot clock: %v", err)
+		}
+		if err := b.agent().writeStartToken(time.Now().Add(time.Minute), serve.Boot{ID: id, Up: up + time.Minute}, 1, ""); err != nil {
 			t.Fatal(err)
 		}
 		b.mustTick(t)

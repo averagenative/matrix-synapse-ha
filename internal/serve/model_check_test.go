@@ -242,12 +242,6 @@ func (md *model) locals(w *world, i int, lab bool, out *[]succ) {
 	}
 }
 
-// maskStaleToken: the container checks a start token's time against a clock
-// that wall-clock steps do not move (the boot clock), so a token the machine
-// forgot when its time passed cannot become valid again (reported: a
-// backward wall step revives it).
-const maskStaleToken = "stale-token"
-
 // ownNonce: nonce was written by node i's process proc.
 func ownNonce(i, proc int, nonce string) bool { return strings.HasPrefix(nonce, token(i, proc)+".") }
 

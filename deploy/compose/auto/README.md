@@ -896,11 +896,10 @@ Commands that help on a running cluster:
 
 ## Known limits
 
-- Synapse's start gate (design D33) checks the agent's start token once, when
-  the container starts, against the host's wall clock. A token whose delete
-  failed stays valid until its time (at most the serving lease); if the
-  host's wall clock is stepped back past that time meanwhile, a start that
-  synha did not make could pass the gate. Both would have to happen together.
+- Synapse's start gate (design D33) needs the host's `/proc/uptime` and boot
+  ID inside the Synapse container. Docker and Podman give a container the
+  host's; a runtime that virtualises them (lxcfs) makes the gate refuse every
+  start, so Synapse does not start on such a host.
 - etcd has no role-based access control: any certificate the cluster CA
   issued, the witness's included, may read and write every key and change the
   membership. The witness holds no password and cannot enroll as a data node,

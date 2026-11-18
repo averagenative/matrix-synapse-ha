@@ -23,6 +23,11 @@ func TestIntegrationOneShotSurvivesRemovedImageName(t *testing.T) {
 	alias := "localhost/" + id + "-alias:latest"
 	name, vol := id+"-img", id+"-img-data"
 
+	// Tagging needs the image in local storage; the other tests get it as a
+	// side effect of their first run, which this test cannot rely on.
+	if h.cmd("image", "inspect", pgImage()).Run() != nil {
+		h.run(t, "pull", "-q", pgImage())
+	}
 	h.run(t, "tag", pgImage(), alias)
 	t.Cleanup(func() { _ = h.cmd("rmi", alias).Run() })
 	h.run(t, "volume", "create", vol)

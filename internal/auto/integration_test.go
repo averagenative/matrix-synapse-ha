@@ -33,6 +33,14 @@ func engineRun(t *testing.T, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+func enginePull(t *testing.T, image string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "podman", "pull", "-q", image).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
 // TestIntegrationAutoEtcdCluster generates the cluster material for three
 // members, starts three etcd containers with the generated environment files
 // and certificates, and checks quorum, loss of one member, and that a client
@@ -84,6 +92,14 @@ func TestIntegrationAutoEtcdCluster(t *testing.T) {
 	})
 	if out, err := engineRun(t, "network", "create", netName); err != nil {
 		t.Fatalf("create network: %v\n%s", err, out)
+	}
+
+	// The image is pulled once, up front, so that a slow registry shows up
+	// as its own failure and not as a container that did not start.
+	if _, err := engineRun(t, "image", "exists", etcdImage); err != nil {
+		if out, err := enginePull(t, etcdImage); err != nil {
+			t.Fatalf("pull %s: %v\n%s", etcdImage, err, out)
+		}
 	}
 
 	for i, c := range cfgs {

@@ -29,9 +29,10 @@ package agent
 // rejoins as a replica.
 //
 // The deadline belongs to one tenure: a fresh read that shows the lock held
-// by another node clears it, and so does one that shows no holder while the
-// local Postgres is confirmed unable to accept writes, so that it cannot fire
-// when this node later takes the lock again and promotes.
+// by another node clears it, and so does a check under rule (b) on a fresh
+// read that shows no holder while the local Postgres is confirmed unable to
+// accept writes, so that it cannot fire when this node later takes the lock
+// again and promotes.
 //
 // The tick decides on its own fresh reads, and reads the store once more
 // right before a kill. The watchdog's guard, a goroutine of its own (the
@@ -39,18 +40,21 @@ package agent
 // read for fenceGuardStale (the store is unreadable, or the tick is held up
 // by an operation or a slow step): from fenceGuardRead before rule (b) would
 // act it reads the store itself, at most once a second, and decides on that
-// read. Every one of these reads tries at least two etcd members within its
+// read, and again when rule (b)'s time comes (a decision on a read that failed
+// just before that time could not act yet). Every one of these reads tries at least two etcd members within its
 // budget (fenceAttempt per member), so one hung member is not taken for an
 // unreadable store. Only when its own read fails does the guard act on the
 // deadline it last saw, so a stuck tick is never taken for an unreadable
 // store. It does not wait for a check the tick is running.
 //
 // Arming. Rule (b) needs a deadline, so it acts only once this process has
-// seen the store name this node as the lock holder. Rule (a) acts on what
-// this process has seen: once it has seen this node hold the lock or its
-// Postgres as a primary (armed), anything short of "confirmed unable to
-// accept writes" counts as may accept writes; before that (an agent that has
-// just started, and a Patroni that does not answer), only a definite
+// seen the store name this node as the lock holder, or has taken the
+// deadline an earlier process of the same boot persisted. Rule (a) acts on
+// what this process has seen: once it has seen this node hold the lock (or
+// taken that persisted deadline) or its Postgres as a primary (armed),
+// anything short of "confirmed unable to accept writes" counts as may accept
+// writes; before that (an agent that has just started, and a Patroni that
+// does not answer), only a definite
 // pg_is_in_recovery() = false through the agent's session counts, never a
 // one-shot exec. Rule (a) unarmed cannot fire in a first bring-up or a
 // migration, because there the key is never held by another node while the
@@ -72,7 +76,12 @@ package agent
 // paused Patroni after a manual failover, or a manual-mode primary that was
 // left running.
 //
-// "Confirmed unable to accept writes", from a fresh look each time:
+// "Confirmed unable to accept writes", from a fresh look each time (except
+// that a one-shot probe that found it unable to accept writes is used again
+// for fenceProbeReuse, 10 s, while the session gives no answer: each exec
+// leaves helper processes behind on Podman; Postgres becomes writable again
+// only when Patroni starts or promotes it, which it does only while it holds
+// the lock):
 //   - pg_is_in_recovery() answers true (through the agent's session first,
 //     else a one-shot exec, see postgres.ProbeRecovery);
 //   - or no answer, and standby.signal is in the data directory (Patroni
@@ -80,8 +89,9 @@ package agent
 //   - or no answer and no server answers on the socket at all (pg_isready:
 //     no response), as during Patroni's own demote between the stop and the
 //     start as a replica;
-//   - or a server that is shutting down while Patroni, asked live, reports
-//     that it is stopping Postgres (its own fast shutdown);
+//   - or a server that is shutting down while Patroni, answering within the
+//     last few seconds or asked at that moment, reports Postgres stopping or
+//     stopped (its own fast shutdown);
 //   - or the container is not running.
 //
 // Anything else, including a failed probe, counts as "may accept writes" on
@@ -802,7 +812,10 @@ func (a *Agent) fenceGuardOnce(ctx context.Context) time.Duration {
 		}
 	}
 	now = a.now()
-	if read || (reached(now, fireAt) && now.Sub(f.lastEval) >= time.Second) {
+	// Rule (b)'s time has come: decide now unless a decision was made since
+	// then (at most once a second after that). One made before it, such as
+	// this guard's own on its failed read, could not act and does not count.
+	if read || (reached(now, fireAt) && (!reached(f.lastEval, fireAt) || now.Sub(f.lastEval) >= time.Second)) {
 		a.autoFence(ctx, patroniView{}, sv, "guard")
 	}
 	if now.Before(fireAt) {

@@ -604,6 +604,7 @@ func (c *autoCluster) leaderSiteLost() {
 			t.Fatalf("%s started again after the power cut", old.container(s))
 		}
 	}
+	c.noKills("LeaderSiteLost", killed, nw)
 }
 
 // --- the old leader returns ----------------------------------------------------------------
@@ -644,6 +645,7 @@ func (c *autoCluster) oldLeaderReturns() {
 	item := c.uploadMedia()
 	c.waitMediaOn(old, item)
 	c.verifyServes(c.leader, "OldLeaderReturns", nil)
+	c.noKills("OldLeaderReturns", back, old, c.leader)
 	c.reportf("OldLeaderReturns: %s is a streaming replica %v after it booted, never started Synapse, and receives files again",
 		old, time.Since(back).Round(time.Second))
 }
@@ -685,6 +687,7 @@ func (c *autoCluster) standbySiteLost() {
 	if stops := c.e.mon.synapseStopsSince(ld, killed); len(stops) > 0 {
 		t.Fatalf("Synapse on the leader %s stopped at %s while the standby was down", ld, c.e.mon.rel(stops[0]))
 	}
+	c.noKills("StandbySiteLost", killed, ld)
 	c.reportf("StandbySiteLost: %s kept serving at epoch %d for %v without %s; %d sends, none failed",
 		ld, st.Node.Epoch, time.Since(killed).Round(time.Second), sb, ok)
 
@@ -700,6 +703,7 @@ func (c *autoCluster) standbySiteLost() {
 		t.Fatalf("the workload failed while the standby was down or returning (%d succeeded):\n%s", ok, describeSends(failed, 20))
 	}
 	c.verifyServes(ld, "StandbySiteLost", nil)
+	c.noKills("StandbySiteLost", back, ld, sb)
 	c.reportf("StandbySiteLost: %s streams again %v after it booted; %d sends since the power cut, none failed",
 		sb, time.Since(back).Round(time.Second), ok)
 }
@@ -748,6 +752,7 @@ func (c *autoCluster) witnessLost() {
 		t.Fatalf("the workload failed while the witness was down or returning (%d succeeded):\n%s", ok, describeSends(failed, 20))
 	}
 	c.verifyServes(ld, "WitnessLost", nil)
+	c.noKills("WitnessLost", killed, ld, ld.peer)
 }
 
 // --- the leader is cut off ------------------------------------------------------------------
@@ -862,6 +867,9 @@ func (c *autoCluster) leaderIsolated() {
 			"became writable (%s) and started Synapse (%s)", old, since(t0, sb), since(t0, pb), nw, since(t0, pa), since(t0, sa))
 	}
 
+	// The side that keeps quorum is never fenced; the isolated leader may be,
+	// when its Patroni's demote is late (auto_fence.go, case 3).
+	c.noKills("LeaderIsolated", t0, nw)
 	lost := c.verifyServes(nw, "LeaderIsolated", func(s wlSend) bool {
 		return s.via == old.id && (s.seq > lastSeq || !s.start.Before(t0))
 	})

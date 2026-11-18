@@ -153,10 +153,25 @@ func (c *autoCluster) takeoverWaitAgentRestart() {
 			nw, c.e.mon.rel(synStart), c.e.mon.rel(restartAt))
 	}
 	c.checkTakeoverWait("TakeoverWaitAgentRestart", nw, killed, synStart)
+	// The restarted process does not serve under the record of the process
+	// before it (rule 1): it claims again over it, and that claim owes a full
+	// wait of its own (rule 3), so the wait ends later than the first one did.
+	again, againEpochs := nw.claimsSince(restartAt)
+	if len(again) == 0 || !again[0].Before(synStart) {
+		t.Fatalf("%s did not claim again after its agent restarted (claims since the restart %v)", nw, againEpochs)
+	}
+	if after := synStart.Sub(again[0]); after < nw.fullWait()-500*time.Millisecond {
+		t.Errorf("%s started Synapse %v after the restarted agent's claim of epoch %d over its own unreleased record; the wait is %v",
+			nw, after.Round(100*time.Millisecond), againEpochs[0], nw.fullWait())
+	} else {
+		c.reportf("TakeoverWaitAgentRestart: the restarted agent claimed epoch %d %s and its Synapse started %v after that claim",
+			againEpochs[0], since(killed, again[0]), after.Round(100*time.Millisecond))
+	}
 	if rec := c.w.mustStatus().Auto.LeaderRecord; rec == nil || rec.Node != nw.id || rec.Epoch != c.epoch {
 		t.Fatalf("the leader record is %+v, want %s at epoch %d", rec, nw.id, c.epoch)
 	}
 	c.assertLeaderEndpoints()
+	c.noKills("TakeoverWaitAgentRestart", killed, nw)
 	lost := c.verifyServes(nw, "TakeoverWaitAgentRestart", func(s wlSend) bool { return s.via == old.id && s.seq > lastSeq })
 	_, failed := c.wl.window(killed, time.Now())
 	c.reportf("TakeoverWaitAgentRestart: power cut at %s, %s's agent restarted %s, its Synapse started %s; %d acknowledged "+
@@ -175,5 +190,6 @@ func (c *autoCluster) takeoverWaitAgentRestart() {
 	if starts := c.e.mon.synapseStartsSince(old, back); len(starts) > 0 {
 		t.Fatalf("the returned old leader %s started Synapse", old)
 	}
+	c.noKills("TakeoverWaitAgentRestart", back, old, nw)
 	c.reportf("TakeoverWaitAgentRestart: %s is a standby again %v after it booted", old, time.Since(back).Round(time.Second))
 }

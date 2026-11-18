@@ -32,10 +32,14 @@
 //     served under again; serving again takes a new claim.
 //  5. A Synapse found running at process start is kept only if the state
 //     file shows this node's record, confirmed recently enough on the boot
-//     and the wall clock that its lease has not run out, with its wait over
-//     and no start in doubt. It is kept on that provisional lease, which no
+//     clock (same boot) and on the wall clock that at least StartMargin of
+//     its lease is left, with its wait over, no start in doubt and the store
+//     not held as lost. The confirmation on disk is written at most every
+//     PersistEvery, so the kept lease can end that much earlier than the one
+//     the earlier process had. It is kept on that provisional lease, which no
 //     read extends, until a claim over that very record (same revision and
-//     nonce: no wait owed) succeeds. In every other case it is stopped.
+//     nonce: no wait owed, the same epoch) succeeds. In every other case it
+//     is stopped.
 //  6. MayRun(now) is the only answer to "may Synapse run".
 //
 // The lease (D20): a record this node holds may be served until
@@ -283,6 +287,10 @@ type Action interface{ action() }
 
 // Persist writes Disk to the state file. A Release or AllowStart that follows
 // in the same list is not to be carried out when it fails (report NotSent).
+// A Release is carried out only while the state file holds the current Disk:
+// the give-up it follows was persisted in an earlier list, and when that
+// write failed it is to be written again first (rule 4: a restart must not
+// keep a Synapse under a released record).
 type Persist struct{ Disk Persisted }
 
 // Claim writes Record if the record's revision is still Rev (0: no record)
@@ -839,7 +847,7 @@ func (s *State) onRead(now Clock, r Read) []Action {
 			}
 		case s.mayLand(m.rec.Nonce):
 			// Its own write may still land.
-		case !(r.At.Mono > m.seenAt || r.Found && r.Rev > m.rev):
+		case r.At.Mono <= m.seenAt && (!r.Found || r.Rev <= m.rev):
 			// A read from before this process knew its record there.
 		default:
 			// Another record replaced it: it is not served under any more.

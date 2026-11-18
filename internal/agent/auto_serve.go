@@ -4,7 +4,10 @@ package agent
 // file translates: what the agent learns becomes the machine's events, and
 // the machine's actions are carried out here, their results fed back. It
 // decides nothing about serving. Every Step's actions are carried out, so a
-// write the machine counts as in flight is always answered.
+// write the machine counts as in flight is always answered (past the bound
+// on rounds of actions, as not sent). A release is sent only while the state
+// file holds the machine's current state (rule 4: the give-up is on disk
+// first).
 
 import (
 	"context"
@@ -146,8 +149,11 @@ func (a *Agent) serveRun(ctx context.Context, acts []serve.Action) {
 			case serve.Claim:
 				next = append(next, a.serveApply(a.serveWrite(ctx, x.Op, x.Record, x.Rev, true))...)
 			case serve.Release:
+				// The give-up is on disk before the release (rule 4): it was
+				// written in an earlier step, and is written again here when
+				// that write failed (a no-op when the file is current).
 				w := serve.Wrote{Op: x.Op, Result: serve.NotSent}
-				if persisted {
+				if persisted && a.servePersist() == nil {
 					w = a.serveWrite(ctx, x.Op, x.Record, x.Rev, false)
 				}
 				next = append(next, a.serveApply(w)...)
@@ -164,6 +170,27 @@ func (a *Agent) serveRun(ctx context.Context, acts []serve.Action) {
 		}
 		acts = next
 	}
+	if len(acts) == 0 {
+		return
+	}
+	// The round limit: a write the machine counts as in flight is answered
+	// as not sent, so that it does not wait for an answer that never comes;
+	// the next read leads to the next write. What else is left is done.
+	a.log.Warn("the serving machine's actions were cut short after too many rounds; the next tick goes on", "rounds", serveRounds)
+	for _, act := range acts {
+		switch x := act.(type) {
+		case serve.Claim:
+			a.serveApply(serve.Wrote{Op: x.Op, Result: serve.NotSent})
+		case serve.Release:
+			a.serveApply(serve.Wrote{Op: x.Op, Result: serve.NotSent})
+		case serve.StopSynapse:
+			a.log.Info("Synapse must not run here", "reason", x.Why)
+			a.kickGuard()
+		case serve.CancelStart:
+			a.cancelStart()
+		}
+	}
+	_ = a.servePersist()
 }
 
 // servePersist writes the machine's current disk state.

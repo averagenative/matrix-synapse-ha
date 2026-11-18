@@ -445,7 +445,7 @@ func (c *autoCluster) wipeEtcdMember(scenario string, n *node, lead bool) {
 		if !strings.Contains(status.stdout, "tolerates no further failure") || !strings.Contains(status.stdout, n.id) {
 			t.Errorf("%s: `synha status` on %s does not warn that %s's member is down and nothing more may fail:\n%s", scenario, o, n, status)
 		}
-		if !containsAll(check.stdout, "2 of 3 members; the cluster cannot lose another member", n.member) {
+		if check.code != 1 || !containsAll(check.stdout, "2 of 3 members; the cluster cannot lose another member", n.member) {
 			t.Errorf("%s: `synha auto check` on %s does not say that %s's member is unreachable and quorum cannot lose another:\n%s", scenario, o, n, check)
 		}
 		if strings.Contains(check.stdout, "members report different clusters") {
@@ -635,6 +635,9 @@ func (c *autoCluster) replicaTooFarBehind() {
 	}
 	c.reportf("ReplicaTooFarBehind: `synha rejoin --yes` on %s rebuilt it; streaming %v later, with the leader's %s filler rows",
 		sb, time.Since(rj).Round(time.Second), rows)
+	// The runbook's "Verify": no FAIL for the slot in `auto check --patroni`
+	// on the replica.
+	sb.waitAutoCheck(2*time.Minute, []string{"--patroni"})
 	if s := c.e.mon.synapseStartsSince(sb, t0); len(s) > 0 {
 		t.Errorf("ReplicaTooFarBehind: Synapse started on the replica %s at %s", sb, c.e.mon.rel(s[0]))
 	}
@@ -650,10 +653,12 @@ func (c *autoCluster) etcdOpts() []string {
 		fmt.Sprintf("--endpoints=https://127.0.0.1:%d", c.e.etcdClientPort)}
 }
 
-// runbookEtcdctl runs `<engine> exec <prefix>synha-etcd etcdctl $E args` on
-// the node, as the runbook "etcd is out of space" gives it.
+// runbookEtcdctl runs `compose exec -T etcd etcdctl $E args` on the node, as
+// the runbook "etcd is out of space" gives it.
 func (c *autoCluster) runbookEtcdctl(n *node, args ...string) cmdResult {
-	r, err := n.cliExec(2*time.Minute, svcEtcd, append(append([]string{"etcdctl"}, c.etcdOpts()...), args...)...)
+	ctx, cancel := ctxFor(2 * time.Minute)
+	defer cancel()
+	r, err := n.compose(ctx, append(append([]string{"exec", "-T", svcEtcd, "etcdctl"}, c.etcdOpts()...), args...)...)
 	c.e.logf("%s: %s", n, r)
 	if err != nil {
 		c.t().Fatalf("%s: etcdctl %s: %v", n, strings.Join(args, " "), err)
@@ -956,6 +961,13 @@ func (c *autoCluster) frozenWholeNode() {
 	took := time.Now()
 	c.epoch, c.leader = st.Node.Epoch, nw
 	wb, nwSyn := c.newLeaderTimes(nw, paused)
+	// What the new leader reports while the old site is frozen: its etcd
+	// member is unreachable, and nothing more may fail.
+	if st, check, rep := c.degradedReport("FrozenWholeNode", nw); !hasWarning(rep, "tolerates no further failure") ||
+		check.code != 1 || !strings.Contains(check.stdout, "2 of 3 members; the cluster cannot lose another member") {
+		t.Errorf("FrozenWholeNode: with %s frozen, `synha status` on %s must warn that the store tolerates no further failure, and "+
+			"`synha auto check` must FAIL on the frozen member and say 2 of 3:\n%s\n%s", old, nw, st, check)
+	}
 	// Frozen past ttl + lease, and a little after the new leader serves.
 	until := paused.Add(c.ttl + lease + 5*time.Second)
 	if u := took.Add(5 * time.Second); u.After(until) {
@@ -1295,8 +1307,23 @@ func lsnValue(s string) uint64 {
 	return h<<32 | l
 }
 
-// wholeEtcdLost removes every etcd member's container and data while the
-// cluster runs and follows the runbook "Restore after losing etcd entirely".
+// wipeVolume removes everything in one of the node's volumes, through a
+// short-lived container of the agent's image (the volume's files belong to
+// the containers' users). The containers that use it must be stopped.
+func (c *autoCluster) wipeVolume(n *node, vol string) {
+	image := strings.TrimSpace(n.cliMust(context.Background(), "inspect", "--format", "{{.Config.Image}}", n.container(svcAgent)).stdout)
+	n.cliMust(context.Background(), "run", "--rm", "--name", n.prefix+"e2e-wipe", "--user", "0", "--entrypoint", "sh",
+		"-v", vol+":/wipe", image, "-c", "rm -rf /wipe/* /wipe/.[!.]* && ls -A /wipe | wc -l")
+}
+
+// wholeEtcdLost empties every etcd member's data while the cluster runs and
+// follows the runbook "Restore after losing etcd entirely" from its first
+// step, command by command: Patroni is stopped on both data nodes before
+// anything else, etcd is removed, reset and started again empty, the agents
+// hold the new store as lost (Synapse and the Postgres containers stay
+// stopped) until `accept-store` on both, then Postgres starts, the guards
+// wait, and `bootstrap restore` on the node the runbook's rules choose
+// creates the cluster again from its data.
 func (c *autoCluster) wholeEtcdLost() {
 	// Both data nodes' Postgres is down inside running containers while the
 	// guards wait (up to a minute here), and Patroni restarts it while it
@@ -1312,14 +1339,16 @@ func (c *autoCluster) wholeEtcdLost() {
 	cluster := ld.autoConfig().Auto.Cluster
 	lease := ld.autoConfig().Auto.ServeLease
 
-	// Runbook step 1, on all three nodes.
-	c.e.mon.note("WholeEtcdLost: every etcd member's container and volume are removed")
+	// The fault: every member's etcd stops, and its data is gone. The
+	// containers and volumes stay, as after losing the disk below etcd, so
+	// that the runbook's first step runs as written.
+	c.e.mon.note("WholeEtcdLost: every etcd member stops and loses its data")
 	t0 := time.Now()
 	for _, n := range c.e.nodes() {
-		vol := n.volumeOf(svcEtcd, auto.EtcdDataDir)
 		n.composeMust("stop", svcEtcd)
-		n.engineRm(svcEtcd)
-		n.cliMust(context.Background(), "volume", "rm", vol)
+	}
+	for _, n := range c.e.nodes() {
+		c.wipeVolume(n, n.volumeOf(svcEtcd, auto.EtcdDataDir))
 	}
 	gone := time.Now()
 	var synStop, pgStop time.Time
@@ -1330,49 +1359,51 @@ func (c *autoCluster) wholeEtcdLost() {
 		ok1, ok2 = ok1 && !synStop.Before(t0), ok2 && !pgStop.Before(t0)
 		return ok1 && ok2, fmt.Sprintf("Synapse down %v, Postgres not writable %v", ok1, ok2)
 	})
-	c.reportf("WholeEtcdLost: etcd removed on all three nodes in %v; %s stopped Synapse %s and its Postgres was not writable %s "+
-		"after the removal began (serving lease %v, ttl %v)", gone.Sub(t0).Round(time.Millisecond), ld, since(t0, synStop), since(t0, pgStop), lease, c.ttl)
-	if synStop.Sub(gone) > lease {
-		t.Errorf("WholeEtcdLost: %s's Synapse ran %v after etcd was gone, longer than the serving lease %v", ld, synStop.Sub(gone).Round(time.Millisecond), lease)
+	c.reportf("WholeEtcdLost: etcd stopped and emptied on all three nodes in %v; %s stopped Synapse %s and its Postgres was not "+
+		"writable %s after etcd began to stop (serving lease %v, ttl %v)", gone.Sub(t0).Round(time.Millisecond), ld,
+		since(t0, synStop), since(t0, pgStop), lease, c.ttl)
+	if synStop.Sub(t0) > lease+5*time.Second {
+		t.Errorf("WholeEtcdLost: %s's Synapse ran %v after etcd began to stop, longer than the serving lease %v and 5s for the stops",
+			ld, synStop.Sub(t0).Round(time.Millisecond), lease)
 	}
-	for _, n := range c.e.dataNodes() {
-		st, _, rep := c.degradedReport("WholeEtcdLost", n)
+	// "Before you start", 1: quorum is lost on every node.
+	for _, n := range c.e.nodes() {
+		st, check, rep := c.degradedReport("WholeEtcdLost", n)
 		if st.code != 1 || !hasProblem(rep, "no quorum") {
 			t.Errorf("WholeEtcdLost: `synha status` on %s without etcd must exit 1 and say that the store has no quorum:\n%s", n, st)
 		}
+		if check.code != 1 || !regexp.MustCompile(`etcd quorum\s+FAIL`).MatchString(check.stdout) {
+			t.Errorf("WholeEtcdLost: `synha auto check` on %s without etcd must FAIL on the quorum:\n%s", n, check)
+		}
 	}
 
-	// Runbook step 1: Patroni stopped on both data nodes, so that no
-	// running Patroni sees the empty etcd (the etcd part of the step is the
-	// fault above). Without it, in an earlier run, both running Patroni
-	// processes raced in the new etcd and the standby promoted itself.
+	// Step 1: Patroni first, on both data nodes; then etcd and its data on
+	// all three.
+	c.e.mon.note("WholeEtcdLost: runbook step 1")
+	step1 := time.Now()
 	for _, n := range []*node{sb, ld} {
 		n.composeMust("stop", svcPostgres)
 	}
-	// Steps 2 to 4. The runbook resets etcd's state with `synha auto member
-	// reset --yes` where that command exists, and before it existed by
-	// removing etcd-state.yaml and running `synha auto render`.
-	reset := regexp.MustCompile(`(?m)^\s+reset\s`).MatchString(ld.synha("auto", "member", "--help").stdout)
 	for _, n := range c.e.nodes() {
-		if reset {
-			if r := n.synhaOK("auto", "member", "reset", "--yes"); !strings.Contains(r.stdout, "Reset "+n.id+"'s etcd state to a new cluster") {
-				t.Fatalf("WholeEtcdLost: unexpected `synha auto member reset --yes` output on %s:\n%s", n, r)
-			}
-			continue
-		}
-		if err := os.Remove(filepath.Join(n.dir, "config", "auto", auto.FileEtcdState)); err != nil {
-			n.cliExecMust(svcAgent, "rm", "/etc/synha/auto/"+auto.FileEtcdState)
-		}
-		if r := n.synhaOK("auto", "render"); !strings.Contains(r.stdout, "Changed: "+auto.FileEtcdEnv) {
-			t.Fatalf("WholeEtcdLost: `synha auto render` on %s did not write etcd.env again:\n%s", n, r)
+		vol := n.volumeOf(svcEtcd, auto.EtcdDataDir)
+		n.composeMust("stop", svcEtcd)
+		n.cliMust(context.Background(), "rm", "-f", n.container(svcEtcd))
+		n.cliMust(context.Background(), "volume", "rm", vol)
+	}
+	// Step 2: reset etcd on all three.
+	for _, n := range c.e.nodes() {
+		if r := n.synhaOK("auto", "member", "reset", "--yes"); !strings.Contains(r.stdout, "Reset "+n.id+"'s etcd state to a new cluster") {
+			t.Fatalf("WholeEtcdLost: unexpected `synha auto member reset --yes` output on %s:\n%s", n, r)
 		}
 	}
+	// Step 3: start etcd on all three.
 	for _, n := range c.e.nodes() {
 		if c.beforeEtcd != nil {
 			c.beforeEtcd(n)
 		}
 		n.recreateLinked(svcEtcd)
 	}
+	// Step 4: `auto check` until 3 of 3 and nothing FAILs.
 	for _, n := range c.e.nodes() {
 		n.waitAutoCheck(3*time.Minute, nil, "3 of 3 members")
 	}
@@ -1391,10 +1422,48 @@ func (c *autoCluster) wholeEtcdLost() {
 			}
 		}
 	}
+	// Both agents hold the new, empty store as lost and keep Postgres
+	// stopped; status says so and names the runbook.
+	for _, n := range c.e.dataNodes() {
+		n.waitStatus(2*time.Minute, "holds the new store as lost", func(r agent.StatusReport) (bool, string) {
+			return r.Auto != nil && r.Auto.StoreLost != "", strings.Join(r.Problems, "; ")
+		})
+		st, _, rep := c.degradedReport("WholeEtcdLost/empty etcd", n)
+		if st.code != 1 || !hasProblem(rep, "the coordination store is held as lost") ||
+			!hasProblem(rep, "Restore after losing etcd entirely") || !hasProblem(rep, "synha auto accept-store") {
+			t.Errorf("WholeEtcdLost: `synha status` on %s with the new etcd must exit 1, say that the store is held as lost and "+
+				"name the runbook and `accept-store`:\n%s", n, st)
+		}
+		if n.running(svcPostgres) {
+			t.Errorf("WholeEtcdLost: %s's Postgres container runs although its agent holds the store as lost", n)
+		}
+	}
 	time.Sleep(15 * time.Second)
 	noCluster("with etcd back empty")
-	c.reportf("WholeEtcdLost: etcd runs again, empty, with 3 of 3 members %v after the removal began; no node created a cluster by itself",
-		since(t0, empty))
+	for _, n := range c.e.dataNodes() {
+		if s := c.e.mon.startsSince(n.container(svcPostgres), step1); len(s) > 0 {
+			t.Errorf("WholeEtcdLost: %s's Postgres container was started at %s, after step 1 stopped it", n, c.e.mon.rel(s[0]))
+		}
+	}
+	c.reportf("WholeEtcdLost: etcd runs again, empty, with 3 of 3 members %v after the fault; both agents hold it as lost with "+
+		"Postgres stopped; no node created a cluster by itself", since(t0, empty))
+
+	// Step 4, continued: acknowledge the new etcd on both data nodes.
+	for _, n := range c.e.dataNodes() {
+		r := n.synhaOK("auto", "accept-store", "--yes")
+		if !containsAll(r.stdout, n.id+"'s agent confirmed etcd cluster", "It no longer holds the store as lost") {
+			t.Fatalf("WholeEtcdLost: unexpected `synha auto accept-store` output on %s:\n%s", n, r)
+		}
+		c.reportf("WholeEtcdLost: `accept-store` on %s: %s", n, truncate(strings.ReplaceAll(strings.TrimSpace(r.stdout), "\n", " "), 400))
+	}
+	for _, n := range c.e.dataNodes() {
+		if r := n.mustStatus(); r.Auto == nil || r.Auto.StoreLost != "" {
+			t.Errorf("WholeEtcdLost: %s still holds the store as lost after `accept-store`: %s", n, describe(r))
+		}
+		if n.running(svcPostgres) {
+			t.Errorf("WholeEtcdLost: %s's agent started Postgres after `accept-store`; the runbook starts it in step 5", n)
+		}
+	}
 
 	// Step 5: the Patroni containers start again; their guards describe the
 	// data directories and wait.
@@ -1407,6 +1476,7 @@ func (c *autoCluster) wholeEtcdLost() {
 	for _, n := range c.e.dataNodes() {
 		g := c.guardSummaryOf(n, restarted)
 		guards[n] = g
+		n.composeMust("logs", "--tail", "20", svcPostgres)
 		statuses[n] = n.mustStatus()
 		c.reportf("WholeEtcdLost: %s's guard: %s; it waits: %s; `synha status` shows %s %s epoch %d", n, g.line, truncate(g.waits, 200),
 			n, statuses[n].Node.Role, statuses[n].Node.Epoch)
@@ -1424,21 +1494,21 @@ func (c *autoCluster) wholeEtcdLost() {
 	var chosen *node
 	why := ""
 	ga, gb := guards[ld], guards[sb]
+	ra, rb := statuses[ld].Node, statuses[sb].Node
 	switch {
 	case ga.timeline != gb.timeline:
 		chosen, why = ld, "the higher timeline"
 		if gb.timeline > ga.timeline {
 			chosen = sb
 		}
-	case statuses[ld].Node.Role == "leader" && statuses[sb].Node.Role != "leader",
-		statuses[ld].Node.Epoch > statuses[sb].Node.Epoch:
-		chosen, why = ld, "the node that led last"
-	case statuses[sb].Node.Role == "leader" && statuses[ld].Node.Role != "leader",
-		statuses[sb].Node.Epoch > statuses[ld].Node.Epoch:
-		chosen, why = sb, "the node that led last"
+	case ra.Role == "leader" && (rb.Role != "leader" || ra.Epoch > rb.Epoch):
+		chosen, why = ld, "the node that led last (leader at the higher epoch)"
+	case rb.Role == "leader" && (ra.Role != "leader" || rb.Epoch > ra.Epoch):
+		chosen, why = sb, "the node that led last (leader at the higher epoch)"
 	default:
 		pos := func(g guardSummary) uint64 { return max(lsnValue(g.checkpoint), lsnValue(g.minRecEnd)) }
-		chosen, why = ld, "the later location (status shows the same role and epoch on both)"
+		chosen, why = ld, fmt.Sprintf("the later location (status shows %s %s epoch %d and %s %s epoch %d, which does not decide)",
+			ld, ra.Role, ra.Epoch, sb, rb.Role, rb.Epoch)
 		if pos(gb) > pos(ga) {
 			chosen = sb
 		}
@@ -1452,27 +1522,38 @@ func (c *autoCluster) wholeEtcdLost() {
 
 	// Steps 7 to 9.
 	c.e.mon.note("WholeEtcdLost: synha auto bootstrap restore on %s", chosen)
-	r := chosen.synhaOK("auto", "bootstrap", "restore", "--sysid", guards[chosen].sysid, "--yes")
+	chosen.synhaOK("auto", "bootstrap", "restore", "--sysid", guards[chosen].sysid, "--yes")
 	designated := time.Now()
-	c.e.logf("%s", r)
+	chosen.composeMust("logs", "--tail", "20", svcPostgres)
 	st := chosen.waitAutoLeader(5*time.Minute, 0)
 	c.leader, c.epoch = chosen, st.Node.Epoch
+	if b, _ := c.e.mon.writableSince(other, gone); len(b) > 0 {
+		t.Errorf("WholeEtcdLost: %s, which was not designated, became writable at %s", other, c.e.mon.rel(b[0]))
+	}
 	other.waitAutoStandby(5*time.Minute, c.epoch)
 	if c.epoch <= epochBefore {
 		t.Errorf("WholeEtcdLost: %s serves at epoch %d after the restore, not above %d before the loss", chosen, c.epoch, epochBefore)
 	}
+	syn, _ := first(c.e.mon.synapseStartsSince(chosen, designated))
 	if r := chosen.synha("auto", "bootstrap", "restore", "--sysid", guards[chosen].sysid, "--yes"); r.code == 0 {
 		t.Errorf("WholeEtcdLost: a second `bootstrap restore` was accepted although the cluster exists again:\n%s", r)
 	} else {
 		c.reportf("WholeEtcdLost: a second `bootstrap restore` is refused: %s", truncate(strings.ReplaceAll(r.output(), "\n", " "), 300))
 	}
 	chosen.synhaOK("auto", "bootstrap", "clear")
+	for _, n := range c.e.dataNodes() {
+		n.synhaLog(true, "status")
+	}
 	lost := c.verifyServes(chosen, "WholeEtcdLost", nil)
 	_, failed := c.wl.window(t0, time.Now())
-	c.reportf("WholeEtcdLost: after `bootstrap restore --sysid %s --yes` on %s it serves at epoch %d (before the loss: %d), %v after the "+
-		"designation and %v after the removal began; %s streams; %d acknowledged messages lost; workload: %s",
-		guards[chosen].sysid, chosen, c.epoch, epochBefore, time.Since(designated).Round(time.Second), time.Since(t0).Round(time.Second),
-		other, len(lost), outage(failed))
+	c.reportf("WholeEtcdLost: after `bootstrap restore --sysid %s --yes` on %s it serves at epoch %d (before the loss: %d); Synapse "+
+		"started %s after the designation; %v after the designation and %v after the fault %s streams; %d acknowledged messages lost; "+
+		"workload: %s", guards[chosen].sysid, chosen, c.epoch, epochBefore, since(designated, syn), time.Since(designated).Round(time.Second),
+		time.Since(t0).Round(time.Second), other, len(lost), outage(failed))
+	// Verify: `auto check --patroni` on both data nodes.
+	for _, n := range c.e.dataNodes() {
+		n.waitAutoCheck(2*time.Minute, []string{"--patroni"})
+	}
 	c.assertFullHealth("WholeEtcdLost")
 }
 
@@ -1714,6 +1795,13 @@ func (c *autoCluster) certExpiry() {
 	}
 	c.reportf("CertExpiry: the rolling Patroni restart (standby, `synha switchover`, the old leader) moved the leader to %s at epoch %d; "+
 		"Synapse stopped only for the switchover", c.leader, c.epoch)
+	// The runbook's "Verify": the certificate rows show no warning.
+	for _, n := range c.e.nodes() {
+		r := n.waitAutoCheck(2*time.Minute, nil, "certificate validity")
+		if !regexp.MustCompile(`certificate validity\s+ok\s`).MatchString(r.stdout) {
+			t.Errorf("CertExpiry: after the renewal `synha auto check` on %s does not show the certificates as ok:\n%s", n, r)
+		}
+	}
 	c.assertFullHealth("CertExpiry")
 }
 
@@ -1808,7 +1896,12 @@ func (c *autoCluster) leaderDiskFull() {
 			r.Node.Synapse.Running, truncate(strings.Join(r.Problems, "; "), 200)))
 	}
 	time.Sleep(20 * time.Second)
-	c.degradedReport("LeaderDiskFull", small)
+	// The full node reports itself: a replica that does not stream once the
+	// other node took over, or a primary whose Postgres is down.
+	if st, _, rep := c.degradedReport("LeaderDiskFull", small); st.code != 1 ||
+		!(hasProblem(rep, "does not stream from it") || hasProblem(rep, "Postgres")) {
+		c.t().Errorf("LeaderDiskFull: `synha status` on %s with its disk full must exit 1 and name the problem:\n%s", small, st)
+	}
 	reported := false
 	for deadline := full.Add(300*time.Second + c.ttl + lease + time.Minute); time.Now().Before(deadline); time.Sleep(5 * time.Second) {
 		if len(samples) == 0 || time.Since(full) > time.Duration(len(samples))*30*time.Second {
@@ -1857,6 +1950,11 @@ func (c *autoCluster) leaderDiskFull() {
 		_, failed := c.wl.window(full, time.Now())
 		c.reportf("LeaderDiskFull: no failover in %v: %s's Synapse stopped %d time(s); workload since the disk filled: %s",
 			time.Since(full).Round(time.Second), small, len(synStops), outage(failed))
+		c.t().Errorf("LeaderDiskFull: %s did not take over within primary_start_timeout (300s), the ttl, the serving lease and a minute "+
+			"after %s's disk filled", other, small)
+	}
+	if len(synStops) == 0 {
+		c.t().Errorf("LeaderDiskFull: %s's Synapse did not stop after its disk filled", small)
 	}
 
 	// The repair: free the space.

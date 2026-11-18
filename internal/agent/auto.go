@@ -5,9 +5,12 @@ package agent
 //
 // Every poll asks the local Patroni once (GET /leader) and reads, in one
 // linearizable etcd transaction, synha's leader record and Patroni's leader
-// key. A node starts Synapse only when Patroni says, in that poll, that it
-// holds the lock AND is the primary AND its state is running, and the store
-// does not name another lock holder.
+// key. A node starts Synapse only when Patroni has said, within the last 3 s,
+// that it holds the lock AND is the primary AND its state is running, Postgres
+// has answered within 3 s that it accepts writes, and the node serves under a
+// record it claimed itself while a fresh read showed Patroni's lock held by
+// this node (asked again right before the start when an answer would be too
+// old).
 //
 // Whether Synapse may run is decided by one pure state machine
 // (internal/serve, D32), which holds the leader record this node wrote, its

@@ -549,6 +549,57 @@ func TestRestartClaimsAgainWithAWait(t *testing.T) {
 	r.mustRun(false)
 }
 
+// Rule 5 when the kept lease ends before the claim (Patroni does not answer
+// yet): Synapse is to be stopped at the kept lease's end, nothing is claimed
+// while it may still run, and once it is down the claim over the unchanged
+// record keeps the epoch and owes no wait (this node's own record, which no
+// other node replaced). The record is never released.
+func TestKeptLeaseEndsBeforeTheClaim(t *testing.T) {
+	r := newRig(t)
+	r.start(Persisted{}, false)
+	c := r.claimed(nil, 0, 1)
+	r.started()
+	d := r.s.Disk()
+	r.adv(6 * time.Second)
+	r.now.Mono = 0
+	r.s = New(params)
+	r.step(Start{Disk: d, Token: "p2", SynapseRunning: true})
+	r.mustRun(true)
+	// Reads show the kept record, but no yes from Patroni: no claim.
+	for r.s.MayRun(r.now) {
+		r.adv(500 * time.Millisecond)
+		if has[Claim](r.read(&c.Record, 1, "a")) {
+			t.Fatal("claimed without a yes from Patroni")
+		}
+	}
+	if left := params.Lease - params.StopBudget - 6*time.Second; r.now.Mono < left-500*time.Millisecond || r.now.Mono > left+500*time.Millisecond {
+		t.Fatalf("the kept lease ended %s after the start, want about %s", r.now.Mono, left)
+	}
+	if !r.s.NeedStop(r.now) {
+		t.Fatal("no stop at the kept lease's end")
+	}
+	r.all = nil
+	r.yes()
+	r.read(&c.Record, 1, "a")
+	if _, ok := take[Claim](r); ok {
+		t.Fatal("claimed while the kept Synapse may still run")
+	}
+	if _, ok := take[Release](r); ok {
+		t.Fatal("released a kept record")
+	}
+	r.step(Stopped{Seq: r.s.StartSeq()})
+	c2, ok := take[Claim](r)
+	if !ok || c2.Rev != 1 || c2.Record.Epoch != c.Record.Epoch || !strings.HasPrefix(c2.Record.Nonce, "p2.") {
+		t.Fatalf("claim %+v %v", c2, r.all)
+	}
+	r.step(Wrote{Op: c2.Op, Result: Acked, Rev: 2})
+	r.mustRun(true)
+	if st := r.s.Status(r.now); st.WaitLeft != 0 || st.Kept {
+		t.Fatalf("status %+v", st)
+	}
+	r.started()
+}
+
 // A kept record that the store no longer shows is stopped.
 func TestKeptRecordReplaced(t *testing.T) {
 	r := newRig(t)

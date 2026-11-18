@@ -4,7 +4,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 LDFLAGS := -s -w -X $(PKG)/internal/version.Version=$(VERSION) -X $(PKG)/internal/version.Commit=$(COMMIT)
 
-.PHONY: build test integration e2e e2e-auto e2e-auto-degraded lint vet fmt clean image image-sshd image-patroni
+.PHONY: build test integration e2e e2e-auto e2e-auto-degraded e2e-auto-migration lint vet fmt clean image image-sshd image-patroni
 
 # Container engine: whichever of podman or docker is installed (override with
 # ENGINE=docker). -f is explicit because Docker does not look for Containerfile.
@@ -43,7 +43,7 @@ e2e: image image-sshd
 # machine run it through test/tools/guarded-run.sh.
 E2E_AUTO_TIMEOUT ?= 60m
 e2e-auto: image image-sshd image-patroni
-	SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_AUTO_TIMEOUT) -v -run E2EAuto -skip E2EAutoDegraded ./test/e2e/
+	SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_AUTO_TIMEOUT) -v -run E2EAuto -skip 'E2EAutoDegraded|E2EAutoMigration' ./test/e2e/
 
 # Degraded and repair scenarios of automatic mode (test/e2e/auto_degraded_e2e_test.go):
 # a member without its data, a replica that cannot catch up, etcd out of space,
@@ -53,6 +53,14 @@ e2e-auto: image image-sshd image-patroni
 E2E_AUTO_DEGRADED_TIMEOUT ?= 90m
 e2e-auto-degraded: image image-sshd image-patroni
 	SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_AUTO_DEGRADED_TIMEOUT) -v -run E2EAutoDegraded ./test/e2e/
+
+# Moving a manual-mode cluster to automatic mode and back, as the README of
+# deploy/compose/auto says (test/e2e/auto_migration_e2e_test.go). Its own
+# bring-up (a manual pair, then a witness); run it through
+# test/tools/guarded-run.sh.
+E2E_AUTO_MIGRATION_TIMEOUT ?= 60m
+e2e-auto-migration: image image-sshd image-patroni
+	SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_AUTO_MIGRATION_TIMEOUT) -v -run E2EAutoMigration ./test/e2e/
 
 vet:
 	go vet -tags "integration e2e" ./...

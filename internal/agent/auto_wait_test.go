@@ -123,6 +123,39 @@ func TestAutoWatchdogReadsTheStoreBeforeAStaleKill(t *testing.T) {
 	}
 }
 
+// Rule (b) on time when the store cannot be read (seen in the end-to-end
+// suite, LeaderPaused: the kill came 0.5 s instead of 2 s before the lock's
+// expiry). The guard's own read begins fenceGuardRead before rule (b) acts and
+// fails before then; its evaluation of that failed read must not keep the
+// guard from acting when rule (b)'s time comes.
+func TestAutoWatchdogActsOnTimeAfterItsOwnFailedRead(t *testing.T) {
+	aw := newAutoWorld(t)
+	a := aw.addData("a", autoOpts{leader: true})
+	serving(t, aw, a)
+	ag := a.agent()
+	ag.am.mu.Lock()
+	deadline := ag.am.fence.deadline
+	ag.am.mu.Unlock()
+	if deadline.IsZero() {
+		t.Fatal("setup: no lock deadline")
+	}
+	// The agent is cut off from the store (Patroni, paused, renews nothing it
+	// could see either); no tick reads.
+	aw.etcd.setDown("a", true)
+	fireAt := deadline.Add(-fenceMargin)
+	mark := aw.mark()
+	aw.clock.advance(fireAt.Add(-fenceGuardRead + 200*time.Millisecond).Sub(aw.clock.now()))
+	ag.fenceGuardOnce(ctx)
+	if hasEvent(aw.eventsSince(mark), "a:synapse-postgres.kill") {
+		t.Fatalf("killed %v before rule (b)'s time", fireAt.Sub(aw.clock.now()))
+	}
+	aw.clock.advance(fireAt.Sub(aw.clock.now()))
+	ag.fenceGuardOnce(ctx)
+	if !hasEvent(aw.eventsSince(mark), "a:synapse-postgres.kill") {
+		t.Fatalf("no kill at rule (b)'s time, %v before the lock's deadline; last check: %s", fenceMargin, ag.fenceStatus(patroniView{}).LastCheck)
+	}
+}
+
 // C7: the handover marks the record released before it asks Patroni, so
 // that the other node needs no wait.
 func TestAutoHandoverReleasesTheRecord(t *testing.T) {

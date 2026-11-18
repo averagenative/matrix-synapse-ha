@@ -327,6 +327,16 @@ func (c *autoCluster) plannedSwitchover() {
 	if gap >= lease {
 		t.Errorf("%s waited %v after the old Synapse stopped: a planned switchover releases the record, so no lease wait is due", nw, gap)
 	}
+	// From the agent's log: the claim over the released record owes no wait.
+	if claims, epochs := nw.claimsSince(t0); len(claims) == 0 {
+		t.Errorf("no claim in %s's agent log since the switchover began", nw)
+	} else if after := start.Sub(claims[0]); after >= nw.fullWait()-500*time.Millisecond {
+		t.Errorf("%s started Synapse %v after its claim of epoch %d: the claim over a released record waited", nw,
+			after.Round(100*time.Millisecond), epochs[0])
+	} else {
+		c.reportf("PlannedSwitchover: %s claimed epoch %d %s and started Synapse %v later (no wait; a wait is %v)",
+			nw, epochs[0], since(t0, claims[0]), after.Round(100*time.Millisecond), nw.fullWait())
+	}
 	c.noKills("PlannedSwitchover", t0, old, nw)
 	if rec := c.w.mustStatus().Auto.LeaderRecord; rec == nil || rec.Node != nw.id || rec.Epoch != c.epoch || rec.Released {
 		t.Fatalf("the leader record is %+v, want %s at epoch %d, not released", rec, nw.id, c.epoch)

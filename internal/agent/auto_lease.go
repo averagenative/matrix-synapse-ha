@@ -26,7 +26,11 @@ package agent
 // internal/serve. What this does not cover: an agent process that is frozen
 // or dead stops nothing (Patroni still fences the database); a start the
 // engine carries out more than the doubt window (30 s) after its request
-// returned is stopped by the next look, not prevented.
+// returned is stopped by the next look, not prevented, and the release that
+// rule 4 allowed once the window was over may already be written, so the
+// other node may start without a wait while that late start runs, until the
+// tick's next look finds it running (about a poll interval plus the stop;
+// this guard acts only on what the machine was told).
 
 import (
 	"context"

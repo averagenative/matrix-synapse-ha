@@ -1,0 +1,667 @@
+package serve_test
+
+// The search of the model checker, with bounded memory.
+//
+// Exhaustive mode is a parallel depth-first search. Each worker keeps only
+// its current path: a stack of frames, each holding the children of its
+// state that were new when it was expanded. A child is entered in the visited
+// table when it is generated, so no state is expanded twice and every state
+// entered is expanded (unless the depth cap cuts it off, which the report
+// says). Idle workers take tasks that busy workers split off the bottom of
+// their stacks; a task carries its path from the root as choice indices, so
+// a violation's trace is replayed from the root.
+//
+// The visited table holds 64-bit hashes of the canonical encoding
+// (model_world_test.go) in a fixed-size open-addressing table (hash
+// compaction): its memory is fixed when the search starts, and when it is
+// full the search stops and reports itself incomplete. Two states whose
+// hashes collide count as one, so a state can be missed: with n states the
+// chance of any collision is about n*n/2^65 (below 1e-5 for 2^25 states).
+//
+// Random mode walks single paths from the root, choosing among successors at
+// random with a seed, with fault budgets of its own: fixed memory, no
+// visited set, no completeness claim.
+
+import (
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"runtime"
+	"runtime/pprof"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// --- the visited table -------------------------------------------------------------
+
+type vtable struct {
+	slots []atomic.Uint64
+	mask  uint64
+	used  atomic.Int64
+	limit int64
+}
+
+func newTable(bits int) *vtable {
+	n := 1 << bits
+	return &vtable{slots: make([]atomic.Uint64, n), mask: uint64(n - 1), limit: int64(n) / 10 * 8}
+}
+
+func mix(h uint64) uint64 {
+	h ^= h >> 31
+	h *= 0x7fb5d329728ea185
+	h ^= h >> 27
+	h *= 0x81dadef4bc2dd44d
+	h ^= h >> 33
+	return h
+}
+
+// add enters h: added when it was not there; full when the table is at its
+// load limit and h could not be entered.
+func (t *vtable) add(h uint64) (added, full bool) {
+	if h == 0 {
+		h = 1
+	}
+	for i := mix(h) & t.mask; ; i = (i + 1) & t.mask {
+		switch v := t.slots[i].Load(); v {
+		case h:
+			return false, false
+		case 0:
+			if t.used.Load() >= t.limit {
+				return false, true
+			}
+			if t.slots[i].CompareAndSwap(0, h) {
+				t.used.Add(1)
+				return true, false
+			}
+			if t.slots[i].Load() == h {
+				return false, false
+			}
+		}
+	}
+}
+
+// --- the liveness cache ----------------------------------------------------------------
+
+// lcache is a direct-mapped cache of liveness results: the high 48 bits of a
+// state's hash and 16 bits of value in one word. A lost entry costs only time.
+type lcache struct {
+	slots []atomic.Uint64
+	mask  uint64
+}
+
+func newCache(bits int) *lcache {
+	return &lcache{slots: make([]atomic.Uint64, 1<<bits), mask: 1<<bits - 1}
+}
+
+func (c *lcache) get(h uint64) (int, bool) {
+	v := c.slots[mix(h)&c.mask].Load()
+	if v == 0 || v>>16 != h>>16 {
+		return 0, false
+	}
+	return int(v&0xffff) - 1, true
+}
+
+func (c *lcache) put(h uint64, units int) {
+	c.slots[mix(h)&c.mask].Store(h>>16<<16 | uint64(units+1)&0xffff)
+}
+
+// --- the exhaustive search ----------------------------------------------------------------
+
+type kid struct {
+	w *world
+	c uint16
+}
+
+type frame struct {
+	w    *world
+	c    uint16 // the choice that led here from the frame below
+	kids []kid
+	next int
+}
+
+type task struct {
+	w    *world
+	path []uint16
+}
+
+type violation struct {
+	msg  string
+	n    int
+	path []uint16
+	tail string // for liveness: the healthy continuation's end
+	T    int
+}
+
+type report struct {
+	cfg      *config
+	md       *model
+	mode     string
+	states   int64
+	depth    int
+	maxT     int
+	complete bool
+	stopped  string
+	elapsed  time.Duration
+	viol     map[string]*violation
+	// excuses counts the states whose overlap of two Synapses was excused,
+	// by excuse.
+	excuses    map[string]int64
+	covered    int64
+	liveChecks int64
+	liveLost   int64
+	liveMax    int
+	restoreS4  int64
+	truncated  int64
+	heapMax    uint64
+	tableBits  int
+	walks      int64
+	steps      int64
+}
+
+type searcher struct {
+	cfg   *config
+	md    *model
+	vis   *vtable
+	live  *lcache
+	start time.Time
+
+	mu       sync.Mutex
+	cond     *sync.Cond
+	queue    []task
+	idle     int
+	workers  int
+	done     bool
+	stop     atomic.Bool
+	why      string
+	idleN    atomic.Int32
+	qlen     atomic.Int32
+	maxDepth atomic.Int64
+
+	rep *report
+}
+
+// counts are a worker's tallies, merged at the end.
+type counts struct {
+	states, covered, liveChecks, liveLost, restoreS4, truncated int64
+	depth, maxT, liveMax                                         int
+	excuses                                                      map[string]int64
+	viol                                                         map[string]*violation
+}
+
+func (s *searcher) halt(why string) {
+	s.mu.Lock()
+	if s.why == "" {
+		s.why = why
+	}
+	s.done = true
+	s.stop.Store(true)
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
+// get waits for a task; false when the search is over.
+func (s *searcher) get() (task, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for {
+		if s.done {
+			return task{}, false
+		}
+		if n := len(s.queue); n > 0 {
+			t := s.queue[n-1]
+			s.queue = s.queue[:n-1]
+			s.qlen.Store(int32(len(s.queue)))
+			return t, true
+		}
+		s.idle++
+		s.idleN.Store(int32(s.idle))
+		if s.idle == s.workers {
+			s.done = true
+			s.cond.Broadcast()
+			return task{}, false
+		}
+		s.cond.Wait()
+		s.idle--
+		s.idleN.Store(int32(s.idle))
+	}
+}
+
+// hungry: some worker waits for work.
+func (s *searcher) hungry() bool { return s.idleN.Load() > 0 && s.qlen.Load() == 0 }
+
+func (s *searcher) give(ts []task) {
+	s.mu.Lock()
+	s.queue = append(s.queue, ts...)
+	s.qlen.Store(int32(len(s.queue)))
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
+func search(cfg *config) *report {
+	md := &model{b: cfg.b, cfg: cfg}
+	bits := cfg.tableBits
+	if bits == 0 {
+		bits = 24
+	}
+	rep := &report{cfg: cfg, md: md, mode: "exhaustive", viol: map[string]*violation{}, excuses: map[string]int64{}, tableBits: bits}
+	s := &searcher{cfg: cfg, md: md, vis: newTable(bits), live: newCache(20), start: time.Now(), rep: rep}
+	s.cond = sync.NewCond(&s.mu)
+	s.workers = cfg.workers
+	if s.workers <= 0 {
+		s.workers = min(runtime.GOMAXPROCS(0), 12)
+	}
+	all := make([]*counts, s.workers)
+	for j, r := range cfg.roots {
+		if added, _ := s.vis.add(md.key(r)); added {
+			s.queue = append(s.queue, task{w: r, path: []uint16{uint16(j)}})
+		}
+	}
+	heap := watchHeap(&rep.heapMax)
+	if os.Getenv("SYNHA_MODEL_PROGRESS") != "" {
+		go s.progress()
+	}
+	var wg sync.WaitGroup
+	for k := range s.workers {
+		c := &counts{excuses: map[string]int64{}, viol: map[string]*violation{}}
+		all[k] = c
+		c.states = 0
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.work(c)
+		}()
+	}
+	if cfg.timeout > 0 {
+		go func() {
+			t := time.NewTimer(cfg.timeout)
+			defer t.Stop()
+			for {
+				select {
+				case <-t.C:
+					s.halt(fmt.Sprintf("time limit %s", cfg.timeout))
+					return
+				case <-time.After(100 * time.Millisecond):
+					s.mu.Lock()
+					d := s.done
+					s.mu.Unlock()
+					if d {
+						return
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	heap()
+	rep.states = int64(len(cfg.roots))
+	for _, c := range all {
+		rep.states += c.states
+		rep.covered += c.covered
+		rep.liveChecks += c.liveChecks
+		rep.liveLost += c.liveLost
+		rep.restoreS4 += c.restoreS4
+		rep.truncated += c.truncated
+		rep.depth = max(rep.depth, c.depth)
+		rep.maxT = max(rep.maxT, c.maxT)
+		rep.liveMax = max(rep.liveMax, c.liveMax)
+		for k, v := range c.excuses {
+			rep.excuses[k] += v
+		}
+		for k, v := range c.viol {
+			if r := rep.viol[k]; r == nil {
+				rep.viol[k] = v
+			} else {
+				r.n += v.n
+				if len(v.path) < len(r.path) {
+					r.path, r.msg, r.tail, r.T = v.path, v.msg, v.tail, v.T
+				}
+			}
+		}
+	}
+	rep.stopped = s.why
+	rep.complete = s.why == "" && rep.truncated == 0
+	rep.elapsed = time.Since(s.start)
+	return rep
+}
+
+// progress prints the search's progress every ten seconds (SYNHA_MODEL_PROGRESS).
+func (s *searcher) progress() {
+	var m runtime.MemStats
+	for {
+		time.Sleep(10 * time.Second)
+		s.mu.Lock()
+		d := s.done
+		s.mu.Unlock()
+		if d {
+			return
+		}
+		runtime.ReadMemStats(&m)
+		inuse := m.HeapInuse
+		runtime.GC()
+		runtime.ReadMemStats(&m)
+		s.mu.Lock()
+		q := len(s.queue)
+		s.mu.Unlock()
+		fmt.Fprintf(os.Stderr, "model %s: %s, %d states, depth %d, heap %d MB, live after GC %d MB, queue %d, idle %d\n", s.cfg.name,
+			time.Since(s.start).Round(time.Second), s.vis.used.Load(), s.maxDepth.Load(), inuse>>20, m.HeapAlloc>>20, q, s.idleN.Load())
+		if p := os.Getenv("SYNHA_MODEL_HEAPPROF"); p != "" {
+			if f, err := os.Create(p); err == nil {
+				_ = pprof.WriteHeapProfile(f)
+				_ = f.Close()
+			}
+		}
+	}
+}
+
+// watchHeap samples the heap until the returned function is called.
+func watchHeap(max_ *uint64) func() {
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var m runtime.MemStats
+		for {
+			runtime.ReadMemStats(&m)
+			*max_ = max(*max_, m.HeapInuse)
+			select {
+			case <-stop:
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+	}()
+	return func() { close(stop); wg.Wait() }
+}
+
+func pathOf(prefix []uint16, stack []frame, extra ...uint16) []uint16 {
+	p := slices.Clone(prefix)
+	for _, f := range stack[1:] {
+		p = append(p, f.c)
+	}
+	return append(p, extra...)
+}
+
+// keepWindow is how many frames at the top of a stack keep their children's
+// worlds; deeper frames keep the choice indices only and regenerate the
+// worlds (successors are deterministic) when the search returns to them.
+const keepWindow = 16
+
+// regen fills in the worlds of f's remaining children.
+func (s *searcher) regen(f *frame) {
+	if f.next >= len(f.kids) || f.kids[f.next].w != nil {
+		return
+	}
+	ss := s.md.successors(f.w, false)
+	for j := f.next; j < len(f.kids); j++ {
+		w := ss[f.kids[j].c].w
+		s.md.track(w)
+		f.kids[j].w = w
+	}
+}
+
+func (s *searcher) work(c *counts) {
+	cfg := s.cfg
+	maxDepth := cfg.maxDepth
+	if maxDepth <= 0 {
+		maxDepth = 50000
+	}
+	for {
+		t, ok := s.get()
+		if !ok {
+			return
+		}
+		stack := []frame{{w: t.w}}
+		stack[0].kids = s.expand(c, t.w, t.path, stack)
+		for len(stack) > 0 && !s.stop.Load() {
+			top := &stack[len(stack)-1]
+			if top.next == len(top.kids) {
+				stack[len(stack)-1] = frame{}
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			s.regen(top)
+			k := top.kids[top.next]
+			top.kids[top.next].w = nil
+			top.next++
+			if len(stack) >= maxDepth {
+				c.truncated++
+				continue
+			}
+			// Split work off the bottom of the stack for idle workers.
+			if s.hungry() {
+				for j := range stack {
+					f := &stack[j]
+					if f.next < len(f.kids) {
+						s.regen(f)
+						var ts []task
+						base := pathOf(t.path, stack[:j+1])
+						for _, kk := range f.kids[f.next:] {
+							ts = append(ts, task{w: kk.w, path: append(slices.Clone(base), kk.c)})
+						}
+						f.kids, f.next = nil, 0
+						s.give(ts)
+						break
+					}
+				}
+			}
+			stack = append(stack, frame{w: k.w, c: k.c})
+			if d := len(stack) - 1 - keepWindow; d >= 0 {
+				f := &stack[d]
+				for j := f.next; j < len(f.kids); j++ {
+					f.kids[j].w = nil
+				}
+			}
+			n := &stack[len(stack)-1]
+			n.kids = s.expand(c, k.w, t.path, stack)
+			if d := len(t.path) + len(stack) - 1; d > c.depth {
+				c.depth = d
+				if int64(d) > s.maxDepth.Load() {
+					s.maxDepth.Store(int64(d))
+				}
+			}
+		}
+	}
+}
+
+// expand generates w's successors, enters them in the visited table, checks
+// the new ones, and returns those to explore.
+func (s *searcher) expand(c *counts, w *world, prefix []uint16, stack []frame) []kid {
+	md, cfg := s.md, s.cfg
+	var out []kid
+	for j, sc := range md.successors(w, false) {
+		nw := sc.w
+		md.track(nw)
+		added, full := s.vis.add(md.key(nw))
+		if full {
+			s.halt(fmt.Sprintf("the visited table is full (2^%d slots)", s.rep.tableBits))
+			return nil
+		}
+		if !added {
+			continue
+		}
+		c.states++
+		c.maxT = max(c.maxT, nw.T)
+		if cfg.maxStates > 0 && s.vis.used.Load() >= int64(cfg.maxStates) {
+			s.halt(fmt.Sprintf("state limit %d", cfg.maxStates))
+		}
+		if slices.Contains(nw.tags, "S4-after-restore") {
+			c.restoreS4++
+		}
+		if len(cfg.milestones) > 0 && nw.prog == len(cfg.milestones) {
+			c.covered++
+		}
+		v, exc := md.check(nw)
+		if exc != "" {
+			c.excuses[exc]++
+		}
+		if v != "" {
+			c.record(v, pathOf(prefix, stack, uint16(j)), "", nw.T)
+			if cfg.first {
+				s.halt("first violation")
+			}
+			continue
+		}
+		if cfg.liveness && slices.Contains(nw.tags, "advance") {
+			s.liveness(c, nw, pathOf(prefix, stack, uint16(j)))
+		}
+		out = append(out, kid{w: nw, c: uint16(j)})
+	}
+	return out
+}
+
+func (c *counts) record(msg string, path []uint16, tail string, T int) {
+	p := msg[:strings.IndexByte(msg, ':')]
+	if v := c.viol[p]; v == nil {
+		c.viol[p] = &violation{msg: msg, n: 1, path: path, tail: tail, T: T}
+	} else {
+		v.n++
+		if len(path) < len(v.path) {
+			v.msg, v.path, v.tail, v.T = msg, path, tail, T
+		}
+	}
+}
+
+func (s *searcher) liveness(c *counts, w *world, path []uint16) {
+	md := s.md
+	hs := []int{w.lock}
+	if w.lock < 0 {
+		hs = []int{0, 1}
+	}
+	for _, h := range hs {
+		c.liveChecks++
+		if lost(w, h) {
+			c.liveLost++
+			continue
+		}
+		r := md.live(w, h, s.live)
+		if r.units >= 0 {
+			c.liveMax = max(c.liveMax, r.units)
+		}
+		if r.units >= 0 && r.units <= md.liveBound() {
+			continue
+		}
+		msg := fmt.Sprintf("L1: with faults over and %s holding the lock, %s does not serve within %d units", names[h], names[h], md.liveBound())
+		switch {
+		case r.stuck:
+			msg = fmt.Sprintf("L2: with faults over and %s holding the lock, the world reaches a fixed point where %s never serves", names[h], names[h])
+		case r.units > 0:
+			msg += fmt.Sprintf(" (it does after %d)", r.units)
+		}
+		c.record(msg, path, r.why, w.T)
+		if s.cfg.first {
+			s.halt("first violation")
+		}
+	}
+}
+
+// --- random walks ------------------------------------------------------------------------
+
+// walk runs random walks from the roots until the time or step budget is
+// spent. Each walk has the config's fault budgets; faults are chosen with
+// probability pFault at each step where one is enabled.
+func walk(cfg *config, seed uint64, steps int64, pFault float64, maxLen int) *report {
+	md := &model{b: cfg.b, cfg: cfg}
+	rep := &report{cfg: cfg, md: md, mode: fmt.Sprintf("random (seed %d)", seed), viol: map[string]*violation{}, excuses: map[string]int64{}}
+	start := time.Now()
+	workers := cfg.workers
+	if workers <= 0 {
+		workers = min(runtime.GOMAXPROCS(0), 12)
+	}
+	cache := newCache(18)
+	all := make([]*counts, workers)
+	var budget atomic.Int64
+	budget.Store(steps)
+	var walks atomic.Int64
+	var stop atomic.Bool
+	heap := watchHeap(&rep.heapMax)
+	var wg sync.WaitGroup
+	for k := range workers {
+		c := &counts{excuses: map[string]int64{}, viol: map[string]*violation{}}
+		all[k] = c
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rng := rand.New(rand.NewPCG(seed, uint64(k)))
+			s := &searcher{cfg: cfg, md: md, live: cache}
+			for !stop.Load() && budget.Load() > 0 && (cfg.timeout <= 0 || time.Since(start) < cfg.timeout) {
+				walks.Add(1)
+				j := rng.IntN(len(cfg.roots))
+				w := cfg.roots[j]
+				path := []uint16{uint16(j)}
+				for n := 0; n < maxLen; n++ {
+					ss := md.successors(w, false)
+					if len(ss) == 0 {
+						break
+					}
+					var plain, faulty []int
+					for i, sc := range ss {
+						if sc.w.faults > w.faults {
+							faulty = append(faulty, i)
+						} else {
+							plain = append(plain, i)
+						}
+					}
+					var i int
+					if len(faulty) > 0 && (len(plain) == 0 || rng.Float64() < pFault) {
+						i = faulty[rng.IntN(len(faulty))]
+					} else {
+						i = plain[rng.IntN(len(plain))]
+					}
+					w = ss[i].w
+					path = append(path, uint16(i))
+					md.track(w)
+					c.states++
+					c.maxT = max(c.maxT, w.T)
+					c.depth = max(c.depth, len(path)-1)
+					v, exc := md.check(w)
+					if exc != "" {
+						c.excuses[exc]++
+					}
+					if v != "" {
+						c.record(v, slices.Clone(path), "", w.T)
+						if cfg.first {
+							stop.Store(true)
+						}
+						break
+					}
+					if cfg.liveness && slices.Contains(w.tags, "advance") && rng.IntN(4) == 0 {
+						s.liveness(c, w, slices.Clone(path))
+					}
+				}
+				budget.Add(-int64(len(path)))
+			}
+		}()
+	}
+	wg.Wait()
+	heap()
+	for _, c := range all {
+		rep.states += c.states
+		rep.liveChecks += c.liveChecks
+		rep.liveLost += c.liveLost
+		rep.depth = max(rep.depth, c.depth)
+		rep.maxT = max(rep.maxT, c.maxT)
+		rep.liveMax = max(rep.liveMax, c.liveMax)
+		for k, v := range c.excuses {
+			rep.excuses[k] += v
+		}
+		for k, v := range c.viol {
+			if r := rep.viol[k]; r == nil {
+				rep.viol[k] = v
+			} else {
+				r.n += v.n
+				if len(v.path) < len(r.path) {
+					r.path, r.msg, r.tail, r.T = v.path, v.msg, v.tail, v.T
+				}
+			}
+		}
+	}
+	rep.walks = walks.Load()
+	rep.steps = rep.states
+	rep.elapsed = time.Since(start)
+	rep.stopped = "sampled"
+	return rep
+}

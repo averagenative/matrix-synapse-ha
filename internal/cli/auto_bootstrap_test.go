@@ -1,0 +1,782 @@
+package cli
+
+import (
+	"context"
+	"encoding/base64"
+	"net"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/averagenative/matrix-synapse-ha/internal/agent"
+	"github.com/averagenative/matrix-synapse-ha/internal/api"
+	"github.com/averagenative/matrix-synapse-ha/internal/auto"
+	"github.com/averagenative/matrix-synapse-ha/internal/config"
+)
+
+const testSysID = "7000000000000000002"
+
+// peerFake answers the other data node's agent API.
+type peerFake struct {
+	state api.NodeState
+}
+
+func (p peerFake) State(context.Context) (api.NodeState, error) { return p.state, nil }
+
+func (peerFake) Demote(context.Context, api.DemoteRequest) (api.NodeState, error) {
+	return api.NodeState{}, nil
+}
+
+// editConfig rewrites n's configuration file and reloads it.
+func editConfig(t *testing.T, n *autoNode, f func(*config.Config)) {
+	t.Helper()
+	c, err := config.Load(n.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f(&c)
+	b, err := c.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(n.path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n.cfg, err = config.Load(n.path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// closedAddr is a loopback address nothing listens on.
+func closedAddr(t *testing.T) string {
+	t.Helper()
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(freePort(t)))
+}
+
+func clusterToken(t *testing.T, n autoNode) string {
+	t.Helper()
+	tok, err := auto.ReadSecretFile(n.cfg.ClusterTokenFile)
+	if err != nil || tok == "" {
+		t.Fatalf("cluster token: %q %v", tok, err)
+	}
+	return tok
+}
+
+// registerPeer saves the registry entry of the other data node, vps.
+func registerPeer(t *testing.T, n autoNode, nodeID, addr string) {
+	t.Helper()
+	if err := os.MkdirAll(n.cfg.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := agent.NewPeerRegistry(n.cfg.StateDir).Save(agent.PeerInfo{NodeID: nodeID, APIAddress: addr}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// servePeer serves the other node's peer API with token and registers it.
+func servePeer(t *testing.T, n autoNode, token string, st api.NodeState) string {
+	t.Helper()
+	ts := httptest.NewServer(api.NewPeerHandler(token, peerFake{st}))
+	t.Cleanup(ts.Close)
+	addr := strings.TrimPrefix(ts.URL, "http://")
+	registerPeer(t, n, "vps", addr)
+	return addr
+}
+
+// bootEnv is a data node, home, with a healthy etcd that holds no cluster.
+type bootEnv struct {
+	n  autoNode
+	gw *gateway
+}
+
+func newBootEnv(t *testing.T, mut func(*gateway)) bootEnv {
+	t.Helper()
+	old, oldP := etcdCheckTimeout, patroniCheckTimeout
+	etcdCheckTimeout, patroniCheckTimeout = 500*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { etcdCheckTimeout, patroniCheckTimeout = old, oldP })
+	var gw *gateway
+	n := healthyNode(t, func(n autoNode) *gateway {
+		gw = newGateway(n)
+		delete(gw.kv, auto.InitializeKey(n.cfg.Auto.Cluster))
+		if mut != nil {
+			mut(gw)
+		}
+		return gw
+	}, [3]bool{true, true, true})
+	// No container engine: the local Postgres is "not running", whatever
+	// runs on this machine.
+	editConfig(t, &n, func(c *config.Config) {
+		c.Runtime.Socket = filepath.Join(n.root, "no-engine.sock")
+		c.Peer.Timeout = time.Second
+	})
+	return bootEnv{n: n, gw: gw}
+}
+
+func (e bootEnv) run(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	out, errOut, err := run(t, false, "", append([]string{"--config", e.n.path, "auto", "bootstrap"}, args...)...)
+	if err != nil {
+		return out + errOut + err.Error(), err
+	}
+	return out + errOut, nil
+}
+
+func (e bootEnv) designation(t *testing.T) (auto.Designation, bool) {
+	t.Helper()
+	e.gw.mu.Lock()
+	defer e.gw.mu.Unlock()
+	v, ok := e.gw.kv[auto.BootstrapKey(e.n.cfg.Auto.Cluster)]
+	if !ok {
+		return auto.Designation{}, false
+	}
+	d, err := auto.ParseDesignation([]byte(v))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, true
+}
+
+func (e bootEnv) noWrites(t *testing.T) {
+	t.Helper()
+	if w := e.gw.recorded(); len(w) != 0 {
+		t.Errorf("etcd was written: %v", w)
+	}
+	if _, ok := e.designation(t); ok {
+		t.Error("a designation exists")
+	}
+}
+
+func TestAskOtherDataNodeErrorClasses(t *testing.T) {
+	n := newAutoNode(t, "home", loopbackAddrs)
+	if _, _, err := run(t, false, "", "--config", n.path, "auto", "init"); err != nil {
+		t.Fatal(err)
+	}
+	editConfig(t, &n, func(c *config.Config) { c.Peer.Timeout = 300 * time.Millisecond })
+	tok := clusterToken(t, n)
+	ask := func() otherNode {
+		return askOtherDataNode(context.Background(), n.cfg)
+	}
+
+	t.Run("timeout", func(t *testing.T) {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		t.Cleanup(func() { _ = l.Close(); close(done) })
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				go func() { <-done; _ = c.Close() }()
+			}
+		}()
+		registerPeer(t, n, "vps", l.Addr().String())
+		start := time.Now()
+		o := ask()
+		if o.known || o.err == nil {
+			t.Fatalf("known = %v err = %v", o.known, o.err)
+		}
+		if d := time.Since(start); d > 3*time.Second {
+			t.Errorf("took %s with a 300ms timeout", d)
+		}
+	})
+	t.Run("401", func(t *testing.T) {
+		servePeer(t, n, "another-token", api.NodeState{NodeID: "vps", PostgresRunning: true})
+		o := ask()
+		if o.known || o.err == nil || o.running || o.writable {
+			t.Fatalf("%+v", o)
+		}
+	})
+	t.Run("connection refused", func(t *testing.T) {
+		registerPeer(t, n, "vps", closedAddr(t))
+		if o := ask(); o.known || o.err == nil {
+			t.Fatalf("%+v", o)
+		}
+	})
+	t.Run("wrong address", func(t *testing.T) {
+		registerPeer(t, n, "vps", "nonexistent.invalid:7480")
+		o := ask()
+		if o.known || o.err == nil || o.address != "nonexistent.invalid:7480" {
+			t.Fatalf("%+v", o)
+		}
+	})
+	t.Run("answer from another node", func(t *testing.T) {
+		servePeer(t, n, tok, api.NodeState{NodeID: "witness", PostgresRunning: true, PostgresWritable: true})
+		o := ask()
+		if o.known || o.err == nil || !strings.Contains(o.err.Error(), "witness") {
+			t.Fatalf("%+v", o)
+		}
+		if o.running || o.writable {
+			t.Errorf("the other node's answer leaked into the result: %+v", o)
+		}
+	})
+	t.Run("registry entry for another node falls back to the member address", func(t *testing.T) {
+		registerPeer(t, n, "witness", "10.9.9.9:1")
+		o := ask()
+		want := net.JoinHostPort("127.0.0.2", "7480")
+		if o.address != want {
+			t.Errorf("address = %q, want %q", o.address, want)
+		}
+	})
+	t.Run("running and writable", func(t *testing.T) {
+		servePeer(t, n, tok, api.NodeState{NodeID: "vps", PostgresWritable: true})
+		o := ask()
+		if !o.known || o.err != nil || !o.running || !o.writable || o.node != "vps" {
+			t.Fatalf("%+v", o)
+		}
+	})
+	t.Run("running, not writable", func(t *testing.T) {
+		servePeer(t, n, tok, api.NodeState{NodeID: "vps", PostgresRunning: true, PostgresInRecovery: true})
+		o := ask()
+		if !o.known || o.err != nil || !o.running || o.writable {
+			t.Fatalf("%+v", o)
+		}
+	})
+	t.Run("not running", func(t *testing.T) {
+		servePeer(t, n, tok, api.NodeState{NodeID: "vps"})
+		o := ask()
+		if !o.known || o.err != nil || o.running || o.writable {
+			t.Fatalf("%+v", o)
+		}
+	})
+	t.Run("no cluster token", func(t *testing.T) {
+		servePeer(t, n, tok, api.NodeState{NodeID: "vps"})
+		if err := os.Remove(n.cfg.ClusterTokenFile); err != nil {
+			t.Fatal(err)
+		}
+		o := ask()
+		if o.known || o.err == nil || !strings.Contains(o.err.Error(), "token") {
+			t.Fatalf("%+v", o)
+		}
+	})
+}
+
+func TestBootstrapRestore(t *testing.T) {
+	args := func(extra ...string) []string { return append([]string{"restore", "--sysid", testSysID}, extra...) }
+
+	t.Run("refused when the other node cannot be asked", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		registerPeer(t, e.n, "vps", closedAddr(t))
+		out, err := e.run(t, args("--yes")...)
+		if err == nil || !strings.Contains(out, "--other-node-down") || !strings.Contains(out, "nothing was changed") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		e.noWrites(t)
+	})
+	t.Run("refused when the other node reports a writable Postgres", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		servePeer(t, e.n, clusterToken(t, e.n), api.NodeState{NodeID: "vps", PostgresWritable: true})
+		out, err := e.run(t, args("--yes")...)
+		if err == nil || !strings.Contains(out, "writable Postgres") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		e.noWrites(t)
+		// --other-node-down does not override an answer.
+		out, err = e.run(t, args("--yes", "--other-node-down")...)
+		if err == nil || !strings.Contains(out, "writable Postgres") {
+			t.Fatalf("with --other-node-down: err = %v\n%s", err, out)
+		}
+		e.noWrites(t)
+	})
+	t.Run("refused when synha's leader record exists", func(t *testing.T) {
+		e := newBootEnv(t, func(g *gateway) { g.kv[auto.LeaderRecordKey("clitest")] = `{"node":"vps"}` })
+		servePeer(t, e.n, clusterToken(t, e.n), api.NodeState{NodeID: "vps"})
+		out, err := e.run(t, args("--yes", "--other-node-down")...)
+		if err == nil || !strings.Contains(out, "leader record") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		e.noWrites(t)
+	})
+	t.Run("refused when the cluster exists", func(t *testing.T) {
+		e := newBootEnv(t, func(g *gateway) { g.kv[auto.InitializeKey("clitest")] = "7000000000000000001" })
+		out, err := e.run(t, args("--yes", "--other-node-down")...)
+		if err == nil || !strings.Contains(out, "not a restore") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		e.noWrites(t)
+	})
+	t.Run("a bad system identifier is refused", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		out, err := e.run(t, "restore", "--sysid", "123", "--yes", "--other-node-down")
+		if err == nil || !strings.Contains(out, "--sysid") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		e.noWrites(t)
+	})
+	t.Run("--other-node-down needs confirmation, and says why", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		registerPeer(t, e.n, "vps", closedAddr(t))
+		out, err := e.run(t, args("--other-node-down")...)
+		if err == nil || !strings.Contains(out, "vps") || !strings.Contains(out, "second primary") || !strings.Contains(out, "--yes") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		e.noWrites(t)
+	})
+	t.Run("--other-node-down --yes writes the designation", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		registerPeer(t, e.n, "vps", closedAddr(t))
+		out, err := e.run(t, args("--yes", "--other-node-down")...)
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		d, ok := e.designation(t)
+		if !ok || d.Mode != auto.DesignateRestore || d.SysID != testSysID || d.Node != "home" || d.Expired(time.Now()) {
+			t.Fatalf("designation = %+v (found %v)", d, ok)
+		}
+		if !strings.Contains(out, "Designated home") {
+			t.Errorf("output:\n%s", out)
+		}
+	})
+	t.Run("a reachable, not writable other node and --yes writes the designation", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		servePeer(t, e.n, clusterToken(t, e.n), api.NodeState{NodeID: "vps", PostgresRunning: true, PostgresInRecovery: true})
+		out, err := e.run(t, args("--yes")...)
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		d, ok := e.designation(t)
+		if !ok || d.Mode != auto.DesignateRestore || d.SysID != testSysID {
+			t.Fatalf("designation = %+v (found %v)", d, ok)
+		}
+	})
+	t.Run("without --yes a non-interactive run does not write", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		servePeer(t, e.n, clusterToken(t, e.n), api.NodeState{NodeID: "vps"})
+		out, err := e.run(t, args()...)
+		if err == nil || !strings.Contains(out, "--yes") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		e.noWrites(t)
+	})
+}
+
+func TestBootstrapNew(t *testing.T) {
+	t.Run("refused when the other node runs a Postgres", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		servePeer(t, e.n, clusterToken(t, e.n), api.NodeState{NodeID: "vps", PostgresRunning: true})
+		out, err := e.run(t, "new")
+		if err == nil || !strings.Contains(out, "not a new cluster") || !strings.Contains(out, "a replica") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		e.noWrites(t)
+		out, err = e.run(t, "new", "--other-node-down")
+		if err == nil || !strings.Contains(out, "not a new cluster") {
+			t.Fatalf("with --other-node-down: err = %v\n%s", err, out)
+		}
+		e.noWrites(t)
+	})
+	t.Run("a writable other node is called a primary", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		servePeer(t, e.n, clusterToken(t, e.n), api.NodeState{NodeID: "vps", PostgresWritable: true})
+		out, err := e.run(t, "new")
+		if err == nil || !strings.Contains(out, "a primary") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		e.noWrites(t)
+	})
+	t.Run("refused when the other node is unknown", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		registerPeer(t, e.n, "vps", closedAddr(t))
+		out, err := e.run(t, "new")
+		if err == nil || !strings.Contains(out, "--other-node-down") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		e.noWrites(t)
+	})
+	t.Run("succeeds when the other node is known and not running", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		servePeer(t, e.n, clusterToken(t, e.n), api.NodeState{NodeID: "vps"})
+		out, err := e.run(t, "new")
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		d, ok := e.designation(t)
+		if !ok || d.Mode != auto.DesignateNew || d.Node != "home" || d.SysID != "" {
+			t.Fatalf("designation = %+v (found %v)", d, ok)
+		}
+	})
+	t.Run("succeeds with --other-node-down when unknown", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		registerPeer(t, e.n, "vps", closedAddr(t))
+		out, err := e.run(t, "new", "--other-node-down")
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		if d, ok := e.designation(t); !ok || d.Mode != auto.DesignateNew {
+			t.Fatalf("designation = %+v (found %v)", d, ok)
+		}
+	})
+	t.Run("refused when the cluster exists", func(t *testing.T) {
+		e := newBootEnv(t, func(g *gateway) { g.kv[auto.InitializeKey("clitest")] = "7000000000000000001" })
+		servePeer(t, e.n, clusterToken(t, e.n), api.NodeState{NodeID: "vps"})
+		out, err := e.run(t, "new")
+		if err == nil || !strings.Contains(out, "already holds the cluster") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		e.noWrites(t)
+	})
+}
+
+func (e bootEnv) writeDesignation(t *testing.T, d auto.Designation, now time.Time) error {
+	t.Helper()
+	cl, err := etcdClient(e.n.cfg, etcdCheckTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return writeDesignation(context.Background(), e.n.cfg, cl, d, now)
+}
+
+// txnOf decodes the compares and the operations of one recorded transaction.
+func txnOf(t *testing.T, w map[string]any) (cmps map[string]string, ops []string) {
+	t.Helper()
+	if w["path"] != "/v3/kv/txn" {
+		t.Fatalf("write = %v, want a txn", w)
+	}
+	dec := func(s any) string { b, _ := base64.StdEncoding.DecodeString(s.(string)); return string(b) }
+	body := w["body"].(map[string]any)
+	cmps = map[string]string{}
+	for _, c := range body["compare"].([]any) {
+		m := c.(map[string]any)
+		if m["target"] != "MOD" || m["result"] != "EQUAL" {
+			t.Errorf("compare = %v", m)
+		}
+		cmps[dec(m["key"])] = m["mod_revision"].(string)
+	}
+	for _, o := range body["success"].([]any) {
+		m := o.(map[string]any)
+		for k, v := range m {
+			ops = append(ops, k+":"+dec(v.(map[string]any)["key"]))
+		}
+	}
+	return cmps, ops
+}
+
+func TestWriteDesignation(t *testing.T) {
+	desigKey, initKey := auto.BootstrapKey("clitest"), auto.InitializeKey("clitest")
+	now := time.Now()
+	mine := auto.NewDesignation("home", auto.DesignateNew, "", "home", now, time.Hour)
+
+	t.Run("one transaction, both compares, no delete", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		if err := e.writeDesignation(t, mine, now); err != nil {
+			t.Fatal(err)
+		}
+		w := e.gw.recorded()
+		if len(w) != 1 {
+			t.Fatalf("writes = %v, want one", w)
+		}
+		cmps, ops := txnOf(t, w[0])
+		if len(cmps) != 2 || cmps[desigKey] != "0" || cmps[initKey] != "0" {
+			t.Errorf("compares = %v, want both keys at revision 0", cmps)
+		}
+		if len(ops) != 1 || ops[0] != "request_put:"+desigKey {
+			t.Errorf("ops = %v", ops)
+		}
+		for _, x := range w {
+			if x["path"] == "/v3/kv/deleterange" || x["path"] == "/v3/kv/put" {
+				t.Errorf("unexpected %v", x["path"])
+			}
+		}
+		if _, ok := e.designation(t); !ok {
+			t.Error("no designation written")
+		}
+	})
+	t.Run("replacing a designation compares its revision", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		e.gw.put(desigKey, string(auto.NewDesignation("home", auto.DesignateRestore, testSysID, "home", now, time.Hour).Marshal()))
+		rev := e.gw.rev[desigKey]
+		if rev <= 5 {
+			t.Fatalf("revision %d did not grow", rev)
+		}
+		if err := e.writeDesignation(t, mine, now); err != nil {
+			t.Fatal(err)
+		}
+		w := e.gw.recorded()
+		if len(w) != 1 {
+			t.Fatalf("writes = %v", w)
+		}
+		cmps, _ := txnOf(t, w[0])
+		if cmps[desigKey] != strconv.FormatInt(rev, 10) || cmps[initKey] != "0" {
+			t.Errorf("compares = %v, want designation at %d and initialize at 0", cmps, rev)
+		}
+		if d, _ := e.designation(t); d.Mode != auto.DesignateNew || e.gw.rev[desigKey] <= rev {
+			t.Errorf("designation %+v at revision %d", d, e.gw.rev[desigKey])
+		}
+	})
+	t.Run("refused while another node's designation is valid", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		e.gw.put(desigKey, string(auto.NewDesignation("vps", auto.DesignateAdopt, testSysID, "vps", now, time.Hour).Marshal()))
+		err := e.writeDesignation(t, mine, now)
+		if err == nil || !strings.Contains(err.Error(), "vps is designated already") {
+			t.Fatalf("err = %v", err)
+		}
+		if w := e.gw.recorded(); len(w) != 0 {
+			t.Errorf("writes = %v", w)
+		}
+	})
+	t.Run("another node's expired designation is replaced", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		e.gw.put(desigKey, string(auto.NewDesignation("vps", auto.DesignateAdopt, testSysID, "vps", now.Add(-2*time.Hour), time.Hour).Marshal()))
+		if err := e.writeDesignation(t, mine, now); err != nil {
+			t.Fatal(err)
+		}
+		if d, _ := e.designation(t); d.Node != "home" {
+			t.Errorf("designation = %+v", d)
+		}
+	})
+	t.Run("an unreadable designation is replaced", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		e.gw.put(desigKey, "{not json")
+		if err := e.writeDesignation(t, mine, now); err != nil {
+			t.Fatal(err)
+		}
+		if d, ok := e.designation(t); !ok || d.Node != "home" {
+			t.Errorf("designation = %+v", d)
+		}
+	})
+	t.Run("refused when the cluster exists", func(t *testing.T) {
+		e := newBootEnv(t, func(g *gateway) { g.kv[initKey] = "7000000000000000001" })
+		err := e.writeDesignation(t, mine, now)
+		if err == nil || !strings.Contains(err.Error(), "already holds the cluster") {
+			t.Fatalf("err = %v", err)
+		}
+		if w := e.gw.recorded(); len(w) != 0 {
+			t.Errorf("writes = %v", w)
+		}
+	})
+	t.Run("the cluster appearing between the read and the write refuses", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		e.gw.onTxn = func() { e.gw.put(initKey, "7000000000000000001") }
+		err := e.writeDesignation(t, mine, now)
+		if err == nil || !strings.Contains(err.Error(), "appeared in etcd") {
+			t.Fatalf("err = %v", err)
+		}
+		if _, ok := e.gw.kv[desigKey]; ok {
+			t.Error("the designation was written although the compare failed")
+		}
+	})
+	t.Run("another node's designation appearing between the read and the write refuses", func(t *testing.T) {
+		e := newBootEnv(t, nil)
+		e.gw.onTxn = func() {
+			e.gw.put(desigKey, string(auto.NewDesignation("vps", auto.DesignateNew, "", "vps", now, time.Hour).Marshal()))
+		}
+		err := e.writeDesignation(t, mine, now)
+		if err == nil || !strings.Contains(err.Error(), "another designation") {
+			t.Fatalf("err = %v", err)
+		}
+		if d, _ := e.designation(t); d.Node != "vps" {
+			t.Errorf("the other node's designation was overwritten: %+v", d)
+		}
+	})
+}
+
+func TestAssessBootstrap(t *testing.T) {
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	live := auto.NewDesignation("home", auto.DesignateNew, "", "home", now, time.Hour)
+	expired := auto.NewDesignation("home", auto.DesignateNew, "", "home", now.Add(-3*time.Hour), time.Hour)
+	const sysid = "7000000000000000001"
+	for _, tt := range []struct {
+		name string
+		st   bootstrapState
+		lock bool
+		want string
+		text string
+	}{
+		{"initialized with a designation", bootstrapState{initialized: sysid, initFound: true, desig: &live}, false, resWarn, "left over"},
+		{"initialized with an unreadable designation", bootstrapState{initialized: sysid, initFound: true, desig: &auto.Designation{}, desigErr: os.ErrInvalid}, false, resWarn, "left over"},
+		{"initialized", bootstrapState{initialized: sysid, initFound: true}, false, resOK, "exists in etcd"},
+		{"initialized, with the leader key", bootstrapState{initialized: sysid, initFound: true}, true, resOK, "exists in etcd"},
+		{"leader key without initialize", bootstrapState{}, true, resWarn, "leader key exists"},
+		{"leader key, designation, no initialize", bootstrapState{desig: &live}, true, resWarn, "leader key exists"},
+		{"initialize key not yet a system identifier", bootstrapState{initialized: "creating", initFound: true}, false, resOK, "being created"},
+		{"expired designation", bootstrapState{desig: &expired}, false, resWarn, "Designate again"},
+		{"unreadable designation", bootstrapState{desig: &auto.Designation{}, desigErr: os.ErrInvalid}, false, resWarn, "unreadable"},
+		{"valid designation", bootstrapState{desig: &live}, false, resOK, "may create a new database"},
+		{"nothing", bootstrapState{}, false, resOK, "not in etcd yet"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			row := assessBootstrap(tt.st, tt.lock, now)
+			if row.name != "cluster in etcd" || row.result != tt.want || !strings.Contains(row.detail, tt.text) {
+				t.Fatalf("row = %+v, want %s containing %q", row, tt.want, tt.text)
+			}
+		})
+	}
+}
+
+func TestMemberResetRefusesWhileEtcdAnswers(t *testing.T) {
+	old := etcdCheckTimeout
+	etcdCheckTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { etcdCheckTimeout = old })
+	n := healthyNode(t, nil, [3]bool{true, true, true})
+	st, err := auto.LoadEtcdState(n.cfg.Auto.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := auto.SaveEtcdState(n.cfg.Auto.Dir, auto.SealEtcdState(n.cfg, st)); err != nil {
+		t.Fatal(err)
+	}
+	before := mustReadFile(t, auto.Path(n.cfg.Auto.Dir, auto.FileEtcdState))
+	envBefore := mustReadFile(t, auto.Path(n.cfg.Auto.Dir, auto.FileEtcdEnv))
+	_, _, err = run(t, false, "", "--config", n.path, "auto", "member", "reset", "--yes", "--patroni-stopped")
+	if err == nil || !strings.Contains(err.Error(), "still has its data") || !strings.Contains(err.Error(), "nothing was changed") {
+		t.Fatalf("err = %v", err)
+	}
+	if string(before) != string(mustReadFile(t, auto.Path(n.cfg.Auto.Dir, auto.FileEtcdState))) ||
+		string(envBefore) != string(mustReadFile(t, auto.Path(n.cfg.Auto.Dir, auto.FileEtcdEnv))) {
+		t.Error("a refused reset changed files")
+	}
+}
+
+func TestMemberReset(t *testing.T) {
+	old := etcdCheckTimeout
+	etcdCheckTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { etcdCheckTimeout = old })
+	n := healthyNode(t, nil, [3]bool{false, false, false})
+	st, err := auto.LoadEtcdState(n.cfg.Auto.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Token == "" {
+		t.Fatal("no etcd token to keep")
+	}
+	sealed := auto.SealEtcdState(n.cfg, st)
+	sealed.ClusterID, sealed.DataDir, sealed.Generation = "4242", "/var/lib/etcd/gen-2", 2
+	if err := auto.SaveEtcdState(n.cfg.Auto.Dir, sealed); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := run(t, false, "", "--config", n.path, "auto", "render"); err != nil {
+		t.Fatal(err)
+	}
+	envOf := func() string { return string(mustReadFile(t, auto.Path(n.cfg.Auto.Dir, auto.FileEtcdEnv))) }
+	if !strings.Contains(envOf(), "ETCD_INITIAL_CLUSTER_STATE=existing") {
+		t.Fatalf("setup: etcd.env is not sealed:\n%s", envOf())
+	}
+
+	// Without --yes a non-interactive run changes nothing.
+	_, _, err = run(t, false, "", "--config", n.path, "auto", "member", "reset", "--patroni-stopped")
+	if err == nil || !strings.Contains(err.Error(), "--yes") {
+		t.Fatalf("err = %v", err)
+	}
+	if got, _ := auto.LoadEtcdState(n.cfg.Auto.Dir); got != sealed {
+		t.Fatalf("state changed without confirmation: %+v", got)
+	}
+
+	out, _, err := run(t, false, "", "--config", n.path, "auto", "member", "reset", "--yes", "--patroni-stopped")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	got, err := auto.LoadEtcdState(n.cfg.Auto.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ClusterState != auto.EtcdStateNew || got.Token != st.Token || got.InitialCluster != "" || got.ClusterID != "" || got.DataDir != "" || got.Generation != 0 {
+		t.Errorf("state = %+v, want new with the token %q kept and nothing else", got, st.Token)
+	}
+	env := envOf()
+	for _, want := range []string{
+		"ETCD_INITIAL_CLUSTER_STATE=new\n",
+		"ETCD_INITIAL_CLUSTER=" + auto.EtcdInitialCluster(n.cfg) + "\n",
+		"ETCD_INITIAL_CLUSTER_TOKEN=" + st.Token + "\n",
+		"ETCD_DATA_DIR=" + auto.EtcdDataDir + "\n",
+	} {
+		if !strings.Contains(env, want) {
+			t.Errorf("etcd.env lacks %q:\n%s", want, env)
+		}
+	}
+	for _, m := range n.cfg.Auto.Members {
+		if !strings.Contains(env, m.NodeID+"=https://"+m.Address+":2380") {
+			t.Errorf("the initial cluster lacks %s:\n%s", m.NodeID, env)
+		}
+	}
+	if !strings.Contains(out, "token kept") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestMemberReplaceRefusesAStaleMember(t *testing.T) {
+	old := etcdCheckTimeout
+	etcdCheckTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { etcdCheckTimeout = old })
+	for _, stale := range []map[string]any{
+		{"ID": "9", "name": "ghost", "peerURLs": []string{"https://100.64.9.9:2380"}},
+		{"ID": "10", "name": "", "peerURLs": []string{"https://100.64.9.10:2380"}},
+	} {
+		n := healthyNode(t, func(n autoNode) *gateway {
+			g := newGateway(n)
+			g.extraMembers = []map[string]any{stale}
+			return g
+		}, [3]bool{true, true, true})
+		_, _, err := run(t, false, "", "--config", n.path, "auto", "member", "replace", "vps", "--force")
+		if err == nil || !strings.Contains(err.Error(), "member remove "+stale["ID"].(string)) ||
+			!strings.Contains(err.Error(), "not in auto.members") || !strings.Contains(err.Error(), "nothing was changed") {
+			t.Fatalf("stale %v: err = %v", stale["name"], err)
+		}
+	}
+}
+
+func TestAutoCheckEtcdRowsWithoutAnswer(t *testing.T) {
+	old, oldP := etcdCheckTimeout, patroniCheckTimeout
+	etcdCheckTimeout, patroniCheckTimeout = 300*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { etcdCheckTimeout, patroniCheckTimeout = old, oldP })
+	n := healthyNode(t, nil, [3]bool{false, false, false})
+	out, _, err := run(t, false, "", "--config", n.path, "auto", "check")
+	if err == nil {
+		t.Fatalf("no etcd answers but check passed:\n%s", out)
+	}
+	if got := checkRowOf(out, "etcd quorum"); got != resFail {
+		t.Errorf("etcd quorum = %q\n%s", got, out)
+	}
+	for _, name := range []string{"etcd database size", "etcd cluster ID"} {
+		if got := checkRowOf(out, name); got != resSkip {
+			t.Errorf("%s = %q, want skip\n%s", name, got, out)
+		}
+	}
+}
+
+func TestAutoCheckCertificateCopies(t *testing.T) {
+	old, oldP := etcdCheckTimeout, patroniCheckTimeout
+	etcdCheckTimeout, patroniCheckTimeout = 500*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { etcdCheckTimeout, patroniCheckTimeout = old, oldP })
+	for _, f := range []string{auto.FileCACert, auto.FileCert, auto.FileKey} {
+		t.Run(f, func(t *testing.T) {
+			n := healthyNode(t, nil, [3]bool{true, true, true})
+			p := auto.Path(n.cfg.Auto.Dir, auto.DirPatroni, auto.DirPatroniTLS, f)
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("setup: %v", err)
+			}
+			if err := os.WriteFile(p, []byte("stale\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out, _, err := run(t, false, "", "--config", n.path, "auto", "check")
+			var ee *ExitError
+			if !asExit(err, &ee) || checkRowOf(out, "certificate copies") != resFail ||
+				!strings.Contains(out, filepath.ToSlash(filepath.Join(auto.DirPatroni, auto.DirPatroniTLS, f))) {
+				t.Fatalf("err = %v\n%s", err, out)
+			}
+			// Rendering repairs the copy.
+			if _, _, err := run(t, false, "", "--config", n.path, "auto", "render"); err != nil {
+				t.Fatal(err)
+			}
+			out, _, _ = run(t, false, "", "--config", n.path, "auto", "check")
+			if got := checkRowOf(out, "certificate copies"); got != resOK {
+				t.Errorf("after render: %q\n%s", got, out)
+			}
+		})
+	}
+}
+
+func TestEnsureRolesRefusesWithoutSecrets(t *testing.T) {
+	n := newAutoNode(t, "home", loopbackAddrs)
+	editConfig(t, &n, func(c *config.Config) { c.Runtime.Socket = filepath.Join(n.root, "no-engine.sock") })
+	_, _, err := run(t, false, "", "--config", n.path, "auto", "ensure-roles")
+	if err == nil || !strings.Contains(err.Error(), "no cluster secrets") {
+		t.Fatalf("err = %v", err)
+	}
+}

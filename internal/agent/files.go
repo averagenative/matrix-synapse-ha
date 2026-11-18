@@ -85,6 +85,10 @@ func (r *PeerRegistry) Save(p PeerInfo) error {
 
 // writeFileAtomic writes data so that a crash leaves either the old file or
 // the new one: temporary file, fsync, rename, fsync of the directory.
+// errNotDurable marks a writeFileAtomic failure after the new file replaced
+// the old one: it is in place, but may not survive a power loss.
+var errNotDurable = errors.New("the file is in place but may not be durable")
+
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -120,11 +124,11 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	committed = true
 	d, err := os.Open(dir)
 	if err != nil {
-		return fmt.Errorf("open directory of %s: %w", path, err)
+		return fmt.Errorf("open directory of %s: %w (%w)", path, err, errNotDurable)
 	}
 	defer d.Close()
 	if err := d.Sync(); err != nil {
-		return fmt.Errorf("sync directory of %s: %w", path, err)
+		return fmt.Errorf("sync directory of %s: %w (%w)", path, err, errNotDurable)
 	}
 	return nil
 }

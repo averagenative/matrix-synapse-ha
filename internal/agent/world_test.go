@@ -558,9 +558,15 @@ type recEngine struct {
 	n *node
 	// hook runs after a successful lifecycle call, before it is recorded.
 	hook func(id, verb string)
+	// onFind, when set, runs at the start of every Find with the name looked
+	// for: something that happens while a caller looks.
+	onFind atomic.Pointer[func(name string)]
 }
 
 func (e *recEngine) Find(ctx context.Context, ref engine.Ref) (engine.Container, error) {
+	if h := e.onFind.Load(); h != nil {
+		(*h)(ref.Name)
+	}
 	if err := e.n.w.fault(e.n.id, "engine.find"); err != nil {
 		return engine.Container{}, err
 	}

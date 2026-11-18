@@ -20,8 +20,8 @@ import (
 
 // Routes served over TLS by the issuing node.
 const (
-	// RouteHello needs no token: it tells the joining node who answers and
-	// with which cluster settings.
+	// RouteHello tells the joining node who answers and, to a caller with a
+	// pending join token, with which cluster settings.
 	RouteHello = "/v1/auto/hello"
 	// RouteEnroll needs the member's join token as bearer token.
 	RouteEnroll = "/v1/auto/enroll"
@@ -83,8 +83,8 @@ type EnrollResponse struct {
 // EnrolClient talks to the issuing node over TLS, trusting only a server
 // whose certificate chain leads to the pinned CA.
 type EnrolClient struct {
-	// hello sends no token; enrol sends the join token.
-	hello, enrol *Client
+	// enrol sends the join token on every request.
+	enrol *Client
 }
 
 // NewEnrolClient returns a client for the issuing node at address
@@ -103,16 +103,16 @@ func NewEnrolClient(address, pin, token string, timeout time.Duration) (*EnrolCl
 		return nil, err
 	}
 	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg, DisableKeepAlives: true}}
-	return &EnrolClient{
-		hello: &Client{base: "https://" + address, hc: hc, timeout: timeout},
-		enrol: &Client{base: "https://" + address, token: token, hc: hc, timeout: timeout},
-	}, nil
+	return &EnrolClient{enrol: &Client{base: "https://" + address, token: token, hc: hc, timeout: timeout}}, nil
 }
 
-// Hello asks who the issuing node is. It sends no token.
+// Hello asks who the issuing node is and for its cluster settings. It sends
+// the join token: the TLS handshake has already checked the server against
+// the pinned CA, and the issuing node shows its settings only to a caller
+// with a pending token.
 func (e *EnrolClient) Hello(ctx context.Context) (Hello, error) {
 	var h Hello
-	err := e.hello.Do(ctx, http.MethodGet, RouteHello, nil, &h)
+	err := e.enrol.Do(ctx, http.MethodGet, RouteHello, nil, &h)
 	return h, err
 }
 

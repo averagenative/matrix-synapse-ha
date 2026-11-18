@@ -36,6 +36,9 @@ class FakeEtcd:
     def __init__(self):
         self.kv = {}
         self.fail = False
+        # raw, when set, is sent as the body of a 200 reply instead of a
+        # well-formed txn response.
+        self.raw = None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -48,6 +51,12 @@ class FakeEtcd:
                     self.send_response(503)
                     self.end_headers()
                     self.wfile.write(b'{"error":"etcdserver: no leader"}')
+                    return
+                if outer.raw is not None:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(outer.raw)
                     return
                 responses = []
                 for op in body["success"]:
@@ -253,6 +262,61 @@ class GuardTest(unittest.TestCase):
         start, msg = guard.decide(client, self.keys, NAME, self.data)
         self.assertFalse(start)
         self.assertIn("cannot read the cluster state", msg)
+
+    # --- malformed replies: wait, never crash or guess ----------------------
+
+    def test_malformed_replies_wait(self):
+        self.make_data()
+        self.etcd.kv[DESIG_KEY] = designate("adopt")
+        not_b64 = json.dumps({"responses": [{"response_range": {"kvs": [{"value": "!!!"}]}},
+                                            {"response_range": {}}]}).encode()
+        not_utf8 = json.dumps({"responses": [{"response_range": {"kvs": [{"value": base64.b64encode(b"\xff\xfe").decode()}]}},
+                                             {"response_range": {}}]}).encode()
+        for raw in (b"null", b"[]", b'"x"', b"{}", b'{"responses": "x"}', b'{"responses": [1, 2]}',
+                    b'{"responses": [{"response_range": []}, {}]}', b'{"responses": [{"response_range": {"kvs": [1]}}, {}]}',
+                    b'{"responses": [{"response_range": {"kvs": [{"value": 5}]}}, {}]}', not_b64, not_utf8, b"not json"):
+            self.etcd.raw = raw
+            start, msg = self.decide()
+            self.assertFalse(start, raw)
+            self.assertIn("cannot read the cluster state", msg, raw)
+
+    # --- Patroni's cached dynamic configuration ---------------------------------
+
+    def run_main(self):
+        ran = []
+        orig = guard.os.execvp
+        guard.os.execvp = lambda f, args: ran.append(args)
+        try:
+            guard.main(["guard", self.conf_path, self.data, "patroni", "x"])
+        finally:
+            guard.os.execvp = orig
+        self.assertEqual(ran, [["patroni", "x"]])
+
+    def test_adopt_sets_dynamic_cache_aside(self):
+        self.make_data()
+        cache = os.path.join(self.data, "patroni.dynamic.json")
+        with open(cache, "w") as f:
+            f.write('{"ttl": 99}')
+        self.etcd.kv[DESIG_KEY] = designate("adopt")
+        self.run_main()
+        self.assertFalse(os.path.exists(cache))
+        aside = [n for n in os.listdir(self.data) if n.startswith("patroni.dynamic.json.synha-set-aside-")]
+        self.assertEqual(len(aside), 1, os.listdir(self.data))
+
+    def test_restore_and_running_cluster_keep_dynamic_cache(self):
+        for setup in ("restore", "initialized"):
+            with self.subTest(setup=setup):
+                self.etcd.kv.clear()
+                self.make_data(standby=True)
+                cache = os.path.join(self.data, "patroni.dynamic.json")
+                with open(cache, "w") as f:
+                    f.write('{"ttl": 30}')
+                if setup == "restore":
+                    self.etcd.kv[DESIG_KEY] = designate("restore")
+                else:
+                    self.etcd.kv[INIT_KEY] = SYSID
+                self.run_main()
+                self.assertTrue(os.path.exists(cache), setup)
 
     # --- postgresql.auto.conf ------------------------------------------------
 

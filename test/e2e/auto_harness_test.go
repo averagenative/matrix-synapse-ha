@@ -286,6 +286,11 @@ func (n *node) prepareAuto() {
 		set["sync.interval"] = syncInterval.String()
 		set["sync.config_paths[]"] = map[string]string{"example.org": serverName}
 	}
+	// Cluster-wide settings a suite changes: the same on every member, the
+	// witness included, or enrolment refuses.
+	for k, v := range e.clusterConfig {
+		set[k] = v
+	}
 	example, err := os.ReadFile(filepath.Join(e.root, examplePath))
 	if err != nil {
 		t.Fatal(err)
@@ -495,14 +500,20 @@ func (n *node) upLinked(svcs ...string) {
 // etcdctl runs etcdctl in the witness's etcd container, with that member's
 // certificate, against every member.
 func (e *env) etcdctl(args ...string) (string, error) {
+	return e.etcdctlOn(e.w, args...)
+}
+
+// etcdctlOn is etcdctl in another node's etcd container, for when the
+// witness's etcd is the one that is down.
+func (e *env) etcdctlOn(n *node, args ...string) (string, error) {
 	var eps []string
-	for _, n := range e.nodes() {
-		eps = append(eps, fmt.Sprintf("https://%s:%d", n.member, e.etcdClientPort))
+	for _, m := range e.nodes() {
+		eps = append(eps, fmt.Sprintf("https://%s:%d", m.member, e.etcdClientPort))
 	}
 	full := append([]string{"etcdctl", "--endpoints=" + strings.Join(eps, ","),
 		"--cacert=/etc/synha-etcd/ca.crt", "--cert=/etc/synha-etcd/node.crt", "--key=/etc/synha-etcd/node.key",
 		"--command-timeout=5s", "--dial-timeout=3s"}, args...)
-	r, err := e.w.cliExec(time.Minute, svcEtcd, full...)
+	r, err := n.cliExec(time.Minute, svcEtcd, full...)
 	if err != nil {
 		return "", err
 	}

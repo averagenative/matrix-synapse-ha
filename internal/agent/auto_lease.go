@@ -1,38 +1,38 @@
 package agent
 
-// The serving lease (design D20).
+// The lease guard (design D20, D32).
 //
-// A leader may run Synapse only until its lease deadline: the start of the
-// last read of the store that found the leader record naming this node at its
-// epoch, plus auto.serve_lease (L), on the monotonic clock. Stopping takes up
-// to the stop timeout (rounded up as the engine applies it) plus a little for
-// the engine, so the guard goroutine begins the stop at
+// Whether Synapse may run is the serving machine's to say (internal/serve):
+// MayRun is true only under a record this node wrote in this process (or
+// kept at the agent's start under rule 5), with its wait over and its lease
+// running on both the monotonic and the wall clock. The lease ends at
 //
-//	stopAt = deadline - (ceil(stop_timeout) + 2 s)
+//	confirmed + L - (ceil(stop_timeout) + 2 s)
 //
-// independently of the tick, with a context the tick cannot cancel. A start
-// is refused unless at least a second of that remains.
+// where confirmed is the start of the last read or write that showed the
+// record. The lease guard is a goroutine of its own that asks the machine
+// (NeedStop) and stops Synapse through the engine when it must not run and
+// is not confirmed down, or a start is in flight or in doubt. It never steps
+// the machine, takes no lock held across I/O (not the semaphore, the gate's
+// or the watchdog's), and makes no engine call but Synapse's Find, Stop,
+// Kill and Inspect, so neither a stuck tick, a long gate call nor the
+// watchdog's checks hold it up. What it stopped, the tick and the commands
+// tell the machine when they next look (an observation counts as "down"
+// only when no start was granted since it began). It also cancels a start
+// in flight under a lease that has ended; the start's own context ends at
+// the lease's stop.
 //
-// Why two Synapses never overlap: another node replaces the record only with
-// a compare-and-swap, and when the record it replaced named a node that had
-// not released it, it waits L + 2 s from the acknowledgement of its own write
-// before it starts Synapse. A read by the old leader that still saw its own
-// record was linearized before that write, so it began before the
-// acknowledgement, and the old leader's deadline is earlier than the
-// acknowledgement plus L. The old leader's Synapse is therefore stopped
-// before the new one can start, whatever Patroni does, whatever the wall
-// clock does, and however long the old leader's tick is stuck. The two
-// seconds cover the difference in clock rates over one lease and the
-// engine's latency.
-//
-// What it does not cover: an agent process that is itself frozen or dead
-// cannot stop anything. Patroni still fences the database (and the watchdog
-// of auto_fence.go runs in the same process, so it does not help there).
+// Why two Synapses never overlap, and why a release is safe: see
+// internal/serve. What this does not cover: an agent process that is frozen
+// or dead stops nothing (Patroni still fences the database); a start the
+// engine carries out more than the doubt window (30 s) after its request
+// returned is stopped by the next look, not prevented.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
@@ -40,133 +40,16 @@ import (
 )
 
 const (
-	// guardPoll is the longest the guard sleeps between two looks. It also
+	// guardPoll is the longest the guards sleep between two looks. It also
 	// lets an injected test clock be noticed.
 	guardPoll = 250 * time.Millisecond
 	// startMargin is how much of the lease must be left, before the stop
 	// would begin, for a start to be allowed.
 	startMargin = time.Second
-	// leaseRecheck is how long after it stopped Synapse at the end of a lease
-	// the guard looks again, for a start that raced with the stop.
-	leaseRecheck = 5 * time.Second
 )
-
-// serveLease is the leader's serving lease. Guarded by autoMode.mu.
-type serveLease struct {
-	// epoch is the term epoch the lease belongs to; 0 when there is none.
-	epoch uint64
-	// deadline: Synapse must be stopped by then.
-	deadline time.Time
-	// confirmedAt is the start of the last read (or write) that confirmed
-	// the record.
-	confirmedAt time.Time
-	// waitUntil: Synapse is not started before then (a claim over a record
-	// that was not released).
-	waitUntil time.Time
-	// revoked says why the lease was ended early; "" while it runs.
-	revoked string
-	// enforced is set once the guard has seen Synapse stopped after the
-	// lease ended, and enforcedAt when.
-	enforced   bool
-	enforcedAt time.Time
-	// lastTry is when the guard last tried to stop Synapse.
-	lastTry time.Time
-}
 
 // stopBudget is how long before the deadline the stop begins.
 func (a *Agent) stopBudget() time.Duration { return a.cfg.SynapseStopBudget() }
-
-func (l serveLease) stopAt(budget time.Duration) time.Time {
-	if l.deadline.IsZero() {
-		return time.Time{}
-	}
-	return l.deadline.Add(-budget)
-}
-
-// over reports whether Synapse must not run under the lease at now.
-func (l serveLease) over(now time.Time, budget time.Duration) (bool, string) {
-	switch {
-	case l.revoked != "":
-		return true, l.revoked
-	case l.epoch == 0:
-		return false, ""
-	case !now.Before(l.stopAt(budget)):
-		return true, fmt.Sprintf("the leader record was last confirmed in the store %s ago, and the serving lease is %s",
-			now.Sub(l.confirmedAt).Round(100*time.Millisecond), l.deadline.Sub(l.confirmedAt))
-	case !now.Round(0).Before(l.stopAt(budget).Round(0)):
-		// The monotonic clock does not advance while the machine is suspended
-		// or the virtual machine is paused, so after a thaw it says the lease
-		// still runs when, for every other node, it ended long ago. The wall
-		// clock usually has jumped by then. Either clock ending the lease ends
-		// it: a wall clock stepped forward costs a restart, never an overlap.
-		return true, fmt.Sprintf("the wall clock is %s past the last confirmation of the leader record (the machine was suspended, or its clock was stepped), and the serving lease is %s",
-			now.Round(0).Sub(l.confirmedAt.Round(0)).Round(100*time.Millisecond), l.deadline.Sub(l.confirmedAt))
-	}
-	return false, ""
-}
-
-func (l serveLease) waitLeft(now time.Time) time.Duration {
-	if l.waitUntil.IsZero() || !now.Before(l.waitUntil) {
-		return 0
-	}
-	return l.waitUntil.Sub(now)
-}
-
-// leaseStart begins the lease of a newly confirmed epoch.
-func (a *Agent) leaseStart(epoch uint64, begin, waitUntil time.Time) {
-	am := a.am
-	am.mu.Lock()
-	am.lease = serveLease{epoch: epoch, deadline: begin.Add(a.cfg.Auto.ServeLease), confirmedAt: begin, waitUntil: waitUntil}
-	am.mu.Unlock()
-	a.kickGuard()
-}
-
-// leaseRenew extends the lease of epoch to a read that began at begin and
-// found the record naming this node at epoch. It never shortens it.
-func (a *Agent) leaseRenew(epoch uint64, begin time.Time) {
-	am := a.am
-	am.mu.Lock()
-	defer am.mu.Unlock()
-	l := &am.lease
-	if l.epoch != epoch || l.revoked != "" {
-		return
-	}
-	if d := begin.Add(a.cfg.Auto.ServeLease); d.After(l.deadline) {
-		l.deadline, l.confirmedAt = d, begin
-	}
-	if now := a.now(); now.Before(l.stopAt(a.stopBudget())) {
-		l.enforced = false
-	}
-}
-
-// leaseRevoke ends the lease now and wakes the guard, which stops Synapse
-// without waiting for the tick. The term's confirmation ends with it: this
-// node serves again only under a new lease, from a read (or a claim) that
-// confirms its record again.
-func (a *Agent) leaseRevoke(why string) {
-	am := a.am
-	am.mu.Lock()
-	changed := am.lease.revoked == ""
-	if changed {
-		am.lease.revoked = why
-		am.lease.enforced = false
-	}
-	am.term.confirmed = false
-	am.mu.Unlock()
-	if changed {
-		a.kickGuard()
-	}
-}
-
-// leaseValid reports whether Synapse may run now under the lease.
-func (a *Agent) leaseValid() bool {
-	am := a.am
-	am.mu.Lock()
-	l := am.lease
-	am.mu.Unlock()
-	over, _ := l.over(a.now(), a.stopBudget())
-	return l.epoch != 0 && !over
-}
 
 func (a *Agent) kickGuard() {
 	select {
@@ -175,133 +58,136 @@ func (a *Agent) kickGuard() {
 	}
 }
 
-// autoStartGuard is the gate's start guard (P2): right before the engine is
-// asked to start Synapse it checks again that this node's epoch is confirmed,
-// the claim's wait is over, the lease leaves time, and Patroni's yes and
-// Postgres's "accepts writes" are fresh. It holds startMu until the start
-// request returns, and bounds that request by the start of the lease's stop.
-func (a *Agent) autoStartGuard(ctx context.Context) (context.Context, func(), error) {
-	am := a.am
-	am.startMu.Lock()
-	now := a.now()
-	am.mu.Lock()
-	l, t, yes, wy := am.lease, am.term, am.lastYes, am.writableYes
-	am.mu.Unlock()
-	budget := a.stopBudget()
-	var err error
-	over, why := l.over(now, budget)
-	switch {
-	case !t.active || !t.confirmed:
-		err = fmt.Errorf("this node's epoch is not confirmed")
-	case l.epoch != t.epoch:
-		err = fmt.Errorf("no serving lease for epoch %d", t.epoch)
-	case over:
-		err = fmt.Errorf("the serving lease has ended: %s", why)
-	case l.waitLeft(now) > 0:
-		err = fmt.Errorf("waiting %s more for the previous leader's serving lease to end", l.waitLeft(now).Round(100*time.Millisecond))
-	case l.stopAt(budget).Sub(now) < startMargin:
-		err = fmt.Errorf("the serving lease would end within %s", l.stopAt(budget).Sub(now).Round(100*time.Millisecond))
-	case yes.IsZero() || now.Sub(yes) > autoYesFresh:
-		err = fmt.Errorf("the last answer from Patroni that this node leads is %s old", now.Sub(yes).Round(100*time.Millisecond))
-	case wy.IsZero() || now.Sub(wy) > autoYesFresh:
-		err = fmt.Errorf("Postgres last answered that it accepts writes %s ago", now.Sub(wy).Round(100*time.Millisecond))
-	}
-	if err != nil {
-		am.startMu.Unlock()
-		return nil, nil, err
-	}
-	sctx, cancel := context.WithTimeout(ctx, l.stopAt(budget).Sub(now))
-	return sctx, func() { cancel(); am.startMu.Unlock() }, nil
+// autoGuard runs until ctx ends: the lease guard and the database watchdog's
+// guard, each in its own goroutine, whatever the tick is doing.
+func (a *Agent) autoGuard(ctx context.Context) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); a.guardLoop(ctx, a.am.kick, a.leaseGuardOnce) }()
+	go func() { defer wg.Done(); a.guardLoop(ctx, nil, a.fenceGuardOnce) }()
+	wg.Wait()
+	a.am.bg.Wait()
 }
 
-// autoGuard runs until ctx ends: it stops Synapse when the serving lease ends
-// and runs the database watchdog when the lock's deadline nears, whatever the
-// tick is doing.
-func (a *Agent) autoGuard(ctx context.Context) {
+func (a *Agent) guardLoop(ctx context.Context, kick <-chan struct{}, once func(context.Context) time.Duration) {
 	for {
-		next := a.guardOnce(ctx)
+		next := once(ctx)
 		t := time.NewTimer(min(max(next, 10*time.Millisecond), guardPoll))
 		select {
 		case <-ctx.Done():
 			t.Stop()
 			return
-		case <-a.am.kick:
+		case <-kick:
 			t.Stop()
 		case <-t.C:
 		}
 	}
 }
 
-// guardOnce looks once and returns how long until it needs to look again.
+// guardOnce is one look of both guards, one after the other, waiting for a
+// withdrawal the lease guard began (for tests).
 func (a *Agent) guardOnce(ctx context.Context) time.Duration {
-	now := a.now()
-	budget := a.stopBudget()
-	am := a.am
-	am.mu.Lock()
-	l := am.lease
-	am.mu.Unlock()
-	next := guardPoll
-	over, why := l.over(now, budget)
-	switch {
-	case over && (!l.enforced || now.Sub(l.enforcedAt) < leaseRecheck) && now.Sub(l.lastTry) >= time.Second:
-		a.leaseEnforce(ctx, l.epoch, why)
-	case !over && l.epoch != 0:
-		next = min(next, l.stopAt(budget).Sub(now))
-	}
-	if d := a.fenceGuard(ctx, now); d > 0 {
-		next = min(next, d)
-	}
-	return next
+	d := a.leaseGuardOnce(ctx)
+	a.am.bg.Wait()
+	return min(d, a.fenceGuardOnce(ctx))
 }
 
-// leaseEnforce stops Synapse because its lease ended. It goes to the engine
-// directly, not through the gate, which a tick may hold for seconds; the
-// stop's context does not end with the tick or with ctx.
-func (a *Agent) leaseEnforce(ctx context.Context, epoch uint64, why string) {
+// leaseGuardOnce looks once and returns how long until it needs to look
+// again. When the machine says Synapse is to be stopped, it stops it (at
+// most once a second), whatever the tick is doing.
+func (a *Agent) leaseGuardOnce(ctx context.Context) time.Duration {
 	am := a.am
-	// A start in flight returns first: its context ends at the stop time.
-	am.startMu.Lock()
+	now := a.serveClock()
 	am.mu.Lock()
-	am.lease.lastTry = a.now()
+	s, cancelStart, last := am.sm, am.startCancel, am.guardTry
 	am.mu.Unlock()
-	am.startMu.Unlock()
-
+	if !s.NeedStop(now) {
+		return min(guardPoll, s.Next(now))
+	}
+	if s.Starting() && cancelStart != nil {
+		// A start in flight under a lease that has ended returns first.
+		cancelStart()
+	}
+	wall := a.now()
+	if d := wall.Sub(last); d < time.Second {
+		return time.Second - d
+	}
+	am.mu.Lock()
+	am.guardTry = wall
+	am.mu.Unlock()
+	why := s.WhyNot(now)
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.stopBudget()+15*time.Second)
 	defer cancel()
 	ct, err := a.eng.Find(sctx, a.synapseRef)
 	if err != nil {
-		a.log.Error("the serving lease ended but the Synapse container cannot be found; trying again", "error", err)
-		return
+		a.log.Error("Synapse must not run, but its container cannot be found; trying again", "reason", why, "error", err)
+		return guardPoll
+	}
+	// Asked again after the engine's answer: a start granted meanwhile (a new
+	// lease) is not stopped (m4).
+	now = a.serveClock()
+	if s = a.serveState(); !s.NeedStop(now) {
+		return guardPoll
+	}
+	doubt := s.InDoubt(now)
+	if !ct.Running && !doubt {
+		// Down; the tick tells the machine when it next looks.
+		a.warn.clear(wAutoLease)
+		return guardPoll
 	}
 	if ct.Running {
-		a.log.Error("the serving lease ended; stopping Synapse now", "epoch", epoch, "reason", why)
-		done := make(chan struct{})
-		go func() { defer close(done); a.autoWithdraw(sctx) }()
-		err = a.stopContainer(sctx, ct.ID, a.cfg.Synapse.StopTimeout)
-		<-done
-		if err != nil {
-			a.log.Error("could not stop Synapse at the end of the serving lease; trying again", "error", err)
-			a.warn.set(wAutoLease, "Synapse could not be stopped at the end of the serving lease: "+err.Error())
-			return
-		}
+		a.log.Error("Synapse must not run here; stopping it now", "reason", why)
+	} else {
+		a.log.Debug("stopping Synapse although it is not running: a start may still be carried out", "reason", why)
+	}
+	a.withdrawAsync(ctx)
+	// A start granted meanwhile (a new lease) is not killed: the stop's
+	// kill fallback asks the machine again first (m4).
+	stillDue := func() bool { return a.serveState().NeedStop(a.serveClock()) }
+	if err := a.stopContainerIf(sctx, ct.ID, a.cfg.Synapse.StopTimeout, stillDue); err != nil {
+		a.log.Error("could not stop Synapse; trying again", "error", err)
+		a.warn.set(wAutoLease, "Synapse could not be stopped although it must not run here: "+err.Error())
+		return guardPoll
+	}
+	if ct.Running {
 		if g, ok := a.gate.(interface{ MarkStopped(string) }); ok {
-			g.MarkStopped("the serving lease ended: " + why)
+			g.MarkStopped(why)
 		}
-		a.log.Warn("Synapse stopped at the end of the serving lease", "epoch", epoch)
+		a.log.Warn("Synapse stopped: it must not run here", "reason", why)
 	}
 	a.warn.clear(wAutoLease)
-	am.mu.Lock()
-	if !am.lease.enforced {
-		am.lease.enforced, am.lease.enforcedAt = true, a.now()
+	return guardPoll
+}
+
+// withdrawAsync withdraws from the traffic backend without waiting, one
+// withdrawal at a time.
+func (a *Agent) withdrawAsync(ctx context.Context) {
+	am := a.am
+	if !am.withdrawing.CompareAndSwap(false, true) {
+		return
 	}
-	am.mu.Unlock()
+	am.bg.Add(1)
+	go func() {
+		defer am.bg.Done()
+		defer am.withdrawing.Store(false)
+		a.autoWithdraw(context.WithoutCancel(ctx))
+	}()
 }
 
 // stopContainer stops a container within timeout, kills it if it is still
 // running, and confirms it is down.
 func (a *Agent) stopContainer(ctx context.Context, id string, timeout time.Duration) error {
+	return a.stopContainerIf(ctx, id, timeout, nil)
+}
+
+// stopContainerIf is stopContainer whose kill fallback happens only while
+// due (nil: always) still says so.
+func (a *Agent) stopContainerIf(ctx context.Context, id string, timeout time.Duration, due func() bool) error {
 	stopErr := a.eng.Stop(ctx, id, timeout)
 	if ct, err := a.eng.Inspect(ctx, id); err == nil && !ct.Running {
+		return nil
+	}
+	if due != nil && !due() {
 		return nil
 	}
 	killErr := a.eng.Kill(ctx, id)

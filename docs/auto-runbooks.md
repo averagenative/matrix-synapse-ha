@@ -10,11 +10,33 @@ Read [deploy/compose/auto/README.md](../deploy/compose/auto/README.md) first.
 It explains the bring-up, the files in `config/auto/` and the migration from
 manual mode. These runbooks use the same conventions.
 
-- `compose` means `docker compose`, `podman compose` or `podman-compose`. Run
-  it in the directory of the compose file you use.
-- `../synha` runs `synha` inside the agent container. On a data node, run it
-  from `deploy/compose/auto`. On the witness, run `../../synha` from
-  `deploy/compose/auto/witness`.
+- Run the commands of a data node in `deploy/compose/auto`, and those of the
+  witness in `deploy/compose/auto/witness`. Change into the directory once and
+  stay there.
+- `compose` means `docker compose`, `podman compose` or `podman-compose`, with
+  the compose file of that directory. `engine` means `docker` or `podman`. Set
+  shell aliases so that the commands run as written:
+
+  ```sh
+  alias compose='docker compose' engine=docker        # Docker
+  alias compose=podman-compose engine=podman          # Podman
+  ```
+
+- `../synha` runs `synha` inside the agent container on a data node. On the
+  witness, run `../../synha`. A command that says `../synha` applies to the
+  witness as `../../synha`, unless the runbook says it is for data nodes only.
+- podman-compose has no `rm` command, so these runbooks never use `compose rm`.
+  To replace a container, run `compose up -d --force-recreate <service>`. To
+  remove one, run `engine rm -f <container-name>`. Put `CONTAINER_PREFIX` in
+  front of the name if you set it.
+- The volumes are named `synha_<volume>` on a data node (compose project
+  `synha`) and `synha-witness_<volume>` on the witness. Remove them with
+  `engine volume rm`.
+- The boot helper is under a compose profile. Write `compose --profile
+  boot-helper stop boot-helper` to stop it and `compose --profile boot-helper
+  up -d boot-helper` to start it.
+- Run SQL with `compose exec -T postgres psql -U synapse -d postgres ...`. Use
+  the role you set in `postgres.superuser` if it is not `synapse`.
 - Never run a bare `compose up`. It would start Synapse, and only the agent may
   start Synapse. Always name the services.
 - Names such as `X`, `Y`, `home`, `vps` and `witness` are node IDs from
@@ -48,6 +70,9 @@ Runbooks in this page:
 | `synha auto member replace NODE` | a healthy node | removes NODE's etcd member and adds it back empty |
 | `synha auto member rejoin` | the repaired node | points etcd at a fresh data directory that joins the running cluster |
 | `synha auto member remove NAME_OR_ID` | a healthy node | removes a stale etcd member that is not in `auto.members` |
+| `synha auto member reset` | every node | starts a new, empty etcd cluster with the same token, after all etcd volumes are removed |
+| `synha auto accept-store` | both data nodes | after etcd was restored or set up again: lets the agent use the new etcd; until then it keeps Synapse and Postgres stopped |
+| `synha auto ensure-roles` | a data node | sets the rewind role (and with `--replication` the replication role) in a running primary |
 | `synha auto bootstrap new\|adopt\|restore` | a data node | designates the node whose Patroni may create the cluster |
 | `synha auto bootstrap show\|clear` | any node | shows or removes the designation |
 | `synha switchover` | the leader | moves leadership to the other data node without data loss |
@@ -71,11 +96,17 @@ drops `X`'s replication slot on `Y` after `member_slots_ttl` (30 minutes).
 
 ### Before you start
 
+Run the commands on `Y` in `deploy/compose/auto`. Run the commands on the
+witness in `deploy/compose/auto/witness`, with `../../synha`.
+
 1. On `Y`, run `../synha status`. Check that `Y` holds the leader lock, that
    Synapse runs and is healthy, and that `X` and its etcd member show as
    unreachable.
-2. On `Y`, run `../synha auto check`. Check that the quorum line says
-   `2 of 3 members`, and that the only FAILs or warnings name `X`.
+2. On `Y` and on the witness, run `../synha auto check` (`../../synha auto
+   check` on the witness). Check that the quorum line says `2 of 3 members`,
+   and that the only FAILs or warnings name `X`. Both healthy nodes must show
+   `X`'s member as unreachable. From one node alone, a partition can make a
+   healthy member look dead.
 3. Find out which node is the issuing node: the one that has
    `config/auto/ca.key`. On that node, run:
 
@@ -99,7 +130,9 @@ drops `X`'s replication slot on `Y` after `member_slots_ttl` (30 minutes).
    ```
 
    The command refuses while `X`'s etcd still answers, and when the cluster
-   has no quorum without `X`.
+   has no quorum without `X`. It also refuses while etcd lists a member that is
+   not in `auto.members`. Run `../synha auto member remove <id>` for that
+   member first, then run `member replace` again.
 2. If `X` was the issuing node, copy `ca.key` and `ca.crt` from the backup to
    `Y`'s `config/auto/` and set the mode (the details are in the CA runbook):
 
@@ -217,9 +250,14 @@ until you finish.
 
 ### Before you start
 
+Run the commands on a data node in `deploy/compose/auto`, with `../synha`. Run
+the commands on the witness in `deploy/compose/auto/witness`, with
+`../../synha`.
+
 1. On a data node, run `../synha status` and `../synha auto check`. Check that
    a data node leads, Synapse runs, and only the witness's etcd member shows as
-   unreachable.
+   unreachable. Run `../synha auto check` on both data nodes. Both must show the
+   witness's member as unreachable.
 2. Pick the failure domain of the new witness. It must not share a site, power
    feed or network with a data node. See the placement section of the README.
 3. Prepare the new machine: the agent image, and the prerequisites of the
@@ -245,6 +283,9 @@ address changes, first do the address change below, then step 1.
    ```sh
    ../synha auto member replace witness
    ```
+
+   If it refuses because etcd lists a member that is not in `auto.members`,
+   run `../synha auto member remove <id>` first.
 
 2. On the issuing node, mint a join token:
 
@@ -336,8 +377,13 @@ quorum. Use [Restore after losing etcd entirely](#restore-after-losing-etcd-enti
 
 ### Before you start
 
-1. On a healthy node, run `../synha auto check`. Check that exactly one member
-   is unreachable and that the quorum line says `2 of 3 members`.
+Run the commands on a data node in `deploy/compose/auto`, with `../synha`. On
+the witness, run them in `deploy/compose/auto/witness`, with `../../synha`.
+
+1. On both healthy nodes, run `../synha auto check`. Check that exactly one
+   member is unreachable and that the quorum line says `2 of 3 members`. Both
+   nodes must show the same member as unreachable. From one node alone, a
+   partition can make a healthy member look dead.
 2. On the broken node, run `compose logs --tail 20 etcd`. It shows the restart
    loop and the reason.
 3. Check that the broken node still has `config/auto/` with its certificate
@@ -352,6 +398,9 @@ quorum. Use [Restore after losing etcd entirely](#restore-after-losing-etcd-enti
    ../synha auto member replace <id>
    ```
 
+   The command refuses while etcd lists a member that is not in
+   `auto.members`. Run `../synha auto member remove <id>` for that member
+   first.
 2. On the broken node, point etcd at a fresh data directory that joins the
    running cluster. The command asks for confirmation:
 
@@ -402,24 +451,36 @@ replication slot was invalidated or the WAL it needs is gone.
 
 Symptoms:
 
-- `auto check` FAILs with `slot ... was invalidated (wal_status lost)`.
-- `status` shows a growing lag that does not shrink.
+- On the replica, `status` exits with 1 and says `this node is a replica of
+  <leader> but does not stream from it`.
+- On the leader, `status` warns that the replica `is N bytes behind ..., more
+  than auto.patroni.maximum_lag_on_failover`: Patroni would not promote it, so
+  losing the leader stops the homeserver.
+- While the replica is down, `auto check` on the leader FAILs with `slot ...
+  was invalidated (wal_status lost)`. Once the replica runs again, Patroni
+  creates the slot again, and `auto check` only warns that the slot `is about
+  to lose WAL its standby needs (wal_status unreserved)`.
 - The standby's Postgres log (`compose logs postgres`) says `requested WAL
-  segment has already been removed`.
+  segment ... has already been removed`.
 
 ### Before you start
+
+Run the commands on a data node in `deploy/compose/auto`.
 
 1. On the leader, run `../synha status`. Check that the leader holds the lock
    and that Synapse runs. Never run the fix on the leader.
 2. On the leader, check the free disk space of the Postgres volume. The copy
    needs room on the standby, and the leader keeps WAL for the new standby
-   while it copies. For example:
+   while it copies. Find the path of the volume, then check the free space
+   there:
 
    ```sh
-   df -h /var/lib
+   engine volume inspect --format '{{.Mountpoint}}' synha_postgres-data
+   df -h <mountpoint>
    ```
 
-   Use the path of the volume, as the engine reports it.
+   Replace `<mountpoint>` with the printed path. On rootless Podman, the path
+   is in your home directory.
 3. On the replica, run `../synha auto check --patroni`. Check that Patroni
    answers and that the replica is the one with the problem.
 
@@ -466,7 +527,11 @@ Use this when etcd's database reached its quota. Symptoms: `auto check` FAILs
 with `etcd alarms ... NOSPACE`, or warns or FAILs on the database size.
 
 While the NOSPACE alarm is active, etcd accepts no writes. That means no
-failover can happen and no epoch can be claimed. Fix it quickly.
+failover can happen and no epoch can be claimed. The leader keeps serving:
+Patroni keeps its lock through lease keepalives, which etcd still accepts,
+and the agent only reads. But if the leader fails now, nothing takes over.
+Fix it quickly. `synha status` exits with 1 on every node and names the
+alarm.
 
 etcd compacts its history by itself every hour (`ETCD_AUTO_COMPACTION_MODE`
 is `periodic`, retention 1 hour) and has a quota of 2 GiB. A healthy cluster
@@ -477,10 +542,10 @@ reduce the file because the file is not defragmented.
 
 1. Run `../synha auto check` on a node. Note which members report a large
    database and whether the alarm is set.
-2. Run the etcdctl commands below inside each etcd container. The container
-   name is `synha-etcd`, with `CONTAINER_PREFIX` in front if you set one. These
-   flags are the same for every command, so put them in a shell variable on
-   the node:
+2. Run the etcdctl commands below inside each etcd container, with `compose
+   exec -T etcd`. Run them on a data node in `deploy/compose/auto`, and on the
+   witness in `deploy/compose/auto/witness`. These flags are the same for every
+   command, so put them in a shell variable on the node:
 
    ```sh
    E="--cacert=/etc/synha-etcd/ca.crt --cert=/etc/synha-etcd/node.crt --key=/etc/synha-etcd/node.key --endpoints=https://127.0.0.1:2379"
@@ -494,30 +559,30 @@ reduce the file because the file is not defragmented.
 1. On a data node, show each member's size and revision:
 
    ```sh
-   docker exec synha-etcd etcdctl $E endpoint status -w table
+   compose exec -T etcd etcdctl $E endpoint status -w table
    ```
 
-   Use `podman exec` with Podman. Note the highest value in the `RAFT INDEX`
+   Note the highest value in the `RAFT INDEX`
    and, in JSON output (`-w json`), the `revision`. You need the current
    revision for the next step.
 2. Compact once, up to the current revision:
 
    ```sh
-   docker exec synha-etcd etcdctl $E compact <current revision>
+   compose exec -T etcd etcdctl $E compact <current revision>
    ```
 
 3. Defragment one member at a time. Defragmentation blocks that member for a
    moment. Run it on a node, wait for it to finish, then run it on the next:
 
    ```sh
-   docker exec synha-etcd etcdctl $E defrag
+   compose exec -T etcd etcdctl $E defrag
    ```
 
    Do the witness first, then the standby, then the leader's node.
 4. Clear the alarm. Run it once, on any member:
 
    ```sh
-   docker exec synha-etcd etcdctl $E alarm disarm
+   compose exec -T etcd etcdctl $E alarm disarm
    ```
 
 5. On every node, run `../synha auto check`.
@@ -525,21 +590,25 @@ reduce the file because the file is not defragmented.
 ### Verify
 
 1. `auto check` shows no alarm and a small database size on every member.
-2. `etcdctl $E alarm list` prints nothing.
+2. `compose exec -T etcd etcdctl $E alarm list` prints nothing.
 3. `../synha status` shows the leader with Synapse running.
 
 ### What can go wrong
 
 - **The alarm returns.** Something writes too much, or the quota is too small
-  for your history. Find the key prefix that grows (`etcdctl $E get / --prefix
-  --keys-only`) and look at the agent and Patroni logs.
+  for your history. Find the key prefix that grows (`compose exec -T etcd
+  etcdctl $E get / --prefix --keys-only`) and look at the agent and Patroni logs.
 - **No failover happened during the outage.** That is expected. With NOSPACE
   nothing could be written. Check `../synha status` for the lock holder after
   you disarm.
+- **`synha switchover` fails during the alarm.** It stops Synapse, cannot
+  release the leader record, and starts Synapse on the same node again, about
+  a second later. Do not switch over before you disarm.
 - **Defragmentation of the leader's member stalls Patroni.** A short block is
   normal. Do the leader's node last, and one member at a time.
 - **`compact` says the revision was already compacted.** Read the current
-  revision again with `endpoint status -w json` and use that.
+  revision again with `compose exec -T etcd etcdctl $E endpoint status -w
+  json` and use that.
 
 ## Back up and restore the CA key
 
@@ -555,6 +624,9 @@ certificates.
 
 ### Before you start
 
+Run the commands on the issuing node and on the surviving data node in
+`deploy/compose/auto`.
+
 Decide where the copy lives. It must be off the issuing node, and it must be
 encrypted. Anyone who has `ca.key` can issue a certificate that every member
 trusts.
@@ -566,11 +638,12 @@ trusts.
    - `config/auto/ca.crt`
    - `config/auto/secrets.yaml`
    - `config/auto/enrolment.yaml`
+   - `config/auto/etcd-state.yaml`, which holds the etcd cluster token
    - `config/config.yaml`
 2. Encrypt the copy before it leaves the machine. For example:
 
    ```sh
-   tar -C config -cf - auto/ca.key auto/ca.crt auto/secrets.yaml auto/enrolment.yaml config.yaml \
+   tar -C config -cf - auto/ca.key auto/ca.crt auto/secrets.yaml auto/enrolment.yaml auto/etcd-state.yaml config.yaml \
      | age -p > synha-ca-backup.tar.age
    ```
 
@@ -630,11 +703,13 @@ together with their disks.
 
 What happens meanwhile: Postgres data on the data nodes is intact. Patroni
 demotes a primary that loses etcd. After a while both data nodes run read-only,
-and the serving lease stops Synapse. When etcd comes back empty, the start
-guard in the Patroni image makes every Patroni wait. The guard does so on
-purpose: etcd holds no cluster and no node is designated. After this runbook,
-one node is designated and its Patroni creates the cluster again from its
-data.
+and the serving lease stops Synapse. The start guard in the Patroni image makes
+a Patroni that starts wait while etcd holds no cluster and no node is
+designated. A Patroni that is still running does not wait: when etcd comes
+back empty, the running Patroni processes race, and the winner creates a new cluster
+from its own data, whichever node that is. So this runbook stops Patroni on
+both data nodes before etcd comes back. After it, one node is designated and
+its Patroni creates the cluster again from its data.
 
 If only one etcd member lost its data and the other two run, use
 [An etcd member lost its data](#an-etcd-member-lost-its-data).
@@ -644,16 +719,25 @@ node with the newest data. The other node then rewinds or copies from it.
 
 ### Before you start
 
+Run the commands on a data node in `deploy/compose/auto`, and on the witness in
+`deploy/compose/auto/witness` with `../../synha`.
+
+Nothing here may start etcd. If an etcd container is restarting by itself
+with an empty volume right now, do step 1 of the steps at once, then come
+back.
+
 1. Confirm that etcd is really gone. On each node, run `../synha auto check`.
    Quorum is lost, or the cluster ID differs.
 2. Stop all use of the data nodes by anything but this runbook. Stop the boot
-   helper if you use it:
+   helper on both data nodes if you use it, since it would start stopped
+   containers again:
 
    ```sh
-   compose stop boot-helper
+   compose --profile boot-helper stop boot-helper
    ```
 
-3. Take a copy of both data nodes' Postgres volumes if you have the space.
+3. Once step 1 has stopped Postgres, take a copy of both data nodes' Postgres
+   volumes if you have the space.
    This runbook does not delete them, but it is the last chance for a
    backup that does not depend on it.
 4. Check that `config/auto/` is intact on all three nodes, including the
@@ -661,38 +745,64 @@ node with the newest data. The other node then rewinds or copies from it.
 
 ### Steps
 
-1. On all three nodes, stop and remove etcd and its data. The volume is
+1. First, before anything else and even if etcd is still down, stop the
+   Patroni container on both data nodes. A Patroni that is running when etcd
+   comes back empty does not wait in the start guard: it takes the lock and
+   makes a new cluster from its own data, whichever node that is.
+
+   ```sh
+   compose stop postgres
+   ```
+
+   Then, on all three nodes, stop and remove etcd and its data. The volume is
    `synha_etcd-data` on the data nodes and `synha-witness_etcd-data` on the
-   witness. Use `podman volume rm` with Podman:
+   witness. Put `CONTAINER_PREFIX` in front of the container name if you set
+   it:
 
    ```sh
    compose stop etcd
-   compose rm -f etcd
-   docker volume rm synha_etcd-data
+   engine rm -f synha-etcd
+   engine volume rm synha_etcd-data
    ```
 
+   On the witness, remove `synha-witness_etcd-data` instead.
 2. On all three nodes, reset etcd to a new cluster. All three must do it:
 
    ```sh
-   rm config/auto/etcd-state.yaml
-   ../synha auto render
+   ../synha auto member reset --yes
    ```
 
-   On the witness, run `../../synha auto render`. The command renders
-   `etcd.env` for a new cluster with the cluster name as the token.
+   On the witness, run `../../synha auto member reset --yes`. The command keeps
+   the cluster token and renders `etcd.env` for a new etcd cluster. It refuses
+   while this node's own etcd answers and while this node's Patroni container
+   runs, so run it after step 1.
 3. On all three nodes, start etcd:
 
    ```sh
-   compose up -d etcd
+   compose up -d --force-recreate etcd
    ```
 
 4. On every node, run `../synha auto check` until the quorum line says `3 of 3
-   members` and nothing FAILs.
-5. On both data nodes, restart the Patroni container, so the guard runs
-   again:
+   members` and nothing FAILs. Then acknowledge the new etcd on BOTH data
+   nodes, before Postgres starts:
 
    ```sh
-   compose restart postgres
+   ../synha auto accept-store
+   ```
+
+   Each data node's agent remembers the etcd cluster it confirmed. It holds a
+   new one as lost, and keeps Synapse and the Postgres container stopped
+   there, until you acknowledge it: an etcd that comes back empty by accident
+   must not start a cluster. The command reads the cluster ID etcd reports
+   now and takes the epoch floor from the other data node's agent (or
+   `--epoch-floor`), so that epochs never go backwards. It refuses while the
+   new etcd already holds a Patroni cluster: then a Patroni ran when it came
+   up, see "What can go wrong". It does not start Postgres.
+5. On both data nodes, start the Patroni container again. Its guard runs
+   first:
+
+   ```sh
+   compose start postgres
    compose logs --tail 20 postgres
    ```
 
@@ -724,7 +834,10 @@ node with the newest data. The other node then rewinds or copies from it.
    ```
 
    The command asks for confirmation. It refuses while etcd holds a cluster,
-   and while the other data node reports a writable Postgres.
+   while etcd holds synha's leader record, and while the other data node
+   reports a writable Postgres. It also refuses when the other data node's
+   agent cannot be asked. Use `--other-node-down` only when that node is down
+   for certain.
 8. Watch the chosen node:
 
    ```sh
@@ -742,7 +855,11 @@ node with the newest data. The other node then rewinds or copies from it.
    ../synha status
    ```
 
-   Start the boot helper again if you use it.
+   Start the boot helper again on both data nodes if you use it:
+
+   ```sh
+   compose --profile boot-helper up -d boot-helper
+   ```
 
 ### Verify
 
@@ -753,6 +870,8 @@ node with the newest data. The other node then rewinds or copies from it.
 
 ### What can go wrong
 
+- **`restore` refuses because the agent holds the store as lost.** Run
+  `../synha auto accept-store` on both data nodes first (step 4).
 - **`restore` refuses because etcd holds a cluster.** A Patroni registered
   itself already. Run `../synha auto bootstrap show` and `../synha status`.
   The cluster may be fine. Check before you do anything else.
@@ -766,9 +885,15 @@ node with the newest data. The other node then rewinds or copies from it.
 - **Writes are missing after the restore.** They reached only the other node.
   They are lost by design. The other node rewinds, so its extra changes are
   discarded.
-- **A replica's Patroni was running when etcd emptied.** It exits and then
-  waits in the guard, which is correct. A replica whose Postgres happened not
-  to run at that moment is a known limit. This runbook covers it.
+- **etcd came back empty while a Patroni still ran.** A running Patroni does
+  not wait in the guard: it races for the lock and makes a new cluster from
+  its own data within seconds, a lagging replica included. That is why step 1
+  stops Patroni on both data nodes before anything else. If it happened
+  anyway (`../synha auto bootstrap show` shows a cluster nobody designated,
+  and `../synha status` a leader), check whether that leader is the node with
+  the newest data (step 6). If it is not, stop Patroni on both data nodes
+  again (`compose stop postgres`), repeat from step 1, and designate the right
+  node; the other node's writes since the race are discarded when it rejoins.
 
 ## Renew certificates
 
@@ -779,6 +904,10 @@ before expiry and FAIL within 30 days. Every leaf certificate expires with the
 CA, 10 years after `auto init`.
 
 ### Before you start
+
+Run the commands on a data node in `deploy/compose/auto`, and on the witness in
+`deploy/compose/auto/witness` with `../../synha`. Step 4 applies to the data
+nodes only.
 
 1. On every node, run `../synha auto check`. Note the certificate rows.
 2. Find the issuing node (the one with `config/auto/ca.key`). If it is gone,
@@ -856,6 +985,13 @@ Do one part at a time. Do not upgrade a node while `auto check` has a FAIL.
 
 ### Before you start
 
+Run the commands on a data node in `deploy/compose/auto`, and on the witness in
+`deploy/compose/auto/witness` with `../../synha`. The witness has no Postgres.
+
+podman-compose recreates a container only when the service's configuration
+changes. A rebuilt `:latest` image does not change it. So every step below that
+must pick up a new image uses `compose up -d --force-recreate <service>`.
+
 1. On every node, run `../synha auto check`. Nothing may FAIL, and etcd must
    show `3 of 3 members`.
 2. Take a backup of the leader's database that you can restore without synha.
@@ -870,13 +1006,14 @@ then the leader.
 2. Recreate only the agent:
 
    ```sh
-   compose up -d synha
+   compose up -d --force-recreate synha
    ```
 
    Synapse keeps running. Never run `compose pull && compose up -d` without
    service names: it would start Synapse.
 3. Run `../synha auto check` on the node. It checks the versions on all
-   nodes.
+   nodes. Wait until the `synha versions` row shows the new version for this
+   node. It warns until all three agents run the same version.
 
 On the leader, the agent restarts. It adopts a running Synapse only when it
 reads a record that confirms its lease. Synapse may restart.
@@ -886,19 +1023,21 @@ reads a record that confirms its lease. Synapse may restart.
 1. Rebuild the Patroni image with the new base image on both data nodes:
 
    ```sh
-   podman build \
+   engine build \
      --build-arg BASE_IMAGE=docker.io/library/postgres:17-alpine \
-     -t localhost/synha-postgres-patroni:latest deploy/images/postgres-patroni
+     -t localhost/synha-postgres-patroni:latest ../../images/postgres-patroni
    ```
 
    Use the same major version as the data directory.
 2. On the standby, recreate Patroni:
 
    ```sh
-   compose up -d postgres
+   compose up -d --force-recreate postgres
    ```
 
-   Wait until `../synha status` shows the standby as streaming.
+   Wait until `../synha status` shows the standby as streaming. Run
+   `../synha auto check --patroni` and check that the `postgres versions` and
+   `patroni versions` rows show the new version for this node.
 3. On the leader, switch over to the standby:
 
    ```sh
@@ -908,11 +1047,11 @@ reads a record that confirms its lease. Synapse may restart.
 4. On the old leader, which is now the standby, recreate Patroni:
 
    ```sh
-   compose up -d postgres
+   compose up -d --force-recreate postgres
    ```
 
-5. Run `../synha auto check --patroni` on both data nodes. The row for the
-   Postgres versions must show the new version on both.
+5. Run `../synha auto check --patroni` on both data nodes. The `postgres
+   versions` and `patroni versions` rows must show the new version on both.
 
 A clean stop of the leader's Patroni is also a switchover: Patroni hands over
 only to a replica that has the shutdown checkpoint. Still, prefer
@@ -925,23 +1064,27 @@ A major Postgres upgrade is not supported in place.
 
 Do one member at a time, the witness first.
 
-1. Set the new image tag in `.env` or in the compose file on the node.
+1. Set `SYNHA_ETCD_IMAGE=<new tag>` in `.env` on the node. Both compose files
+   read it.
 2. Recreate etcd:
 
    ```sh
-   compose up -d etcd
+   compose up -d --force-recreate etcd
    ```
 
-3. Wait until `../synha auto check` shows `3 of 3 members` and no FAIL. Then
-   do the next node.
+3. Wait until `../synha auto check --patroni` shows `3 of 3 members` and no
+   FAIL. On the witness, run `../../synha auto check`: the `--patroni` flag
+   needs a local Patroni. The `etcd versions` row warns until all three members
+   run the new version. Then do the next node.
 
 Never recreate two etcd members at once. With two members down the cluster
 has no quorum, and no failover can happen.
 
 ### Verify
 
-`../synha auto check` on every node shows one version of each component and no
-FAIL. `../synha status` shows a leader, a streaming standby and three etcd
+`../synha auto check --patroni` on both data nodes, and `../../synha auto check`
+on the witness, show one version in each of the `postgres versions`, `patroni
+versions`, `synha versions` and `etcd versions` rows, and no FAIL. `../synha status` shows a leader, a streaming standby and three etcd
 members.
 
 ### What can go wrong
@@ -968,6 +1111,10 @@ Postgres or Synapse data unless you remove those volumes yourself.
 
 ### Before you start
 
+Run the commands on a data node in `deploy/compose/auto`, and on the witness in
+`deploy/compose/auto/witness` with `../../synha`. The witness has no Postgres or
+Synapse container: skip the steps for them there.
+
 1. Back up the Postgres data and the Synapse volume. Take a database dump,
    such as `pg_dumpall`, off the machine.
 2. Copy `config/` of every node to a safe place. The new setup writes new
@@ -981,7 +1128,9 @@ Postgres or Synapse data unless you remove those volumes yourself.
    is which), stop the agent, then Synapse, then Postgres, in this order, so
    that nothing restarts Synapse. Standby first: a leader whose Patroni stops
    while a replica runs hands the lock to that replica, and the newest data
-   would then be on the other node:
+   would then be on the other node. Both Patroni containers must stay stopped
+   until the new cluster designates a node: a Patroni that is running when an
+   empty etcd comes up makes a new cluster from its own data by itself:
 
    ```sh
    compose stop synha
@@ -993,18 +1142,27 @@ Postgres or Synapse data unless you remove those volumes yourself.
 
    ```sh
    compose stop etcd
-   compose rm -f etcd
+   engine rm -f synha-etcd
    ```
+
+   Put `CONTAINER_PREFIX` in front of the container name if you set it.
 
 3. Remove the etcd volume on all three nodes together. Never remove only some
    of them: a cluster with some etcd volumes removed and others kept cannot
    start again. The volume is `synha_etcd-data` on the data nodes and
-   `synha-witness_etcd-data` on the witness. Use `podman volume rm` with
-   Podman:
+   `synha-witness_etcd-data` on the witness:
 
    ```sh
-   docker volume rm synha_etcd-data
+   engine volume rm synha_etcd-data
    ```
+
+   If you keep `config/auto/` (you only want a new etcd cluster), skip step 4.
+   Run `../synha auto member reset --yes` on all three nodes (`../../synha` on
+   the witness) instead. It keeps the cluster token and renders a new etcd
+   cluster. Then start etcd on all three nodes with `compose up -d
+   --force-recreate etcd`, wait for `../synha auto check` to show 3 of 3, and
+   run `../synha auto accept-store` on both data nodes before any Patroni
+   container starts.
 
 4. On all three nodes, keep a copy of `config/auto/` and remove it:
 
@@ -1018,19 +1176,55 @@ Postgres or Synapse data unless you remove those volumes yourself.
    `auto init` works only when `config/auto/` has no material.
 5. Follow the README from the beginning, in `deploy/compose/auto/README.md`:
    `auto init` on the first data node, `auto join` on the second, `witness
-   init` on the witness, `auto check`, then the designation.
+   init` on the witness, `auto check`, then the designation. One step more on
+   both data nodes, after `auto check` shows 3 of 3 and before any Patroni
+   container starts: `../synha auto accept-store`. Their agents remember the
+   etcd cluster of before (in their state volume) and hold the new one as
+   lost, with Postgres kept stopped, until you acknowledge it.
 
 ### What to do about the Postgres data
 
-- **New, empty database.** Remove the Postgres volumes on both data nodes and
-  use `../synha auto bootstrap new`, as in the README.
+- **New, empty database.** Remove the Postgres volumes on both data nodes with
+  `engine volume rm synha_postgres-data`, and use `../synha auto bootstrap new`, as in the README.
 - **Keep the data of a primary.** The node with the newest data must have a
   data directory of a primary: no `standby.signal`, `recovery.signal` or
   `recovery.conf`. If Postgres on that node ran as a primary under Patroni and
-  was stopped cleanly, this holds. Start Postgres there, as a primary, with
-  the plain image, then run `../synha auto bootstrap adopt` as in the
-  migration section of the README. Remove the Postgres volume on the other
-  data node. It copies the data from the new leader.
+  was stopped cleanly, this holds. Postgres is stopped after step 1. On that
+  node, do the following in place of the Postgres part of step 5, and do
+  sub-steps 1 and 2 before the `auto init` or `auto join` of step 5:
+
+  1. If the data ran under Patroni, Patroni renamed `postgresql.conf` to
+     `postgresql.base.conf`. When `postgresql.base.conf` exists, restore the
+     name:
+
+     ```sh
+     compose -f ../compose.yaml run --rm --no-deps --entrypoint sh postgres -c 'cd /var/lib/postgresql/data && mv postgresql.base.conf postgresql.conf && rm -f patroni.dynamic.json'
+     ```
+
+  2. Start Postgres as a primary with the manual-mode file:
+
+     ```sh
+     compose -f ../compose.yaml up -d --force-recreate postgres
+     ```
+
+  3. Run `../synha auto init` (or `../synha auto join` on the second data
+     node) on that node, while this Postgres runs, so that the rewind role gets
+     the new password. If you missed that, run `../synha auto ensure-roles`
+     while the primary runs. Add `--replication` if the replication password
+     changed.
+  4. Run `../synha auto bootstrap adopt`, as in the migration section of the
+     README.
+  5. Switch the container to the Patroni image:
+
+     ```sh
+     compose stop postgres
+     compose up -d --force-recreate postgres synha
+     ```
+
+     On adoption, the image sets Patroni's cached `patroni.dynamic.json` aside.
+
+  Remove the Postgres volume on the other data node. It copies the data from
+  the new leader. The volume is `synha_postgres-data`.
 - **Keep the data, but the directory is a standby's.** Use
   [Restore after losing etcd entirely](#restore-after-losing-etcd-entirely)
   from step 5 on: the guard logs the system identifier, and

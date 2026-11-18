@@ -7,6 +7,12 @@
 // Reads are linearizable (the "serializable" flag is never set). Writes are
 // single conditional transactions. The client does not use authentication,
 // leases or watches.
+//
+// Every answer carries the etcd cluster's ID. A client told which cluster it
+// belongs to (SetCluster) does not take an answer from another one: a read
+// tries the next endpoint, and when only other clusters answer it fails with
+// a ClusterMismatchError; a write that another cluster answered fails with
+// one at once, since it may have been applied there.
 package etcdgw
 
 import (
@@ -37,6 +43,46 @@ type Client struct {
 	hc        *http.Client
 	// cur is the index of the endpoint that last worked.
 	cur atomic.Int64
+	// cluster is the ID of the cluster whose answers count; 0 for any.
+	cluster atomic.Uint64
+}
+
+// Header is the header etcd puts on every answer.
+type Header struct {
+	ClusterID uint64
+	MemberID  uint64
+	Revision  int64
+}
+
+type wireHeader struct {
+	Header struct {
+		ClusterID juint `json:"cluster_id"`
+		MemberID  juint `json:"member_id"`
+		Revision  jint  `json:"revision"`
+	} `json:"header"`
+}
+
+func parseHeader(data []byte) Header {
+	var w wireHeader
+	if json.Unmarshal(data, &w) != nil {
+		return Header{}
+	}
+	return Header{ClusterID: uint64(w.Header.ClusterID), MemberID: uint64(w.Header.MemberID), Revision: int64(w.Header.Revision)}
+}
+
+// SetCluster makes the client take answers from the etcd cluster with this
+// ID only; 0 takes any.
+func (c *Client) SetCluster(id uint64) { c.cluster.Store(id) }
+
+// ClusterMismatchError is an answer from another etcd cluster than the one
+// the client was told about: that cluster's data is not this one's.
+type ClusterMismatchError struct {
+	Endpoint  string
+	Want, Got uint64
+}
+
+func (e *ClusterMismatchError) Error() string {
+	return fmt.Sprintf("%s answers for etcd cluster %d, not %d", e.Endpoint, e.Got, e.Want)
 }
 
 // New returns a client for the given endpoints (for example "https://100.64.0.1:2379").
@@ -50,7 +96,9 @@ func New(endpoints []string, tlsConfig *tls.Config, timeout time.Duration) *Clie
 		TLSClientConfig:     tlsConfig,
 		MaxIdleConnsPerHost: 2,
 		IdleConnTimeout:     30 * time.Second,
-		DialContext:         (&net.Dialer{Timeout: timeout}).DialContext,
+		// Every request's context bounds its dial too; this cap only lets
+		// a status probe (statusProbeTimeout) dial for as long as it may.
+		DialContext: (&net.Dialer{Timeout: max(timeout, statusProbeTimeout)}).DialContext,
 	}
 	return &Client{
 		endpoints: eps,
@@ -139,10 +187,30 @@ const (
 	maybeSent
 )
 
+type attemptKey struct{}
+
+// WithAttemptTimeout bounds each endpoint attempt of the requests made with
+// the returned context to d, when that is shorter than the client's own
+// request timeout: a caller with a short budget can then try more than one
+// endpoint within it, so that one hung member is not taken for an
+// unreadable store.
+func WithAttemptTimeout(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, attemptKey{}, d)
+}
+
 // post sends one POST to one endpoint and returns the body of a 2xx reply.
 // retry reports whether the caller may try another endpoint.
 func (c *Client) post(ctx context.Context, endpoint, path string, body []byte) (resp []byte, retry bool, kind attemptKind, err error) {
-	rctx, cancel := context.WithTimeout(ctx, c.timeout)
+	timeout := c.timeout
+	if d, ok := ctx.Value(attemptKey{}).(time.Duration); ok && d > 0 && d < timeout {
+		timeout = d
+	}
+	return c.postWithin(ctx, timeout, endpoint, path, body)
+}
+
+// postWithin is post with its own request timeout.
+func (c *Client) postWithin(ctx context.Context, timeout time.Duration, endpoint, path string, body []byte) (resp []byte, retry bool, kind attemptKind, err error) {
+	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(rctx, http.MethodPost, endpoint+path, bytes.NewReader(body))
 	if err != nil {
@@ -182,6 +250,7 @@ func (c *Client) do(ctx context.Context, path string, body []byte, idempotent bo
 	}
 	start := int(c.cur.Load())
 	var tried []string
+	var first *ClusterMismatchError
 	for i := 0; i < n; i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("etcd %s: %w (tried: %s)", path, err, strings.Join(tried, "; "))
@@ -190,8 +259,21 @@ func (c *Client) do(ctx context.Context, path string, body []byte, idempotent bo
 		ep := c.endpoints[idx]
 		resp, retry, kind, err := c.post(ctx, ep, path, body)
 		if err == nil {
-			c.cur.Store(int64(idx))
-			return resp, nil
+			want := c.cluster.Load()
+			got := parseHeader(resp).ClusterID
+			if want == 0 || got == want {
+				c.cur.Store(int64(idx))
+				return resp, nil
+			}
+			mismatch := &ClusterMismatchError{Endpoint: ep, Want: want, Got: got}
+			if !idempotent {
+				return nil, fmt.Errorf("etcd %s: %w; the write may have been applied in that cluster", path, mismatch)
+			}
+			if first == nil {
+				first = mismatch
+			}
+			tried = append(tried, mismatch.Error())
+			continue
 		}
 		if !retry {
 			return nil, fmt.Errorf("etcd %s via %s: %w", path, ep, err)
@@ -200,6 +282,9 @@ func (c *Client) do(ctx context.Context, path string, body []byte, idempotent bo
 			return nil, fmt.Errorf("etcd %s via %s: outcome unknown, the write may or may not have been applied (re-read the key): %w", path, ep, err)
 		}
 		tried = append(tried, fmt.Sprintf("%s: %v", ep, err))
+	}
+	if first != nil {
+		return nil, fmt.Errorf("etcd %s: no endpoint answered for etcd cluster %d (%s): %w", path, first.Want, strings.Join(tried, "; "), first)
 	}
 	return nil, fmt.Errorf("etcd %s: all %d endpoints failed: %s", path, n, strings.Join(tried, "; "))
 }
@@ -285,11 +370,17 @@ func (cmp Compare) wire() (map[string]any, error) {
 // If the request fails after it may have reached etcd, the error says the outcome is
 // unknown and nothing is retried on another endpoint; the caller should re-read the key.
 func (c *Client) PutIf(ctx context.Context, key string, value []byte, compares ...Compare) (ok bool, err error) {
+	ok, _, err = c.PutIfAt(ctx, key, value, compares...)
+	return ok, err
+}
+
+// PutIfAt is PutIf that also returns the answer's header.
+func (c *Client) PutIfAt(ctx context.Context, key string, value []byte, compares ...Compare) (ok bool, h Header, err error) {
 	cmps := make([]any, 0, len(compares))
 	for _, cmp := range compares {
 		w, err := cmp.wire()
 		if err != nil {
-			return false, err
+			return false, Header{}, err
 		}
 		cmps = append(cmps, w)
 	}
@@ -301,19 +392,19 @@ func (c *Client) PutIf(ctx context.Context, key string, value []byte, compares .
 	}
 	reqBody, err := json.Marshal(txn)
 	if err != nil {
-		return false, err
+		return false, Header{}, err
 	}
 	data, err := c.do(ctx, "/v3/kv/txn", reqBody, false)
 	if err != nil {
-		return false, err
+		return false, Header{}, err
 	}
 	var r struct {
 		Succeeded bool `json:"succeeded"`
 	}
 	if err := json.Unmarshal(data, &r); err != nil {
-		return false, fmt.Errorf("etcd txn: bad response, outcome unknown (re-read the key): %w", err)
+		return false, Header{}, fmt.Errorf("etcd txn: bad response, outcome unknown (re-read the key): %w", err)
 	}
-	return r.Succeeded, nil
+	return r.Succeeded, parseHeader(data), nil
 }
 
 // KV is one key as a read returns it.
@@ -346,18 +437,24 @@ func (w wireKV) decode() (string, KV, error) {
 // GetKeys reads several keys in one linearizable transaction, so that the values belong to
 // the same revision of the store. Keys that do not exist are absent from the result.
 func (c *Client) GetKeys(ctx context.Context, keys ...string) (map[string]KV, error) {
+	kvs, _, err := c.GetKeysAt(ctx, keys...)
+	return kvs, err
+}
+
+// GetKeysAt is GetKeys that also returns the answer's header.
+func (c *Client) GetKeysAt(ctx context.Context, keys ...string) (map[string]KV, Header, error) {
 	ops := make([]any, 0, len(keys))
 	for _, k := range keys {
 		ops = append(ops, map[string]any{"request_range": map[string]any{"key": b64([]byte(k)), "limit": "1"}})
 	}
 	reqBody, err := json.Marshal(map[string]any{"compare": []any{}, "success": ops})
 	if err != nil {
-		return nil, err
+		return nil, Header{}, err
 	}
 	// Read-only, so it may go to another endpoint after a failure.
 	data, err := c.do(ctx, "/v3/kv/txn", reqBody, true)
 	if err != nil {
-		return nil, err
+		return nil, Header{}, err
 	}
 	var r struct {
 		Succeeded bool `json:"succeeded"`
@@ -368,28 +465,40 @@ func (c *Client) GetKeys(ctx context.Context, keys ...string) (map[string]KV, er
 		} `json:"responses"`
 	}
 	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, fmt.Errorf("etcd txn read: bad response: %w", err)
+		return nil, Header{}, fmt.Errorf("etcd txn read: bad response: %w", err)
 	}
 	if !r.Succeeded || len(r.Responses) != len(keys) {
-		return nil, fmt.Errorf("etcd txn read: %d responses for %d keys (succeeded %v)", len(r.Responses), len(keys), r.Succeeded)
+		return nil, Header{}, fmt.Errorf("etcd txn read: %d responses for %d keys (succeeded %v)", len(r.Responses), len(keys), r.Succeeded)
 	}
 	out := make(map[string]KV, len(keys))
 	for i, key := range keys {
 		resp := r.Responses[i]
 		if resp.ResponseRange == nil {
-			return nil, fmt.Errorf("etcd txn read: response %d is not a range response", i)
+			return nil, Header{}, fmt.Errorf("etcd txn read: response %d is not a range response", i)
 		}
 		for _, w := range resp.ResponseRange.KVs {
 			k, kv, err := w.decode()
 			if err != nil {
-				return nil, fmt.Errorf("etcd txn read: %w", err)
+				return nil, Header{}, fmt.Errorf("etcd txn read: %w", err)
 			}
 			if k == key {
 				out[k] = kv
 			}
 		}
 	}
-	return out, nil
+	return out, parseHeader(data), nil
+}
+
+// ClusterID asks etcd, with a linearizable read, for its cluster's ID.
+func (c *Client) ClusterID(ctx context.Context) (uint64, error) {
+	_, h, err := c.GetKeysAt(ctx, "/synha-cluster-id-probe")
+	if err != nil {
+		return 0, err
+	}
+	if h.ClusterID == 0 {
+		return 0, errors.New("etcd's answer carries no cluster ID")
+	}
+	return h.ClusterID, nil
 }
 
 // LeaseTimeToLive returns how long the lease has left, as etcd's leader counts it, in whole
@@ -468,6 +577,8 @@ type EndpointStatus struct {
 	Reachable bool
 	Err       string // why not, when unreachable
 	MemberID  string
+	// ClusterID is the ID of the etcd cluster the endpoint belongs to.
+	ClusterID uint64
 	LeaderID  string // "" or "0" means it knows no leader
 	RaftTerm  uint64
 	Version   string
@@ -490,15 +601,25 @@ func (c *Client) Status(ctx context.Context) []EndpointStatus {
 	return out
 }
 
+// statusProbeTimeout is the least time a status probe gets, whatever the
+// client's request timeout: a probe that may open a new TLS connection to a
+// member on another site needs several round trips, and a link with a few
+// hundred milliseconds of latency and some loss takes more than a second for
+// them. A member that does not answer within the client's short timeout is
+// not down, and reporting it so would show a cluster with quorum as one
+// without. The caller's context still bounds the probe.
+const statusProbeTimeout = 4 * time.Second
+
 func (c *Client) status(ctx context.Context, ep string) EndpointStatus {
 	st := EndpointStatus{Endpoint: ep}
-	data, _, _, err := c.post(ctx, ep, "/v3/maintenance/status", []byte("{}"))
+	data, _, _, err := c.postWithin(ctx, max(c.timeout, statusProbeTimeout), ep, "/v3/maintenance/status", []byte("{}"))
 	if err != nil {
 		st.Err = err.Error()
 		return st
 	}
 	var r struct {
 		Header struct {
+			ClusterID juint `json:"cluster_id"`
 			MemberID  juint `json:"member_id"`
 			RaftTerm  juint `json:"raft_term"`
 			RaftTerm2 juint `json:"raftTerm"`
@@ -515,6 +636,7 @@ func (c *Client) status(ctx context.Context, ep string) EndpointStatus {
 	term := max(r.RaftTerm, r.RaftTerm2, r.Header.RaftTerm, r.Header.RaftTerm2)
 	st.Reachable = true
 	st.MemberID = strconv.FormatUint(uint64(r.Header.MemberID), 10)
+	st.ClusterID = uint64(r.Header.ClusterID)
 	st.LeaderID = strconv.FormatUint(uint64(r.Leader), 10)
 	st.RaftTerm = uint64(term)
 	st.Version = r.Version

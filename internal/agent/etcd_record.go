@@ -43,6 +43,12 @@ const (
 	housekeepingFirst    = 15 * time.Second
 	housekeepingInterval = 5 * time.Minute
 	housekeepingTimeout  = 10 * time.Second
+	// housekeepingUnsealed is how often the local etcd state is looked at:
+	// a round runs at once when it is not sealed. After a bootstrap or a
+	// `member rejoin` the state lists the whole cluster, and a member that
+	// lost its data again before the seal would rejoin under its identity
+	// with an empty log.
+	housekeepingUnsealed = 15 * time.Second
 )
 
 // etcdHousekeeping runs until ctx ends.
@@ -50,15 +56,31 @@ func (a *Agent) etcdHousekeeping(ctx context.Context) {
 	started := time.Now().UTC()
 	t := time.NewTimer(housekeepingFirst)
 	defer t.Stop()
+	var last time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
-		a.housekeepOnce(ctx, started)
-		t.Reset(housekeepingInterval)
+		if now := time.Now(); housekeepingDue(a.cfg, last, now) {
+			a.housekeepOnce(ctx, started)
+			last = now
+		}
+		t.Reset(housekeepingUnsealed)
 	}
+}
+
+// housekeepingDue reports whether a housekeeping round is due: every
+// housekeepingInterval, and at once while this member's etcd state is not
+// sealed, so that a repaired member is sealed seconds after it joined, not
+// minutes. Looking costs one read of the local state file.
+func housekeepingDue(cfg config.Config, last, now time.Time) bool {
+	if last.IsZero() || now.Sub(last) >= housekeepingInterval {
+		return true
+	}
+	st, err := auto.LoadEtcdState(cfg.Auto.Dir)
+	return err == nil && !auto.EtcdStateSealed(cfg, st)
 }
 
 func (a *Agent) housekeepOnce(ctx context.Context, started time.Time) {
@@ -80,6 +102,30 @@ func (a *Agent) housekeepOnce(ctx context.Context, started time.Time) {
 	if err := RecordEtcdBootstrap(cctx, cfg, cl, time.Now()); err != nil {
 		a.log.Warn("could not record that this etcd member has bootstrapped", "error", err)
 	}
+	if removed, err := ClearSpentDesignation(cctx, cfg, cl); err != nil {
+		a.log.Debug("could not check the bootstrap designation", "error", err)
+	} else if removed {
+		a.log.Info("removed the bootstrap designation: the cluster exists in etcd")
+	}
+}
+
+// ClearSpentDesignation removes the bootstrap designation once etcd holds the
+// cluster's initialize key with a valid system identifier: from then on the
+// designation is ignored, and left in place it would be one more thing that
+// could matter if the initialize key were ever removed. The delete is one
+// transaction that also checks that the designation and the initialize key
+// are as read. removed reports whether it deleted one.
+func ClearSpentDesignation(ctx context.Context, cfg config.Config, cl *etcdgw.Client) (removed bool, err error) {
+	initKey, desigKey := auto.InitializeKey(cfg.Auto.Cluster), auto.BootstrapKey(cfg.Auto.Cluster)
+	v, initRev, found, err := cl.Get(ctx, initKey)
+	if err != nil || !found || !auto.ValidSysID(string(v)) {
+		return false, err
+	}
+	_, desigRev, found, err := cl.Get(ctx, desigKey)
+	if err != nil || !found {
+		return false, err
+	}
+	return cl.DeleteIfModRevisions(ctx, desigKey, map[string]int64{desigKey: desigRev, initKey: initRev})
 }
 
 // RecordEtcdBootstrap seals this member's etcd state once its etcd is a

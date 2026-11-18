@@ -37,7 +37,7 @@ func (a *app) autoCommand() *cobra.Command {
 	}
 	cmd.AddCommand(a.autoInitCommand(), a.autoJoinCommand(), a.autoCheckCommand(), a.autoAllowEnrollCommand(),
 		a.autoBootstrapCommand(), a.autoFinishMigrationCommand(), a.autoRenderCommand(), a.autoRenewCommand(),
-		a.autoMemberCommand())
+		a.autoMemberCommand(), a.autoEnsureRolesCommand(), a.autoAcceptStoreCommand())
 	return cmd
 }
 
@@ -106,7 +106,7 @@ func etcdClient(cfg config.Config, timeout time.Duration) (*etcdgw.Client, error
 // --- init ----------------------------------------------------------------------
 
 func (a *app) autoInitCommand() *cobra.Command {
-	var force, newSecrets bool
+	var force, newSecrets, patroniStopped bool
 	var hosts []string
 	var tokenTTL time.Duration
 	cmd := &cobra.Command{
@@ -129,6 +129,12 @@ func (a *app) autoInitCommand() *cobra.Command {
 			}
 			if force {
 				if err := refuseWhileEtcdAnswers(cmd.Context(), cfg); err != nil {
+					return err
+				}
+				pctx, cancel := context.WithTimeout(cmd.Context(), time.Minute)
+				err := refuseWhilePatroniRuns(pctx, cfg, "a forced init, which starts etcd over,", patroniStopped)
+				cancel()
+				if err != nil {
 					return err
 				}
 			}
@@ -179,6 +185,7 @@ func (a *app) autoInitCommand() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&force, "force", false, "start the cluster over: a new CA and etcd cluster (every member enrolls again, every etcd data directory must be empty)")
 	cmd.Flags().BoolVar(&newSecrets, "new-secrets", false, "with --force, also generate new Patroni REST and rewind passwords")
+	cmd.Flags().BoolVar(&patroniStopped, "patroni-stopped", false, "with --force: you checked that this node's Patroni container is stopped (only used when the engine cannot be asked)")
 	cmd.Flags().StringSliceVar(&hosts, "host", nil, "another name this node's certificate must cover, such as a container name (repeatable)")
 	cmd.Flags().DurationVar(&tokenTTL, "token-ttl", auto.DefaultJoinTokenTTL, "how long the join tokens stay valid")
 	return cmd

@@ -121,6 +121,9 @@ type env struct {
 	// etcdClientPort and etcdPeerPort are shared by every member in
 	// automatic mode, as auto.etcd requires.
 	etcdClientPort, etcdPeerPort int
+	// clusterConfig are configuration keys (as nodeConfig takes them) that
+	// an automatic-mode suite sets on every member.
+	clusterConfig map[string]any
 
 	transcriptMu sync.Mutex
 	transcript   bytes.Buffer

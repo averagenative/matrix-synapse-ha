@@ -8,7 +8,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/auto"
@@ -16,19 +18,12 @@ import (
 	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
 	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
+	"github.com/averagenative/matrix-synapse-ha/internal/serve"
 )
 
-// leaderRecord is the value of the leader key (D14, D20).
-type leaderRecord struct {
-	Node  string `json:"node"`
-	Epoch uint64 `json:"epoch"`
-	// Released is set by the node the record names, by compare-and-swap,
-	// once its Synapse is confirmed stopped and no earlier holder's lease can
-	// still be running: no Synapse runs under this record or any before it,
-	// and none will until a new claim. A released epoch is over; its node
-	// serves again only under a new claim.
-	Released bool `json:"released,omitempty"`
-}
+// leaderRecord is the value of the leader key (D14, D20, D32): node, epoch,
+// released, and the nonce of the process and claim that wrote it.
+type leaderRecord = serve.Record
 
 // leaderKey is the key of the leader record.
 func leaderKey(cluster string) string { return "/synha/" + cluster + "/leader" }
@@ -66,34 +61,38 @@ func parseLeaderRecord(v []byte) (leaderRecord, error) {
 	return rec, nil
 }
 
-func describeRecord(rec leaderRecord, found bool) string {
-	if !found || rec.Node == "" {
-		return "no record"
-	}
-	if rec.Released {
-		return fmt.Sprintf("%s at epoch %d, released", rec.Node, rec.Epoch)
-	}
-	return fmt.Sprintf("%s at epoch %d", rec.Node, rec.Epoch)
-}
-
 // autoStateDisk is auto-state.json.
 type autoStateDisk struct {
 	Version int    `json:"version"`
 	NodeID  string `json:"node_id"`
 	// Role is the role at the last change.
 	Role string `json:"role,omitempty"`
-	// Epoch is the last epoch this node confirmed as leader.
-	Epoch uint64 `json:"epoch"`
-	// Highest is the highest epoch this node has seen in the store or tried
-	// to write. With Epoch it is the floor for the next claim, so that a
-	// wiped store cannot make the epoch go backwards.
-	Highest uint64 `json:"highest_epoch"`
+	// Serve is the serving machine's state (internal/serve, D32).
+	Serve serve.Persisted `json:"serve,omitzero"`
+	// Epoch and Highest are version 1's floor, read into Serve.Highest.
+	Epoch   uint64 `json:"epoch,omitempty"`
+	Highest uint64 `json:"highest_epoch,omitempty"`
+	// Seen is the highest epoch this node knows to exist in the store it
+	// confirmed (auto_store.go): a store that then holds no record, or an
+	// older one, lost its data or was restored from an older backup. An
+	// operator's acknowledgement of a restored store starts it again.
+	Seen uint64 `json:"seen_epoch,omitempty"`
+	// EtcdCluster is the ID of the etcd cluster this node confirmed: learnt
+	// from its first successful read, or set by an operator's
+	// acknowledgement after a restore.
+	EtcdCluster string `json:"etcd_cluster_id,omitempty"`
+	// PostgresHeldDown: the agent stopped the Postgres container because
+	// the store was lost; it does not start it again by itself.
+	PostgresHeldDown bool `json:"postgres_held_down,omitempty"`
 	// PostgresRestartPending is set while the watchdog (D21) has killed the
 	// Postgres container and not yet started it again: an engine kill
 	// disables the container's restart policy, so the agent starts it, also
 	// after an agent restart.
-	PostgresRestartPending bool      `json:"postgres_restart_pending,omitempty"`
-	UpdatedAt              time.Time `json:"updated_at"`
+	PostgresRestartPending bool `json:"postgres_restart_pending,omitempty"`
+	// LockDeadline is the watchdog's last deadline of this node's leader
+	// lock, for an agent restart beside a Patroni that does not answer (P4).
+	LockDeadline serve.Stamp `json:"lock_deadline,omitzero"`
+	UpdatedAt    time.Time   `json:"updated_at"`
 }
 
 func loadAutoState(path, nodeID string) (autoStateDisk, error) {
@@ -114,6 +113,12 @@ func loadAutoState(path, nodeID string) (autoStateDisk, error) {
 	case s.NodeID != "" && s.NodeID != nodeID:
 		return autoStateDisk{}, fmt.Errorf("%s belongs to node %q, not %q", path, s.NodeID, nodeID)
 	}
+	if s.Serve.Version == 0 {
+		// Version 1: only the epoch floor carries over.
+		s.Serve.Highest = max(s.Serve.Highest, s.Epoch, s.Highest)
+		s.Serve.Known = s.Serve.Highest > 0
+	}
+	s.Epoch, s.Highest = 0, 0
 	return s, nil
 }
 
@@ -136,65 +141,50 @@ type autoMode struct {
 	// why says why this node is not leader.
 	why        string
 	view       patroniView
-	term       autoTerm
 	cluster    patroni.Cluster
 	clusterErr error
 	clusterAt  time.Time
 	handover   handoverState
 	peerAt     time.Time
 
-	// procStart is when this agent process started (monotonic): a claim or a
-	// wait of an earlier process ended before procStart + lease + 2 s.
+	// procStart is when this agent process started: the serving machine's
+	// monotonic clock counts from it.
 	procStart time.Time
+	// sm is the serving machine (internal/serve, D32): the one record of
+	// whether this node may run Synapse. Stepped under mu only.
+	sm serve.State
 	// store is the last read of the leader record and Patroni's lock.
 	store storeView
-	// lastYes is when the last explicit yes from Patroni was asked, and
-	// writableYes when Postgres last answered that it accepts writes.
-	lastYes, writableYes time.Time
-	lease                serveLease
-	// claims are the epochs this process wrote or adopted, with the time
-	// before which Synapse must not start under them.
-	claims map[uint64]time.Time
-	// pendingClaim is a claim whose outcome is unknown.
-	pendingClaim *pendingClaim
-	// released is the last epoch this process marked released.
-	released uint64
-	fence    pgFenceState
-	pcfg     patroniConfigState
-	// kick wakes the guard goroutine.
+	fence pgFenceState
+	pcfg  patroniConfigState
+	// kick wakes the lease guard.
 	kick chan struct{}
-	// startMu is held across an engine start of Synapse, and taken by the
-	// guard before it stops Synapse at the end of a lease, so that a start
-	// in flight has returned before the stop.
-	startMu sync.Mutex
+	// startCancel ends the start of Synapse in flight.
+	startCancel context.CancelFunc
+	// guardTry is when the lease guard last tried to stop Synapse.
+	guardTry time.Time
+	// withdrawing is set while the lease guard's withdrawal runs.
+	withdrawing atomic.Bool
+	// bg counts the lease guard's withdrawals, which run on their own.
+	bg sync.WaitGroup
 	// fenceMu serialises the watchdog's checks and kills.
 	fenceMu sync.Mutex
-}
-
-type pendingClaim struct {
-	epoch    uint64
-	needWait bool
-}
-
-// autoTerm is one stretch of ticks in which Patroni reported this node the
-// lock-holding running primary.
-type autoTerm struct {
-	active bool
-	since  time.Time
-	// confirmed is set once the store holds this node's epoch in this term.
-	confirmed  bool
-	epoch      uint64
-	verifiedAt time.Time
-	// why says why the epoch is not confirmed.
-	why string
-	// restartBase is the gate's restart count when Synapse was last healthy
-	// (or the term began): restarts since then are failed restarts.
-	restartBase int
+	// fenceRestartPending is the watchdog's pending restart in memory, for
+	// when the state file cannot be written.
+	fenceRestartPending bool
+	// saveMu serialises changes to the state file; diskDirty is set while
+	// disk holds changes that could not be written.
+	saveMu    sync.Mutex
+	diskDirty bool
+	// accepting is set while AcceptStore reads the store it acknowledges.
+	accepting bool
 }
 
 type handoverState struct {
-	lastAttempt  time.Time
-	pendingUntil time.Time
+	lastAttempt time.Time
+	// restartBase is the gate's restart count when Synapse was last
+	// healthy: restarts since then are failed restarts.
+	restartBase int
 }
 
 // patroniView is one round of answers from the local Patroni.
@@ -213,18 +203,14 @@ type patroniView struct {
 	why    string
 }
 
-// floorLocked is the lowest epoch this node may claim above.
-func (am *autoMode) floorLocked() uint64 {
-	return max(am.disk.Epoch, am.disk.Highest, am.manualEpoch)
-}
-
-// epochLocked is the epoch status shows: the confirmed one while serving,
-// else the highest this node knows.
+// epochLocked is the epoch status shows: that of this node's record while it
+// holds one, else the highest it knows.
 func (am *autoMode) epochLocked() uint64 {
-	if am.term.confirmed {
-		return am.term.epoch
+	st := am.sm.Status(serve.Clock{})
+	if st.Epoch != 0 {
+		return st.Epoch
 	}
-	return max(am.disk.Epoch, am.disk.Highest)
+	return max(am.sm.Floor(), am.disk.Serve.Highest)
 }
 
 // autoLeadView is the Leadership the agent sees in auto and witness modes: it
@@ -295,7 +281,6 @@ func prepareAuto(d Deps) (Deps, *autoMode) {
 		etcd:    d.Etcd,
 		role:    autoRoleUnknown,
 		why:     "Patroni has not been asked yet",
-		claims:  map[uint64]time.Time{},
 		kick:    make(chan struct{}, 1),
 	}
 	if am.witness {
@@ -315,6 +300,10 @@ func prepareAuto(d Deps) (Deps, *autoMode) {
 // autoStart runs at the end of NewWithDeps.
 func (a *Agent) autoStart() {
 	a.am.procStart = a.now()
+	if !a.am.witness {
+		a.serveStart()
+		a.fenceRestoreDeadline()
+	}
 	if err := a.am.diskErr; err != nil {
 		a.log.Error("auto-mode state file unusable", "error", err)
 		a.warn.set(wAutoState, "the auto-mode state file is unusable, so the epoch floor it held is not known: "+err.Error())
@@ -377,14 +366,17 @@ func (a *Agent) autoClients() (PatroniClient, EtcdClient, error) {
 }
 
 // autoSave applies change to the state file and writes it if it changed.
+// Changes are serialised, so that none is lost to a concurrent one.
 func (a *Agent) autoSave(change func(*autoStateDisk)) error {
 	am := a.am
+	am.saveMu.Lock()
+	defer am.saveMu.Unlock()
 	am.mu.Lock()
-	next := am.disk
+	next, dirty := am.disk, am.diskDirty
 	am.mu.Unlock()
 	before := next
 	change(&next)
-	if next == before {
+	if !dirty && reflect.DeepEqual(next, before) {
 		return nil
 	}
 	next.Version, next.NodeID, next.UpdatedAt = autoStateSchemaVersion, a.cfg.NodeID, a.now().UTC()
@@ -392,19 +384,29 @@ func (a *Agent) autoSave(change func(*autoStateDisk)) error {
 	if err == nil {
 		err = writeFileAtomic(am.path, append(data, '\n'), 0o600)
 	}
-	if err != nil {
+	// The memory copy is the truth whatever the write did (m1 of the third
+	// review); a failed write is tried again with the next change.
+	am.mu.Lock()
+	am.disk = next
+	am.diskDirty = err != nil && !errors.Is(err, errNotDurable)
+	if err == nil {
+		am.diskErr = nil
+	}
+	am.mu.Unlock()
+	switch {
+	case errors.Is(err, errNotDurable):
+		// In place, but perhaps not durable (m3): counts as written.
+		a.warn.set(wAutoState, "the auto-mode state file was written, but its directory could not be synced: "+err.Error())
+		return nil
+	case err != nil:
 		a.warn.set(wAutoState, "cannot write the auto-mode state file: "+err.Error())
 		return err
 	}
-	am.mu.Lock()
-	am.disk = next
-	am.diskErr = nil
-	am.mu.Unlock()
 	a.warn.clear(wAutoState)
 	return nil
 }
 
-// autoNoteHighest raises the recorded highest epoch to e.
-func (a *Agent) autoNoteHighest(e uint64) {
-	_ = a.autoSave(func(s *autoStateDisk) { s.Highest = max(s.Highest, e) })
+// autoNoteSeen records an epoch read in the store's leader record.
+func (a *Agent) autoNoteSeen(e uint64) {
+	_ = a.autoSave(func(s *autoStateDisk) { s.Seen = max(s.Seen, e) })
 }

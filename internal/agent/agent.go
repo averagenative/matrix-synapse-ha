@@ -55,6 +55,10 @@ type Deps struct {
 	Logger *slog.Logger
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+	// BootClock reads the machine's boot ID and its boot clock, which every
+	// process of one boot shares (auto mode keeps a claim's wait across agent
+	// restarts with it); nil reads them from /proc.
+	BootClock func() (bootID string, uptime time.Duration, err error)
 	// TickInterval is the reconcile period; zero means DefaultTickInterval.
 	TickInterval time.Duration
 	// DeclareDownWindow is how long promote keeps trying to reach a peer
@@ -95,6 +99,7 @@ type Agent struct {
 	cfg  config.Config
 	log  *slog.Logger
 	now  func() time.Time
+	boot func() (string, time.Duration, error)
 	tick time.Duration
 	// downWindow: see Deps.DeclareDownWindow.
 	downWindow time.Duration
@@ -336,6 +341,10 @@ func NewWithDeps(d Deps) (*Agent, error) {
 	if now == nil {
 		now = time.Now
 	}
+	boot := d.BootClock
+	if boot == nil {
+		boot = procBootClock
+	}
 	tick := d.TickInterval
 	if tick <= 0 {
 		tick = DefaultTickInterval
@@ -348,6 +357,7 @@ func NewWithDeps(d Deps) (*Agent, error) {
 		cfg:         d.Config,
 		log:         log.With("node", d.Config.NodeID),
 		now:         now,
+		boot:        boot,
 		tick:        tick,
 		downWindow:  downWindow,
 		lead:        d.Leadership,

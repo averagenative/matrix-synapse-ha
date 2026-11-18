@@ -151,6 +151,13 @@ const conmonGrowthLimit = 40
 // fails the scenario when the peak exceeds the start by more than
 // conmonGrowthLimit. Only on Podman; elsewhere it does nothing.
 func (c *autoCluster) watchConmon(scenario string) func() {
+	return c.watchConmonLimit(scenario, conmonGrowthLimit)
+}
+
+// watchConmonLimit is watchConmon with another limit, for a scenario that
+// keeps Postgres down inside both data nodes' running containers, where the
+// monitor's own retries add helpers at the rate monitor_test.go documents.
+func (c *autoCluster) watchConmonLimit(scenario string, limit int) func() {
 	if c.e.a.h.cli != "podman" {
 		return func() {}
 	}
@@ -180,8 +187,8 @@ func (c *autoCluster) watchConmon(scenario string) func() {
 		close(stop)
 		<-done
 		end := count()
-		c.reportf("%s: conmon helper processes: %d at the start, peak %d, %d at the end (limit +%d)", scenario, start, peak, end, conmonGrowthLimit)
-		if peak-start > conmonGrowthLimit {
+		c.reportf("%s: conmon helper processes: %d at the start, peak %d, %d at the end (limit +%d)", scenario, start, peak, end, limit)
+		if peak-start > limit {
 			c.t().Errorf("%s: %d more conmon helper processes than at the start (%d to %d); something execs into containers in a loop",
 				scenario, peak-start, start, peak)
 		}

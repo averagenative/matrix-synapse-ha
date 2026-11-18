@@ -86,7 +86,7 @@ func TestCheckMaterialStaleEtcdCopies(t *testing.T) {
 	if err := Init(cfg, testNow); err != nil {
 		t.Fatal(err)
 	}
-	if f, ok := finding(CheckMaterial(cfg, testNow.Add(time.Hour)), "etcd copies"); !ok || !f.OK {
+	if f, ok := finding(CheckMaterial(cfg, testNow.Add(time.Hour)), "certificate copies"); !ok || !f.OK {
 		t.Fatalf("fresh copies: %+v", f)
 	}
 	for _, file := range []string{FileCACert, FileCert, FileKey} {
@@ -97,7 +97,7 @@ func TestCheckMaterialStaleEtcdCopies(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { _ = os.WriteFile(p, orig, 0o600) }()
-			f, _ := finding(CheckMaterial(cfg, testNow.Add(time.Hour)), "etcd copies")
+			f, _ := finding(CheckMaterial(cfg, testNow.Add(time.Hour)), "certificate copies")
 			if f.OK || !strings.Contains(f.Detail, "etcd/"+file) || !strings.Contains(f.Detail, "synha auto render") {
 				t.Errorf("a stale %s: %+v", file, f)
 			}

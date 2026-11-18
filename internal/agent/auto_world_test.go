@@ -46,6 +46,13 @@ type autoWorld struct {
 	patroni map[string]*fakePatroni
 	// hangHealth makes a node's Synapse health check wait for its context.
 	hangHealth map[string]*atomic.Bool
+	// healthDelay is how long a failing health check takes on the world
+	// clock, as the HTTP client's timeout does when Synapse does not answer.
+	healthDelay atomic.Int64
+	// bootID is the machines' boot ID (one for all nodes; a test changes it
+	// for a reboot), and bootAt when that boot began on the world clock.
+	bootID string
+	bootAt time.Time
 	// dcs is Patroni's dynamic configuration in the store, and patches the
 	// changes the agents wrote.
 	dcs     patroni.DynamicConfig
@@ -57,7 +64,23 @@ func newAutoWorld(t *testing.T) *autoWorld {
 	aw := &autoWorld{world: newWorld(t), patroni: map[string]*fakePatroni{}, hangHealth: map[string]*atomic.Bool{},
 		dcs: patroni.DynamicConfig{TTL: 30, LoopWait: 10, RetryTimeout: 10, MaximumLagOnFailover: 16 << 20}}
 	aw.etcd = newFakeEtcd(aw)
+	aw.bootID, aw.bootAt = "boot-1", aw.clock.now().Add(-time.Hour)
 	return aw
+}
+
+// bootClock is the agents' boot clock on the world clock.
+func (aw *autoWorld) bootClock() (string, time.Duration, error) {
+	aw.mu.Lock()
+	id, at := aw.bootID, aw.bootAt
+	aw.mu.Unlock()
+	return id, aw.clock.now().Sub(at), nil
+}
+
+// reboot gives the machines a new boot: the boot clock starts again.
+func (aw *autoWorld) reboot() {
+	aw.mu.Lock()
+	defer aw.mu.Unlock()
+	aw.bootID, aw.bootAt = aw.bootID+"'", aw.clock.now()
 }
 
 // autoConfig makes cfg an auto-mode (or witness) node of the test cluster.
@@ -194,6 +217,7 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 		if n.fake.Running("synapse") && !n.unhealthy.Load() {
 			return nil
 		}
+		aw.clock.advance(time.Duration(aw.healthDelay.Load()))
 		return errors.New("synapse is not answering")
 	}), synapse.Options{
 		Ref:            engine.Ref{Name: "synapse"},
@@ -213,6 +237,7 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 		Config:      n.cfg,
 		Logger:      log,
 		Now:         aw.clock.now,
+		BootClock:   aw.bootClock,
 		Leadership:  n.lead,
 		Engine:      n.eng,
 		Gate:        n.gate,
@@ -403,6 +428,8 @@ type fakePatroni struct {
 	err, statusErr, lockErr error
 	// hang makes every call wait for its context.
 	hang bool
+	// askDelay is how long GET /leader takes on the world clock.
+	askDelay time.Duration
 	// lag is how far behind this member is when it is a replica.
 	lag int64
 	// absent leaves the member out of every cluster view.
@@ -454,7 +481,9 @@ func (p *fakePatroni) Leader(ctx context.Context) (patroni.LeaderAnswer, error) 
 	if which == nil {
 		which = p.lockErr
 	}
+	delay := p.askDelay
 	p.mu.Unlock()
+	p.aw.clock.advance(delay)
 	if err := p.enter(ctx, which); err != nil {
 		return patroni.LeaderAnswer{}, err
 	}
@@ -636,6 +665,34 @@ type fakeEtcd struct {
 	// patroniCut: the node's Patroni cannot reach the store (clientDown is
 	// the agent's own access).
 	patroniCut map[string]bool
+	// clusterID is the etcd cluster's ID; memberCluster overrides it for a
+	// member's status, and answers for the cluster that answers a node's
+	// requests (a member of another cluster). expect is what each node's
+	// client was told to accept (SetCluster).
+	clusterID     uint64
+	memberCluster map[string]uint64
+	answers       map[string]uint64
+	expect        map[string]uint64
+}
+
+// recreate is etcd coming back empty as a new cluster with ID id.
+func (e *fakeEtcd) recreate(id uint64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.kv, e.clusterID = map[string]fakeKV{}, id
+}
+
+// answering is the cluster that answers node, and mismatch the error of a
+// client told to expect another one. e.mu is held.
+func (e *fakeEtcd) mismatchLocked(node string) (uint64, error) {
+	got := e.clusterID
+	if id, ok := e.answers[node]; ok {
+		got = id
+	}
+	if want := e.expect[node]; want != 0 && want != got {
+		return got, &etcdgw.ClusterMismatchError{Endpoint: "https://10.0.0.3:2379", Want: want, Got: got}
+	}
+	return got, nil
 }
 
 // setLock makes the store's Patroni lock name holder ("" for none) until
@@ -674,7 +731,8 @@ func (e *fakeEtcd) lockLocked() (string, time.Duration) {
 func newFakeEtcd(aw *autoWorld) *fakeEtcd {
 	return &fakeEtcd{aw: aw, kv: map[string]fakeKV{}, clientDown: map[string]bool{},
 		putFaults: map[string][]string{}, memberDown: map[string]bool{}, lockTTL: 25 * time.Second, ttlDown: map[string]bool{},
-		patroniCut: map[string]bool{}}
+		patroniCut: map[string]bool{}, clusterID: 7001, memberCluster: map[string]uint64{}, answers: map[string]uint64{},
+		expect: map[string]uint64{}}
 }
 
 func (e *fakeEtcd) client(node string) EtcdClient { return etcdFor{e: e, node: node} }
@@ -719,8 +777,15 @@ func (e *fakeEtcd) wipe() {
 	e.kv = map[string]fakeKV{}
 }
 
-// record returns the leader record, or a zero one.
+// record returns the leader record without its nonce, or a zero one.
 func (e *fakeEtcd) record() leaderRecord {
+	r := e.recordNonce()
+	r.Nonce = ""
+	return r
+}
+
+// recordNonce returns the leader record, or a zero one.
+func (e *fakeEtcd) recordNonce() leaderRecord {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var r leaderRecord
@@ -744,7 +809,7 @@ type etcdFor struct {
 var errStoreDown = errors.New("etcd /v3/kv/range: all 3 endpoints failed: connection refused")
 
 func (c etcdFor) Get(ctx context.Context, key string) ([]byte, int64, bool, error) {
-	kvs, err := c.GetKeys(ctx, key)
+	kvs, _, err := c.GetKeysAt(ctx, key)
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -755,22 +820,32 @@ func (c etcdFor) Get(ctx context.Context, key string) ([]byte, int64, bool, erro
 // lockLease is the lease ID the fake lock carries.
 const fakeLockLease = 4242
 
-func (c etcdFor) GetKeys(ctx context.Context, keys ...string) (map[string]etcdgw.KV, error) {
+func (c etcdFor) SetCluster(id uint64) {
+	c.e.mu.Lock()
+	defer c.e.mu.Unlock()
+	c.e.expect[c.node] = id
+}
+
+func (c etcdFor) GetKeysAt(ctx context.Context, keys ...string) (map[string]etcdgw.KV, etcdgw.Header, error) {
 	if hook := c.e.beforeGet; hook != nil {
 		hook(c.node)
 	}
-	out, err := c.getKeys(keys)
+	out, h, err := c.getKeys(keys)
 	if hook := c.e.afterGet; hook != nil && err == nil {
 		hook(c.node)
 	}
-	return out, err
+	return out, h, err
 }
 
-func (c etcdFor) getKeys(keys []string) (map[string]etcdgw.KV, error) {
+func (c etcdFor) getKeys(keys []string) (map[string]etcdgw.KV, etcdgw.Header, error) {
 	c.e.mu.Lock()
 	defer c.e.mu.Unlock()
 	if c.e.clientDown[c.node] {
-		return nil, errStoreDown
+		return nil, etcdgw.Header{}, errStoreDown
+	}
+	id, err := c.e.mismatchLocked(c.node)
+	if err != nil {
+		return nil, etcdgw.Header{}, err
 	}
 	out := map[string]etcdgw.KV{}
 	for _, key := range keys {
@@ -784,7 +859,7 @@ func (c etcdFor) getKeys(keys []string) (map[string]etcdgw.KV, error) {
 			out[key] = etcdgw.KV{Value: append([]byte(nil), kv.val...), ModRevision: kv.mod}
 		}
 	}
-	return out, nil
+	return out, etcdgw.Header{ClusterID: id, Revision: c.e.rev}, nil
 }
 
 func (c etcdFor) LeaseTimeToLive(_ context.Context, id int64) (int64, error) {
@@ -792,6 +867,9 @@ func (c etcdFor) LeaseTimeToLive(_ context.Context, id int64) (int64, error) {
 	defer c.e.mu.Unlock()
 	if c.e.clientDown[c.node] || c.e.ttlDown[c.node] {
 		return 0, errStoreDown
+	}
+	if _, err := c.e.mismatchLocked(c.node); err != nil {
+		return 0, err
 	}
 	h, left := c.e.lockLocked()
 	if id != fakeLockLease || h == "" {
@@ -804,7 +882,19 @@ func (c etcdFor) PutIfRevision(ctx context.Context, key string, value []byte, mo
 	return c.PutIf(ctx, key, value, etcdgw.ModIs(key, modRevision))
 }
 
-func (c etcdFor) PutIf(_ context.Context, key string, value []byte, compares ...etcdgw.Compare) (bool, error) {
+func (c etcdFor) PutIf(ctx context.Context, key string, value []byte, compares ...etcdgw.Compare) (bool, error) {
+	ok, _, err := c.PutIfAt(ctx, key, value, compares...)
+	return ok, err
+}
+
+func (c etcdFor) PutIfAt(_ context.Context, key string, value []byte, compares ...etcdgw.Compare) (bool, etcdgw.Header, error) {
+	ok, err := c.putIf(key, value, compares...)
+	c.e.mu.Lock()
+	defer c.e.mu.Unlock()
+	return ok, etcdgw.Header{ClusterID: c.e.clusterID, Revision: c.e.rev}, err
+}
+
+func (c etcdFor) putIf(key string, value []byte, compares ...etcdgw.Compare) (bool, error) {
 	if hook := c.e.beforePut; hook != nil {
 		hook(c.node)
 	}
@@ -812,6 +902,9 @@ func (c etcdFor) PutIf(_ context.Context, key string, value []byte, compares ...
 	defer c.e.mu.Unlock()
 	if c.e.clientDown[c.node] {
 		return false, errors.New("etcd /v3/kv/txn: all 3 endpoints failed: connection refused")
+	}
+	if _, err := c.e.mismatchLocked(c.node); err != nil {
+		return false, fmt.Errorf("etcd /v3/kv/txn: %w; the write may have been applied in that cluster", err)
 	}
 	var fault string
 	if q := c.e.putFaults[c.node]; len(q) > 0 {
@@ -887,6 +980,10 @@ func (c etcdFor) Status(context.Context) []etcdgw.EndpointStatus {
 		} else {
 			id := strconv.Itoa(i + 1)
 			ep.Reachable, ep.MemberID, ep.LeaderID, ep.Version = true, id, leader, "3.6.0"
+			ep.ClusterID = c.e.clusterID
+			if cid, ok := c.e.memberCluster[m.NodeID]; ok {
+				ep.ClusterID = cid
+			}
 			ep.IsLeader = id == leader
 		}
 		out = append(out, ep)

@@ -43,24 +43,26 @@ func (a *app) autoBootstrapCommand() *cobra.Command {
 type bootstrapState struct {
 	initialized string // Patroni's initialize key, "" if absent
 	initFound   bool
+	initRev     int64 // mod revision of the initialize key, 0 if absent
 	desig       *auto.Designation
 	desigErr    error
+	desigRev    int64 // mod revision of the designation, 0 if absent
 }
 
 func readBootstrapState(ctx context.Context, cfg config.Config, cl *etcdgw.Client) (bootstrapState, error) {
 	var st bootstrapState
-	v, _, found, err := cl.Get(ctx, auto.InitializeKey(cfg.Auto.Cluster))
+	v, rev, found, err := cl.Get(ctx, auto.InitializeKey(cfg.Auto.Cluster))
 	if err != nil {
 		return st, fmt.Errorf("read %s from etcd: %w", auto.InitializeKey(cfg.Auto.Cluster), err)
 	}
-	st.initialized, st.initFound = string(v), found
-	d, _, found, err := cl.Get(ctx, auto.BootstrapKey(cfg.Auto.Cluster))
+	st.initialized, st.initFound, st.initRev = string(v), found, rev
+	d, rev, found, err := cl.Get(ctx, auto.BootstrapKey(cfg.Auto.Cluster))
 	if err != nil {
 		return st, fmt.Errorf("read %s from etcd: %w", auto.BootstrapKey(cfg.Auto.Cluster), err)
 	}
 	if found {
 		des, err := auto.ParseDesignation(d)
-		st.desig, st.desigErr = &des, err
+		st.desig, st.desigErr, st.desigRev = &des, err, rev
 	}
 	return st, nil
 }
@@ -88,16 +90,16 @@ func writeDesignation(ctx context.Context, cfg config.Config, cl *etcdgw.Client,
 			"starting its Patroni container", auto.InitializeKey(cfg.Auto.Cluster), st.initialized)
 	}
 	key := auto.BootstrapKey(cfg.Auto.Cluster)
-	if st.desig != nil {
-		if st.desigErr == nil && st.desig.Node != d.Node && !st.desig.Expired(now) {
-			return fmt.Errorf("%s is designated already (%s, until %s); run `synha auto bootstrap clear` first if that is wrong",
-				st.desig.Node, st.desig.Mode, st.desig.Expires)
-		}
-		if _, err := cl.Delete(ctx, key); err != nil {
-			return fmt.Errorf("replace the old designation: %w", err)
-		}
+	if st.desig != nil && st.desigErr == nil && st.desig.Node != d.Node && !st.desig.Expired(now) {
+		return fmt.Errorf("%s is designated already (%s, until %s); run `synha auto bootstrap clear` first if that is wrong",
+			st.desig.Node, st.desig.Mode, st.desig.Expires)
 	}
-	ok, err := cl.PutIfAbsent(ctx, key, d.Marshal(), auto.InitializeKey(cfg.Auto.Cluster))
+	// One transaction: the designation replaces exactly the one read above
+	// (or none), and only while the cluster does not exist. Two runs on
+	// different nodes cannot both succeed.
+	ok, err := cl.PutIfModRevisions(ctx, key, d.Marshal(), map[string]int64{
+		key: st.desigRev, auto.InitializeKey(cfg.Auto.Cluster): 0,
+	})
 	if err != nil {
 		return fmt.Errorf("write the designation: %w", err)
 	}
@@ -109,6 +111,7 @@ func writeDesignation(ctx context.Context, cfg config.Config, cl *etcdgw.Client,
 
 func (a *app) bootstrapNewCommand() *cobra.Command {
 	var ttl time.Duration
+	var otherDown bool
 	cmd := &cobra.Command{
 		Use:   "new",
 		Short: "Let this node create a new, empty cluster",
@@ -126,9 +129,21 @@ func (a *app) bootstrapNewCommand() *cobra.Command {
 			}
 			ctx, cancel := context.WithTimeout(cmd.Context(), time.Minute)
 			defer cancel()
-			if _, state, _ := agent.OpenLocalPostgres(ctx, cfg, auto.Secrets{}); state == agent.LocalPostgresRunning {
-				return errors.New("a Postgres container is running here: if it holds data, this is not a new cluster. " +
-					"For a cluster that moves from manual mode use `synha auto bootstrap adopt` on its leader")
+			waiting, err := localPostgresAnswers(ctx, cfg)
+			if err != nil {
+				return err
+			}
+			other := askOtherDataNode(ctx, cfg)
+			switch {
+			case other.known && other.running:
+				return fmt.Errorf("%s runs a Postgres with data (it answers as %s): this is not a new cluster. After etcd lost its "+
+					"data use `synha auto bootstrap restore` on the node with the newest data; for a cluster that moves from "+
+					"manual mode use `synha auto bootstrap adopt` on its leader. Nothing was changed",
+					other.node, map[bool]string{true: "a primary", false: "a replica"}[other.writable])
+			case !other.known && other.node != "" && !otherDown:
+				return fmt.Errorf("could not ask %s whether it runs a Postgres with data (%s at %s: %v). In a new cluster its "+
+					"agent runs from step 2 of the bring-up. Fix that, or, if %s is down for certain, run again with "+
+					"--other-node-down. Nothing was changed", other.node, other.node, other.address, other.err, other.node)
 			}
 			cl, err := etcdClient(cfg, etcdCheckTimeout)
 			if err != nil {
@@ -144,13 +159,41 @@ func (a *app) bootstrapNewCommand() *cobra.Command {
 			}
 			out := &printer{w: cmd.OutOrStdout()}
 			out.f("Designated %s to create a new database, until %s.\n", self.NodeID, d.Expires)
-			out.f("Next: start the Patroni container here (`compose up -d postgres`), wait for `synha auto check --patroni` " +
-				"to show role primary, create the Synapse database (README), then start Patroni on the other data node.\n")
+			if waiting {
+				out.f("This node's Patroni container waits in its start guard; it starts Patroni within a few seconds. " +
+					"Wait for `synha auto check --patroni` to show role primary, create the Synapse database (README), then " +
+					"start Patroni on the other data node.\n")
+			} else {
+				out.f("Next: start the Patroni container here (`compose up -d postgres`), wait for `synha auto check --patroni` " +
+					"to show role primary, create the Synapse database (README), then start Patroni on the other data node.\n")
+			}
 			return out.err
 		},
 	}
 	cmd.Flags().DurationVar(&ttl, "for", auto.DefaultDesignationTTL, "how long the designation stays valid")
+	cmd.Flags().BoolVar(&otherDown, "other-node-down", false, "go on although the other data node's agent cannot be asked (only when it is down for certain)")
 	return cmd
+}
+
+// localPostgresAnswers looks at this node's Postgres container before a new
+// cluster is designated. A container in which no Postgres answers is the
+// Patroni image waiting in its start guard (the guard then checks that the
+// data directory is empty): waiting is true and there is no error. A Postgres
+// that answers holds data, so this is not a new cluster.
+func localPostgresAnswers(ctx context.Context, cfg config.Config) (waiting bool, err error) {
+	pg, state, _ := agent.OpenLocalPostgres(ctx, cfg, auto.Secrets{})
+	if state != agent.LocalPostgresRunning {
+		return false, nil
+	}
+	defer pg.Close()
+	qctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if _, qerr := pg.InRecovery(qctx); qerr != nil {
+		return true, nil
+	}
+	return false, errors.New("a Postgres answers in this node's Postgres container, so it holds data: this is not a new cluster. " +
+		"For a cluster that moves from manual mode use `synha auto bootstrap adopt` on its leader; after etcd lost its data use " +
+		"`synha auto bootstrap restore`. Nothing was changed")
 }
 
 func (a *app) bootstrapAdoptCommand() *cobra.Command {
@@ -268,7 +311,7 @@ func (a *app) bootstrapAdoptCommand() *cobra.Command {
 func (a *app) bootstrapRestoreCommand() *cobra.Command {
 	var ttl time.Duration
 	var sysid string
-	var yes bool
+	var yes, otherDown bool
 	cmd := &cobra.Command{
 		Use:   "restore --sysid ID",
 		Short: "After etcd lost its data: let this node create the cluster again from its data",
@@ -276,7 +319,8 @@ func (a *app) bootstrapRestoreCommand() *cobra.Command {
 			"the primary, so no data directory is a primary's and `adopt` cannot be used. Compare the data nodes first: " +
 			"each waiting Patroni container logs its data directory's system identifier, timeline and latest checkpoint " +
 			"(`compose logs --tail 20 postgres`). Run this on the node with the newest data, with its system identifier. " +
-			"It refuses while etcd holds a cluster and while the other data node reports a writable Postgres.",
+			"It refuses while etcd holds a cluster or synha's leader record, while the other data node reports a writable " +
+			"Postgres, and when the other data node's agent cannot be asked, unless --other-node-down says it is down.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, self, err := a.loadAuto(config.RoleData)
@@ -305,9 +349,27 @@ func (a *app) bootstrapRestoreCommand() *cobra.Command {
 			if in, state, err := agent.InspectLocalPostgres(ctx, cfg, secrets); err == nil && state == agent.LocalPostgresRunning && !in.InRecovery {
 				return errors.New("this node's Postgres runs as a primary: this is a migration, not a restore; use `synha auto bootstrap adopt`")
 			}
-			if writable, who := otherNodeWritable(ctx, cfg); writable {
+			if v, _, found, err := cl.Get(ctx, auto.LeaderRecordKey(cfg.Auto.Cluster)); err != nil {
+				return fmt.Errorf("read synha's leader record: %w", err)
+			} else if found {
+				return fmt.Errorf("etcd holds synha's leader record (%s): this etcd did not lose its data, so this is not a restore. "+
+					"Run `synha status` on both data nodes; nothing was changed", strings.TrimSpace(string(v)))
+			}
+			if lost, err := a.localStoreLost(ctx); err == nil && lost != "" {
+				return fmt.Errorf("this node's agent holds the coordination store as lost (%s) and keeps Postgres stopped. "+
+					"Acknowledge the new etcd first, on both data nodes: `synha auto accept-store`, then start Postgres "+
+					"(`compose start postgres`) as the runbook says; nothing was changed", lost)
+			}
+			other := askOtherDataNode(ctx, cfg)
+			switch {
+			case other.known && other.writable:
 				return fmt.Errorf("%s reports a writable Postgres: a primary still runs there. Restoring here would make a second "+
-					"one; nothing was changed", who)
+					"one; nothing was changed", other.node)
+			case !other.known && !otherDown:
+				return fmt.Errorf("could not ask %s whether its Postgres accepts writes (%s: %v). Restoring while a primary still "+
+					"runs there makes a second primary. Fix the connection and run again, or, only if %s is down for certain "+
+					"(powered off, or its Postgres container stopped), run again with --other-node-down; nothing was changed",
+					other.node, other.address, other.err, other.node)
 			}
 			if !yes {
 				in := cmd.InOrStdin()
@@ -316,6 +378,11 @@ func (a *app) bootstrapRestoreCommand() *cobra.Command {
 					"identifier %s) and become the primary. Any write that only the other data node has is lost when it "+
 					"rejoins. Use it only after etcd lost its data and when this node has the newest data (higher timeline, "+
 					"then later checkpoint). Continue?", self.NodeID, sysid)
+				if !other.known {
+					prompt = fmt.Sprintf("%s could NOT be asked whether its Postgres accepts writes (%v). You state that it is "+
+						"down. If its Postgres in fact runs as a primary, restoring here makes a second primary, and the writes "+
+						"on one of the two are lost when they meet. %s", other.node, other.err, prompt)
+				}
 				if err := c.Confirm(prompt, "--yes"); err != nil {
 					return err
 				}
@@ -335,35 +402,62 @@ func (a *app) bootstrapRestoreCommand() *cobra.Command {
 	cmd.Flags().StringVar(&sysid, "sysid", "", "the system identifier of this node's data directory, as the guard logged it")
 	cmd.Flags().DurationVar(&ttl, "for", auto.DefaultDesignationTTL, "how long the designation stays valid")
 	cmd.Flags().BoolVar(&yes, "yes", false, "do not ask for confirmation")
+	cmd.Flags().BoolVar(&otherDown, "other-node-down", false, "go on although the other data node's agent cannot be asked; only when that node is down for certain")
 	return cmd
 }
 
-// otherNodeWritable asks the other data node's agent whether its Postgres
-// accepts writes. An unreachable node reports nothing.
-func otherNodeWritable(ctx context.Context, cfg config.Config) (bool, string) {
+// otherNode is what the other data node's agent said about its Postgres.
+type otherNode struct {
+	node, address string
+	// known is false when the agent could not be asked: no answer, a
+	// refusal (a token that does not match, for example), or an answer from
+	// another node. Then running and writable say nothing.
+	known             bool
+	running, writable bool
+	// epoch is the other agent's own epoch, the floor it knows.
+	epoch uint64
+	err   error
+}
+
+// askOtherDataNode asks the other data node's agent, over its peer API with
+// the cluster token, whether its Postgres runs and accepts writes.
+func askOtherDataNode(ctx context.Context, cfg config.Config) otherNode {
 	other, ok := cfg.OtherData()
 	if !ok {
-		return false, ""
+		return otherNode{err: errors.New("auto.members lists no other data node")}
 	}
-	tok, _ := auto.ReadSecretFile(cfg.ClusterTokenFile)
-	addr := ""
+	o := otherNode{node: other.NodeID}
+	tok, err := auto.ReadSecretFile(cfg.ClusterTokenFile)
+	switch {
+	case err != nil:
+		o.err = fmt.Errorf("read the cluster token to ask with: %w", err)
+		return o
+	case tok == "":
+		o.err = fmt.Errorf("this node has no cluster token to ask with: %s is missing or empty", cfg.ClusterTokenFile)
+		return o
+	}
 	if p, err := agent.NewPeerRegistry(cfg.StateDir).Load(); err == nil && p != nil && p.NodeID == other.NodeID {
-		addr = p.APIAddress
+		o.address = p.APIAddress
 	}
-	if addr == "" {
+	if o.address == "" {
 		port := "7480"
 		if _, pt, err := net.SplitHostPort(cfg.Listen.Peer); err == nil && pt != "" {
 			port = pt
 		}
-		addr = net.JoinHostPort(other.Address, port)
+		o.address = net.JoinHostPort(other.Address, port)
 	}
 	cctx, cancel := context.WithTimeout(ctx, cfg.Peer.Timeout)
 	defer cancel()
-	st, err := api.NewPeerClient(addr, tok, cfg.Peer.Timeout).State(cctx)
-	if err != nil {
-		return false, ""
+	st, err := api.NewPeerClient(o.address, tok, cfg.Peer.Timeout).State(cctx)
+	switch {
+	case err != nil:
+		o.err = err
+	case st.NodeID != other.NodeID:
+		o.err = fmt.Errorf("the agent at %s is %q, not %s", o.address, st.NodeID, other.NodeID)
+	default:
+		o.known, o.running, o.writable, o.epoch = true, st.PostgresRunning || st.PostgresWritable, st.PostgresWritable, st.Epoch
 	}
-	return st.PostgresWritable, other.NodeID
+	return o
 }
 
 func (a *app) bootstrapShowCommand() *cobra.Command {

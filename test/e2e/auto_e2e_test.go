@@ -55,9 +55,11 @@ func TestE2EAutoFailover(t *testing.T) {
 		{"BringUp", c.bringUp},
 		{"PlannedSwitchover", c.plannedSwitchover},
 		{"AgentBlip", c.agentBlip},
+		{"AgentRestartOnLeader", c.agentRestartOnLeader},
 		{"PatroniSwitchoverBehindOurBack", c.patroniSwitchoverBehindOurBack},
 		{"LeaderSiteLost", c.leaderSiteLost},
 		{"OldLeaderReturns", c.oldLeaderReturns},
+		{"TakeoverWaitAgentRestart", c.takeoverWaitAgentRestart},
 		{"StandbySiteLost", c.standbySiteLost},
 		{"WitnessLost", c.witnessLost},
 		{"LeaderIsolated", c.leaderIsolated},
@@ -99,6 +101,9 @@ type autoCluster struct {
 	// the scenario that accounted for them.
 	excused map[string]string
 	summary []string
+	// beforeEtcd, when set, runs before each etcd container of the cluster
+	// is created (a suite's change to etcd.env).
+	beforeEtcd func(n *node)
 }
 
 func (c *autoCluster) t() *testing.T { return c.e.t }
@@ -147,7 +152,7 @@ func (c *autoCluster) bringUp() {
 		t.Fatalf("a second auto init must be refused:\n%s", r)
 	}
 	a.composeMust("restart", svcAgent)
-	a.upLinked(svcEtcd)
+	c.etcdUp(a)
 
 	// 2. The second data node.
 	b.prepareAuto()
@@ -179,7 +184,7 @@ func (c *autoCluster) bringUp() {
 		t.Fatalf("a used join token must be refused:\n%s", r)
 	}
 	b.composeMust("restart", svcAgent)
-	b.upLinked(svcEtcd)
+	c.etcdUp(b)
 
 	// 3. The witness.
 	w.prepareAuto()
@@ -190,7 +195,7 @@ func (c *autoCluster) bringUp() {
 		t.Fatalf("unexpected witness init output:\n%s", r)
 	}
 	w.composeMust("restart", svcAgent)
-	w.upLinked(svcEtcd)
+	c.etcdUp(w)
 	if r := w.cliExecMust(svcAgent, "sh", "-c", "ls /etc/synha/auto"); strings.Contains(r, "secrets.yaml") || strings.Contains(r, "patroni") {
 		t.Fatalf("the witness received data-node secrets: %s", r)
 	}
@@ -280,6 +285,15 @@ func (c *autoCluster) bringUp() {
 	c.wl = startWorkload(c.e, c.mx, c.room)
 	c.wl.waitAcked(time.Minute, time.Now(), 25, "the workload runs through the leader")
 	c.reportf("BringUp: %s leads at epoch 1, %s streams, the witness sees 3 of 3 etcd members", a, b)
+}
+
+// etcdUp creates and starts the node's etcd container on the link, after
+// the suite's hook.
+func (c *autoCluster) etcdUp(n *node) {
+	if c.beforeEtcd != nil {
+		c.beforeEtcd(n)
+	}
+	n.upLinked(svcEtcd)
 }
 
 // cliExecMust runs a command in a container through the CLI and returns its
@@ -559,6 +573,8 @@ func (c *autoCluster) leaderSiteLost() {
 	writable, _ := first(func() []time.Time { b, _ := c.e.mon.writableSince(nw, killed); return b }())
 	c.reportf("LeaderSiteLost: after the power cut at %s: %s writable %s, Synapse started %s, healthy %s, /leader 200 %s (epoch %d)",
 		old, nw, since(killed, writable), since(killed, synStart), since(killed, f.health), since(killed, f.leader), st.Node.Epoch)
+	// The old leader could not release its record: the takeover waits (D32 rule 3).
+	c.checkTakeoverWait("LeaderSiteLost", nw, killed, synStart)
 
 	ws := c.w.mustStatus()
 	if rec := ws.Auto.LeaderRecord; rec == nil || rec.Node != nw.id || rec.Epoch != c.epoch {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
+	"github.com/averagenative/matrix-synapse-ha/internal/serve"
 	"github.com/averagenative/matrix-synapse-ha/internal/version"
 )
 
@@ -49,6 +50,10 @@ type AutoStatus struct {
 	Fence *PostgresFenceStatus `json:"fence,omitempty"`
 	// PatroniConfig is the check of Patroni's dynamic configuration (D22).
 	PatroniConfig *PatroniConfigStatus `json:"patroni_config,omitempty"`
+	// EtcdClusterID is the etcd cluster this data node confirmed, and
+	// StoreLost why it holds the store as lost (auto_store.go).
+	EtcdClusterID string `json:"etcd_cluster_id,omitempty"`
+	StoreLost     string `json:"store_lost,omitempty"`
 }
 
 // LeaseStatus is the serving lease of a data node.
@@ -157,6 +162,9 @@ type autoFacts struct {
 	lockHolder string
 	// waitLeft is the rest of a claim's wait.
 	waitLeft time.Duration
+	// replica says how this data node, a replica, falls short of streaming
+	// from the leader; "" when it streams or is not a replica.
+	replica string
 	// extra problems (Patroni's configuration).
 	extra []string
 }
@@ -199,6 +207,9 @@ func autoProblems(f autoFacts) []string {
 	if f.lockKnown && f.lockHolder == "" && (!f.quorumKnown || f.quorum.HasQuorum) {
 		add("no member holds the leader lock, so nothing serves the homeserver")
 	}
+	if f.replica != "" && !f.witness {
+		add("%s", f.replica)
+	}
 	return append(out, f.extra...)
 }
 
@@ -209,10 +220,12 @@ func (a *Agent) autoCachedFacts() autoFacts {
 	announced := a.announced
 	a.mu.Unlock()
 	am := a.am
+	now := a.queryClock()
 	am.mu.Lock()
 	defer am.mu.Unlock()
+	st := am.sm.Status(now)
 	return autoFacts{witness: am.witness, materialErr: am.loadErr, view: am.view,
-		confirmed: am.term.confirmed, epochWhy: am.term.why,
+		confirmed: st.Standing == "active", epochWhy: st.Why, waitLeft: st.WaitLeft,
 		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, announced: announced}
 }
 
@@ -341,18 +354,17 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		ei := a.eng.Info()
 		n.Engine = EngineStatus{Kind: ei.Kind, Version: ei.Version, Socket: ei.Socket, Rootless: ei.Rootless}
 
-		am.mu.Lock()
-		t, floor := am.term, am.floorLocked()
-		am.mu.Unlock()
-		as.Epoch = &AutoEpochStatus{Confirmed: t.confirmed, Epoch: st.Epoch, Floor: floor}
-		if !t.confirmed {
-			as.Epoch.Reason = t.why
-			if !t.active {
+		ss := a.serveStatus()
+		confirmed := ss.Standing == "active"
+		as.Epoch = &AutoEpochStatus{Confirmed: confirmed, Epoch: st.Epoch, Floor: ss.Floor}
+		if !confirmed {
+			as.Epoch.Reason = ss.Why
+			if view.asked && !view.leader {
 				as.Epoch.Reason = "this node does not hold the leader lock"
 			}
 		}
-		f.confirmed, f.epochWhy = t.confirmed, t.why
-		as.Lease, f.waitLeft = a.leaseStatus()
+		f.confirmed, f.epochWhy = confirmed, ss.Why
+		as.Lease, f.waitLeft = a.leaseStatus(ss), ss.WaitLeft
 		as.Fence = a.fenceStatus(view)
 		as.PatroniConfig, f.extra = a.patroniConfigStatus()
 		if pc != nil {
@@ -362,6 +374,12 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 				f.lockKnown, f.lockHolder = true, cl.Leader
 			}
 			as.PromotionWithheld = a.promotionWithheld(cl, clErr, f)
+			f.replica = replicaNotStreaming(a.cfg.NodeID, view, cl, clErr, snap)
+			if w := replicaLagWarning(a.cfg.NodeID, a.cfg.Auto.Patroni.MaximumLagOnFailover, view, cl, clErr); w != "" {
+				a.warn.set(wAutoReplica, w)
+			} else {
+				a.warn.clear(wAutoReplica)
+			}
 		}
 		if as.PromotionWithheld != "" {
 			a.warn.set(wAutoLock, as.PromotionWithheld)
@@ -373,6 +391,15 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		}
 	}
 	r.Problems = autoProblems(f)
+	if why := a.storeLostWhy(); why != "" {
+		as.StoreLost = why
+		r.Problems = append([]string{storeLostMessage(why)}, r.Problems...)
+	}
+	if !witness {
+		a.am.mu.Lock()
+		as.EtcdClusterID = a.am.disk.EtcdCluster
+		a.am.mu.Unlock()
+	}
 	if !witness && snap.err != nil {
 		r.Problems = append(r.Problems, "cannot read Postgres status: "+snap.err.Error())
 	}
@@ -381,28 +408,74 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 	return r
 }
 
-// leaseStatus is the serving lease's part of status.
-func (a *Agent) leaseStatus() (*LeaseStatus, time.Duration) {
-	am := a.am
-	am.mu.Lock()
-	l := am.lease
-	am.mu.Unlock()
-	now, budget := a.now(), a.stopBudget()
-	ls := &LeaseStatus{Epoch: l.epoch, Length: a.cfg.Auto.ServeLease.String(), Revoked: l.revoked}
-	if l.epoch == 0 {
-		return ls, 0
+// replicaNotStreaming says when this data node is a replica of the leader in
+// Patroni's view whose Postgres runs in recovery without streaming from it.
+// Such a replica cannot take over, and when the WAL it needs was removed from
+// the leader it never catches up by itself, while everything else looks
+// healthy. "" otherwise.
+func replicaNotStreaming(self string, v patroniView, cl patroni.Cluster, clErr error, snap pgSnapshot) string {
+	if !v.asked || v.err != nil || v.leader || !isReplicaRole(v.status.Role) ||
+		clErr != nil || cl.Leader == "" || cl.Leader == self {
+		return ""
 	}
-	over, _ := l.over(now, budget)
-	ls.Valid = !over
-	ls.ConfirmedAgo = now.Sub(l.confirmedAt).Round(100 * time.Millisecond).String()
-	if !over {
-		ls.StopIn = l.stopAt(budget).Sub(now).Round(100 * time.Millisecond).String()
+	s := snap.status
+	if snap.err != nil || !s.Running || !s.InRecovery || s.Streaming {
+		return ""
 	}
-	w := l.waitLeft(now)
-	if w > 0 {
-		ls.WaitLeft = w.Round(100 * time.Millisecond).String()
+	state, lag := "not in Patroni's view", "lag unknown"
+	if m, ok := findMember(cl, self); ok {
+		if m.State == "streaming" {
+			return ""
+		}
+		state = "Patroni state " + orDefault(m.State, "unknown")
+		if m.LagBytes >= 0 {
+			lag = fmt.Sprintf("%d bytes behind", m.LagBytes)
+		}
 	}
-	return ls, w
+	return fmt.Sprintf("this node is a replica of %s but does not stream from it (%s, %s), so it cannot take over. "+
+		"If its Postgres log (`compose logs postgres`) says that a requested WAL segment has already been removed, it "+
+		"never catches up by itself: run `synha rejoin` here (runbook \"A replica cannot catch up\")", cl.Leader, state, lag)
+}
+
+// replicaLagWarning is the leader's warning about a replica that is further
+// behind than auto.patroni.maximum_lag_on_failover: Patroni would not promote
+// it, so the cluster has no node to fail over to.
+func replicaLagWarning(self string, maxLag int64, v patroniView, cl patroni.Cluster, clErr error) string {
+	if !v.leader || clErr != nil {
+		return ""
+	}
+	var parts []string
+	for _, m := range cl.Members {
+		if m.Name == self || !isReplicaRole(m.Role) || m.LagBytes < 0 || m.LagBytes <= maxLag {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s is %d bytes behind (state %s)", m.Name, m.LagBytes, orDefault(m.State, "unknown")))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s, more than auto.patroni.maximum_lag_on_failover (%d bytes): Patroni would not promote it, so losing "+
+		"this node stops the homeserver. If it does not catch up, run `synha rejoin` on it (runbook \"A replica cannot catch up\")",
+		strings.Join(parts, "; "), maxLag)
+}
+
+// leaseStatus is the serving lease's part of status, from the machine.
+func (a *Agent) leaseStatus(st serve.Status) *LeaseStatus {
+	ls := &LeaseStatus{Epoch: st.Epoch, Length: a.cfg.Auto.ServeLease.String(), Valid: st.Serving}
+	if st.Standing == "given up" || st.Standing == "released" {
+		ls.Revoked = st.Why
+	}
+	if st.Epoch == 0 {
+		return ls
+	}
+	ls.ConfirmedAgo = st.ConfirmedAgo.Round(100 * time.Millisecond).String()
+	if st.Serving {
+		ls.StopIn = st.StopIn.Round(100 * time.Millisecond).String()
+	}
+	if st.WaitLeft > 0 {
+		ls.WaitLeft = st.WaitLeft.Round(100 * time.Millisecond).String()
+	}
+	return ls
 }
 
 // autoPeerStatus asks the peer agent for its state, as manual status does.

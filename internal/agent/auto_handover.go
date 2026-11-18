@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
+	"github.com/averagenative/matrix-synapse-ha/internal/serve"
 	"github.com/averagenative/matrix-synapse-ha/internal/synapse"
 )
 
@@ -58,14 +59,14 @@ func handoverBlocker(cl patroni.Cluster, err error, member string, maxLag int64)
 // Synapse stays unhealthy here after the configured number of restarts and
 // that node is a streaming replica within the lag limit. It asks at most once
 // per autoHandoverBackoff.
-func (a *Agent) autoHandover(ctx context.Context, pc PatroniClient, ec EtcdClient, gst synapse.Status) {
+func (a *Agent) autoHandover(ctx context.Context, pc PatroniClient, gst synapse.Status) {
 	limit := a.cfg.Auto.Patroni.HandoverAfterRestarts
 	am := a.am
 	am.mu.Lock()
 	if gst.Running && gst.Healthy {
-		am.term.restartBase = gst.Restarts
+		am.handover.restartBase = gst.Restarts
 	}
-	failed := gst.Restarts - am.term.restartBase
+	failed := gst.Restarts - am.handover.restartBase
 	last := am.handover.lastAttempt
 	am.mu.Unlock()
 	failing := failed >= limit && ((gst.Running && !gst.Healthy && gst.ConsecutiveFailures > 0) || (!gst.Running && gst.LastError != ""))
@@ -98,24 +99,19 @@ func (a *Agent) autoHandover(ctx context.Context, pc PatroniClient, ec EtcdClien
 	am.mu.Unlock()
 	a.log.Warn("handing leadership to the other data node: Synapse stays unhealthy here",
 		"to", other.NodeID, "restarts", failed, "last_error", gst.LastError)
-	a.leaseRevoke("handing leadership to " + other.NodeID)
+	// Give the record up, with no claim while Patroni moves the lock; the
+	// machine releases it once Synapse is confirmed stopped (rule 4), so the
+	// other node needs no wait (C7).
+	why := fmt.Sprintf("Synapse stays unhealthy after %d restarts; handing leadership to %s", failed, other.NodeID)
+	a.serveStep(ctx, serve.GiveUp{Why: why, HoldUntil: a.serveClock().Mono + autoHandoverWait})
 	a.cancelSync()
-	stopped := true
-	if gst, err := a.autoStopAndWithdraw(ctx, fmt.Sprintf("Synapse stays unhealthy after %d restarts; handing leadership to %s", failed, other.NodeID)); err != nil {
+	if gst, err := a.autoStopAndWithdraw(ctx, why); err != nil {
 		a.synapseWarnings(gst, err)
 		a.log.Warn("could not stop Synapse before the handover", "error", err)
-		stopped = false
 	}
-	// Pending first: the record is released next, and this node must not
-	// claim it again while Patroni moves the lock.
-	a.autoHandoverPending()
-	if stopped {
-		// Released, the other node starts Synapse without waiting a lease.
-		if sv := a.storeNow(); sv.recordNames(a.cfg.NodeID, a.termEpoch()) {
-			if err := a.releaseRecord(ctx, ec, sv.rec, sv.recRev); err != nil {
-				a.log.Warn("could not mark the leader record released before the handover", "error", err)
-			}
-		}
+	if st := a.serveStatus(); st.Standing != "released" {
+		a.log.Warn("the leader record is not marked released before the handover; the other node waits a serving lease",
+			"standing", st.Standing)
 	}
 	sctx, cancel := context.WithTimeout(ctx, a.switchoverTimeout())
 	err = pc.Switchover(sctx, a.cfg.NodeID, other.NodeID)
@@ -124,30 +120,17 @@ func (a *Agent) autoHandover(ctx context.Context, pc PatroniClient, ec EtcdClien
 	var refused *patroni.APIError
 	switch {
 	case err == nil:
-		a.autoHandoverPending()
 		a.warn.set(wAutoHandover, fmt.Sprintf("Synapse stayed unhealthy after %d restarts, so a handover to %s was requested at %s", failed, other.NodeID, at))
 	case errors.As(err, &refused) && switchoverRefused(refused):
-		a.autoResume("Patroni refused the handover; Synapse is restarted here")
+		a.autoResume(ctx, "Patroni refused the handover; Synapse is restarted here")
 		a.warn.set(wAutoHandover, fmt.Sprintf("Synapse stays unhealthy after %d restarts; Patroni refused the handover to %s at %s (%v), "+
 			"so Synapse is restarted here", failed, other.NodeID, at, err))
 	default:
-		// The request may have reached Patroni: keep Synapse down for a while.
-		a.autoHandoverPending()
+		// The request may have reached Patroni: the hold keeps Synapse down
+		// for a while.
 		a.warn.set(wAutoHandover, fmt.Sprintf("Synapse stayed unhealthy after %d restarts, so a handover to %s was requested at %s; "+
 			"Patroni's answer was lost (%v)", failed, other.NodeID, at, err))
 	}
-}
-
-func (a *Agent) autoHandoverPending() {
-	a.am.mu.Lock()
-	a.am.handover.pendingUntil = a.now().Add(autoHandoverWait)
-	a.am.mu.Unlock()
-}
-
-func (a *Agent) autoHandoverDone() {
-	a.am.mu.Lock()
-	a.am.handover.pendingUntil = time.Time{}
-	a.am.mu.Unlock()
 }
 
 // switchoverRefused tells a refusal (nothing happens) from Patroni's "status
@@ -160,16 +143,6 @@ func switchoverRefused(e *patroni.APIError) bool {
 // 2 x max(10 s, loop_wait) for the result before it answers.
 func (a *Agent) switchoverTimeout() time.Duration {
 	return 2*max(10*time.Second, a.cfg.Auto.Patroni.LoopWait) + 15*time.Second
-}
-
-// termEpoch is the epoch of the current term, 0 when it is not confirmed.
-func (a *Agent) termEpoch() uint64 {
-	a.am.mu.Lock()
-	defer a.am.mu.Unlock()
-	if !a.am.term.confirmed {
-		return 0
-	}
-	return a.am.term.epoch
 }
 
 // --- file sync ---------------------------------------------------------------
@@ -201,18 +174,18 @@ func (a *Agent) autoMayPushLocked() string {
 	if am.witness {
 		return "this node is the witness"
 	}
+	now := a.queryClock()
 	am.mu.Lock()
-	role, t := am.role, am.term
-	pending := a.now().Before(am.handover.pendingUntil)
+	role, st := am.role, am.sm.Status(now)
 	cl, cerr, cat := am.cluster, am.clusterErr, am.clusterAt
 	am.mu.Unlock()
 	switch {
 	case role != autoRoleLeader:
 		return "node is not the lock-holding primary"
-	case !t.confirmed:
-		return "this node's epoch is not confirmed in the store"
-	case pending:
+	case st.Holding:
 		return "a handover to the other data node is in progress"
+	case !st.Serving:
+		return "this node does not serve: " + st.Why
 	case a.syncPaused:
 		return "paused by an operation"
 	case a.peerInfo == nil:

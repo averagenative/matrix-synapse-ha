@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -248,6 +249,80 @@ func (c *Client) PutIfAbsent(ctx context.Context, key string, value []byte, must
 		"success": []any{map[string]any{
 			"request_put": map[string]any{"key": b64([]byte(key)), "value": b64(value)},
 		}},
+	})
+	if err != nil {
+		return false, err
+	}
+	data, err := c.do(ctx, "/v3/kv/txn", reqBody, false)
+	if err != nil {
+		return false, err
+	}
+	var r struct {
+		Succeeded bool `json:"succeeded"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return false, fmt.Errorf("etcd txn: bad response, outcome unknown (re-read the key): %w", err)
+	}
+	return r.Succeeded, nil
+}
+
+// PutIfModRevisions writes key=value in one transaction only if every key in
+// revs still has the given mod revision; 0 means the key must not exist (etcd
+// compares an absent key's revision as 0). ok is false when a compare failed.
+// Like PutIfRevision it is not retried on another endpoint once it may have
+// been sent.
+func (c *Client) PutIfModRevisions(ctx context.Context, key string, value []byte, revs map[string]int64) (ok bool, err error) {
+	keys := make([]string, 0, len(revs))
+	for k := range revs {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	cmps := make([]any, 0, len(keys))
+	for _, k := range keys {
+		cmps = append(cmps, map[string]any{
+			"key": b64([]byte(k)), "result": "EQUAL", "target": "MOD", "mod_revision": strconv.FormatInt(revs[k], 10),
+		})
+	}
+	reqBody, err := json.Marshal(map[string]any{
+		"compare": cmps,
+		"success": []any{map[string]any{
+			"request_put": map[string]any{"key": b64([]byte(key)), "value": b64(value)},
+		}},
+	})
+	if err != nil {
+		return false, err
+	}
+	data, err := c.do(ctx, "/v3/kv/txn", reqBody, false)
+	if err != nil {
+		return false, err
+	}
+	var r struct {
+		Succeeded bool `json:"succeeded"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return false, fmt.Errorf("etcd txn: bad response, outcome unknown (re-read the key): %w", err)
+	}
+	return r.Succeeded, nil
+}
+
+// DeleteIfModRevisions removes key in one transaction only if every key in
+// revs still has the given mod revision (0: absent). ok is false when a
+// compare failed.
+func (c *Client) DeleteIfModRevisions(ctx context.Context, key string, revs map[string]int64) (ok bool, err error) {
+	keys := make([]string, 0, len(revs))
+	for k := range revs {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	cmps := make([]any, 0, len(keys))
+	for _, k := range keys {
+		cmps = append(cmps, map[string]any{
+			"key": b64([]byte(k)), "result": "EQUAL", "target": "MOD", "mod_revision": strconv.FormatInt(revs[k], 10),
+		})
+	}
+	reqBody, err := json.Marshal(map[string]any{
+		"compare": cmps,
+		"success": []any{map[string]any{"request_delete_range": map[string]any{"key": b64([]byte(key))}}},
 	})
 	if err != nil {
 		return false, err

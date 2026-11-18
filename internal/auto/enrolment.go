@@ -165,6 +165,34 @@ func ParseJoinToken(token string) (id, secret string, err error) {
 	return id, secret, nil
 }
 
+// CheckJoinToken reports whether token is a pending, unexpired join token,
+// for nodeID or, when nodeID is empty, for any member. It changes nothing.
+// The issuing node answers anything about the cluster only to a caller that
+// presents one (the hello route, and refusals that would tell which node IDs
+// or settings exist).
+func CheckJoinToken(cfg config.Config, token, nodeID string, now time.Time) error {
+	id, secret, err := ParseJoinToken(token)
+	if err != nil {
+		return ErrBadJoinToken
+	}
+	return withEnrolmentLock(cfg.Auto.Dir, func() error {
+		st, err := LoadEnrolment(cfg.Auto.Dir)
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(st.Tokens, func(t JoinToken) bool { return t.ID == id })
+		if i < 0 {
+			return ErrBadJoinToken
+		}
+		t := st.Tokens[i]
+		match := subtle.ConstantTimeCompare([]byte(hashSecret(secret)), []byte(t.SecretSHA256)) == 1
+		if !match || (nodeID != "" && t.NodeID != nodeID) || !t.Expires.After(now) {
+			return ErrBadJoinToken
+		}
+		return nil
+	})
+}
+
 // ConsumeJoinToken checks token for nodeID and, when it is valid, runs issue
 // and then marks the token used and records the enrolment, all under the
 // enrolment lock. issue returns the serial number of the certificate it

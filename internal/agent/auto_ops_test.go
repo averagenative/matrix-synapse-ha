@@ -79,7 +79,10 @@ func TestAutoSwitchover(t *testing.T) {
 		t.Fatalf("result %+v", res)
 	}
 	ev := aw.eventsSince(mark)
-	assertOrder(t, ev, "a:synapse.stop", "a:sync", "a:released@1", "a:patroni.switchover:a->b", "b:epoch@2", "b:synapse.start")
+	// The machine releases as soon as Synapse is confirmed stopped; the
+	// final sync comes before Patroni is asked.
+	assertOrder(t, ev, "a:synapse.stop", "a:released@1", "a:patroni.switchover:a->b", "b:epoch@2", "b:synapse.start")
+	assertOrder(t, ev, "a:synapse.stop", "a:sync", "a:patroni.switchover:a->b")
 	// No wait: b started in the tick of its claim, well inside a second.
 	if !b.synapseRunning() || hasWarning(b, wAutoWait) {
 		t.Fatal("b waited for a lease after a planned switchover")

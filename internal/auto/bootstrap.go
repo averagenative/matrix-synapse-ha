@@ -86,6 +86,10 @@ const PatroniNamespace = "/service"
 // the cluster's database once a node has created or adopted it.
 func InitializeKey(cluster string) string { return PatroniNamespace + "/" + cluster + "/initialize" }
 
+// LeaderRecordKey is synha's leader record (design D14). The agent's own
+// copy of the key name is in internal/agent; the two must agree.
+func LeaderRecordKey(cluster string) string { return "/synha/" + cluster + "/leader" }
+
 // PatroniLeaderKey is Patroni's leader lock.
 func PatroniLeaderKey(cluster string) string { return PatroniNamespace + "/" + cluster + "/leader" }
 

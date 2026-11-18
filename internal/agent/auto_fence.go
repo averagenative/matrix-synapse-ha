@@ -1,6 +1,6 @@
 package agent
 
-// The database's software watchdog (design D21).
+// The database's software watchdog (design D21, D24).
 //
 // Patroni demotes a primary that cannot renew its leader lock, but only while
 // its own loop runs. A Patroni that is frozen (SIGSTOP, a stalled process) or
@@ -10,11 +10,16 @@ package agent
 //
 // With every poll the agent reads Patroni's leader key and, when the key names
 // this node, the remaining life of its lease. The database deadline is the
-// read's start plus that remaining time, on the monotonic clock. It acts when
+// read's start plus that remaining time; it is reached on the monotonic or
+// on the wall clock, whichever is first (a machine that was paused has a
+// monotonic clock that stood still). It is kept in the state file, so that
+// an agent restarted in the same boot beside a Patroni that does not answer
+// and a store it cannot read still watches it. It acts when
 //
-//	(a) a fresh read shows the key held by another node or by none while this
-//	    node's last deadline has passed, or held by another node at all; or
-//	(b) the deadline is less than fenceMargin away,
+//	(a) a fresh read shows the key held by another node; or
+//	(b) this node's deadline is less than fenceMargin away or past, and no
+//	    fresh read shows the lock renewed (it shows the lock about to run
+//	    out, or no holder, or the store cannot be read),
 //
 // and the local Postgres is not confirmed unable to accept writes. Then it
 // kills the Postgres container with SIGKILL through the engine, which ends
@@ -24,19 +29,48 @@ package agent
 // rejoins as a replica.
 //
 // The deadline belongs to one tenure: a fresh read that shows the lock held
-// by another node clears it, so that it cannot fire when this node later
-// takes the lock again and promotes. The guard goroutine runs rule (b) only
-// when the tick has had no fresh read for fenceGuardStale (the store is
-// unreadable or the tick is stuck); otherwise the tick decides on a fresh
-// view, and reads the store once more right before a kill.
+// by another node clears it, and so does one that shows no holder while the
+// local Postgres is confirmed unable to accept writes, so that it cannot fire
+// when this node later takes the lock again and promotes.
 //
-// It is armed only once this process has seen the store name this node as
-// the lock holder, or has seen the local Postgres as a primary (Patroni's live
-// role, or the agent's own writable check). Rule (b) needs a deadline, so it
-// is armed only by having seen this node hold the lock. A replica that never
-// led in this process's lifetime is never looked at, and a first bring-up,
-// when Postgres runs as primary before Patroni has taken any lock, cannot
-// trigger it.
+// The tick decides on its own fresh reads, and reads the store once more
+// right before a kill. The watchdog's guard, a goroutine of its own (the
+// lease guard never waits for it), stands in when the tick has had no fresh
+// read for fenceGuardStale (the store is unreadable, or the tick is held up
+// by an operation or a slow step): from fenceGuardRead before rule (b) would
+// act it reads the store itself, at most once a second, and decides on that
+// read. Every one of these reads tries at least two etcd members within its
+// budget (fenceAttempt per member), so one hung member is not taken for an
+// unreadable store. Only when its own read fails does the guard act on the
+// deadline it last saw, so a stuck tick is never taken for an unreadable
+// store. It does not wait for a check the tick is running.
+//
+// Arming. Rule (b) needs a deadline, so it acts only once this process has
+// seen the store name this node as the lock holder. Rule (a) acts on what
+// this process has seen: once it has seen this node hold the lock or its
+// Postgres as a primary (armed), anything short of "confirmed unable to
+// accept writes" counts as may accept writes; before that (an agent that has
+// just started, and a Patroni that does not answer), only a definite
+// pg_is_in_recovery() = false through the agent's session counts, never a
+// one-shot exec. Rule (a) unarmed cannot fire in a first bring-up or a
+// migration, because there the key is never held by another node while the
+// local Postgres is a primary:
+//   - First bring-up: the node Patroni bootstraps runs Postgres as a primary
+//     before it takes the key, while the key has no holder; the other data
+//     node has no database until it clones one as a replica.
+//   - Migration (D18): the old leader L converts first; its Patroni adopts
+//     L's data and takes the key, so L holds it. The standby S runs a
+//     manual-mode replica (in recovery) until it converts, and its Patroni
+//     then waits in the guard or starts Postgres as a replica.
+//   - A Patroni switchover or failover: the old primary's Patroni stops
+//     Postgres before it lets the key go, and starts it again only as a
+//     replica.
+//
+// A local primary while another node holds the key is otherwise exactly the
+// case the watchdog is for: a Patroni whose loop died or hangs (as PID 1 of
+// its container it is only a reaper, and the postmaster outlives its loop), a
+// paused Patroni after a manual failover, or a manual-mode primary that was
+// left running.
 //
 // "Confirmed unable to accept writes", from a fresh look each time:
 //   - pg_is_in_recovery() answers true (through the agent's session first,
@@ -46,15 +80,20 @@ package agent
 //   - or no answer and no server answers on the socket at all (pg_isready:
 //     no response), as during Patroni's own demote between the stop and the
 //     start as a replica;
+//   - or a server that is shutting down while Patroni, asked live, reports
+//     that it is stopping Postgres (its own fast shutdown);
 //   - or the container is not running.
 //
-// Anything else, including a failed probe, counts as "may accept writes".
+// Anything else, including a failed probe, counts as "may accept writes" on
+// an armed node.
 //
 // False kills, case by case (defaults: ttl 30 s, loop_wait 10 s,
 // retry_timeout 10 s):
 //  1. Healthy Patroni, this node leads, the agent reads the store: the lease
 //     is renewed every loop_wait, so the remaining time never drops below
-//     about ttl - loop_wait - retry_timeout = 10 s. No trigger.
+//     about ttl - loop_wait - retry_timeout = 10 s. No trigger. The same when
+//     the tick is held up (an operation, a slow step): the guard's own read
+//     sees the renewal.
 //  2. Healthy Patroni hands the lock over (switchover, failover, a demote of
 //     its own): Patroni stops Postgres before it deletes the key, and starts
 //     it again only as a replica with standby.signal. When the agent sees
@@ -65,7 +104,8 @@ package agent
 //     renewal (loop_wait + retry_timeout + retry_timeout / 3), stopping
 //     Postgres ("offline"); the lock expires at that renewal + ttl (30 s), and
 //     rule (b) acts at expiry - 2 s, so 4.8 s after the demote began when the
-//     agent saw that last renewal. The probe finds no server, a replica, or
+//     agent saw that last renewal (the guard's own read begins a second
+//     earlier and fails by then). The probe finds no server, a replica, or
 //     a server shutting down while Patroni reports that it is stopping it
 //     (its own fast shutdown can hang in "shutting down" while a WAL sender
 //     waits on the replica it can no longer reach, up to wal_sender_timeout);
@@ -91,15 +131,24 @@ package agent
 //     stopped on its serving lease by then (L = 20 s), so the homeserver is
 //     already down. It happens once per such outage: rule (b) is not used
 //     again until a fresh read shows the lock renewed. Patroni comes back,
-//     finds that it still holds the lock, and resumes as primary.
-//  5. Healthy replica, the other node leads: never armed, or armed from an
-//     earlier term and every probe finds a replica. No kill.
+//     finds that it still holds the lock, and resumes as primary. A
+//     `synha promote` of this node less than a ttl after it lost the lock,
+//     followed by such an outage, is the same case.
+//  5. Healthy replica, the other node leads: every probe finds a replica.
+//     No kill.
 //  6. A probe that fails (engine exec error, a server rejecting connections
-//     while it starts without standby.signal) counts as "may accept writes":
-//     with the lock elsewhere, a kill restarts a database that would have
-//     been a replica anyway. A kill on such an unknown answer is not
-//     repeated within fenceRekill, so a probe that keeps failing cannot kill
-//     in a loop; a definite "primary" is acted on every time.
+//     while it starts without standby.signal) counts as "may accept writes"
+//     on an armed node: with the lock elsewhere, a kill restarts a database
+//     that would have been a replica anyway. A kill on such an unknown
+//     answer is not repeated within fenceRekill, and under rule (a) not
+//     repeated within the same tenure of the other node (its holder and
+//     lease), so a probe that keeps failing cannot kill in a loop, nor keep
+//     a replica that Patroni rebuilds from finishing; a definite "primary" is
+//     acted on every time.
+//  7. A promotion of this node that races with a read showing the other
+//     node: the second read before the kill shows this node holding the
+//     lock. Only when that read fails too is the new primary killed, and
+//     Patroni, which holds the lock, starts it again as primary.
 //
 // Not covered: a freeze of the whole node (agent included) for longer than
 // the ttl. On thaw the old primary can accept commits until Patroni's next
@@ -111,23 +160,38 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
+	"github.com/averagenative/matrix-synapse-ha/internal/serve"
 )
 
 const (
 	// fenceMargin is how long before the lock's deadline rule (b) acts.
 	fenceMargin = 2 * time.Second
+	// lockDeadlinePersist is how far the lock deadline moves before it is
+	// written to the state file again.
+	lockDeadlinePersist = 5 * time.Second
 	// fenceRekill is the least time between two kills on an unknown probe.
 	fenceRekill = 30 * time.Second
 	// fenceProbeTimeout bounds the session check, and fenceExecTimeout the
 	// one-shot probe.
 	fenceProbeTimeout = time.Second
 	fenceExecTimeout  = 3 * time.Second
-	// fenceRereadTimeout bounds the second read of the store before a kill.
+	// fenceRereadTimeout bounds the second read of the store before a kill
+	// under rule (b), where the deadline presses; under rule (a) the second
+	// read may try two endpoints (autoStoreTimeout).
 	fenceRereadTimeout = time.Second
 	// fenceGuardStale is how old the tick's last fresh read must be before
-	// the guard runs rule (b) itself.
+	// the guard looks at the deadline itself.
 	fenceGuardStale = 2 * time.Second
+	// fenceGuardRead bounds the guard's own read of the store, which it
+	// begins that long before rule (b) would act, so that a read that fails
+	// still leaves the kill on time.
+	fenceGuardRead = time.Second
+	// fenceAttempt bounds one endpoint attempt of those short reads, so that
+	// each tries at least two members (F4 of the third review): one hung
+	// member is not taken for an unreadable store.
+	fenceAttempt = 450 * time.Millisecond
 	// fenceProbeReuse is how long a one-shot probe that found Postgres
 	// unable to accept writes is used again instead of a new exec.
 	fenceProbeReuse = 10 * time.Second
@@ -141,8 +205,19 @@ type pgFenceState struct {
 	// deadline is the lock's end from the last read that found this node
 	// holding it, and deadlineAt that read's start.
 	deadline, deadlineAt time.Time
-	// freshAt is when the last successful store read began.
-	freshAt time.Time
+	// freshAt is when the last successful store read began (any reader),
+	// and tickAt when the tick's last one began.
+	freshAt, tickAt time.Time
+	// persisted is the deadline last written to the state file.
+	persisted time.Time
+	// guardRead is the guard's own last read of the store, and guardEnd
+	// when it returned.
+	guardRead storeView
+	guardEnd  time.Time
+	// unknownTenure is the other node's lock tenure (holder and lease) in
+	// which a kill on an unknown probe already happened: not repeated within
+	// it (P5).
+	unknownTenure string
 	// staleKilled: a kill under rule (b) happened, and no read has shown the
 	// lock renewed since.
 	staleKilled bool
@@ -178,14 +253,47 @@ type PostgresFenceStatus struct {
 	PatroniWatchdogFailed bool   `json:"patroni_watchdog_failed,omitempty"`
 }
 
-// autoFence runs the watchdog on what a poll saw (the guard passes empty
-// views: it only has the deadline). from names the caller for the log.
+// fenceDecision is what the watchdog acts on.
+type fenceDecision struct {
+	why string
+	// stale: the store could not be read for this decision.
+	stale bool
+	// otherHolds: rule (a), a fresh read shows the lock held by another
+	// node; tenure names that node's tenure (holder and lease).
+	otherHolds bool
+	tenure     string
+	// noHolder: rule (b) on a fresh read that shows no holder.
+	noHolder bool
+	// definite: the watchdog is not armed (this process never saw this node
+	// lead), so only a definite pg_is_in_recovery() = false through the
+	// agent's session counts (P3).
+	definite bool
+}
+
+// fenceResult is what a check found.
+type fenceResult int
+
+const (
+	fenceSkipped fenceResult = iota // not checked, or not acted on
+	fenceSafe                       // the local Postgres cannot accept writes
+	fenceKilled
+)
+
+// autoFence runs the watchdog on what a poll saw (the guard passes its own
+// read, or an empty view when it has none). from names the caller for the
+// log; the guard does not wait for a check the tick is running.
 func (a *Agent) autoFence(ctx context.Context, v patroniView, sv storeView, from string) {
 	if !a.cfg.Auto.FencePostgres {
 		return
 	}
 	am := a.am
-	am.fenceMu.Lock()
+	if from == "guard" {
+		if !am.fenceMu.TryLock() {
+			return
+		}
+	} else {
+		am.fenceMu.Lock()
+	}
 	defer am.fenceMu.Unlock()
 	self := a.cfg.NodeID
 	now := a.now()
@@ -195,6 +303,9 @@ func (a *Agent) autoFence(ctx context.Context, v patroniView, sv storeView, from
 	f.lastEval = now
 	if sv.ok() {
 		f.freshAt = sv.at
+		if from == "poll" {
+			f.tickAt = sv.at
+		}
 		if sv.lockFound && sv.lockHolder == self {
 			f.sawSelf = true
 			if sv.ttlKnown {
@@ -222,36 +333,104 @@ func (a *Agent) autoFence(ctx context.Context, v patroniView, sv storeView, from
 	armed := f.sawSelf || f.sawPrimary
 	deadline, staleKilled := f.deadline, f.staleKilled
 	am.mu.Unlock()
-	if !armed {
-		return
+	if sv.ok() {
+		a.fencePersistDeadline(deadline)
 	}
 
-	var why string
-	stale := false
+	var d fenceDecision
 	switch {
 	case sv.ok() && sv.lockFound && sv.lockHolder != self:
-		why = fmt.Sprintf("the store shows the leader lock held by %s", sv.lockHolder)
-	case !deadline.IsZero() && !now.Before(deadline.Add(-fenceMargin)):
-		stale = !sv.ok()
-		if stale && staleKilled {
+		d = fenceDecision{why: fmt.Sprintf("the store shows the leader lock held by %s", sv.lockHolder), otherHolds: true,
+			tenure: fmt.Sprintf("%s/%x", sv.lockHolder, sv.lockLease), definite: !armed}
+	case !armed:
+		return
+	case !deadline.IsZero() && reached(now, deadline.Add(-fenceMargin)):
+		d.stale = !sv.ok()
+		if d.stale && staleKilled {
 			return
 		}
 		left := deadline.Sub(now)
 		switch {
 		case sv.ok() && !sv.lockFound:
-			why = fmt.Sprintf("the store shows no member holding the leader lock, and this node's lock ended %s ago", (-left).Round(100*time.Millisecond))
+			d.noHolder = true
+			d.why = fmt.Sprintf("the store shows no member holding the leader lock, and this node's lock ended %s ago", (-left).Round(100*time.Millisecond))
 		case left > 0:
-			why = fmt.Sprintf("the leader lock this node holds ends in %s and has not been renewed", left.Round(100*time.Millisecond))
+			d.why = fmt.Sprintf("the leader lock this node holds ends in %s and has not been renewed", left.Round(100*time.Millisecond))
 		default:
-			why = fmt.Sprintf("the leader lock this node held ended %s ago", (-left).Round(100*time.Millisecond))
+			d.why = fmt.Sprintf("the leader lock this node held ended %s ago", (-left).Round(100*time.Millisecond))
 		}
-		if stale {
-			why += " (the store has not been readable since " + a.agoString(now, a.fenceFresh()) + ")"
+		if d.stale {
+			d.why += " (the store has not been readable since " + a.agoString(now, a.fenceFresh()) + ")"
 		}
 	default:
 		return
 	}
-	a.fenceCheck(ctx, why, stale, from)
+	if res := a.fenceCheck(ctx, d, from); res == fenceSafe && d.noHolder {
+		// The lock has no holder and this database cannot accept writes:
+		// this node's tenure is over. Its deadline must not fire later, when
+		// Patroni promotes this node again (C5).
+		am.mu.Lock()
+		if am.fence.deadline.Equal(deadline) {
+			am.fence.deadline, am.fence.deadlineAt = time.Time{}, time.Time{}
+		}
+		am.mu.Unlock()
+	}
+}
+
+// reached reports whether t has come on the monotonic or on the wall clock
+// (P3 of the third review): after a pause of the whole machine the
+// monotonic clock has not moved.
+func reached(now, t time.Time) bool {
+	return !now.Before(t) || !now.Round(0).Before(t.Round(0))
+}
+
+// fencePersistDeadline keeps this node's lock deadline in the state file,
+// for an agent restart beside a Patroni that does not answer and a store it
+// cannot read (P4 of the third review); a zero deadline clears it. It is
+// written when it moved by more than lockDeadlinePersist.
+func (a *Agent) fencePersistDeadline(d time.Time) {
+	am := a.am
+	am.mu.Lock()
+	last := am.fence.persisted
+	moved := d.IsZero() != last.IsZero() || d.Sub(last) > lockDeadlinePersist || last.Sub(d) > lockDeadlinePersist
+	if moved {
+		am.fence.persisted = d
+	}
+	am.mu.Unlock()
+	if !moved {
+		return
+	}
+	var st serve.Stamp
+	if !d.IsZero() {
+		st = serve.Stamp{Wall: d.Round(0)}
+		if id, up, err := a.boot(); err == nil {
+			st.Boot = serve.Boot{ID: id, Up: up + d.Sub(a.now())}
+		}
+	}
+	_ = a.autoSave(func(s *autoStateDisk) { s.LockDeadline = st })
+}
+
+// fenceRestoreDeadline takes a lock deadline an earlier process persisted,
+// in the same boot, as this process's: rule (b) then watches it although no
+// read has shown this node holding the lock yet.
+func (a *Agent) fenceRestoreDeadline() {
+	am := a.am
+	am.mu.Lock()
+	st := am.disk.LockDeadline
+	am.mu.Unlock()
+	id, up, err := a.boot()
+	if st.Wall.IsZero() || err != nil || st.Boot.ID == "" || st.Boot.ID != id {
+		return
+	}
+	now := a.now()
+	d := now.Add(st.Boot.Up - up)
+	if w := now.Add(st.Wall.Sub(now.Round(0))); w.Before(d) {
+		d = w
+	}
+	am.mu.Lock()
+	am.fence.sawSelf, am.fence.deadline, am.fence.persisted = true, d, d
+	am.mu.Unlock()
+	a.log.Info("the watchdog takes the leader lock's deadline from the earlier agent process", "in", d.Sub(now).Round(100*time.Millisecond))
 }
 
 func (a *Agent) fenceFresh() time.Time {
@@ -269,44 +448,81 @@ func (a *Agent) agoString(now, t time.Time) string {
 
 // fenceCheck looks at the local Postgres and kills its container unless it
 // is confirmed unable to accept writes. The caller holds fenceMu.
-func (a *Agent) fenceCheck(ctx context.Context, why string, stale bool, from string) {
+func (a *Agent) fenceCheck(ctx context.Context, d fenceDecision, from string) fenceResult {
+	why := d.why
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fenceExecTimeout+fenceProbeTimeout+15*time.Second)
 	defer cancel()
 	ct, err := a.eng.Find(fctx, a.postgresRef)
 	if err != nil {
 		a.fenceNote(fmt.Sprintf("%s, but the Postgres container cannot be found: %v", why, err))
-		return
+		return fenceSkipped
 	}
 	if !ct.Running {
 		a.fenceNote(why + "; the Postgres container is not running")
-		return
+		return fenceSafe
 	}
-	state, detail := a.fenceProbe(fctx)
+	var state postgres.Recovery
+	var detail string
+	if d.definite {
+		// Not armed: only the session, never an exec, and only a definite
+		// answer counts.
+		state, detail = a.fenceSessionProbe(fctx)
+		if state != postgres.RecoveryPrimary && state != postgres.RecoveryReplica {
+			a.fenceNote(fmt.Sprintf("%s; this agent has not seen this node lead and the local Postgres gave no definite answer (%s), so it is not killed",
+				why, detail))
+			return fenceSkipped
+		}
+	} else {
+		state, detail = a.fenceProbe(fctx)
+	}
+	am := a.am
+	if state == postgres.RecoveryPrimary {
+		am.mu.Lock()
+		am.fence.sawPrimary = true
+		am.mu.Unlock()
+	}
 	if state == postgres.RecoveryShuttingDown {
 		// A fast or immediate shutdown commits nothing more; a smart one
 		// still lets open sessions commit. Patroni stops Postgres only in
 		// fast or immediate mode, and a live answer from it that it is
-		// stopping Postgres tells the two apart. Without one it counts as
-		// may accept writes.
-		if v, ok := a.freshPatroniView(); ok && (v.status.State == "stopping" || v.status.State == "stopped") {
+		// stopping Postgres tells the two apart; asked now when the last
+		// answer is not fresh. Without one it counts as may accept writes.
+		v, ok := a.freshPatroniView()
+		if !ok {
+			v, ok = a.patroniNow(fctx)
+		}
+		if ok && (v.status.State == "stopping" || v.status.State == "stopped") {
 			detail += fmt.Sprintf("; Patroni reports Postgres %s, so this is its own fast shutdown", v.status.State)
 			a.fenceNote(fmt.Sprintf("%s; the local Postgres cannot accept writes (%s: %s)", why, state, detail))
-			return
+			return fenceSafe
 		}
 	}
 	switch state {
 	case postgres.RecoveryReplica, postgres.RecoveryStandbySignal, postgres.RecoveryNoServer, postgres.RecoveryContainerStopped:
 		a.fenceNote(fmt.Sprintf("%s; the local Postgres cannot accept writes (%s: %s)", why, state, detail))
-		return
+		return fenceSafe
 	}
-	am := a.am
-	am.mu.Lock()
-	recent := state != postgres.RecoveryPrimary && am.fence.lastUnknown && a.now().Sub(am.fence.lastKill) < fenceRekill
-	am.mu.Unlock()
-	if recent {
-		a.fenceNote(fmt.Sprintf("%s; the local Postgres could not be checked (%s), and it was killed %s, so not again yet",
-			why, detail, a.agoString(a.now(), am.fence.lastKill)))
-		return
+	if state != postgres.RecoveryPrimary {
+		// An unknown answer: a kill restarts a database that may have been a
+		// replica anyway. Not again within fenceRekill, and under rule (a)
+		// not again in the same tenure of the other node, so that a probe
+		// that keeps failing cannot kill in a loop, for example a replica
+		// that Patroni is rebuilding (P5). A definite "primary" is acted on
+		// every time.
+		now := a.now()
+		am.mu.Lock()
+		f := am.fence
+		am.mu.Unlock()
+		switch {
+		case d.otherHolds && f.unknownTenure == d.tenure:
+			a.fenceNote(fmt.Sprintf("%s; the local Postgres could not be checked (%s), and it was killed once already while that node holds the lock, so not again",
+				why, detail))
+			return fenceSkipped
+		case f.lastUnknown && now.Sub(f.lastKill) < fenceRekill:
+			a.fenceNote(fmt.Sprintf("%s; the local Postgres could not be checked (%s), and it was killed %s, so not again yet",
+				why, detail, a.agoString(now, f.lastKill)))
+			return fenceSkipped
+		}
 	}
 	// Read the store once more right before the kill: Patroni takes the
 	// lock before it promotes, so a promotion of this node that began after
@@ -315,8 +531,12 @@ func (a *Agent) fenceCheck(ctx context.Context, why string, stale bool, from str
 	am.mu.Lock()
 	ec := am.etcd
 	am.mu.Unlock()
-	if ec != nil && !stale {
-		rctx, cancel := context.WithTimeout(fctx, fenceRereadTimeout)
+	if ec != nil && !d.stale {
+		timeout := fenceRereadTimeout
+		if d.otherHolds {
+			timeout = autoStoreTimeout
+		}
+		rctx, cancel := context.WithTimeout(etcdgw.WithAttemptTimeout(fctx, fenceAttempt), timeout)
 		sv := a.readStore(rctx, ec)
 		cancel()
 		if sv.ok() && sv.lockFound && sv.lockHolder == a.cfg.NodeID && (!sv.ttlKnown || sv.ttl > fenceMargin) {
@@ -326,10 +546,39 @@ func (a *Agent) fenceCheck(ctx context.Context, why string, stale bool, from str
 				am.fence.deadline, am.fence.deadlineAt, am.fence.freshAt = sv.at.Add(sv.ttl), sv.at, sv.at
 				am.mu.Unlock()
 			}
-			return
+			return fenceSkipped
 		}
 	}
-	a.fenceKill(fctx, ct.ID, why, state, detail, stale, from)
+	a.fenceKill(fctx, ct.ID, d, state, detail, from)
+	return fenceKilled
+}
+
+// fenceSessionProbe asks Postgres through the agent's session only.
+func (a *Agent) fenceSessionProbe(ctx context.Context) (postgres.Recovery, string) {
+	qctx, cancel := context.WithTimeout(ctx, fenceProbeTimeout)
+	inRec, err := a.postgres().InRecovery(qctx)
+	cancel()
+	switch {
+	case err != nil:
+		return postgres.RecoveryUnknown, fmt.Sprintf("the session failed: %v", err)
+	case inRec:
+		return postgres.RecoveryReplica, "pg_is_in_recovery() is true"
+	}
+	return postgres.RecoveryPrimary, "pg_is_in_recovery() is false"
+}
+
+// patroniNow asks the local Patroni once, briefly, without recording it.
+func (a *Agent) patroniNow(ctx context.Context) (patroniView, bool) {
+	a.am.mu.Lock()
+	pc := a.am.patroni
+	a.am.mu.Unlock()
+	if pc == nil {
+		return patroniView{}, false
+	}
+	qctx, cancel := context.WithTimeout(ctx, fenceProbeTimeout)
+	defer cancel()
+	v := a.evalPatroni(qctx, pc)
+	return v, v.asked && v.err == nil
 }
 
 // fenceProbe is the fresh look: the session first, which is cheap, then a
@@ -400,9 +649,13 @@ func (a *Agent) fenceNote(s string) {
 }
 
 // fenceKill kills the Postgres container and starts it again.
-func (a *Agent) fenceKill(ctx context.Context, id, why string, state postgres.Recovery, detail string, stale bool, from string) {
+func (a *Agent) fenceKill(ctx context.Context, id string, d fenceDecision, state postgres.Recovery, detail string, from string) {
+	why := d.why
 	a.log.Error("FENCING POSTGRES: killing the local Postgres container, because the leader lock has moved on or is about to "+
 		"expire while this database may still accept writes", "reason", why, "postgres", state, "detail", detail, "by", from)
+	a.am.mu.Lock()
+	a.am.fenceRestartPending = true
+	a.am.mu.Unlock()
 	if err := a.autoSave(func(s *autoStateDisk) { s.PostgresRestartPending = true }); err != nil {
 		a.log.Error("could not record the pending restart of Postgres; it is started again in this process", "error", err)
 	}
@@ -427,7 +680,10 @@ func (a *Agent) fenceKill(ctx context.Context, id, why string, state postgres.Re
 		f.kills++
 		f.lastKill, f.lastKillWhy = now, why
 		f.lastUnknown = state != postgres.RecoveryPrimary
-		if stale || !f.deadline.IsZero() && !now.Before(f.deadline.Add(-fenceMargin)) {
+		if f.lastUnknown && d.otherHolds {
+			f.unknownTenure = d.tenure
+		}
+		if d.stale || !d.otherHolds && !f.deadline.IsZero() && !now.Before(f.deadline.Add(-fenceMargin)) {
 			f.staleKilled = true
 		}
 		f.lastCheck, f.lastCheckAt = fmt.Sprintf("%s; Postgres was %s (%s): killed", why, state, detail), now
@@ -444,13 +700,25 @@ func (a *Agent) fenceKill(ctx context.Context, id, why string, state postgres.Re
 	a.fenceRestart(ctx, id)
 }
 
-// fenceRestart starts the killed container again.
+// fenceRestart starts the killed container again, unless the store is held
+// as lost (auto_store.go): then it stays stopped.
 func (a *Agent) fenceRestart(ctx context.Context, id string) {
+	if why := a.storeLostWhy(); why != "" {
+		a.log.Warn("the Postgres container is not started again after the kill: the coordination store is held as lost", "reason", why)
+		a.am.mu.Lock()
+		a.am.fenceRestartPending = false
+		a.am.mu.Unlock()
+		_ = a.autoSave(func(s *autoStateDisk) { s.PostgresRestartPending, s.PostgresHeldDown = false, true })
+		return
+	}
 	if err := a.eng.Start(ctx, id); err != nil {
 		a.log.Error("could not start the Postgres container again after the kill; retrying on every tick", "error", err)
 		return
 	}
 	a.log.Warn("started the Postgres container again after the kill; Patroni decides its role")
+	a.am.mu.Lock()
+	a.am.fenceRestartPending = false
+	a.am.mu.Unlock()
 	if err := a.autoSave(func(s *autoStateDisk) { s.PostgresRestartPending = false }); err != nil {
 		a.log.Warn("could not clear the pending restart of Postgres", "error", err)
 	}
@@ -461,9 +729,9 @@ func (a *Agent) fenceRestart(ctx context.Context, id string) {
 func (a *Agent) autoFenceRestartPending(ctx context.Context) {
 	am := a.am
 	am.mu.Lock()
-	pending := am.disk.PostgresRestartPending
+	pending := am.disk.PostgresRestartPending || am.fenceRestartPending
 	am.mu.Unlock()
-	if !pending {
+	if !pending || a.storeLostWhy() != "" {
 		return
 	}
 	am.fenceMu.Lock()
@@ -475,40 +743,72 @@ func (a *Agent) autoFenceRestartPending(ctx context.Context) {
 		return
 	}
 	if ct.Running {
+		am.mu.Lock()
+		am.fenceRestartPending = false
+		am.mu.Unlock()
 		_ = a.autoSave(func(s *autoStateDisk) { s.PostgresRestartPending = false })
 		return
 	}
 	a.fenceRestart(fctx, ct.ID)
 }
 
-// fenceGuard runs rule (b) from the guard when the tick has not looked
-// lately, and returns how long until the deadline needs a look.
-func (a *Agent) fenceGuard(ctx context.Context, now time.Time) time.Duration {
+// fenceGuardOnce is the watchdog's guard, a goroutine of its own: when the
+// tick has not read the store lately and this node's lock deadline nears, it
+// reads the store itself (at most once a second, from fenceGuardRead before
+// rule (b) would act) and decides on that read. Only when its own read fails
+// does it act on the stale deadline, so a tick that is merely stuck is never
+// taken for an unreadable store (C5). It returns how long until it needs to
+// look again.
+func (a *Agent) fenceGuardOnce(ctx context.Context) time.Duration {
 	if !a.cfg.Auto.FencePostgres {
-		return 0
+		return guardPoll
 	}
 	am := a.am
+	now := a.now()
 	am.mu.Lock()
 	f := am.fence
+	ec := am.etcd
 	am.mu.Unlock()
 	if !f.sawSelf || f.deadline.IsZero() || f.staleKilled {
-		return 0
+		return guardPoll
 	}
 	fireAt := f.deadline.Add(-fenceMargin)
+	readAt := fireAt.Add(-fenceGuardRead)
+	if !reached(now, readAt) {
+		return readAt.Sub(now)
+	}
+	if d := now.Sub(f.tickAt); d < fenceGuardStale {
+		// The tick reads the store and decides, with a fresh view.
+		return fenceGuardStale - d
+	}
+	sv, read := f.guardRead, false
+	if ec != nil && (f.guardEnd.IsZero() || now.Sub(f.guardEnd) >= fenceGuardRead) {
+		rctx, cancel := context.WithTimeout(etcdgw.WithAttemptTimeout(ctx, fenceAttempt), fenceGuardRead)
+		sv = a.readStore(rctx, ec)
+		cancel()
+		read = true
+		if ctx.Err() != nil {
+			// The agent is stopping: a read it cut short says nothing.
+			return guardPoll
+		}
+		am.mu.Lock()
+		am.fence.guardRead, am.fence.guardEnd = sv, a.now()
+		am.mu.Unlock()
+		if a.storeLostWhy() != "" {
+			// This read found the store lost: Postgres is stopped now, not
+			// at the tick's next turn.
+			a.holdPostgresDown(ctx, "guard")
+			return guardPoll
+		}
+	}
+	now = a.now()
+	if read || (reached(now, fireAt) && now.Sub(f.lastEval) >= time.Second) {
+		a.autoFence(ctx, patroniView{}, sv, "guard")
+	}
 	if now.Before(fireAt) {
-		return fireAt.Sub(now)
+		return min(guardPoll, fireAt.Sub(now))
 	}
-	// The guard stands in for the tick only when the tick has had no fresh
-	// read of the store lately (the store is unreadable, or the tick is
-	// stuck); otherwise the tick decides, with a fresh view.
-	if fresh := now.Sub(f.freshAt); fresh < fenceGuardStale {
-		return fenceGuardStale - fresh
-	}
-	if now.Sub(f.lastEval) < time.Second {
-		return time.Second - now.Sub(f.lastEval)
-	}
-	a.autoFence(ctx, patroniView{}, storeView{}, "guard")
-	return time.Second
+	return guardPoll
 }
 
 // fenceStatus is the watchdog's part of status.

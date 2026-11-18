@@ -1,0 +1,1888 @@
+//go:build e2e
+
+package e2e
+
+// Degraded and repair scenarios of automatic mode (chaos-harness design D11,
+// tasks 5.18 to 5.24). TestE2EAutoDegraded brings up its own three-site
+// cluster, as TestE2EAutoFailover does, and then puts it into states that are
+// not clean crashes: a member that comes back without its data, a replica that
+// can no longer catch up, a coordination store that is full, a whole site that
+// freezes and thaws, a slow and lossy link, and the loss of every etcd member's
+// data. Each scenario injects the fault with container-level tools, checks
+// what `synha status` and `synha auto check` report while the cluster is
+// degraded, runs the repair the runbook (docs/auto-runbooks.md) gives, and
+// ends with the cluster in full health: three etcd members tolerating one
+// failure, a leader that serves, a streaming standby, messages and files that
+// flow. The invariant monitor runs for the whole time; only FrozenWholeNode
+// declares an expected window, for the documented limit of a whole node that
+// is frozen past the lock's ttl (auto-mode-failover design D21).
+//
+// The suite uses test-only settings so that the faults can be reached in
+// minutes: replication.max_slot_wal_keep_size 32MB with wal_keep_size 16MB,
+// and an etcd quota of 16 MiB (ETCD_QUOTA_BACKEND_BYTES appended to each
+// member's etcd.env before its container is created).
+//
+// SYNHA_E2E_SCENARIOS, a comma-separated list of scenario names, runs only
+// those (after BringUp), in the suite's order.
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/averagenative/matrix-synapse-ha/internal/agent"
+	"github.com/averagenative/matrix-synapse-ha/internal/auto"
+)
+
+// degradedQuota is the etcd backend quota of this suite (etcd's default is
+// 2 GiB), small enough to fill in seconds.
+const degradedQuota = 16 << 20
+
+func TestE2EAutoDegraded(t *testing.T) {
+	e := newAutoEnv(t)
+	e.clusterConfig = map[string]any{
+		"replication.max_slot_wal_keep_size":    "32MB",
+		"auto.patroni.parameters.wal_keep_size": "16MB",
+	}
+	c := &autoCluster{e: e, a: e.a, b: e.b, w: e.w, excused: map[string]string{}}
+	c.beforeEtcd = c.applyEtcdQuota
+	defer func() {
+		c.wl.stop()
+		for _, line := range c.summary {
+			t.Log("SUMMARY " + line)
+		}
+		if c.wl != nil {
+			for _, n := range c.wl.notes {
+				t.Log("workload note: " + n)
+			}
+		}
+	}()
+	scenarios := []struct {
+		name string
+		run  func()
+	}{
+		{"BringUp", c.degradedBringUp},
+		{"EtcdMemberLosesData", c.etcdMemberLosesData},
+		{"ReplicaTooFarBehind", c.replicaTooFarBehind},
+		{"EtcdNoSpace", c.etcdNoSpace},
+		{"FrozenWholeNode", c.frozenWholeNode},
+		{"SlowLink", c.slowLink},
+		{"CertExpiry", c.certExpiry},
+		{"WholeEtcdLost", c.wholeEtcdLost},
+		{"LeaderDiskFull", c.leaderDiskFull},
+	}
+	only := map[string]bool{}
+	for _, s := range strings.Split(os.Getenv("SYNHA_E2E_SCENARIOS"), ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			only[s] = true
+		}
+	}
+	for _, s := range scenarios {
+		if len(only) > 0 && s.name != "BringUp" && !only[s.name] {
+			c.reportf("%s: not selected (SYNHA_E2E_SCENARIOS)", s.name)
+			continue
+		}
+		ok := t.Run(s.name, func(t *testing.T) {
+			restore := e.use(t)
+			defer restore()
+			e.mon.note("scenario %s begins", s.name)
+			start := time.Now()
+			s.run()
+			e.mon.check(t, s.name)
+			c.reportf("%s passed in %v", s.name, time.Since(start).Round(time.Second))
+		})
+		if !ok {
+			c.reportf("%s FAILED; the later scenarios start from its end state and are not run", s.name)
+			t.Fatalf("scenario %s failed; the later scenarios start from its end state and are not run", s.name)
+		}
+	}
+	e.mon.check(t, "end of run")
+}
+
+// degradedBringUp is the suite's bring-up, plus a check that every etcd
+// member runs with the suite's quota.
+func (c *autoCluster) degradedBringUp() {
+	c.bringUp()
+	for _, n := range c.e.nodes() {
+		if q := n.containerEnv(svcEtcd, "ETCD_QUOTA_BACKEND_BYTES"); q != strconv.Itoa(degradedQuota) {
+			c.t().Fatalf("%s: etcd runs with ETCD_QUOTA_BACKEND_BYTES=%q, want %d: the env_file override did not apply", n, q, degradedQuota)
+		}
+	}
+	c.reportf("BringUp: every etcd member runs with a quota of %d bytes; max_slot_wal_keep_size 32MB, wal_keep_size 16MB", degradedQuota)
+}
+
+// --- helpers ----------------------------------------------------------------------
+
+// applyEtcdQuota appends the suite's quota to the node's etcd.env, unless its
+// last line already sets it: the variable's last value wins. synha renders
+// etcd.env again when it seals the member's state and on `member rejoin` and
+// `auto render`, which drops the line, so it is applied before every creation
+// of an etcd container.
+func (c *autoCluster) applyEtcdQuota(n *node) {
+	line := fmt.Sprintf("ETCD_QUOTA_BACKEND_BYTES=%d", degradedQuota)
+	n.cliExecMust(svcAgent, "sh", "-c", fmt.Sprintf("tail -n 1 /etc/synha/auto/etcd.env | grep -qx '%s' || echo '%s' >> /etc/synha/auto/etcd.env", line, line))
+}
+
+// containerEnv returns the last value of an environment variable of one of
+// the node's containers, as the engine created it.
+func (n *node) containerEnv(svc, key string) string {
+	n.e.t.Helper()
+	ctx, cancel := ctxFor(30 * time.Second)
+	defer cancel()
+	r, err := n.cli(ctx, "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", n.container(svc))
+	if err != nil || r.code != 0 {
+		n.e.t.Fatalf("%s: environment of %s: %v\n%s", n, svc, err, r)
+	}
+	val := ""
+	for _, l := range strings.Split(r.stdout, "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(l), "="); ok && k == key {
+			val = v
+		}
+	}
+	return val
+}
+
+// volumeOf returns the name of the volume mounted at dest in one of the
+// node's containers.
+func (n *node) volumeOf(svc, dest string) string {
+	n.e.t.Helper()
+	ctx, cancel := ctxFor(30 * time.Second)
+	defer cancel()
+	r, err := n.cli(ctx, "inspect", "--format", `{{range .Mounts}}{{if eq .Destination "`+dest+`"}}{{.Name}}{{end}}{{end}}`, n.container(svc))
+	v := strings.TrimSpace(r.stdout)
+	if err != nil || r.code != 0 || v == "" {
+		n.e.t.Fatalf("%s: the volume at %s in %s: %v\n%s", n, dest, svc, err, r)
+	}
+	return v
+}
+
+// engineRm removes one of the node's containers through the engine
+// (`engine rm -f`, as the runbooks give it: podman-compose has no rm).
+func (n *node) engineRm(svc string) {
+	n.cliMust(context.Background(), "rm", "-f", n.container(svc))
+}
+
+// recreateLinked is `compose up -d --force-recreate svc` with the new
+// container attached to the link before it starts, as upLinked does.
+func (n *node) recreateLinked(svc string) {
+	n.composeMust("up", "--no-start", "--force-recreate", svc)
+	n.attachSite(svc)
+	n.composeMust("up", "-d", svc)
+}
+
+// etcdMember is one entry of `etcdctl member list -w json`.
+type etcdMember struct {
+	ID       uint64   `json:"ID"`
+	Name     string   `json:"name"`
+	PeerURLs []string `json:"peerURLs"`
+}
+
+// etcdMembers lists the etcd members, asking through via's etcd container.
+func (c *autoCluster) etcdMembers(via *node) []etcdMember {
+	var ms []etcdMember
+	c.e.waitFor(time.Minute, "the etcd member list through "+via.id, func() (bool, string) {
+		out, err := c.e.etcdctlOn(via, "member", "list", "-w", "json")
+		if err != nil {
+			return false, err.Error()
+		}
+		var ml struct {
+			Members []etcdMember `json:"members"`
+		}
+		if err := json.Unmarshal([]byte(out), &ml); err != nil {
+			return false, err.Error() + ": " + out
+		}
+		ms = ml.Members
+		return true, ""
+	})
+	return ms
+}
+
+func memberID(ms []etcdMember, name string) (uint64, bool) {
+	for _, m := range ms {
+		if m.Name == name {
+			return m.ID, true
+		}
+	}
+	return 0, false
+}
+
+// etcdStateOf reads the node's etcd-state.yaml from its configuration
+// directory.
+func (c *autoCluster) etcdStateOf(n *node) auto.EtcdState {
+	st, err := auto.LoadEtcdState(filepath.Join(n.dir, "config", "auto"))
+	if err != nil {
+		c.t().Fatalf("%s: %v", n, err)
+	}
+	return st
+}
+
+// checkRows returns the FAIL and warn rows of `synha auto check` output,
+// with their spacing collapsed.
+func checkRows(out string) []string {
+	var rows []string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "  FAIL  ") || strings.Contains(l, "  warn  ") {
+			rows = append(rows, strings.Join(strings.Fields(l), " "))
+		}
+	}
+	return rows
+}
+
+// degradedReport runs `synha status` and `synha auto check` (with args) on n,
+// reports what they say, and returns both results and the status report.
+func (c *autoCluster) degradedReport(scenario string, n *node, args ...string) (status, check cmdResult, rep agent.StatusReport) {
+	status = n.synhaLog(true, "status")
+	check = n.synha(append([]string{"auto", "check"}, args...)...)
+	rep, _, _ = n.status()
+	var warns []string
+	for _, w := range rep.Warnings {
+		warns = append(warns, w.Message)
+	}
+	c.reportf("%s: %s reports: `synha status` exits %d, problems [%s], warnings [%s]; `synha auto check %s` exits %d, rows [%s]",
+		scenario, n, status.code, strings.Join(rep.Problems, " | "), strings.Join(warns, " | "),
+		strings.Join(args, " "), check.code, strings.Join(checkRows(check.stdout), " | "))
+	return status, check, rep
+}
+
+// assertFullHealth waits until the cluster is back to full health and checks
+// that messages and files flow: the leader serves at c.epoch, the standby
+// streams, every node sees 3 of 3 etcd members that tolerate one failure, and
+// `synha auto check` passes on all three.
+func (c *autoCluster) assertFullHealth(scenario string) {
+	t := c.t()
+	ld, sb := c.leader, c.leader.peer
+	ld.waitAutoLeader(3*time.Minute, c.epoch)
+	sb.waitAutoStandby(5*time.Minute, c.epoch)
+	for _, n := range c.e.nodes() {
+		r := n.waitQuorum(2*time.Minute, 3)
+		if q := quorumOf(r); !q.HasQuorum || q.Tolerates != 1 {
+			t.Fatalf("%s: quorum %+v, want 3 healthy members tolerating 1 failure", n, q)
+		}
+		n.waitAutoCheck(2*time.Minute, nil, "3 of 3 members; can lose 1 more")
+	}
+	ld.waitStatus(time.Minute, sb.id+" listed as a streaming replica", func(r agent.StatusReport) (bool, string) {
+		if r.Auto == nil || r.Auto.Patroni == nil {
+			return false, "no Patroni view"
+		}
+		for _, m := range r.Auto.Patroni.Members {
+			if m.Name == sb.id && isReplica(m.Role) && m.State == "streaming" {
+				return true, ""
+			}
+		}
+		return false, "not listed as a streaming replica"
+	})
+	c.assertLeaderEndpoints()
+	c.wl.waitAcked(2*time.Minute, time.Now(), 10, scenario+": messages flow through "+ld.id)
+	item := c.uploadMedia()
+	c.waitMediaOn(sb, item)
+	c.verifyServes(ld, scenario, nil)
+	c.reportf("%s: full health: %s leads at epoch %d, %s streams, 3 of 3 etcd members tolerating 1 failure, "+
+		"`auto check` passes on all three, messages and files flow", scenario, ld, c.epoch, sb)
+}
+
+// waitAnyLeader waits until one data node serves, makes it c.leader with its
+// epoch, and returns it.
+func (c *autoCluster) waitAnyLeader(timeout time.Duration) *node {
+	var leader *node
+	c.e.waitFor(timeout, "a serving leader", func() (bool, string) {
+		var detail []string
+		for _, n := range c.e.dataNodes() {
+			r, _, err := n.status()
+			if err != nil {
+				detail = append(detail, n.id+": "+err.Error())
+				continue
+			}
+			if r.Node.Role == "leader" && r.Healthy && r.Node.Synapse.Healthy && r.Node.Traffic.Announced {
+				leader = n
+				return true, ""
+			}
+			detail = append(detail, fmt.Sprintf("%s: %s, problems %s", n.id, r.Node.Role, strings.Join(r.Problems, "; ")))
+		}
+		return false, strings.Join(detail, " | ")
+	})
+	st := leader.waitAutoLeader(time.Minute, 0)
+	c.leader, c.epoch = leader, st.Node.Epoch
+	return leader
+}
+
+// noServingChange fails the scenario if the leader's Synapse stopped or
+// started, or the standby's Synapse started, since t, or the epoch moved.
+func (c *autoCluster) noServingChange(scenario string, since time.Time, epoch uint64) {
+	t := c.t()
+	ld, sb := c.leader, c.leader.peer
+	if s := c.e.mon.synapseStopsSince(ld, since); len(s) > 0 {
+		t.Errorf("%s: Synapse on the leader %s stopped at %s", scenario, ld, c.e.mon.rel(s[0]))
+	}
+	if s := c.e.mon.synapseStartsSince(ld, since); len(s) > 0 {
+		t.Errorf("%s: Synapse on the leader %s started at %s", scenario, ld, c.e.mon.rel(s[0]))
+	}
+	if s := c.e.mon.synapseStartsSince(sb, since); len(s) > 0 {
+		t.Errorf("%s: Synapse on the standby %s started at %s", scenario, sb, c.e.mon.rel(s[0]))
+	}
+	if b, _ := c.e.mon.writableSince(sb, since); len(b) > 0 {
+		t.Errorf("%s: the standby %s's Postgres became writable at %s", scenario, sb, c.e.mon.rel(b[0]))
+	}
+	if r := ld.mustStatus(); r.Node.Epoch != epoch {
+		t.Errorf("%s: the epoch moved from %d to %d", scenario, epoch, r.Node.Epoch)
+	}
+}
+
+// psqlOn runs SQL in a database of the node's Postgres through the CLI, with
+// a timeout for long statements.
+func (n *node) psqlOn(timeout time.Duration, db, sql string) (cmdResult, error) {
+	return n.cliExec(timeout, svcPostgres, "psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-U", "synapse", "-d", db, "-c", sql)
+}
+
+func (n *node) psqlMust(timeout time.Duration, db, sql string) string {
+	n.e.t.Helper()
+	r, err := n.psqlOn(timeout, db, sql)
+	n.e.logf("%s: psql %s: %s", n, db, r)
+	if err != nil || r.code != 0 {
+		n.e.t.Fatalf("%s: psql %q failed: %v\n%s", n, sql, err, r)
+	}
+	return strings.TrimSpace(r.stdout)
+}
+
+// --- an etcd member loses its data (D11.1) ----------------------------------------
+
+// etcdMemberLosesData wipes the standby's etcd volume while its member leads
+// etcd, repairs it, then does the same to the witness's member. The leader
+// keeps serving at the same epoch throughout.
+func (c *autoCluster) etcdMemberLosesData() {
+	stopConmon := c.watchConmon("EtcdMemberLosesData")
+	defer stopConmon()
+	t0, epoch := time.Now(), c.epoch
+	c.wl.waitAcked(time.Minute, t0, 10, "the workload runs before the fault")
+	sb := c.leader.peer
+	c.wipeEtcdMember("EtcdMemberLosesData/standby", sb, true)
+	c.wipeEtcdMember("EtcdMemberLosesData/witness", c.w, false)
+
+	ok, failed := c.wl.window(t0, time.Time{})
+	if len(failed) > 0 {
+		c.t().Errorf("the workload failed while etcd members were repaired (%d succeeded):\n%s", ok, describeSends(failed, 20))
+	}
+	c.noServingChange("EtcdMemberLosesData", t0, epoch)
+	c.reportf("EtcdMemberLosesData: %s served at epoch %d through both repairs; %d sends, %d failed", c.leader, epoch, ok, len(failed))
+
+	// The agents seal the repaired members' state again in their next
+	// housekeeping round, which runs every five minutes.
+	for _, n := range []*node{sb, c.w} {
+		cfg := n.autoConfig()
+		since := time.Now()
+		c.e.waitFor(6*time.Minute, n.id+": etcd-state.yaml sealed again", func() (bool, string) {
+			st := c.etcdStateOf(n)
+			return auto.EtcdStateSealed(cfg, st), fmt.Sprintf("state %s, initial cluster %s", st.ClusterState, st.InitialCluster)
+		})
+		st := c.etcdStateOf(n)
+		c.reportf("EtcdMemberLosesData: %s's etcd-state.yaml is sealed again (data directory %s, generation %d), %v after the check began",
+			n, st.DataDir, st.Generation, time.Since(since).Round(time.Second))
+	}
+	c.assertFullHealth("EtcdMemberLosesData")
+}
+
+// wipeEtcdMember removes n's etcd container and volume and creates it again
+// (D11.1's fault), checks that the member refuses to start and what the
+// cluster reports, and repairs it with `member replace` and `member rejoin`.
+func (c *autoCluster) wipeEtcdMember(scenario string, n *node, lead bool) {
+	t := c.t()
+	ld := c.leader
+	if lead {
+		c.e.moveEtcdLeader(n)
+	}
+	before := c.etcdMembers(ld)
+	oldID, ok := memberID(before, n.id)
+	if !ok {
+		t.Fatalf("%s: %s is not in the etcd member list: %+v", scenario, n, before)
+	}
+	gen := c.etcdStateOf(n).Generation
+	vol := n.volumeOf(svcEtcd, auto.EtcdDataDir)
+
+	t0 := time.Now()
+	c.e.mon.note("%s: %s's etcd loses its data (volume %s, member %x, etcd leader: %v)", scenario, n, vol, oldID, lead)
+	n.composeMust("stop", svcEtcd)
+	n.engineRm(svcEtcd)
+	n.cliMust(context.Background(), "volume", "rm", vol)
+	c.etcdUp(n)
+
+	// The member refuses to start: it never answers, and its container
+	// exits or restarts.
+	var refusal string
+	c.e.waitFor(2*time.Minute, n.id+"'s etcd refuses to start", func() (bool, string) {
+		ctx, cancel := ctxFor(30 * time.Second)
+		r, _ := n.cli(ctx, "logs", "--tail", "40", n.container(svcEtcd))
+		cancel()
+		for _, l := range strings.Split(r.output(), "\n") {
+			if strings.Contains(l, `"level":"fatal"`) || strings.Contains(l, "cannot fetch cluster info") ||
+				strings.Contains(l, "could not retrieve cluster information") {
+				refusal = l
+				return true, ""
+			}
+		}
+		return false, lastLines(r.output(), 3)
+	})
+	c.reportf("%s: %s's etcd refuses to start without its data: %s", scenario, n, truncate(refusal, 400))
+
+	// What the cluster reports, seen from the leader and from n.
+	ld.waitStatus(time.Minute, "2 of 3 etcd members and the warning", func(r agent.StatusReport) (bool, string) {
+		q := quorumOf(r)
+		return q.HasQuorum && q.Healthy == 2 && q.Tolerates == 0 && hasWarning(r, "tolerates no further failure"), fmt.Sprintf("quorum %+v", q)
+	})
+	for _, o := range append([]*node{ld}, n) {
+		status, check, rep := c.degradedReport(scenario, o)
+		if !strings.Contains(status.stdout, "tolerates no further failure") || !strings.Contains(status.stdout, n.id) {
+			t.Errorf("%s: `synha status` on %s does not warn that %s's member is down and nothing more may fail:\n%s", scenario, o, n, status)
+		}
+		if !containsAll(check.stdout, "2 of 3 members; the cluster cannot lose another member", n.member) {
+			t.Errorf("%s: `synha auto check` on %s does not say that %s's member is unreachable and quorum cannot lose another:\n%s", scenario, o, n, check)
+		}
+		if strings.Contains(check.stdout, "members report different clusters") {
+			t.Errorf("%s: `synha auto check` on %s reports two etcd clusters:\n%s", scenario, o, check)
+		}
+		if o == ld && (!rep.Healthy || rep.Node.Role != "leader" || !rep.Node.Synapse.Healthy) {
+			t.Errorf("%s: the leader %s does not serve: %s", scenario, ld, describe(rep))
+		}
+	}
+	// The wiped member never forms a cluster of its own: its endpoint does not
+	// answer at any point while it is broken, and the others keep one cluster
+	// ID.
+	for range 5 {
+		r, err := ld.cliExec(time.Minute, svcEtcd, "etcdctl", fmt.Sprintf("--endpoints=https://%s:%d", n.member, c.e.etcdClientPort),
+			"--cacert=/etc/synha-etcd/ca.crt", "--cert=/etc/synha-etcd/node.crt", "--key=/etc/synha-etcd/node.key",
+			"--command-timeout=3s", "--dial-timeout=2s", "endpoint", "status", "-w", "json")
+		if err == nil && r.code == 0 {
+			t.Fatalf("%s: %s's etcd answers without its data, as a cluster of its own: %s", scenario, n, r)
+		}
+		time.Sleep(2 * time.Second)
+	}
+
+	// The repair, as the runbook gives it.
+	r := ld.synhaOK("auto", "member", "replace", n.id)
+	if !containsAll(r.stdout, "Removed "+n.id, "Added "+n.id+" back") {
+		t.Fatalf("%s: unexpected member replace output:\n%s", scenario, r)
+	}
+	r = n.synhaOK("auto", "member", "rejoin", "--yes")
+	wantDir := fmt.Sprintf("%s/gen-%d", auto.EtcdDataDir, gen+1)
+	if !strings.Contains(r.stdout, "initial-cluster-state existing, data directory "+wantDir) {
+		t.Fatalf("%s: unexpected member rejoin output (want data directory %s):\n%s", scenario, wantDir, r)
+	}
+	if c.beforeEtcd != nil {
+		c.beforeEtcd(n)
+	}
+	n.recreateLinked(svcEtcd)
+	for _, o := range c.e.nodes() {
+		o.waitAutoCheck(3*time.Minute, nil, "3 of 3 members; can lose 1 more")
+	}
+	repaired := time.Now()
+	after := c.etcdMembers(ld)
+	newID, ok := memberID(after, n.id)
+	if !ok || newID == oldID || len(after) != 3 {
+		t.Fatalf("%s: after the repair the member list is %+v; want %s under a new member ID (it was %x)", scenario, after, n, oldID)
+	}
+	if st := c.etcdStateOf(n); st.DataDir != wantDir {
+		t.Errorf("%s: %s's etcd-state.yaml names data directory %q, want %q", scenario, n, st.DataDir, wantDir)
+	}
+	c.reportf("%s: repaired with `member replace` on %s, `member rejoin --yes` and the recreate on %s: 3 of 3 members %v after the fault; "+
+		"%s is member %x (was %x) in %s", scenario, ld, n, repaired.Sub(t0).Round(time.Second), n, newID, oldID, wantDir)
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
+}
+
+// --- a replica falls too far behind (D11.3) -----------------------------------------
+
+// replicaTooFarBehind stops the standby's Postgres, writes more WAL on the
+// leader than max_slot_wal_keep_size lets the standby's slot hold, and starts
+// the standby again. It cannot catch up. The leader is then lost for longer
+// than the lock's ttl: the stale replica must not take over. The leader comes
+// back, and `synha rejoin` on the standby repairs it.
+func (c *autoCluster) replicaTooFarBehind() {
+	stopConmon := c.watchConmon("ReplicaTooFarBehind")
+	defer stopConmon()
+	t := c.t()
+	ld, sb := c.leader, c.leader.peer
+	sb.waitAutoStandby(time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the fault")
+	slot := strings.ReplaceAll(sb.id, "-", "_")
+
+	t0 := time.Now()
+	c.e.mon.note("ReplicaTooFarBehind: stop %s's Postgres", sb)
+	sb.composeMust("stop", svcPostgres)
+	startLSN := ld.psqlMust(time.Minute, "postgres", "SELECT pg_current_wal_lsn()")
+	ld.psqlMust(time.Minute, "postgres", "DROP TABLE IF EXISTS e2e_filler; CREATE TABLE e2e_filler (id int, pad text)")
+	// Rows of about 1 KiB stay below the TOAST threshold, so they are
+	// neither compressed nor moved out of line: the WAL is about as large.
+	for i := 0; i < 4; i++ {
+		ld.psqlMust(5*time.Minute, "postgres", fmt.Sprintf(
+			"INSERT INTO e2e_filler SELECT g, repeat(md5(g::text), 32) FROM generate_series(%d, %d) g", i*50000+1, (i+1)*50000))
+	}
+	ld.psqlMust(time.Minute, "postgres", "SELECT pg_switch_wal()")
+	ld.psqlMust(5*time.Minute, "postgres", "CHECKPOINT")
+	ld.psqlMust(5*time.Minute, "postgres", "CHECKPOINT")
+	written := ld.psqlMust(time.Minute, "postgres", fmt.Sprintf("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '%s')", startLSN))
+	rows := ld.psqlMust(time.Minute, "postgres", "SELECT count(*) FROM e2e_filler")
+	slots := ld.psqlMust(time.Minute, "postgres", "SELECT slot_name, active, coalesce(wal_status, ''), coalesce(restart_lsn::text, '') FROM pg_replication_slots")
+	c.reportf("ReplicaTooFarBehind: with %s's Postgres stopped, %s wrote %s bytes of WAL (%s rows); its slots: %s",
+		sb, ld, written, rows, strings.ReplaceAll(slots, "\n", "; "))
+
+	c.e.mon.note("ReplicaTooFarBehind: start %s's Postgres", sb)
+	sb.composeMust("start", svcPostgres)
+	walGone := ""
+	for deadline := time.Now().Add(2 * time.Minute); walGone == "" && time.Now().Before(deadline); time.Sleep(2 * time.Second) {
+		ctx, cancel := ctxFor(30 * time.Second)
+		r, _ := sb.cli(ctx, "logs", "--since", t0.Format(time.RFC3339), sb.container(svcPostgres))
+		cancel()
+		for _, l := range strings.Split(r.output(), "\n") {
+			if strings.Contains(l, "has already been removed") {
+				walGone = l
+			}
+		}
+	}
+	if walGone == "" {
+		walGone = "(no line saying the WAL was removed in 2m)"
+	}
+	c.reportf("ReplicaTooFarBehind: %s's Postgres log: %s", sb, truncate(strings.TrimSpace(walGone), 300))
+
+	// It stays behind: Patroni runs it in recovery, not streaming.
+	time.Sleep(20 * time.Second)
+	sbStatus, _, sbRep := c.degradedReport("ReplicaTooFarBehind", sb, "--patroni")
+	ldStatus, ldCheck, ldRep := c.degradedReport("ReplicaTooFarBehind", ld, "--patroni")
+	slots = ld.psqlMust(time.Minute, "postgres", "SELECT slot_name, active, coalesce(wal_status, ''), coalesce(restart_lsn::text, '') FROM pg_replication_slots")
+	lag := lagOf(ldRep, sb.id)
+	c.reportf("ReplicaTooFarBehind: %s's slots now: %s; Patroni's lag for %s: %d bytes (maximum_lag_on_failover %d)",
+		ld, strings.ReplaceAll(slots, "\n", "; "), sb, lag, ld.autoConfig().Auto.Patroni.MaximumLagOnFailover)
+	if sbRep.Node.Postgres.Streaming {
+		t.Fatalf("ReplicaTooFarBehind: %s streams although the WAL it needs is gone: %s", sb, describe(sbRep))
+	}
+	if sbStatus.code != 1 || !hasProblem(sbRep, "does not stream from it") {
+		t.Errorf("ReplicaTooFarBehind: `synha status` on %s must exit 1 and say that it does not stream from the leader:\n%s", sb, sbStatus)
+	}
+	if !hasWarning(ldRep, sb.id+" is ") || !hasWarning(ldRep, "more than auto.patroni.maximum_lag_on_failover") {
+		t.Errorf("ReplicaTooFarBehind: `synha status` on the leader %s does not warn that %s is too far behind to fail over to:\n%s",
+			ld, sb, ldStatus)
+	}
+	if strings.Contains(slots, slot+"|f|lost") && !strings.Contains(ldCheck.stdout, "was invalidated") {
+		t.Errorf("ReplicaTooFarBehind: %s's slot %s is lost, but `synha auto check` on %s does not FAIL on it:\n%s", sb, slot, ld, ldCheck)
+	}
+
+	// The leader is lost: the replica, far beyond maximum_lag_on_failover,
+	// must not take over.
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the power cut")
+	c.e.mon.note("ReplicaTooFarBehind: power cut at %s", ld)
+	killed := ld.powerCut()
+	cluster := ld.autoConfig().Auto.Cluster
+	c.e.waitFor(2*time.Minute, "the leader lock expires", func() (bool, string) {
+		ttl, err := c.e.lockTTL(cluster)
+		return err != nil && strings.Contains(err.Error(), "no leased leader key"), fmt.Sprintf("%v %v", ttl, err)
+	})
+	expired := time.Now()
+	p := sb.autoConfig().Auto.Patroni
+	time.Sleep(2*p.LoopWait + 15*time.Second)
+	if b, _ := c.e.mon.writableSince(sb, killed); len(b) > 0 {
+		t.Fatalf("ReplicaTooFarBehind: the stale replica %s became writable at %s", sb, c.e.mon.rel(b[0]))
+	}
+	if s := c.e.mon.synapseStartsSince(sb, killed); len(s) > 0 {
+		t.Fatalf("ReplicaTooFarBehind: the stale replica %s started Synapse at %s", sb, c.e.mon.rel(s[0]))
+	}
+	st, _, rep := c.degradedReport("ReplicaTooFarBehind", sb)
+	if st.code != 1 || !hasProblem(rep, "no member holds the leader lock") {
+		t.Errorf("ReplicaTooFarBehind: `synha status` on %s, with no leader, must exit 1 and say that nothing serves:\n%s", sb, st)
+	}
+	c.reportf("ReplicaTooFarBehind: the lock expired %s after the power cut of %s; %s did not take over in the %v after that",
+		since(killed, expired), ld, sb, time.Since(expired).Round(time.Second))
+
+	c.e.mon.note("ReplicaTooFarBehind: %s boots", ld)
+	booted := time.Now()
+	ld.boot()
+	rep = ld.waitAutoLeader(5*time.Minute, 0)
+	if rep.Node.Epoch < c.epoch {
+		t.Fatalf("ReplicaTooFarBehind: %s leads again at epoch %d, below %d", ld, rep.Node.Epoch, c.epoch)
+	}
+	c.epoch = rep.Node.Epoch
+	c.reportf("ReplicaTooFarBehind: %s leads again at epoch %d, %v after it booted", ld, c.epoch, time.Since(booted).Round(time.Second))
+	c.verifyServes(ld, "ReplicaTooFarBehind", nil)
+
+	// The repair: rebuild the replica.
+	time.Sleep(10 * time.Second)
+	if r, _, err := sb.status(); err == nil && r.Node.Postgres.Streaming {
+		t.Fatalf("ReplicaTooFarBehind: %s streams again by itself after %s took over again: %s", sb, ld, describe(r))
+	}
+	c.e.mon.note("ReplicaTooFarBehind: synha rejoin on %s", sb)
+	rj := time.Now()
+	r := sb.synhaOK("rejoin", "--yes")
+	if !strings.Contains(r.stdout, "Rejoined as a streaming standby of "+ld.id) {
+		t.Fatalf("ReplicaTooFarBehind: unexpected rejoin output:\n%s", r)
+	}
+	sb.waitAutoStandby(5*time.Minute, c.epoch)
+	if got := sb.psqlMust(time.Minute, "postgres", "SELECT count(*) FROM e2e_filler"); got != rows {
+		t.Fatalf("ReplicaTooFarBehind: %s has %s filler rows after the rebuild, the leader %s", sb, got, rows)
+	}
+	c.reportf("ReplicaTooFarBehind: `synha rejoin --yes` on %s rebuilt it; streaming %v later, with the leader's %s filler rows",
+		sb, time.Since(rj).Round(time.Second), rows)
+	if s := c.e.mon.synapseStartsSince(sb, t0); len(s) > 0 {
+		t.Errorf("ReplicaTooFarBehind: Synapse started on the replica %s at %s", sb, c.e.mon.rel(s[0]))
+	}
+	ld.psqlMust(time.Minute, "postgres", "DROP TABLE e2e_filler")
+	c.assertFullHealth("ReplicaTooFarBehind")
+}
+
+// --- etcd runs out of space (D11.2) -------------------------------------------------
+
+// etcdOpts are the runbook's etcdctl flags inside an etcd container.
+func (c *autoCluster) etcdOpts() []string {
+	return []string{"--cacert=/etc/synha-etcd/ca.crt", "--cert=/etc/synha-etcd/node.crt", "--key=/etc/synha-etcd/node.key",
+		fmt.Sprintf("--endpoints=https://127.0.0.1:%d", c.e.etcdClientPort)}
+}
+
+// runbookEtcdctl runs `<engine> exec <prefix>synha-etcd etcdctl $E args` on
+// the node, as the runbook "etcd is out of space" gives it.
+func (c *autoCluster) runbookEtcdctl(n *node, args ...string) cmdResult {
+	r, err := n.cliExec(2*time.Minute, svcEtcd, append(append([]string{"etcdctl"}, c.etcdOpts()...), args...)...)
+	c.e.logf("%s: %s", n, r)
+	if err != nil {
+		c.t().Fatalf("%s: etcdctl %s: %v", n, strings.Join(args, " "), err)
+	}
+	return r
+}
+
+// etcdNoSpace fills etcd's 16 MiB quota until the NOSPACE alarm, records what
+// the leader does, checks the reports, attempts a switchover, follows the
+// runbook's repair and proves that failover works again with a power cut at
+// the leader.
+func (c *autoCluster) etcdNoSpace() {
+	t := c.t()
+	ld, sb, w := c.leader, c.leader.peer, c.w
+	sb.waitAutoStandby(time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the fault")
+	epoch := c.epoch
+
+	// One key written again and again: each revision is kept until
+	// compaction, as history grows in a cluster whose compaction does not
+	// keep up.
+	value := strings.Repeat(randomHex(t, 512), 1000) // 1 MB
+	t0 := time.Now()
+	c.e.mon.note("EtcdNoSpace: fill etcd's quota")
+	puts := 0
+	var full string
+	for ; puts < 64; puts++ {
+		r, err := w.cliExecStdin(time.Minute, value, svcEtcd, append(append([]string{"etcdctl"}, c.etcdOpts()...),
+			"--command-timeout=20s", "put", "/e2e/filler")...)
+		if err != nil {
+			t.Fatalf("EtcdNoSpace: put: %v", err)
+		}
+		if r.code != 0 {
+			full = r.output()
+			break
+		}
+	}
+	if !strings.Contains(full, "database space exceeded") {
+		t.Fatalf("EtcdNoSpace: after %d puts of 1 MB the quota of %d bytes is not exceeded: %s", puts, degradedQuota, full)
+	}
+	alarmed := time.Now()
+	alarms := c.runbookEtcdctl(w, "alarm", "list")
+	c.reportf("EtcdNoSpace: after %d puts of 1 MB (%v) etcd refuses writes: %s; alarm list: %s", puts,
+		alarmed.Sub(t0).Round(time.Millisecond), truncate(lastLines(full, 1), 200), strings.TrimSpace(alarms.stdout))
+
+	// What the leader does, for longer than the lock's ttl and the lease.
+	for _, n := range c.e.nodes() {
+		n.waitStatus(time.Minute, "reports the NOSPACE alarm", func(r agent.StatusReport) (bool, string) {
+			return hasProblem(r, "NOSPACE"), strings.Join(r.Problems, "; ")
+		})
+	}
+	observe := 2*c.ttl + 10*time.Second
+	time.Sleep(observe)
+	var demoted bool
+	if s := c.e.mon.synapseStopsSince(ld, alarmed); len(s) > 0 {
+		demoted = true
+		c.reportf("EtcdNoSpace: the leader %s stopped Synapse %s after the alarm", ld, since(alarmed, s[0]))
+	}
+	if _, e := c.e.mon.writableSince(ld, alarmed); len(e) > 0 {
+		demoted = true
+		c.reportf("EtcdNoSpace: the leader %s's Postgres stopped being writable %s after the alarm", ld, since(alarmed, e[0]))
+	}
+	if b, _ := c.e.mon.writableSince(sb, alarmed); len(b) > 0 {
+		t.Fatalf("EtcdNoSpace: %s became writable at %s during the alarm", sb, c.e.mon.rel(b[0]))
+	}
+	ok, failed := c.wl.window(alarmed, time.Time{})
+	if !demoted {
+		c.noServingChange("EtcdNoSpace", alarmed, epoch)
+	}
+	if !demoted {
+		c.reportf("EtcdNoSpace: the leader %s kept serving at epoch %d for %v of the alarm (more than the lock's ttl %v): "+
+			"%d sends, %d failed", ld, epoch, observe, c.ttl, ok, len(failed))
+	} else {
+		c.reportf("EtcdNoSpace: workload during the alarm: %d sends, %d failed (%s)", ok, len(failed), outage(failed))
+	}
+	for _, n := range c.e.nodes() {
+		args := []string{}
+		if n.data {
+			args = []string{"--patroni"}
+		}
+		st, check, _ := c.degradedReport("EtcdNoSpace", n, args...)
+		if st.code != 1 || !strings.Contains(st.stdout, "NOSPACE") {
+			t.Errorf("EtcdNoSpace: `synha status` on %s must exit 1 and name the NOSPACE alarm:\n%s", n, st)
+		}
+		if check.code != 1 || !regexp.MustCompile(`etcd alarms\s+FAIL\s+active: .*NOSPACE`).MatchString(check.stdout) {
+			t.Errorf("EtcdNoSpace: `synha auto check` on %s must FAIL on the NOSPACE alarm:\n%s", n, check)
+		}
+	}
+
+	// A planned switchover cannot move the leader while etcd refuses writes.
+	if !demoted {
+		sw := time.Now()
+		r := ld.synha("switchover")
+		c.reportf("EtcdNoSpace: `synha switchover` on %s during the alarm exits %d after %v: %s", ld, r.code,
+			time.Since(sw).Round(time.Millisecond), truncate(strings.ReplaceAll(r.output(), "\n", " "), 400))
+		if r.code == 0 {
+			t.Errorf("EtcdNoSpace: `synha switchover` succeeded although etcd refuses writes:\n%s", r)
+		}
+		// Serving again: status still has the alarm as a problem.
+		rep := ld.waitStatus(2*time.Minute, "serving again at the same epoch", func(r agent.StatusReport) (bool, string) {
+			return r.Node.Role == "leader" && r.Node.Epoch == epoch && r.Node.Synapse.Running && r.Node.Synapse.Healthy &&
+				r.Node.Traffic.Announced, fmt.Sprintf("%s epoch %d Synapse %+v", r.Node.Role, r.Node.Epoch, r.Node.Synapse)
+		})
+		stops, starts := c.e.mon.synapseStopsSince(ld, sw), c.e.mon.synapseStartsSince(ld, sw)
+		down := "no stop"
+		if len(stops) > 0 && len(starts) > 0 {
+			down = fmt.Sprintf("down for %v", starts[0].Sub(stops[0]).Round(time.Millisecond))
+		}
+		_, swFailed := c.wl.window(sw, time.Now())
+		c.reportf("EtcdNoSpace: after the refused switchover %s serves at epoch %d; its Synapse stopped %d time(s) for it (%s); workload: %s",
+			ld, rep.Node.Epoch, len(stops), down, outage(swFailed))
+	}
+
+	// The runbook's repair.
+	rep := time.Now()
+	c.e.mon.note("EtcdNoSpace: compact, defragment and disarm")
+	st := c.runbookEtcdctl(ld, "endpoint", "status", "-w", "table")
+	c.e.logf("endpoint status:\n%s", st.stdout)
+	js := c.runbookEtcdctl(ld, "endpoint", "status", "-w", "json")
+	var es []struct {
+		Status struct {
+			Header struct {
+				Revision int64 `json:"revision"`
+			} `json:"header"`
+			DBSize int64 `json:"dbSize"`
+		} `json:"Status"`
+	}
+	if err := json.Unmarshal([]byte(js.stdout), &es); err != nil || len(es) == 0 || es[0].Status.Header.Revision == 0 {
+		t.Fatalf("EtcdNoSpace: the current revision from `endpoint status -w json`: %v\n%s", err, js)
+	}
+	rev := es[0].Status.Header.Revision
+	if r := c.runbookEtcdctl(ld, "compact", strconv.FormatInt(rev, 10)); r.code != 0 {
+		t.Fatalf("EtcdNoSpace: compact %d failed:\n%s", rev, r)
+	}
+	for _, n := range []*node{w, sb, ld} {
+		if r := c.runbookEtcdctl(n, "defrag"); r.code != 0 || !strings.Contains(r.stdout, "Finished defragmenting") {
+			t.Fatalf("EtcdNoSpace: defrag on %s failed:\n%s", n, r)
+		}
+	}
+	if r := c.runbookEtcdctl(ld, "alarm", "disarm"); r.code != 0 {
+		t.Fatalf("EtcdNoSpace: alarm disarm failed:\n%s", r)
+	}
+	for _, n := range c.e.nodes() {
+		n.waitAutoCheck(2*time.Minute, nil, "etcd alarms")
+		if r := n.synha("auto", "check"); regexp.MustCompile(`etcd alarms\s+FAIL`).MatchString(r.stdout) {
+			t.Fatalf("EtcdNoSpace: `synha auto check` on %s still FAILs on the alarm after the repair:\n%s", n, r)
+		}
+	}
+	if r := c.runbookEtcdctl(ld, "alarm", "list"); strings.TrimSpace(r.stdout) != "" {
+		t.Fatalf("EtcdNoSpace: `alarm list` prints %q after the disarm", r.stdout)
+	}
+	js = c.runbookEtcdctl(ld, "endpoint", "status", "-w", "json")
+	_ = json.Unmarshal([]byte(js.stdout), &es)
+	c.reportf("EtcdNoSpace: the runbook's compact (revision %d), defrag (witness, standby, leader) and disarm took %v; database now %d bytes",
+		rev, time.Since(rep).Round(time.Second), es[0].Status.DBSize)
+	if r := c.runbookEtcdctl(ld, "del", "/e2e/filler"); r.code != 0 {
+		t.Fatalf("EtcdNoSpace: delete the filler key:\n%s", r)
+	}
+	if l := c.waitAnyLeader(3 * time.Minute); l != ld {
+		c.reportf("EtcdNoSpace: after the repair %s leads, not %s", l, ld)
+	}
+
+	// Failover works again.
+	c.provenFailover("EtcdNoSpace")
+	c.assertFullHealth("EtcdNoSpace")
+}
+
+// provenFailover cuts the leader's power, waits until the other node serves
+// at the next epoch, and boots the old leader as a standby.
+func (c *autoCluster) provenFailover(scenario string) {
+	t := c.t()
+	old, nw := c.leader, c.leader.peer
+	nw.waitAutoStandby(2*time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the power cut")
+	lastSeq, _ := c.lastReplicated(nw)
+	c.e.mon.note("%s: power cut at %s to prove failover", scenario, old)
+	killed := old.powerCut()
+	st := nw.waitAutoLeader(4*time.Minute, c.epoch+1)
+	c.epoch, c.leader = st.Node.Epoch, nw
+	syn, _ := first(c.e.mon.synapseStartsSince(nw, killed))
+	lost := c.verifyServes(nw, scenario, func(s wlSend) bool { return s.via == old.id && s.seq > lastSeq })
+	c.reportf("%s: failover works: after a power cut at %s, %s serves at epoch %d (Synapse started %s); %d acknowledged messages lost",
+		scenario, old, nw, c.epoch, since(killed, syn), len(lost))
+	back := time.Now()
+	old.boot()
+	old.waitAutoStandby(5*time.Minute, c.epoch)
+	if s := c.e.mon.synapseStartsSince(old, back); len(s) > 0 {
+		t.Fatalf("%s: the old leader %s started Synapse after it booted", scenario, old)
+	}
+}
+
+// --- the whole leader site freezes and thaws ----------------------------------------
+
+// probeWrite is one attempt of startWriteProbe.
+type probeWrite struct {
+	// at is, for a commit, the server's clock read in the same session
+	// right after the commit returned; for a failure, the second it ended.
+	at time.Time
+	ok bool
+	// err is psql's first line of output on a failure.
+	err string
+}
+
+// startWriteProbe runs, inside the node's Postgres container, a loop that
+// commits a row into postgres.e2e_probe and then reads the server's clock,
+// about 15 times a second, until 40 attempts in a row fail or d passes. Frozen with
+// the container, it shows exactly which commits the database accepted after
+// a thaw. The returned channel yields every attempt when the loop ends.
+func (n *node) startWriteProbe(d time.Duration) <-chan []probeWrite {
+	script := fmt.Sprintf(`end=$(( $(date +%%s) + %d )); fails=0
+while [ "$(date +%%s)" -lt "$end" ] && [ "$fails" -lt 40 ]; do
+  if out=$(psql -X -q -At -v ON_ERROR_STOP=1 -U synapse -d postgres -c "INSERT INTO e2e_probe DEFAULT VALUES" -c "SELECT extract(epoch from clock_timestamp())" 2>&1); then
+    echo "ok $out"; fails=0
+  else
+    echo "fail $(date +%%s) $(echo "$out" | head -n 1)"; fails=$((fails+1))
+  fi
+  sleep 0.05
+done`, int(d.Seconds()))
+	out := make(chan []probeWrite, 1)
+	go func() {
+		r, _ := n.cliExec(d+time.Minute, svcPostgres, "sh", "-c", script)
+		var ws []probeWrite
+		for _, l := range strings.Split(r.stdout, "\n") {
+			f := strings.Fields(l)
+			if len(f) < 2 {
+				continue
+			}
+			sec, err := strconv.ParseFloat(f[1], 64)
+			if err != nil {
+				continue
+			}
+			w := probeWrite{at: time.Unix(0, int64(sec*1e9)), ok: f[0] == "ok"}
+			if !w.ok {
+				w.err = strings.Join(f[2:], " ")
+			}
+			ws = append(ws, w)
+		}
+		out <- ws
+	}()
+	return out
+}
+
+// frozenWholeNode pauses every container of the leader site until the other
+// node has taken over and the lock's ttl plus the serving lease have passed,
+// then thaws it. This is the documented limit of design D21: a whole node
+// frozen past the ttl runs for a moment on thaw before anything on it can
+// act, and with asynchronous replication its Postgres accepts commits for up
+// to about two seconds. The monitor's window for this scenario is declared
+// expected; the scenario measures the overlap and asserts how soon the old
+// leader's Synapse and Postgres stop after the thaw.
+func (c *autoCluster) frozenWholeNode() {
+	t := c.t()
+	old, nw := c.leader, c.leader.peer
+	nw.waitAutoStandby(time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the freeze")
+	lastSeq, _ := c.lastReplicated(nw)
+	cfg := old.autoConfig()
+	lease := cfg.Auto.ServeLease
+	// The bounds after the thaw. Synapse: the agent's serving deadline has
+	// passed, so it stops Synapse at once, which takes at most the stop
+	// timeout; a few seconds for the engine. Postgres: the design's "about
+	// two seconds", with as much again for the agent's watchdog or Patroni's
+	// demote to take effect.
+	synBound := cfg.SynapseStopBudget() + 3*time.Second
+	pgBound := 5 * time.Second
+
+	old.psqlMust(time.Minute, "postgres", "CREATE TABLE IF NOT EXISTS e2e_probe (t timestamptz NOT NULL DEFAULT clock_timestamp())")
+	probe := old.startWriteProbe(5 * time.Minute)
+	c.e.waitFor(time.Minute, "the write probe commits on "+old.id, func() (bool, string) {
+		n, _ := strconv.Atoi(strings.TrimSpace(nw.psqlMust(time.Minute, "postgres", "SELECT count(*) FROM e2e_probe")))
+		return n >= 10, fmt.Sprintf("%d rows replicated", n)
+	})
+
+	var names []string
+	for _, s := range old.services {
+		if old.running(s) {
+			names = append(names, old.container(s))
+		}
+	}
+	release := c.e.mon.expect(fmt.Sprintf("FrozenWholeNode: every container of %s is paused past the lock's ttl and the serving lease; "+
+		"on thaw its Synapse and Postgres run until they notice (auto-mode-failover design D21, a documented limit)", old))
+	released := false
+	defer func() {
+		if !released {
+			release()
+		}
+	}()
+	c.e.mon.note("FrozenWholeNode: pause every container of %s", old)
+	paused := time.Now()
+	old.cliMust(context.Background(), append([]string{"pause"}, names...)...)
+	thawed := false
+	defer func() {
+		if !thawed {
+			ctx, cancel := ctxFor(time.Minute)
+			_, _ = old.cli(ctx, append([]string{"unpause"}, names...)...)
+			cancel()
+		}
+	}()
+	st := nw.waitAutoLeader(4*time.Minute, c.epoch+1)
+	took := time.Now()
+	c.epoch, c.leader = st.Node.Epoch, nw
+	wb, nwSyn := c.newLeaderTimes(nw, paused)
+	// Frozen past ttl + lease, and a little after the new leader serves.
+	until := paused.Add(c.ttl + lease + 5*time.Second)
+	if u := took.Add(5 * time.Second); u.After(until) {
+		until = u
+	}
+	time.Sleep(time.Until(until))
+	c.e.mon.note("FrozenWholeNode: unpause %s", old)
+	thaw := time.Now()
+	old.cliMust(context.Background(), append([]string{"unpause"}, names...)...)
+	thawed = true
+
+	var synStop time.Time
+	c.e.waitFor(2*time.Minute, old.id+"'s Synapse stops after the thaw", func() (bool, string) {
+		s, ok := c.e.mon.synapseStoppedAt(old)
+		synStop = s
+		return ok && s.After(thaw), "still running"
+	})
+	var writes []probeWrite
+	select {
+	case writes = <-probe:
+	case <-time.After(3 * time.Minute):
+		t.Fatalf("FrozenWholeNode: the write probe on %s did not end within 3m of the thaw", old)
+	}
+	// The expected window closes only once the monitor, too, sees the old
+	// primary not writable: its session may come back to the thawed
+	// container late.
+	c.e.waitFor(time.Minute, "the monitor sees "+old.id+"'s Postgres not writable", func() (bool, string) {
+		_, ok := c.e.mon.writableEndedAt(old)
+		return ok, "still writable"
+	})
+	var lastOK, firstFail time.Time
+	afterThaw := 0
+	var failWhy string
+	for _, w := range writes {
+		switch {
+		case w.ok && !w.at.Before(thaw):
+			afterThaw++
+			lastOK = w.at
+		case !w.ok && firstFail.IsZero() && !w.at.Before(thaw.Truncate(time.Second)):
+			firstFail, failWhy = w.at, w.err
+		}
+	}
+	release()
+	released = true
+	kills := c.postgresKilledSince(old, thaw)
+	how := "Patroni demoted it (no kill)"
+	if len(kills) > 0 {
+		how = fmt.Sprintf("its agent killed the Postgres container %s after the thaw", since(thaw, kills[0]))
+	}
+	pgWindow := time.Duration(0)
+	if afterThaw > 0 {
+		pgWindow = lastOK.Sub(thaw)
+	}
+	c.reportf("FrozenWholeNode: %s paused for %v (ttl %v, lease %v); %s writable %s and its Synapse started %s after the pause; "+
+		"on thaw %s's Synapse stopped %s (bound %v), its Postgres committed %d probe rows after the thaw, the last %v after it "+
+		"(bound %v), and the first failed probe said %q; %s",
+		old, thaw.Sub(paused).Round(time.Millisecond), c.ttl, lease, nw, since(paused, wb.from), since(paused, nwSyn),
+		old, since(thaw, synStop), synBound, afterThaw, pgWindow.Round(time.Millisecond), pgBound, failWhy, how)
+	c.reportf("FrozenWholeNode: overlap with %s serving: Synapse \"running\" on both (one frozen) for %v, of which %v after the thaw; "+
+		"commits accepted by the old primary after the thaw for %v",
+		nw, synStop.Sub(nwSyn).Round(time.Millisecond), synStop.Sub(thaw).Round(time.Millisecond), pgWindow.Round(time.Millisecond))
+	if synStop.Sub(thaw) > synBound {
+		t.Errorf("FrozenWholeNode: %s's Synapse stopped %v after the thaw, more than %v", old, synStop.Sub(thaw).Round(time.Millisecond), synBound)
+	}
+	if pgWindow > pgBound {
+		t.Errorf("FrozenWholeNode: %s's Postgres accepted commits for %v after the thaw, more than %v", old, pgWindow.Round(time.Millisecond), pgBound)
+	}
+
+	old.waitAutoStandby(5*time.Minute, c.epoch)
+	lost := c.verifyServes(nw, "FrozenWholeNode", func(s wlSend) bool {
+		return s.via == old.id && (s.seq > lastSeq || !s.start.Before(paused))
+	})
+	_, failed := c.wl.window(paused, time.Now())
+	c.reportf("FrozenWholeNode: %d acknowledged messages lost; workload: %s; %s rejoined as a streaming replica", len(lost), outage(failed), old)
+	nw.psqlMust(time.Minute, "postgres", "DROP TABLE e2e_probe")
+	c.assertFullHealth("FrozenWholeNode")
+}
+
+// --- a slow, lossy link ------------------------------------------------------------------
+
+// shaped is one container interface with netem on it.
+type shaped struct {
+	n        *node
+	svc, dev string
+	pid      string
+}
+
+func (s shaped) tc(args ...string) (cmdResult, error) {
+	ctx, cancel := ctxFor(30 * time.Second)
+	defer cancel()
+	return s.n.cli(ctx, append([]string{"unshare", "nsenter", "-t", s.pid, "-n", "tc"}, args...)...)
+}
+
+// linkDev returns the interface of one of the node's containers that holds
+// its address on the link.
+func (n *node) linkDev(svc, pid string) string {
+	n.e.t.Helper()
+	r := n.cliMust(context.Background(), "unshare", "nsenter", "-t", pid, "-n", "ip", "-o", "-4", "addr", "show")
+	for _, l := range strings.Split(r.stdout, "\n") {
+		f := strings.Fields(l)
+		if len(f) >= 4 && f[2] == "inet" && strings.HasPrefix(f[3], n.linkIPs[svc]+"/") {
+			dev, _, _ := strings.Cut(f[1], "@")
+			return dev
+		}
+	}
+	n.e.t.Fatalf("%s: no interface of %s has the link address %s:\n%s", n, svc, n.linkIPs[svc], r.stdout)
+	return ""
+}
+
+// shapeLink puts netem with spec on the link interface of every linked
+// container of every site, for packets to the other sites only (a prio qdisc
+// whose third band has netem, and one u32 filter per address of the other
+// sites). Each packet between two sites is delayed and dropped once, by its
+// sender. It returns what it shaped.
+func (c *autoCluster) shapeLink(spec ...string) []shaped {
+	var out []shaped
+	for _, n := range c.e.nodes() {
+		var others []string
+		for _, o := range c.e.nodes() {
+			if o == n {
+				continue
+			}
+			for _, ip := range o.linkIPs {
+				others = append(others, ip)
+			}
+		}
+		for _, svc := range n.linked() {
+			s := shaped{n: n, svc: svc, pid: n.hostPID(svc)}
+			s.dev = n.linkDev(svc, s.pid)
+			cmds := [][]string{
+				{"qdisc", "add", "dev", s.dev, "root", "handle", "1:", "prio", "bands", "3", "priomap", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1"},
+				append([]string{"qdisc", "add", "dev", s.dev, "parent", "1:3", "handle", "30:", "netem"}, spec...),
+			}
+			for _, ip := range others {
+				cmds = append(cmds, []string{"filter", "add", "dev", s.dev, "parent", "1:0", "protocol", "ip", "prio", "1", "u32",
+					"match", "ip", "dst", ip + "/32", "flowid", "1:3"})
+			}
+			for _, cmd := range cmds {
+				if r, err := s.tc(cmd...); err != nil || r.code != 0 {
+					c.unshapeLink(append(out, s))
+					c.t().Fatalf("%s: tc %s: %v\n%s", n, strings.Join(cmd, " "), err, r)
+				}
+			}
+			out = append(out, s)
+		}
+	}
+	c.e.logf("netem %s on %d link interfaces", strings.Join(spec, " "), len(out))
+	return out
+}
+
+// changeLink replaces the netem settings of shapeLink's interfaces.
+func (c *autoCluster) changeLink(ss []shaped, spec ...string) {
+	for _, s := range ss {
+		if r, err := s.tc(append([]string{"qdisc", "change", "dev", s.dev, "parent", "1:3", "handle", "30:", "netem"}, spec...)...); err != nil || r.code != 0 {
+			c.reportf("SlowLink: tc qdisc change on %s %s failed (the container may have restarted): %v %s", s.n, s.svc, err, r.output())
+		}
+	}
+	c.e.logf("netem changed to %s", strings.Join(spec, " "))
+}
+
+// unshapeLink removes what shapeLink added. A container that restarted has a
+// new network namespace without it.
+func (c *autoCluster) unshapeLink(ss []shaped) {
+	for _, s := range ss {
+		if r, err := s.tc("qdisc", "del", "dev", s.dev, "root"); err != nil || r.code != 0 {
+			c.e.logf("%s: tc qdisc del on %s: %v %s", s.n, s.svc, err, r.output())
+		}
+	}
+}
+
+// raftTerm returns the highest raft term the etcd members report.
+func (c *autoCluster) raftTerm() uint64 {
+	out, _ := c.e.etcdctl("endpoint", "status", "-w", "json")
+	var st []struct {
+		Status struct {
+			RaftTerm uint64 `json:"raftTerm"`
+		} `json:"Status"`
+	}
+	_ = json.Unmarshal([]byte(out), &st)
+	var term uint64
+	for _, s := range st {
+		term = max(term, s.Status.RaftTerm)
+	}
+	return term
+}
+
+// slowLink adds 300 ms ± 100 ms of latency and 5% loss to every packet
+// between sites for three minutes: nothing may fail over and Synapse must not
+// restart. Then 2 s of latency for two minutes, recording what happens. Then
+// the link is restored and the cluster must return to full health by itself.
+func (c *autoCluster) slowLink() {
+	if !c.needPodman("SlowLink") {
+		return
+	}
+	t := c.t()
+	ld, sb := c.leader, c.leader.peer
+	sb.waitAutoStandby(time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the link degrades")
+	epoch := c.epoch
+	term0 := c.raftTerm()
+
+	c.e.mon.note("SlowLink: 300ms ± 100ms and 5%% loss between the sites")
+	t0 := time.Now()
+	ss := c.shapeLink("delay", "300ms", "100ms", "loss", "5%")
+	shapedNow := true
+	defer func() {
+		if shapedNow {
+			c.unshapeLink(ss)
+		}
+	}()
+	out, _ := c.e.etcdctl("endpoint", "health", "-w", "table")
+	c.e.logf("etcd endpoint health through the slow link:\n%s", out)
+	hold := 3 * time.Minute
+	var sampled []string
+	for end := t0.Add(hold); time.Now().Before(end); time.Sleep(30 * time.Second) {
+		r, _, err := ld.status()
+		if err != nil {
+			sampled = append(sampled, "status: "+err.Error())
+			continue
+		}
+		sampled = append(sampled, fmt.Sprintf("%s %s healthy=%v quorum %d/%d, lag %d", time.Now().Format("15:04:05"), r.Node.Role,
+			r.Healthy, quorumOf(r).Healthy, quorumOf(r).Total, lagOf(r, sb.id)))
+	}
+	term1 := c.raftTerm()
+	ok, failed := c.wl.window(t0, time.Time{})
+	st, _, rep := c.degradedReport("SlowLink", ld)
+	if hasProblem(rep, "no quorum") {
+		t.Errorf("SlowLink: `synha status` on %s reports no quorum while etcd keeps its leader and %s serves:\n%s", ld, ld, st)
+	}
+	c.noServingChange("SlowLink", t0, epoch)
+	if len(failed) > 0 {
+		t.Errorf("SlowLink: the workload failed with 300ms latency and 5%% loss on the link (%d succeeded):\n%s", ok, describeSends(failed, 20))
+	}
+	c.reportf("SlowLink: %v of 300ms ± 100ms one-way latency and 5%% loss between every pair of sites: %s kept serving at epoch %d, "+
+		"no Synapse restart, no failover; etcd raft term %d -> %d; %d sends, %d failed; leader samples: %s",
+		hold, ld, epoch, term0, term1, ok, len(failed), strings.Join(sampled, "; "))
+
+	// 2 s of latency: recorded, not required to keep serving.
+	c.e.mon.note("SlowLink: 2s latency between the sites")
+	t1 := time.Now()
+	c.changeLink(ss, "delay", "2000ms")
+	sampled = nil
+	for end := t1.Add(2 * time.Minute); time.Now().Before(end); time.Sleep(20 * time.Second) {
+		var parts []string
+		for _, n := range c.e.dataNodes() {
+			r, _, err := n.status()
+			if err != nil {
+				parts = append(parts, n.id+": "+err.Error())
+				continue
+			}
+			parts = append(parts, fmt.Sprintf("%s %s epoch %d Synapse %v problems [%s]", n.id, r.Node.Role, r.Node.Epoch,
+				r.Node.Synapse.Running, truncate(strings.Join(r.Problems, "; "), 200)))
+		}
+		sampled = append(sampled, time.Now().Format("15:04:05")+" "+strings.Join(parts, " | "))
+	}
+	term2 := c.raftTerm()
+	ok, failed = c.wl.window(t1, time.Time{})
+	stops, starts := c.e.mon.synapseStopsSince(ld, t1), c.e.mon.synapseStartsSince(sb, t1)
+	c.reportf("SlowLink: 2s one-way latency for 2m: %s's Synapse stopped %d time(s), %s's started %d time(s); etcd raft term %d -> %d; "+
+		"workload %d sends, %s; samples: %s", ld, len(stops), sb, len(starts), term1, term2, ok, outage(failed), strings.Join(sampled, "; "))
+
+	c.e.mon.note("SlowLink: the link is restored")
+	c.unshapeLink(ss)
+	shapedNow = false
+	healed := time.Now()
+	leader := c.waitAnyLeader(5 * time.Minute)
+	lost := c.verifyServes(leader, "SlowLink", func(s wlSend) bool { return leader != ld && s.via == ld.id && !s.start.Before(t1) })
+	c.reportf("SlowLink: after the link was restored %s leads at epoch %d (%v later); %d acknowledged messages lost",
+		leader, c.epoch, time.Since(healed).Round(time.Second), len(lost))
+	c.assertFullHealth("SlowLink")
+}
+
+// --- etcd loses all its data (D11.7) -----------------------------------------------------
+
+// guardSummary is the start guard's "this data directory: ..." line.
+type guardSummary struct {
+	line                  string
+	sysid, state          string
+	checkpoint, minRecEnd string
+	timeline              int
+	waits                 string
+}
+
+var (
+	reGuardSysid = regexp.MustCompile(`system identifier (\d+)`)
+	reGuardState = regexp.MustCompile(`state ([^,]+)`)
+	reGuardCkpt  = regexp.MustCompile(`latest checkpoint ([0-9A-F]+/[0-9A-F]+)`)
+	reGuardTL    = regexp.MustCompile(`timeline (\d+)`)
+	reGuardMRE   = regexp.MustCompile(`minimum recovery end ([0-9A-F]+/[0-9A-F]+)`)
+)
+
+// guardSummaryOf waits for the start guard's summary of the node's data
+// directory in the Postgres container's log since t.
+func (c *autoCluster) guardSummaryOf(n *node, since time.Time) guardSummary {
+	var g guardSummary
+	c.e.waitFor(2*time.Minute, n.id+"'s start guard describes its data directory", func() (bool, string) {
+		ctx, cancel := ctxFor(30 * time.Second)
+		r, _ := n.cli(ctx, "logs", "--since", since.Format(time.RFC3339), n.container(svcPostgres))
+		cancel()
+		g = guardSummary{}
+		for _, l := range strings.Split(r.output(), "\n") {
+			if _, rest, ok := strings.Cut(l, "synha-guard: Patroni not started: "); ok {
+				g.waits = rest
+			}
+			if _, rest, ok := strings.Cut(l, "synha-guard: this data directory: "); ok {
+				g.line = rest
+			}
+		}
+		return g.line != "" && g.waits != "", lastLines(r.output(), 5)
+	})
+	if m := reGuardSysid.FindStringSubmatch(g.line); m != nil {
+		g.sysid = m[1]
+	}
+	if m := reGuardState.FindStringSubmatch(g.line); m != nil {
+		g.state = m[1]
+	}
+	if m := reGuardCkpt.FindStringSubmatch(g.line); m != nil {
+		g.checkpoint = m[1]
+	}
+	if m := reGuardTL.FindStringSubmatch(g.line); m != nil {
+		g.timeline, _ = strconv.Atoi(m[1])
+	}
+	if m := reGuardMRE.FindStringSubmatch(g.line); m != nil {
+		g.minRecEnd = m[1]
+	}
+	return g
+}
+
+// lsnValue reads a Postgres location X/Y.
+func lsnValue(s string) uint64 {
+	hi, lo, ok := strings.Cut(s, "/")
+	if !ok {
+		return 0
+	}
+	h, _ := strconv.ParseUint(hi, 16, 32)
+	l, _ := strconv.ParseUint(lo, 16, 32)
+	return h<<32 | l
+}
+
+// wholeEtcdLost removes every etcd member's container and data while the
+// cluster runs and follows the runbook "Restore after losing etcd entirely".
+func (c *autoCluster) wholeEtcdLost() {
+	// Both data nodes' Postgres is down inside running containers while the
+	// guards wait (up to a minute here), and Patroni restarts it while it
+	// demotes: at the monitor's documented 0.4 helpers a second per node
+	// that is about 50 more than the usual allowance of 40.
+	stopConmon := c.watchConmonLimit("WholeEtcdLost", conmonGrowthLimit+50)
+	defer stopConmon()
+	t := c.t()
+	ld, sb := c.leader, c.leader.peer
+	sb.waitAutoStandby(time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before etcd is lost")
+	epochBefore := c.epoch
+	cluster := ld.autoConfig().Auto.Cluster
+	lease := ld.autoConfig().Auto.ServeLease
+
+	// Runbook step 1, on all three nodes.
+	c.e.mon.note("WholeEtcdLost: every etcd member's container and volume are removed")
+	t0 := time.Now()
+	for _, n := range c.e.nodes() {
+		vol := n.volumeOf(svcEtcd, auto.EtcdDataDir)
+		n.composeMust("stop", svcEtcd)
+		n.engineRm(svcEtcd)
+		n.cliMust(context.Background(), "volume", "rm", vol)
+	}
+	gone := time.Now()
+	var synStop, pgStop time.Time
+	c.e.waitFor(3*time.Minute, ld.id+" stops serving without etcd", func() (bool, string) {
+		var ok1, ok2 bool
+		synStop, ok1 = c.e.mon.synapseStoppedAt(ld)
+		pgStop, ok2 = c.e.mon.writableEndedAt(ld)
+		ok1, ok2 = ok1 && !synStop.Before(t0), ok2 && !pgStop.Before(t0)
+		return ok1 && ok2, fmt.Sprintf("Synapse down %v, Postgres not writable %v", ok1, ok2)
+	})
+	c.reportf("WholeEtcdLost: etcd removed on all three nodes in %v; %s stopped Synapse %s and its Postgres was not writable %s "+
+		"after the removal began (serving lease %v, ttl %v)", gone.Sub(t0).Round(time.Millisecond), ld, since(t0, synStop), since(t0, pgStop), lease, c.ttl)
+	if synStop.Sub(gone) > lease {
+		t.Errorf("WholeEtcdLost: %s's Synapse ran %v after etcd was gone, longer than the serving lease %v", ld, synStop.Sub(gone).Round(time.Millisecond), lease)
+	}
+	for _, n := range c.e.dataNodes() {
+		st, _, rep := c.degradedReport("WholeEtcdLost", n)
+		if st.code != 1 || !hasProblem(rep, "no quorum") {
+			t.Errorf("WholeEtcdLost: `synha status` on %s without etcd must exit 1 and say that the store has no quorum:\n%s", n, st)
+		}
+	}
+
+	// Runbook step 1: Patroni stopped on both data nodes, so that no
+	// running Patroni sees the empty etcd (the etcd part of the step is the
+	// fault above). Without it, in an earlier run, both running Patroni
+	// processes raced in the new etcd and the standby promoted itself.
+	for _, n := range []*node{sb, ld} {
+		n.composeMust("stop", svcPostgres)
+	}
+	// Steps 2 to 4. The runbook resets etcd's state with `synha auto member
+	// reset --yes` where that command exists, and before it existed by
+	// removing etcd-state.yaml and running `synha auto render`.
+	reset := regexp.MustCompile(`(?m)^\s+reset\s`).MatchString(ld.synha("auto", "member", "--help").stdout)
+	for _, n := range c.e.nodes() {
+		if reset {
+			if r := n.synhaOK("auto", "member", "reset", "--yes"); !strings.Contains(r.stdout, "Reset "+n.id+"'s etcd state to a new cluster") {
+				t.Fatalf("WholeEtcdLost: unexpected `synha auto member reset --yes` output on %s:\n%s", n, r)
+			}
+			continue
+		}
+		if err := os.Remove(filepath.Join(n.dir, "config", "auto", auto.FileEtcdState)); err != nil {
+			n.cliExecMust(svcAgent, "rm", "/etc/synha/auto/"+auto.FileEtcdState)
+		}
+		if r := n.synhaOK("auto", "render"); !strings.Contains(r.stdout, "Changed: "+auto.FileEtcdEnv) {
+			t.Fatalf("WholeEtcdLost: `synha auto render` on %s did not write etcd.env again:\n%s", n, r)
+		}
+	}
+	for _, n := range c.e.nodes() {
+		if c.beforeEtcd != nil {
+			c.beforeEtcd(n)
+		}
+		n.recreateLinked(svcEtcd)
+	}
+	for _, n := range c.e.nodes() {
+		n.waitAutoCheck(3*time.Minute, nil, "3 of 3 members")
+	}
+	empty := time.Now()
+	initKey := "/service/" + cluster + "/initialize"
+	noCluster := func(when string) {
+		if out, err := c.e.etcdctl("get", initKey); err != nil || strings.TrimSpace(out) != "" {
+			t.Fatalf("WholeEtcdLost: %s, etcd holds %s = %q (%v): a Patroni created a cluster by itself", when, initKey, out, err)
+		}
+		for _, n := range c.e.dataNodes() {
+			if b, _ := c.e.mon.writableSince(n, gone); len(b) > 0 {
+				t.Fatalf("WholeEtcdLost: %s, %s's Postgres became writable at %s without a designation", when, n, c.e.mon.rel(b[0]))
+			}
+			if s := c.e.mon.synapseStartsSince(n, gone); len(s) > 0 {
+				t.Fatalf("WholeEtcdLost: %s, %s started Synapse at %s", when, n, c.e.mon.rel(s[0]))
+			}
+		}
+	}
+	time.Sleep(15 * time.Second)
+	noCluster("with etcd back empty")
+	c.reportf("WholeEtcdLost: etcd runs again, empty, with 3 of 3 members %v after the removal began; no node created a cluster by itself",
+		since(t0, empty))
+
+	// Step 5: the Patroni containers start again; their guards describe the
+	// data directories and wait.
+	restarted := time.Now()
+	guards := map[*node]guardSummary{}
+	for _, n := range c.e.dataNodes() {
+		n.composeMust("start", svcPostgres)
+	}
+	statuses := map[*node]agent.StatusReport{}
+	for _, n := range c.e.dataNodes() {
+		g := c.guardSummaryOf(n, restarted)
+		guards[n] = g
+		statuses[n] = n.mustStatus()
+		c.reportf("WholeEtcdLost: %s's guard: %s; it waits: %s; `synha status` shows %s %s epoch %d", n, g.line, truncate(g.waits, 200),
+			n, statuses[n].Node.Role, statuses[n].Node.Epoch)
+		if !strings.Contains(g.waits, "no node is designated") {
+			t.Errorf("WholeEtcdLost: %s's guard does not wait for a designation: %s", n, g.waits)
+		}
+	}
+	time.Sleep(10 * time.Second)
+	noCluster("after the Patroni containers started")
+	if guards[ld].sysid == "" || guards[ld].sysid != guards[sb].sysid {
+		t.Fatalf("WholeEtcdLost: the system identifiers differ or are missing: %s %q, %s %q", ld, guards[ld].sysid, sb, guards[sb].sysid)
+	}
+
+	// Step 6: choose the node, by the runbook's rules.
+	var chosen *node
+	why := ""
+	ga, gb := guards[ld], guards[sb]
+	switch {
+	case ga.timeline != gb.timeline:
+		chosen, why = ld, "the higher timeline"
+		if gb.timeline > ga.timeline {
+			chosen = sb
+		}
+	case statuses[ld].Node.Role == "leader" && statuses[sb].Node.Role != "leader",
+		statuses[ld].Node.Epoch > statuses[sb].Node.Epoch:
+		chosen, why = ld, "the node that led last"
+	case statuses[sb].Node.Role == "leader" && statuses[ld].Node.Role != "leader",
+		statuses[sb].Node.Epoch > statuses[ld].Node.Epoch:
+		chosen, why = sb, "the node that led last"
+	default:
+		pos := func(g guardSummary) uint64 { return max(lsnValue(g.checkpoint), lsnValue(g.minRecEnd)) }
+		chosen, why = ld, "the later location (status shows the same role and epoch on both)"
+		if pos(gb) > pos(ga) {
+			chosen = sb
+		}
+	}
+	c.reportf("WholeEtcdLost: the runbook's rules choose %s (%s)", chosen, why)
+	if chosen != ld {
+		t.Errorf("WholeEtcdLost: the runbook's rules choose %s, but %s led last", chosen, ld)
+		chosen = ld
+	}
+	other := chosen.peer
+
+	// Steps 7 to 9.
+	c.e.mon.note("WholeEtcdLost: synha auto bootstrap restore on %s", chosen)
+	r := chosen.synhaOK("auto", "bootstrap", "restore", "--sysid", guards[chosen].sysid, "--yes")
+	designated := time.Now()
+	c.e.logf("%s", r)
+	st := chosen.waitAutoLeader(5*time.Minute, 0)
+	c.leader, c.epoch = chosen, st.Node.Epoch
+	other.waitAutoStandby(5*time.Minute, c.epoch)
+	if c.epoch <= epochBefore {
+		t.Errorf("WholeEtcdLost: %s serves at epoch %d after the restore, not above %d before the loss", chosen, c.epoch, epochBefore)
+	}
+	if r := chosen.synha("auto", "bootstrap", "restore", "--sysid", guards[chosen].sysid, "--yes"); r.code == 0 {
+		t.Errorf("WholeEtcdLost: a second `bootstrap restore` was accepted although the cluster exists again:\n%s", r)
+	} else {
+		c.reportf("WholeEtcdLost: a second `bootstrap restore` is refused: %s", truncate(strings.ReplaceAll(r.output(), "\n", " "), 300))
+	}
+	chosen.synhaOK("auto", "bootstrap", "clear")
+	lost := c.verifyServes(chosen, "WholeEtcdLost", nil)
+	_, failed := c.wl.window(t0, time.Now())
+	c.reportf("WholeEtcdLost: after `bootstrap restore --sysid %s --yes` on %s it serves at epoch %d (before the loss: %d), %v after the "+
+		"designation and %v after the removal began; %s streams; %d acknowledged messages lost; workload: %s",
+		guards[chosen].sysid, chosen, c.epoch, epochBefore, time.Since(designated).Round(time.Second), time.Since(t0).Round(time.Second),
+		other, len(lost), outage(failed))
+	c.assertFullHealth("WholeEtcdLost")
+}
+
+// --- certificates near expiry and expired (D11.5) ------------------------------------
+
+// parsePEMCert parses the first certificate of a PEM file.
+func parsePEMCert(t *testing.T, path string) *x509.Certificate {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blk, _ := pem.Decode(b)
+	if blk == nil {
+		t.Fatalf("%s: no PEM block", path)
+	}
+	cert, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	return cert
+}
+
+// issueCert writes n a certificate from the issuing node's CA key, with the
+// subject, names and key of its current one and the given validity, as its
+// node.crt and the copies in etcd/ and patroni/tls/: what an operator would
+// find on a node whose certificate is close to expiry or past it. It returns
+// the certificate.
+func (c *autoCluster) issueCert(issuer, n *node, notBefore, notAfter time.Time) *x509.Certificate {
+	t := c.t()
+	idir, ndir := filepath.Join(issuer.dir, "config", "auto"), filepath.Join(n.dir, "config", "auto")
+	ca := parsePEMCert(t, filepath.Join(idir, auto.FileCACert))
+	kb, err := os.ReadFile(filepath.Join(idir, auto.FileCAKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blk, _ := pem.Decode(kb)
+	if blk == nil {
+		t.Fatal("ca.key: no PEM block")
+	}
+	var key any
+	if key, err = x509.ParseECPrivateKey(blk.Bytes); err != nil {
+		if key, err = x509.ParsePKCS8PrivateKey(blk.Bytes); err != nil {
+			t.Fatalf("ca.key: %v", err)
+		}
+	}
+	cur := parsePEMCert(t, filepath.Join(ndir, auto.FileCert))
+	sn, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: sn, Subject: cur.Subject, NotBefore: notBefore, NotAfter: notAfter,
+		KeyUsage: cur.KeyUsage, ExtKeyUsage: cur.ExtKeyUsage, BasicConstraintsValid: true,
+		DNSNames: cur.DNSNames, IPAddresses: cur.IPAddresses,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, cur.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	for _, p := range []string{auto.FileCert, filepath.Join(auto.DirEtcd, auto.FileCert), filepath.Join(auto.DirPatroni, auto.DirPatroniTLS, auto.FileCert)} {
+		path := filepath.Join(ndir, p)
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		// Renamed into place, as synha writes it, so that etcd's mount sees
+		// the new file.
+		tmp := path + ".e2e"
+		if err := os.WriteFile(tmp, certPEM, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cert, _ := x509.ParseCertificate(der)
+	c.e.logf("issued %s a certificate valid from %s to %s (serial %x)", n, notBefore.UTC().Format(time.RFC3339),
+		notAfter.UTC().Format(time.RFC3339), sn)
+	return cert
+}
+
+// etcdServingSerial opens a fresh TLS connection to n's etcd client port,
+// with the issuing node's client certificate, and returns the serial of the
+// certificate etcd presents.
+func (c *autoCluster) etcdServingSerial(issuer, n *node) (*big.Int, error) {
+	dir := filepath.Join(issuer.dir, "config", "auto")
+	pair, err := tls.LoadX509KeyPair(filepath.Join(dir, auto.FileCert), filepath.Join(dir, auto.FileKey))
+	if err != nil {
+		return nil, err
+	}
+	d := &net.Dialer{Timeout: 5 * time.Second}
+	// Only the presented certificate is read; whether it verifies is what
+	// the scenario looks at.
+	conn, err := tls.DialWithDialer(d, "tcp", net.JoinHostPort(n.privateAddr, strconv.Itoa(c.e.etcdClientPort)),
+		&tls.Config{Certificates: []tls.Certificate{pair}, InsecureSkipVerify: true}) //nolint:gosec // the test reads the serial only
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return conn.ConnectionState().PeerCertificates[0].SerialNumber, nil
+}
+
+// certExpiry puts a certificate on the standby that expires in 60 days, then
+// in 20, then one that has expired, checks what the cluster reports, and
+// renews every certificate as the runbook "Renew certificates" says.
+func (c *autoCluster) certExpiry() {
+	t := c.t()
+	issuer := c.a
+	if !issuer.fileExists("/etc/synha/auto/" + auto.FileCAKey) {
+		t.Fatalf("CertExpiry: %s has no %s", issuer, auto.FileCAKey)
+	}
+	if c.leader == c.b {
+		// The member that renews by enrolling again is the one that does not
+		// hold the CA; make it the standby.
+		c.e.mon.note("CertExpiry: switchover to %s", c.a)
+		c.b.synhaOK("switchover")
+		c.epoch++
+		c.leader = c.a
+		c.a.waitAutoLeader(2*time.Minute, c.epoch)
+	}
+	ld, sb := c.leader, c.leader.peer
+	sb.waitAutoStandby(5*time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the certificates change")
+	t0, epoch := time.Now(), c.epoch
+	now := time.Now()
+
+	// 60 days: a warning.
+	c.issueCert(issuer, sb, now.Add(-time.Hour), now.Add(60*24*time.Hour))
+	r := sb.waitAutoCheck(time.Minute, nil, "node.crt expires")
+	if !regexp.MustCompile(`certificate validity\s+warn\s+node\.crt expires`).MatchString(r.stdout) {
+		t.Errorf("CertExpiry: with 60 days left `synha auto check` on %s does not warn on node.crt:\n%s", sb, r)
+	}
+	st, _, rep := c.degradedReport("CertExpiry/60d", sb)
+	if !hasWarning(rep, "certificate: node.crt expires") {
+		t.Errorf("CertExpiry: with 60 days left `synha status` on %s does not warn:\n%s", sb, st)
+	}
+
+	// 20 days: check FAILs, status warns, the cluster works.
+	c.issueCert(issuer, sb, now.Add(-time.Hour), now.Add(20*24*time.Hour))
+	_, check, rep := c.degradedReport("CertExpiry/20d", sb)
+	if check.code != 1 || !regexp.MustCompile(`certificate validity\s+FAIL\s+node\.crt expires .*at least 30 days`).MatchString(check.stdout) {
+		t.Errorf("CertExpiry: with 20 days left `synha auto check` on %s must FAIL on node.crt:\n%s", sb, check)
+	}
+	if !hasWarning(rep, "certificate: node.crt expires") {
+		t.Errorf("CertExpiry: with 20 days left `synha status` on %s does not warn: %v", sb, rep.Warnings)
+	}
+	sb.waitAutoStandby(time.Minute, c.epoch)
+
+	// Expired.
+	c.e.mon.note("CertExpiry: %s's certificate has expired", sb)
+	exp := c.issueCert(issuer, sb, now.Add(-48*time.Hour), now.Add(-time.Hour))
+	time.Sleep(20 * time.Second)
+	q := quorumOf(ld.mustStatus())
+	c.reportf("CertExpiry: 20s after %s's certificate (and etcd's copy) expired, without a restart, %s sees %d of %d etcd members healthy",
+		sb, ld, q.Healthy, q.Total)
+	// Long-lived connections keep working; a restarted member must present
+	// the expired certificate to everyone, as after a reboot.
+	c.e.mon.note("CertExpiry: restart %s's etcd with the expired certificate", sb)
+	sb.composeMust("restart", svcEtcd)
+	ld.waitStatus(2*time.Minute, sb.id+"'s etcd member lost", func(r agent.StatusReport) (bool, string) {
+		q := quorumOf(r)
+		return q.HasQuorum && q.Healthy == 2, fmt.Sprintf("quorum %+v", q)
+	})
+	for _, n := range []*node{sb, ld} {
+		_, check, _ := c.degradedReport("CertExpiry/expired", n)
+		if n == sb && (check.code != 1 || !strings.Contains(check.stdout, "node.crt EXPIRED")) {
+			t.Errorf("CertExpiry: `synha auto check` on %s must FAIL with EXPIRED:\n%s", sb, check)
+		}
+	}
+	if serial, err := c.etcdServingSerial(issuer, sb); err != nil || serial.Cmp(exp.SerialNumber) != 0 {
+		c.reportf("CertExpiry: %s's etcd presents serial %v (%v); the expired one is %x", sb, serial, err, exp.SerialNumber)
+	}
+	ld.waitAutoLeader(time.Minute, epoch)
+
+	// The runbook "Renew certificates".
+	c.e.mon.note("CertExpiry: renew every certificate")
+	renewed := time.Now()
+	r = issuer.synhaOK("auto", "renew")
+	c.e.logf("%s", r)
+	newSerial := map[*node]*big.Int{}
+	for _, n := range []*node{c.b, c.w} {
+		r := issuer.synhaOK("auto", "allow-enroll", n.id)
+		joins := parseJoinCommands(r.stdout)
+		j, ok := joins[n.id]
+		if !ok {
+			t.Fatalf("CertExpiry: allow-enroll printed no join command for %s:\n%s", n, r)
+		}
+		cmd := []string{"auto", "join"}
+		if !n.data {
+			cmd = []string{"witness", "init"}
+		}
+		r = n.synhaOK(append(cmd, "--peer", issuer.member+":7480", "--token", j[0], "--ca-hash", j[1])...)
+		if !strings.Contains(r.stdout, "Enrolled "+n.id) {
+			t.Fatalf("CertExpiry: unexpected enrolment output on %s:\n%s", n, r)
+		}
+	}
+	for _, n := range c.e.nodes() {
+		newSerial[n] = parsePEMCert(t, filepath.Join(n.dir, "config", "auto", auto.FileCert)).SerialNumber
+		n.composeMust("restart", svcAgent)
+	}
+	for _, n := range c.e.nodes() {
+		n.waitAgent()
+	}
+	// etcd reads the new certificates by itself.
+	for _, n := range c.e.nodes() {
+		c.e.waitFor(time.Minute, n.id+"'s etcd presents its new certificate", func() (bool, string) {
+			s, err := c.etcdServingSerial(issuer, n)
+			if err != nil {
+				return false, err.Error()
+			}
+			return s.Cmp(newSerial[n]) == 0, fmt.Sprintf("serial %x, want %x", s, newSerial[n])
+		})
+	}
+	for _, n := range c.e.nodes() {
+		n.waitQuorum(2*time.Minute, 3)
+	}
+	c.reportf("CertExpiry: after `auto renew` on %s, `allow-enroll` and the join on %s and %s and an agent restart on each, every etcd member "+
+		"presents its new certificate to a fresh connection without an etcd restart, and 3 of 3 members are healthy (%v)",
+		issuer, c.b, c.w, time.Since(renewed).Round(time.Second))
+	if s := c.e.mon.synapseStopsSince(ld, t0); len(s) > 0 {
+		t.Errorf("CertExpiry: Synapse on the leader %s stopped at %s before the planned switchover", ld, c.e.mon.rel(s[0]))
+	}
+
+	// Patroni reads its copy when its container starts: the standby's, a
+	// switchover, then the other's.
+	c.e.mon.note("CertExpiry: rolling Patroni restart")
+	sb.composeMust("restart", svcPostgres)
+	sb.waitAutoStandby(5*time.Minute, c.epoch)
+	sw := time.Now()
+	r = ld.synhaOK("switchover")
+	c.epoch++
+	c.leader = sb
+	sb.waitAutoLeader(2*time.Minute, c.epoch)
+	ld.composeMust("restart", svcPostgres)
+	ld.waitAutoStandby(5*time.Minute, c.epoch)
+	if s := c.e.mon.synapseStopsSince(ld, t0); len(s) != 1 || s[0].Before(sw) {
+		t.Errorf("CertExpiry: Synapse on %s stopped %d time(s) (%v); want once, for the switchover at %s", ld, len(s), s, c.e.mon.rel(sw))
+	}
+	c.reportf("CertExpiry: the rolling Patroni restart (standby, `synha switchover`, the old leader) moved the leader to %s at epoch %d; "+
+		"Synapse stopped only for the switchover", c.leader, c.epoch)
+	c.assertFullHealth("CertExpiry")
+}
+
+// --- the leader's disk fills (D11.4) ---------------------------------------------------
+
+// diskFullSize is the size of the tmpfs that holds the leader's Postgres data
+// in LeaderDiskFull.
+const diskFullSize = "1g"
+
+// leaderDiskFull moves the standby's Postgres data onto a size-limited
+// volume (a tmpfs of 1 GB: rootless Podman cannot make a loop device), makes
+// it the leader with a switchover, fills the volume until Postgres fails
+// with "No space left on device", and records what Patroni and the agents
+// do. The repair frees the space; the node rejoins as a replica. It runs
+// last: a tmpfs volume loses its content when its container stops.
+func (c *autoCluster) leaderDiskFull() {
+	stopConmon := c.watchConmon("LeaderDiskFull")
+	defer stopConmon()
+	small, other := c.leader.peer, c.leader
+	small.waitAutoStandby(time.Minute, c.epoch)
+
+	// The standby's data on a tmpfs volume of the same name; Patroni clones
+	// it from the leader.
+	vol := small.volumeOf(svcPostgres, "/var/lib/postgresql/data")
+	// The tmpfs is mounted when the container starts, after compose's :z
+	// relabelled the empty directory below it, so on an SELinux host it needs
+	// the shared container label itself, or the entrypoint's chown of the data
+	// directory is denied. Its root is the postgres user's, mode 0700, as the
+	// entrypoint makes it.
+	uid := strings.TrimSpace(small.cliExecMust(svcPostgres, "id", "-u", "postgres"))
+	gid := strings.TrimSpace(small.cliExecMust(svcPostgres, "id", "-g", "postgres"))
+	opts := fmt.Sprintf("o=size=%s,uid=%s,gid=%s,mode=0700", diskFullSize, uid, gid)
+	if _, err := os.Stat("/sys/fs/selinux/enforce"); err == nil {
+		opts += `,context="system_u:object_r:container_file_t:s0"`
+	}
+	c.e.mon.note("LeaderDiskFull: %s's Postgres data moves to a %s tmpfs volume", small, diskFullSize)
+	small.composeMust("stop", svcPostgres)
+	small.engineRm(svcPostgres)
+	small.cliMust(context.Background(), "volume", "rm", vol)
+	small.cliMust(context.Background(), "volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", opts, vol)
+	small.upLinked(svcPostgres)
+	small.waitAutoStandby(5*time.Minute, c.epoch)
+	df := strings.TrimSpace(small.cliExecMust(svcPostgres, "df", "-k", "/var/lib/postgresql/data"))
+	c.reportf("LeaderDiskFull: %s streams again from a %s tmpfs volume: %s", small, diskFullSize, strings.ReplaceAll(df, "\n", " | "))
+
+	c.e.mon.note("LeaderDiskFull: switchover to %s", small)
+	other.synhaOK("switchover")
+	c.epoch++
+	c.leader = small
+	small.waitAutoLeader(2*time.Minute, c.epoch)
+	other.waitAutoStandby(5*time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs through "+small.id)
+	lastSeq, _ := c.lastReplicated(other)
+
+	// Fill: a file that leaves 64 MB, then WAL until Postgres cannot
+	// write it. Logical messages write WAL and nothing else, so the WAL is
+	// what runs out of space, not a table.
+	fields := strings.Fields(lastLines(df, 1))
+	availKB, _ := strconv.Atoi(fields[3])
+	fill := availKB/1024 - 64
+	lease := small.autoConfig().Auto.ServeLease
+	t0 := time.Now()
+	c.e.mon.note("LeaderDiskFull: fill %s's data volume", small)
+	small.cliExecMust(svcPostgres, "dd", "if=/dev/zero", "of=/var/lib/postgresql/data/e2e-filler", "bs=1M", fmt.Sprintf("count=%d", fill))
+	var fullErr string
+	for i := 0; i < 20 && fullErr == ""; i++ {
+		r, err := small.psqlOn(2*time.Minute, "postgres",
+			"SELECT count(pg_logical_emit_message(false, 'e2e', repeat('x', 1048576))) FROM generate_series(1, 64)")
+		if err != nil || r.code != 0 {
+			fullErr = r.output()
+		}
+	}
+	full := time.Now()
+	c.reportf("LeaderDiskFull: %s's volume is full %v after the fill began; the writer got: %s", small, full.Sub(t0).Round(time.Millisecond),
+		truncate(strings.ReplaceAll(fullErr, "\n", " "), 300))
+
+	// What follows, for up to Patroni's primary_start_timeout (300 s by
+	// default) plus the lock's ttl, the serving lease and a minute.
+	var samples []string
+	failover := false
+	sample := func() {
+		r, _, err := small.status()
+		if err != nil {
+			samples = append(samples, since(full, time.Now())+" "+err.Error())
+			return
+		}
+		pr := ""
+		if r.Auto != nil && r.Auto.Patroni != nil {
+			pr = r.Auto.Patroni.Role + "/" + r.Auto.Patroni.State
+		}
+		samples = append(samples, fmt.Sprintf("%s %s Patroni %s Synapse %v problems [%s]", since(full, time.Now()), r.Node.Role, pr,
+			r.Node.Synapse.Running, truncate(strings.Join(r.Problems, "; "), 200)))
+	}
+	time.Sleep(20 * time.Second)
+	c.degradedReport("LeaderDiskFull", small)
+	reported := false
+	for deadline := full.Add(300*time.Second + c.ttl + lease + time.Minute); time.Now().Before(deadline); time.Sleep(5 * time.Second) {
+		if len(samples) == 0 || time.Since(full) > time.Duration(len(samples))*30*time.Second {
+			sample()
+		}
+		if r, _, err := other.status(); err == nil && r.Node.Role == "leader" && r.Healthy && r.Node.Synapse.Healthy {
+			failover = true
+			break
+		}
+		if !reported && time.Since(full) > 2*time.Minute {
+			c.degradedReport("LeaderDiskFull", small)
+			reported = true
+		}
+	}
+	ctx, cancel := ctxFor(30 * time.Second)
+	logs, _ := small.cli(ctx, "logs", "--since", t0.Format(time.RFC3339), small.container(svcPostgres))
+	cancel()
+	var noSpace []string
+	for _, l := range strings.Split(logs.output(), "\n") {
+		if strings.Contains(l, "No space left on device") || strings.Contains(l, "PANIC") {
+			noSpace = append(noSpace, strings.TrimSpace(l))
+		}
+	}
+	first := ""
+	if len(noSpace) > 0 {
+		first = noSpace[0]
+	}
+	c.reportf("LeaderDiskFull: %s's Postgres logged %d lines with PANIC or \"No space left on device\", the first: %s",
+		small, len(noSpace), truncate(first, 300))
+	c.reportf("LeaderDiskFull: %s's status after the disk filled: %s", small, strings.Join(samples, "; "))
+	synStops := c.e.mon.synapseStopsSince(small, full)
+	if failover {
+		wb, syn := c.newLeaderTimes(other, t0)
+		st := other.waitAutoLeader(time.Minute, 0)
+		c.epoch, c.leader = st.Node.Epoch, other
+		stop := "did not stop"
+		if len(synStops) > 0 {
+			stop = "stopped " + since(full, synStops[0])
+		}
+		c.reportf("LeaderDiskFull: failover: %s's Synapse %s; %s writable %s and its Synapse started %s after the disk filled (epoch %d)",
+			small, stop, other, since(full, wb.from), since(full, syn), c.epoch)
+		lost := c.verifyServes(other, "LeaderDiskFull", func(s wlSend) bool { return s.via == small.id && s.seq > lastSeq })
+		_, failed := c.wl.window(t0, time.Now())
+		c.reportf("LeaderDiskFull: %d acknowledged messages lost; workload: %s", len(lost), outage(failed))
+	} else {
+		_, failed := c.wl.window(full, time.Now())
+		c.reportf("LeaderDiskFull: no failover in %v: %s's Synapse stopped %d time(s); workload since the disk filled: %s",
+			time.Since(full).Round(time.Second), small, len(synStops), outage(failed))
+	}
+
+	// The repair: free the space.
+	c.e.mon.note("LeaderDiskFull: free the space on %s", small)
+	freed := time.Now()
+	small.cliExecMust(svcPostgres, "rm", "-f", "/var/lib/postgresql/data/e2e-filler")
+	if failover {
+		how := "by itself"
+		deadline := time.Now().Add(3 * time.Minute)
+		for {
+			r, _, err := small.status()
+			if err == nil && r.Node.Role == "standby" && r.Node.Postgres.InRecovery && r.Node.Postgres.Streaming {
+				break
+			}
+			if time.Now().After(deadline) {
+				how = "after `synha rejoin --yes`"
+				small.synhaOK("rejoin", "--yes")
+				break
+			}
+			time.Sleep(3 * time.Second)
+		}
+		small.waitAutoStandby(5*time.Minute, c.epoch)
+		c.reportf("LeaderDiskFull: with the space freed %s streams again %s, %v later", small, how, time.Since(freed).Round(time.Second))
+	} else {
+		l := c.waitAnyLeader(5 * time.Minute)
+		c.reportf("LeaderDiskFull: with the space freed %s serves at epoch %d, %v later", l, c.epoch, time.Since(freed).Round(time.Second))
+	}
+	c.assertFullHealth("LeaderDiskFull")
+}

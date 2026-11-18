@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"sync"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
 	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
+	"github.com/averagenative/matrix-synapse-ha/internal/serve"
 )
 
 // Tests of the serving lease (D20), the database watchdog (D21), the check of
@@ -440,12 +442,21 @@ func TestAutoStartGuard(t *testing.T) {
 	if _, done, err := ag.autoStartGuard(ctx); err != nil {
 		t.Fatalf("fresh: %v", err)
 	} else {
-		done()
+		done(nil)
+	}
+	// A stale yes is asked again (C6); one that does not come refuses.
+	aw.clock.advance(autoYesFresh + time.Second)
+	if _, done, err := ag.autoStartGuard(ctx); err != nil {
+		t.Fatalf("stale yes, asked again: %v", err)
+	} else {
+		done(nil)
 	}
 	aw.clock.advance(autoYesFresh + time.Second)
-	if _, _, err := ag.autoStartGuard(ctx); err == nil || !strings.Contains(err.Error(), "the last answer from Patroni") {
-		t.Fatalf("stale yes: %v", err)
+	aw.pat("a").set(func(p *fakePatroni) { p.statusErr = errors.New("context deadline exceeded") })
+	if _, _, err := ag.autoStartGuard(ctx); err == nil || !strings.Contains(err.Error(), "the last yes from Patroni is not fresh") {
+		t.Fatalf("stale yes, no answer: %v", err)
 	}
+	aw.pat("a").set(func(p *fakePatroni) { p.statusErr = nil })
 	// A Synapse that crashed is started again only after a fresh look.
 	a.fake.SetRunning("synapse", false)
 	mustAutoTick(t, a)
@@ -454,9 +465,12 @@ func TestAutoStartGuard(t *testing.T) {
 	}
 }
 
-// A failed write of the local state file after the store confirmed the epoch
-// is a warning, not a refusal to serve (finding 12).
-func TestAutoStateFileWriteFailureServes(t *testing.T) {
+// A state file that cannot be written: the epoch is claimed (finding 12, the
+// file is not needed for that), but Synapse is not started, because a start
+// must be on disk before it is made, so that an agent restart knows a start
+// may still be carried out (m2 of the third review). It serves once the file
+// can be written again.
+func TestAutoStateFileWriteFailure(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
@@ -469,9 +483,16 @@ func TestAutoStateFileWriteFailureServes(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(a.cfg.StateDir, 0o700) })
-	serving(t, aw, a)
-	if !hasWarning(a, wAutoState) {
-		t.Fatal("no warning about the state file")
+	aw.ticks(t, a, 3, time.Second)
+	if r := aw.etcd.record(); r.Node != "a" || a.synapseRunning() || !hasWarning(a, wAutoState) {
+		t.Fatalf("record %+v, synapse %v, warning %q", r, a.synapseRunning(), warningText(a, wAutoState))
+	}
+	if err := os.Chmod(a.cfg.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	servingWithin(t, aw, a, 3)
+	if hasWarning(a, wAutoState) {
+		t.Fatal("the warning stays")
 	}
 }
 
@@ -532,19 +553,20 @@ func TestAutoStatusShowsLeaseAndWait(t *testing.T) {
 	}
 }
 
-// A lease ended by a passing "no" (the watcher saw one, then Patroni says yes
-// again) is not stuck: the next tick confirms the record again and serves.
+// A passing "no" (the watcher saw one, then Patroni says yes again) is not
+// stuck: the record is given up and released, and the next tick claims a new
+// one over it without a wait and serves.
 func TestAutoRevokedLeaseRecovers(t *testing.T) {
 	aw := newAutoWorld(t)
 	a := aw.addData("a", autoOpts{leader: true})
 	serving(t, aw, a)
-	a.agent().leaseRevoke("Patroni: a passing no")
+	a.agent().serveStep(ctx, serve.Patroni{Answer: serve.No, Why: "a passing no"})
 	a.agent().guardOnce(ctx)
 	if a.synapseRunning() {
-		t.Fatal("the guard did not stop Synapse after the lease was ended")
+		t.Fatal("the guard did not stop Synapse after the record was given up")
 	}
 	servingWithin(t, aw, a, 3)
-	if r := aw.etcd.record(); r != (leaderRecord{Node: "a", Epoch: 1}) {
+	if r := aw.etcd.record(); r.Node != "a" || r.Epoch != 2 || r.Released {
 		t.Fatalf("record %+v", r)
 	}
 }
@@ -568,48 +590,61 @@ func TestAutoPauseChangeRereadsConfig(t *testing.T) {
 	}
 }
 
-// An agent that restarts during a claim's wait does not know where the wait
-// stood: it waits a lease plus two seconds from its own start, and does not
-// mark the record released before that.
+// An agent that restarts during a claim's wait does not serve under the
+// earlier process's record (D32 rule 1): it claims again over it and waits
+// a lease plus two seconds from that claim (rule 3), in the same boot or
+// after a reboot. It does not mark the record released before then.
 func TestAutoRestartDuringClaimWait(t *testing.T) {
-	aw := newAutoWorld(t)
-	a := aw.addData("a", autoOpts{leader: true})
-	b := aw.addData("b", autoOpts{})
-	serving(t, aw, a)
-	mustAutoTick(t, b)
-	aLast := aw.clock.now()
-	// a's agent goes silent: only its guard runs. Its Patroni demoted
-	// Postgres; the lock passes to b.
-	aw.etcd.setDown("a", true)
-	a.pg.set(func(p *fakePG) { p.running, p.primary = false, false })
-	aw.etcd.setLock("b", time.Time{})
-	aw.makeLeader("b")
-	aw.clock.advance(time.Second)
-	mustAutoTick(t, b)
-	claimed := aw.clock.now()
-	if aw.etcd.record().Node != "b" || b.synapseRunning() {
-		t.Fatalf("record %+v, synapse %v", aw.etcd.record(), b.synapseRunning())
-	}
-	var restarted, started time.Time
-	for i := 0; i < 60 && started.IsZero(); i++ {
-		aw.clock.advance(500 * time.Millisecond)
-		a.agent().guardOnce(ctx)
-		if restarted.IsZero() && aw.clock.now().Sub(claimed) >= 5*time.Second {
-			aw.restartAuto(b)
-			restarted = aw.clock.now()
-		}
-		_ = autoTick(t, b)
-		if b.synapseRunning() {
-			started = aw.clock.now()
-		}
-	}
-	aw.assertNoViolations(t)
-	if started.IsZero() || started.Before(restarted.Add(b.cfg.Auto.ServeLease+2*time.Second)) {
-		t.Fatalf("b started %v after its restart, before a lease plus 2s (a's last confirmation %v before the claim)",
-			started.Sub(restarted), claimed.Sub(aLast))
-	}
-	if r := aw.etcd.record(); r.Released {
-		t.Fatal("the record was released")
+	for _, reboot := range []bool{false, true} {
+		t.Run(map[bool]string{false: "same boot", true: "after a reboot"}[reboot], func(t *testing.T) {
+			aw := newAutoWorld(t)
+			a := aw.addData("a", autoOpts{leader: true})
+			b := aw.addData("b", autoOpts{})
+			serving(t, aw, a)
+			mustAutoTick(t, b)
+			aLast := aw.clock.now()
+			// a's agent goes silent: only its guard runs. Its Patroni demoted
+			// Postgres; the lock passes to b.
+			aw.etcd.setDown("a", true)
+			a.pg.set(func(p *fakePG) { p.running, p.primary = false, false })
+			aw.etcd.setLock("b", time.Time{})
+			aw.makeLeader("b")
+			aw.clock.advance(time.Second)
+			mustAutoTick(t, b)
+			claimed := aw.clock.now()
+			if aw.etcd.record().Node != "b" || b.synapseRunning() {
+				t.Fatalf("record %+v, synapse %v", aw.etcd.record(), b.synapseRunning())
+			}
+			var restarted, started time.Time
+			for i := 0; i < 80 && started.IsZero(); i++ {
+				aw.clock.advance(500 * time.Millisecond)
+				a.agent().guardOnce(ctx)
+				if restarted.IsZero() && aw.clock.now().Sub(claimed) >= 5*time.Second {
+					if reboot {
+						aw.reboot()
+					}
+					aw.restartAuto(b)
+					restarted = aw.clock.now()
+				}
+				_ = autoTick(t, b)
+				if b.synapseRunning() {
+					started = aw.clock.now()
+				}
+				if r := aw.etcd.record(); r.Released {
+					t.Fatalf("the record was released during the wait, %s after the claim", aw.clock.now().Sub(claimed))
+				}
+			}
+			aw.assertNoViolations(t)
+			// D32 rule 3: the restarted process claims again over its own
+			// record of the earlier one, and waits in full from that claim.
+			wait := b.cfg.Auto.ServeLease + config.ServeLeaseSlack
+			from := restarted
+			if started.IsZero() || started.Before(from.Add(wait)) || started.After(from.Add(wait+2*time.Second)) {
+				t.Fatalf("b started %v after the claim, %v after its restart; want %v after the %s (a's last confirmation %v before the claim)",
+					started.Sub(claimed), started.Sub(restarted), wait, map[bool]string{false: "claim", true: "restart"}[reboot],
+					claimed.Sub(aLast))
+			}
+		})
 	}
 }
 

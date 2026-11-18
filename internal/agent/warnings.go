@@ -49,6 +49,10 @@ const (
 	wAutoWait      = "auto.wait"
 	wAutoLease     = "auto.lease"
 	wAutoFence     = "auto.fence"
+	wAutoReplica   = "auto.replica"
+	wAutoStoreLost = "auto.store_lost"
+	// wAutoStoreOther: a member answers for another etcd cluster.
+	wAutoStoreOther = "auto.store_other"
 )
 
 // warnings is the registry that feeds status.

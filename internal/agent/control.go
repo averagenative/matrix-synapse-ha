@@ -17,6 +17,9 @@ const (
 	RoutePromote    = "/v1/ctl/promote"
 	RouteRejoin     = "/v1/ctl/rejoin"
 	RouteStart      = "/v1/ctl/start"
+	// RouteAcceptStore acknowledges the coordination store etcd holds now,
+	// after a restore (auto mode, AcceptStore).
+	RouteAcceptStore = "/v1/ctl/auto/accept-store"
 )
 
 // ControlHandler serves the control API that operator commands use.
@@ -34,6 +37,7 @@ func (a *Agent) ControlHandler() http.Handler {
 	mux.Handle("POST "+RoutePromote, operation(a.Promote))
 	mux.Handle("POST "+RouteRejoin, operation(a.Rejoin))
 	mux.Handle("POST "+RouteStart, operation(a.Start))
+	mux.Handle("POST "+RouteAcceptStore, operation(a.AcceptStore))
 	return mux
 }
 

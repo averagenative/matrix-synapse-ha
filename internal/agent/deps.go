@@ -108,10 +108,16 @@ type PatroniClient interface {
 type EtcdClient interface {
 	Get(ctx context.Context, key string) (value []byte, modRevision int64, found bool, err error)
 	PutIfRevision(ctx context.Context, key string, value []byte, modRevision int64) (bool, error)
-	// PutIf writes key in one transaction if every compare holds.
+	// PutIf writes key in one transaction if every compare holds; PutIfAt
+	// also returns the answer's header (the new revision).
 	PutIf(ctx context.Context, key string, value []byte, compares ...etcdgw.Compare) (bool, error)
-	// GetKeys reads several keys in one linearizable transaction.
-	GetKeys(ctx context.Context, keys ...string) (map[string]etcdgw.KV, error)
+	PutIfAt(ctx context.Context, key string, value []byte, compares ...etcdgw.Compare) (bool, etcdgw.Header, error)
+	// GetKeysAt reads several keys in one linearizable transaction, with the
+	// answer's header (the etcd cluster's ID).
+	GetKeysAt(ctx context.Context, keys ...string) (map[string]etcdgw.KV, etcdgw.Header, error)
+	// SetCluster makes the client take answers from that etcd cluster only
+	// (0: any); see etcdgw.ClusterMismatchError.
+	SetCluster(id uint64)
 	// LeaseTimeToLive is a lease's remaining life in whole seconds, -1 when
 	// it has expired.
 	LeaseTimeToLive(ctx context.Context, id int64) (int64, error)

@@ -156,16 +156,47 @@ class Etcd:
             except Exception as e:  # connection refused, TLS, timeout, bad JSON
                 errors.append("%s: %s" % (host, e))
                 continue
-            out = {}
-            responses = data.get("responses") or []
-            if len(responses) != len(keys):
-                errors.append("%s: unexpected reply %r" % (host, data))
-                continue
-            for k, r in zip(keys, responses):
-                kvs = (r.get("response_range") or {}).get("kvs") or []
-                out[k] = base64.b64decode(kvs[0].get("value") or "").decode() if kvs else None
-            return out
+            try:
+                return parse_txn(data, keys)
+            except ReplyError as e:
+                errors.append("%s: unexpected reply (%s): %.200r" % (host, e, data))
         raise DCSError("; ".join(errors) or "no etcd host answered")
+
+
+class ReplyError(Exception):
+    pass
+
+
+def parse_txn(data, keys):
+    """Reads the values of keys from a txn reply of request_range operations.
+    Anything not shaped like that reply raises ReplyError, which the caller
+    treats like an unreachable host: the guard waits, it never guesses."""
+    if not isinstance(data, dict):
+        raise ReplyError("not a JSON object")
+    responses = data.get("responses") or []
+    if not isinstance(responses, list) or len(responses) != len(keys):
+        raise ReplyError("%d responses for %d keys" % (len(responses) if isinstance(responses, list) else -1, len(keys)))
+    out = {}
+    for k, r in zip(keys, responses):
+        if not isinstance(r, dict):
+            raise ReplyError("a response is not an object")
+        rr = r.get("response_range", {})
+        if not isinstance(rr, dict):
+            raise ReplyError("response_range is not an object")
+        kvs = rr.get("kvs", [])
+        if not isinstance(kvs, list) or (kvs and not isinstance(kvs[0], dict)):
+            raise ReplyError("kvs is not a list of objects")
+        if not kvs:
+            out[k] = None
+            continue
+        raw = kvs[0].get("value") or ""
+        if not isinstance(raw, str):
+            raise ReplyError("a value is not a string")
+        try:
+            out[k] = base64.b64decode(raw, validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError) as e:
+            raise ReplyError("a value is not base64 UTF-8: %s" % e)
+    return out
 
 
 def data_dir_empty(data_dir):
@@ -216,8 +247,18 @@ HOW_TO_DESIGNATE = (
 )
 
 
+class Decision(tuple):
+    """(start, message), and the designation mode the start rests on."""
+
+    def __new__(cls, start, message, mode=""):
+        d = super().__new__(cls, (start, message))
+        d.mode = mode
+        return d
+
+
 def decide(etcd, keys, name, data_dir):
-    """Returns (start, message)."""
+    """Returns (start, message): a tuple, or a Decision that also carries the
+    designation mode."""
     init_key, desig_key = keys
     empty = data_dir_empty(data_dir)
     marker = None if empty else standby_marker(data_dir)
@@ -290,7 +331,8 @@ def decide(etcd, keys, name, data_dir):
         if not sysid_valid(want) or want != sysid:
             return False, ("%s. The designation is for the database with system identifier %s, but this data "
                            "directory has %s. Designate again on this node." % (state, want or "(none)", sysid))
-        return True, "%s. This node is designated to adopt its primary data (system identifier %s)" % (state, sysid)
+        return Decision(True, "%s. This node is designated to adopt its primary data (system identifier %s)" % (state, sysid),
+                        "adopt")
     return False, "%s, and the designation has an unknown mode %r" % (state, mode)
 
 
@@ -316,6 +358,35 @@ def control_summary(data_dir):
         if key.strip() in want and value.strip():
             parts.append("%s %s" % (want[key.strip()], value.strip()))
     return ", ".join(parts)
+
+
+# Patroni's cache of its dynamic configuration (config.py, __CACHE_FILENAME).
+DYNAMIC_CACHE = "patroni.dynamic.json"
+
+
+def set_aside_dynamic_cache(data_dir):
+    """Moves Patroni's cached dynamic configuration out of the way before an
+    adoption. At start Patroni loads patroni.dynamic.json from the data
+    directory, and when etcd holds no configuration a loaded cache wins over
+    bootstrap.dcs (__main__.py, load_dynamic_configuration) and is then
+    written into etcd. A data directory that ran under Patroni before (a
+    migration that was rolled back and is tried again, or a cluster that is
+    started over with its data) would bring back the old settings instead of
+    the ones `synha auto bootstrap adopt` just rendered. The file is renamed,
+    not deleted. Restore mode keeps it on purpose: there the cache holds the
+    lost cluster's settings, which are the right ones."""
+    path = os.path.join(data_dir, DYNAMIC_CACHE)
+    if not os.path.exists(path):
+        return
+    target = "%s.synha-set-aside-%d" % (path, int(time.time()))
+    os.replace(path, target)
+    dfd = os.open(data_dir, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    log("moved %s aside to %s: adoption uses the configuration synha rendered, not one cached by an earlier "
+        "Patroni" % (DYNAMIC_CACHE, os.path.basename(target)))
 
 
 def strip_auto_conf(data_dir):
@@ -392,9 +463,12 @@ def main(argv):
 
     last, last_at = None, 0.0
     while True:
-        start, msg = decide(etcd, keys, name, data_dir)
+        d = decide(etcd, keys, name, data_dir)
+        start, msg = d
         if start:
             log("starting Patroni: " + msg)
+            if getattr(d, "mode", "") == "adopt":
+                set_aside_dynamic_cache(data_dir)
             break
         now = time.monotonic()
         if msg != last or now - last_at >= REPEAT_SECONDS:

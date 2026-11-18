@@ -80,6 +80,14 @@ func TestAutoStatusExitRules(t *testing.T) {
 				c.b.fake.SetRunning("synapse", true)
 			},
 			healthy: [3]bool{true, false, true}, problem: "Synapse is running on a node that does not hold the leader lock"},
+		{name: "replica does not stream and is too far behind",
+			change: func(t *testing.T, c world3) {
+				// The WAL it needs was removed: Patroni runs it in recovery,
+				// not streaming, ever further behind.
+				c.aw.pat("b").set(func(p *fakePatroni) { p.state, p.lag = "running", 400<<20 })
+			},
+			healthy: [3]bool{true, false, true}, problem: "replica of a but does not stream from it (Patroni state running, 419430400 bytes behind)",
+			warning: "b is 419430400 bytes behind (state running), more than auto.patroni.maximum_lag_on_failover"},
 		{name: "promotion withheld",
 			change: func(t *testing.T, c world3) {
 				c.aw.makeReplica("a")

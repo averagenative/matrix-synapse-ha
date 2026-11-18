@@ -1,0 +1,1091 @@
+// Package serve decides whether this data node may run Synapse (design D32).
+//
+// It is a pure state machine: no I/O, no goroutines, no clock, no
+// randomness. Step(state, now, event) returns the next state and the actions
+// the caller is to carry out; the results of those actions come back as
+// events. "May Synapse run now" is one function of the state and the time
+// (MayRun); nothing outside consults anything else.
+//
+// The leader record in the store is {node, epoch, released, nonce} at a
+// revision. The rules (D32):
+//
+//  1. A node serves only under a record it wrote itself in this process: a
+//     claim, a compare-and-swap (CAS) on the exact revision it read, with a
+//     nonce unique to the process and the claim. A record is never adopted
+//     by reading it. The one exception is rule 5.
+//  2. Every write is a CAS on the exact revision, release included. A write
+//     whose answer was lost is in doubt until a read shows its nonce (it
+//     landed) or a revision past the one it expected (it never will). Until
+//     then it may still land; the node's next write, a CAS on the same
+//     revision, settles which of the two does.
+//  3. A claim over a record that is not released waits W = L + slack before
+//     Synapse starts, counted from the claim's acknowledgement, or from the
+//     read that found its nonce when the answer was lost. That includes this
+//     node's record of an earlier process. No wait is owed over a released
+//     record, over this process's own record whose wait is over (the rest of
+//     a running wait is carried), or, in a store that never held a record
+//     this node knows of, over no record at all.
+//  4. A release is a CAS over this node's own record, written only when
+//     Synapse is confirmed stopped (a stop or an observation that began
+//     after the last start was granted), no start is in flight or in doubt,
+//     and the record's wait is over. A record that was given up is never
+//     served under again; serving again takes a new claim.
+//  5. A Synapse found running at process start is kept only if the state
+//     file shows this node's record, confirmed recently enough on the boot
+//     and the wall clock that its lease has not run out, with its wait over
+//     and no start in doubt. It is kept on that provisional lease, which no
+//     read extends, until a claim over that very record (same revision and
+//     nonce: no wait owed) succeeds. In every other case it is stopped.
+//  6. MayRun(now) is the only answer to "may Synapse run".
+//
+// The lease (D20): a record this node holds may be served until
+// confirmed + L - stop budget, on the monotonic and on the wall clock, where
+// confirmed is the start of the last read or write that showed it.
+package serve
+
+import (
+	"fmt"
+	"slices"
+	"time"
+)
+
+// Version is the version of Persisted.
+const Version = 1
+
+// bootGrain covers the boot clock's resolution when a time is kept on it.
+const bootGrain = 20 * time.Millisecond
+
+// Params are the machine's durations and this node's name.
+type Params struct {
+	Node string
+	// Lease is L (auto.serve_lease), Slack the time added to it for a wait,
+	// StopBudget how long before a lease's end the stop begins.
+	Lease, Slack, StopBudget time.Duration
+	// StartMargin is how much of the lease must be left at a start; Fresh is
+	// how old Patroni's yes and Postgres's "accepts writes" may be at a start
+	// or a claim.
+	StartMargin, Fresh time.Duration
+	// DoubtWindow is how long after a start request returned an error the
+	// engine may still carry it out.
+	DoubtWindow time.Duration
+	// PersistEvery is how often a renewed confirmation is written.
+	PersistEvery time.Duration
+	// ManualFloor is the epoch of a manual-mode state file (a migrated node).
+	ManualFloor uint64
+}
+
+// Wait is W, the full wait of rule 3.
+func (p Params) Wait() time.Duration { return p.Lease + p.Slack }
+
+// Clock is one reading of the clocks; every Step gets one.
+type Clock struct {
+	// Mono is the process's monotonic clock; only differences count, and
+	// only within one process.
+	Mono time.Duration
+	// Wall is the wall clock, without a monotonic reading.
+	Wall time.Time
+	// Boot is the machine's boot clock.
+	Boot Boot
+}
+
+// Boot is a reading of the machine's boot clock; ID is "" when unknown.
+type Boot struct {
+	ID string        `json:"id,omitempty"`
+	Up time.Duration `json:"up,omitempty"`
+}
+
+// Stamp is a time kept across processes, on the wall and the boot clock.
+type Stamp struct {
+	Wall time.Time `json:"wall,omitzero"`
+	Boot Boot      `json:"boot,omitzero"`
+}
+
+func (s Stamp) zero() bool { return s.Wall.IsZero() && s.Boot.ID == "" }
+
+func stampAt(c Clock) Stamp { return Stamp{Wall: c.Wall.Round(0), Boot: c.Boot} }
+
+// stampOf is the mono time t, read at now, as a Stamp; rounded up.
+func stampOf(t time.Duration, now Clock) Stamp {
+	d := t - now.Mono
+	st := Stamp{Wall: now.Wall.Round(0).Add(d)}
+	if now.Boot.ID != "" {
+		st.Boot = Boot{ID: now.Boot.ID, Up: now.Boot.Up + d + bootGrain}
+	}
+	return st
+}
+
+// Record is the leader record's value.
+type Record struct {
+	Node     string `json:"node"`
+	Epoch    uint64 `json:"epoch"`
+	Released bool   `json:"released,omitempty"`
+	Nonce    string `json:"nonce,omitempty"`
+}
+
+// Persisted is what the machine keeps on disk.
+type Persisted struct {
+	Version int `json:"version"`
+	// Epoch, Rev and Nonce are the record this node holds and serves under;
+	// Epoch 0 when none (also once given up).
+	Epoch uint64 `json:"epoch,omitempty"`
+	Rev   int64  `json:"rev,omitempty"`
+	Nonce string `json:"nonce,omitempty"`
+	// Confirmed is the start of a read or write that showed it (a stale
+	// value is safe: it only shortens a lease), WaitUntil the end of its
+	// wait (zero: none).
+	Confirmed Stamp `json:"confirmed,omitzero"`
+	WaitUntil Stamp `json:"wait_until,omitzero"`
+	// Highest is the highest epoch this node has seen or tried, the floor
+	// for the next one. Known: a record existed that this node knows of.
+	Highest uint64 `json:"highest,omitempty"`
+	Known   bool   `json:"known,omitempty"`
+	// StartInDoubt: a start of Synapse is in flight or may still be carried
+	// out by the engine.
+	StartInDoubt bool `json:"start_in_doubt,omitempty"`
+	// Lost says why the store is held as lost, since LostAt.
+	Lost   string    `json:"lost,omitempty"`
+	LostAt time.Time `json:"lost_at,omitzero"`
+}
+
+// --- events -------------------------------------------------------------------
+
+// Event is something the machine is told.
+type Event interface{ event() }
+
+// Start is the process's start, with the persisted state, a token unique to
+// the process (the nonces' prefix), and whether Synapse runs now.
+type Start struct {
+	Disk           Persisted
+	Token          string
+	SynapseRunning bool
+}
+
+// Read is a linearizable read of the record and Patroni's lock, begun at At.
+type Read struct {
+	At Clock
+	// OK is false when the store could not be read.
+	OK bool
+	// Found: a value is at the record's key; Valid: it is a record.
+	Found, Valid bool
+	Rec          Record
+	Rev          int64
+	// Lock is the member holding Patroni's leader lock, "" for none.
+	Lock string
+}
+
+// WriteResult is the outcome of a Claim or Release.
+type WriteResult int
+
+// The outcomes of a write.
+const (
+	// Acked: written; Rev is the record's new revision.
+	Acked WriteResult = iota + 1
+	// Rejected: a compare did not hold; nothing was written.
+	Rejected
+	// InDoubt: the answer was lost; it may have been written, or be later.
+	InDoubt
+	// NotSent: the write was not sent (the persist before it failed).
+	NotSent
+)
+
+// Wrote is the result of the write Op.
+type Wrote struct {
+	Op     uint64
+	Result WriteResult
+	Rev    int64
+}
+
+// Answer is a yes, a no, or no answer.
+type Answer int
+
+// Answers.
+const (
+	Unknown Answer = iota
+	Yes
+	No
+)
+
+// Patroni is Patroni's answer to "does this node hold the lock as the running
+// primary", asked at At.
+type Patroni struct {
+	Answer Answer
+	At     Clock
+	Why    string
+}
+
+// Postgres is Postgres's answer to "do you accept writes", asked at At.
+type Postgres struct {
+	Answer Answer
+	At     Clock
+}
+
+// Synapse is an observation of the engine, begun when StartSeq was Seq.
+type Synapse struct {
+	Running bool
+	Seq     uint64
+}
+
+// Stopped is a stop of Synapse, begun when StartSeq was Seq, that confirmed
+// it down.
+type Stopped struct{ Seq uint64 }
+
+// StartRequest asks whether Synapse may be started now.
+type StartRequest struct{}
+
+// StartResult is the outcome of the start Op. NotSent: the engine was not
+// asked.
+type StartResult struct {
+	Op      uint64
+	Started bool
+	NotSent bool
+}
+
+// GiveUp stops serving now (an operation, a handover), releases when rule 4
+// allows, and claims nothing before HoldUntil (mono).
+type GiveUp struct {
+	Why       string
+	HoldUntil time.Duration
+}
+
+// Resume ends a GiveUp's hold.
+type Resume struct{}
+
+// StoreLost holds the store as lost: nothing is served, claimed or released
+// until StoreAccepted.
+type StoreLost struct{ Why string }
+
+// StoreAccepted is an operator's acknowledgement of the store etcd holds now;
+// Floor is the highest epoch any data node knew.
+type StoreAccepted struct{ Floor uint64 }
+
+// Tick is time passing.
+type Tick struct{}
+
+func (Start) event()         {}
+func (Read) event()          {}
+func (Wrote) event()         {}
+func (Patroni) event()       {}
+func (Postgres) event()      {}
+func (Synapse) event()       {}
+func (Stopped) event()       {}
+func (StartRequest) event()  {}
+func (StartResult) event()   {}
+func (GiveUp) event()        {}
+func (Resume) event()        {}
+func (StoreLost) event()     {}
+func (StoreAccepted) event() {}
+func (Tick) event()          {}
+
+// --- actions ------------------------------------------------------------------
+
+// Action is something the caller is to do, in order.
+type Action interface{ action() }
+
+// Persist writes Disk to the state file. A Release or AllowStart that follows
+// in the same list is not to be carried out when it fails (report NotSent).
+type Persist struct{ Disk Persisted }
+
+// Claim writes Record if the record's revision is still Rev (0: no record)
+// and Patroni's lock names this node, in one transaction.
+type Claim struct {
+	Op     uint64
+	Record Record
+	Rev    int64
+}
+
+// Release writes Record (released) if the record's revision is still Rev.
+type Release struct {
+	Op     uint64
+	Record Record
+	Rev    int64
+}
+
+// ReadStore asks for a read of the store.
+type ReadStore struct{}
+
+// StopSynapse asks for Synapse to be stopped now.
+type StopSynapse struct{ Why string }
+
+// AllowStart grants the start Op, to be cancelled at Until (mono).
+type AllowStart struct {
+	Op    uint64
+	Until time.Duration
+}
+
+// RefuseStart refuses a start.
+type RefuseStart struct{ Why string }
+
+// CancelStart asks for a start in flight to be cancelled.
+type CancelStart struct{}
+
+func (Persist) action()     {}
+func (Claim) action()       {}
+func (Release) action()     {}
+func (ReadStore) action()   {}
+func (StopSynapse) action() {}
+func (AllowStart) action()  {}
+func (RefuseStart) action() {}
+func (CancelStart) action() {}
+
+// --- state --------------------------------------------------------------------
+
+type status int
+
+const (
+	active   status = iota + 1 // may be served under (wait and lease permitting)
+	givenUp                    // never served under again; released when allowed
+	released                   // the release landed
+	gone                       // the store holds another record now
+)
+
+func (s status) String() string {
+	return map[status]string{active: "active", givenUp: "given up", released: "released", gone: "gone"}[s]
+}
+
+// own is the record this process wrote last (or kept under rule 5).
+type own struct {
+	rec Record
+	rev int64
+	// confirmed: the start of the last read or write that showed it;
+	// seenAt: when this process last learnt that it is in the store (an
+	// acknowledgement or a read that showed it came in).
+	confirmed Clock
+	seenAt    time.Duration
+	// wait: Synapse does not run under it before then (mono); 0 for none.
+	wait   time.Duration
+	kept   bool
+	status status
+	why    string
+}
+
+// write is a claim or release in flight or in doubt.
+type write struct {
+	op      uint64
+	release bool
+	rec     Record
+	rev     int64
+	sent    Clock
+	// full: the claim owes W from its landing; carry: the end of a carried
+	// wait (mono).
+	full    bool
+	carry   time.Duration
+	givenUp string
+}
+
+// State is the machine's state. The zero value is a machine before Start.
+// It is a value: Step returns a new one and never changes its argument.
+type State struct {
+	p       Params
+	started bool
+	token   string
+	n       uint64
+	disk    Persisted
+	mine    *own
+	// inflight is the write sent and not answered; doubt the writes whose
+	// answer was lost.
+	inflight *write
+	doubt    []write
+	read     Read
+	haveRead bool
+	// needRead: a write was rejected or lost; nothing is written before a
+	// read sent after that (needReadAfter, mono) is in (rule 2).
+	needRead      bool
+	needReadAfter time.Duration
+	// Patroni's last definite answer, and when its last yes was asked.
+	lastAnswer Answer
+	yesAt      time.Duration
+	// Postgres's last "accepts writes" (pgYes, pgYesAt), or an explicit no.
+	pgYes   bool
+	pgYesAt time.Duration
+	pgNo    bool
+	// hold: no claim before then (mono).
+	hold time.Duration
+	// startSeq counts granted starts; starting is set while one is in
+	// flight (startOp); doubtUntil ends a failed start's doubt (mono).
+	startSeq   uint64
+	starting   bool
+	startOp    uint64
+	doubtUntil time.Duration
+	// down: Synapse was confirmed down after the last granted start.
+	down bool
+	// persistedAt is the mono time of the confirmation last persisted.
+	persistedAt time.Duration
+}
+
+func (s State) clone() State {
+	if s.mine != nil {
+		m := *s.mine
+		s.mine = &m
+	}
+	if s.inflight != nil {
+		w := *s.inflight
+		s.inflight = &w
+	}
+	s.doubt = slices.Clone(s.doubt)
+	return s
+}
+
+// New returns a machine with params p, before Start.
+func New(p Params) State { return State{p: p} }
+
+// --- queries ------------------------------------------------------------------
+
+// MayRun reports whether Synapse may run at now (rule 6).
+func (s State) MayRun(now Clock) bool { return s.WhyNot(now) == "" }
+
+// WhyNot says why Synapse may not run at now, "" when it may.
+func (s State) WhyNot(now Clock) string {
+	m := s.mine
+	switch {
+	case !s.started:
+		return "the agent has not started"
+	case s.disk.Lost != "":
+		return "the coordination store is held as lost: " + s.disk.Lost
+	case m == nil:
+		return "this node holds no leader record of its own"
+	case m.status == gone:
+		return m.why
+	case m.status == givenUp:
+		return "this node gave up its leader record: " + m.why
+	case m.status != active:
+		return "this node released its leader record"
+	case s.pgNo:
+		return "Postgres answers that it does not accept writes"
+	case now.Mono < m.wait:
+		return fmt.Sprintf("waiting %s more for the previous leader's serving lease to end", (m.wait - now.Mono).Round(100*time.Millisecond))
+	}
+	if over, why := s.leaseOver(m, now); over {
+		return "the serving lease has ended: " + why
+	}
+	return ""
+}
+
+func (s State) stopAt(m *own) (time.Duration, time.Time) {
+	life := s.p.Lease - s.p.StopBudget
+	var wall time.Time
+	if !m.confirmed.Wall.IsZero() {
+		wall = m.confirmed.Wall.Round(0).Add(life)
+	}
+	return m.confirmed.Mono + life, wall
+}
+
+// leaseOver: the lease ends on the monotonic or the wall clock, whichever is
+// first (a suspended machine's monotonic clock stands still).
+func (s State) leaseOver(m *own, now Clock) (bool, string) {
+	mono, wall := s.stopAt(m)
+	switch {
+	case now.Mono >= mono:
+		return true, fmt.Sprintf("the leader record was last confirmed %s ago, and the serving lease is %s",
+			(now.Mono - m.confirmed.Mono).Round(100*time.Millisecond), s.p.Lease)
+	case !wall.IsZero() && !now.Wall.Round(0).Before(wall):
+		return true, fmt.Sprintf("the wall clock is %s past the last confirmation of the leader record, and the serving lease is %s",
+			now.Wall.Round(0).Sub(m.confirmed.Wall.Round(0)).Round(100*time.Millisecond), s.p.Lease)
+	}
+	return false, ""
+}
+
+// MayStart reports whether Synapse may be started at now; StartRequest is
+// what grants a start.
+func (s State) MayStart(now Clock) bool { return s.startBlocker(now) == "" }
+
+func (s State) startBlocker(now Clock) string {
+	if w := s.WhyNot(now); w != "" {
+		return w
+	}
+	m := s.mine
+	mono, wall := s.stopAt(m)
+	switch {
+	case m.kept:
+		return "Synapse was found running at the agent's start; its record is claimed again first"
+	case s.starting:
+		return "a start of Synapse is in flight"
+	case mono-now.Mono < s.p.StartMargin || !wall.IsZero() && wall.Sub(now.Wall.Round(0)) < s.p.StartMargin:
+		return "the serving lease would end within " + s.p.StartMargin.String()
+	case s.lastAnswer != Yes || now.Mono-s.yesAt > s.p.Fresh:
+		return "the last yes from Patroni is not fresh"
+	case !s.pgYes || now.Mono-s.pgYesAt > s.p.Fresh:
+		return "Postgres's last answer that it accepts writes is not fresh"
+	}
+	return ""
+}
+
+// NeedStop reports whether Synapse is to be stopped at now: it may not run,
+// and it is not confirmed down, or a start is in flight or in doubt.
+func (s State) NeedStop(now Clock) bool {
+	return s.started && !s.MayRun(now) && (!s.down || s.starting || now.Mono < s.doubtUntil)
+}
+
+// InDoubt reports whether a start is in flight or may still be carried out.
+func (s State) InDoubt(now Clock) bool { return s.starting || now.Mono < s.doubtUntil }
+
+// Next is how long until MayRun or NeedStop can change with time alone (a
+// lease's stop, a wait's end, a doubt's end); an hour when nothing is due.
+func (s State) Next(now Clock) time.Duration {
+	next := time.Hour
+	due := func(t time.Duration) {
+		if t > now.Mono {
+			next = min(next, t-now.Mono)
+		}
+	}
+	if m := s.mine; m != nil && m.status == active {
+		mono, wall := s.stopAt(m)
+		due(mono)
+		if !wall.IsZero() {
+			due(now.Mono + wall.Sub(now.Wall.Round(0)))
+		}
+		due(m.wait)
+	}
+	due(s.doubtUntil)
+	return next
+}
+
+// AnswerAge is how old Patroni's last yes and Postgres's last "accepts
+// writes" are at now; an hour when there is none.
+func (s State) AnswerAge(now Clock) (patroni, postgres time.Duration) {
+	patroni, postgres = time.Hour, time.Hour
+	if s.lastAnswer == Yes {
+		patroni = now.Mono - s.yesAt
+	}
+	if s.pgYes {
+		postgres = now.Mono - s.pgYesAt
+	}
+	return patroni, postgres
+}
+
+// StartSeq is the number of starts granted; observations and stops carry it.
+func (s State) StartSeq() uint64 { return s.startSeq }
+
+// Starting reports whether a start is in flight.
+func (s State) Starting() bool { return s.starting }
+
+// Disk is the state to persist.
+func (s State) Disk() Persisted { return s.disk }
+
+// Floor is the epoch the next claim is above.
+func (s State) Floor() uint64 { return max(s.disk.Highest, s.p.ManualFloor) }
+
+// Lost says why the store is held as lost, "" when it is not.
+func (s State) Lost() string { return s.disk.Lost }
+
+// Status is the machine's view for status and the commands.
+type Status struct {
+	// Epoch is the epoch of this node's record, 0 when it has none.
+	Epoch    uint64
+	Rec      Record
+	Rev      int64
+	Standing string // active, given up, released, gone, or ""
+	Kept     bool
+	Serving  bool
+	Why      string
+	WaitLeft time.Duration
+	// StopIn is how long until the lease's stop begins; ConfirmedAgo how old
+	// the last confirmation is.
+	StopIn, ConfirmedAgo time.Duration
+	WriteInFlight        bool
+	WritesInDoubt        int
+	Holding              bool // a GiveUp's hold is on
+	Floor                uint64
+}
+
+// Status describes the state at now.
+func (s State) Status(now Clock) Status {
+	st := Status{Serving: s.MayRun(now), Why: s.WhyNot(now), WriteInFlight: s.inflight != nil,
+		WritesInDoubt: len(s.doubt), Holding: now.Mono < s.hold, Floor: s.Floor()}
+	if m := s.mine; m != nil {
+		st.Rec, st.Rev, st.Standing, st.Kept = m.rec, m.rev, m.status.String(), m.kept
+		if m.status == active || m.status == givenUp {
+			st.Epoch = m.rec.Epoch
+		}
+		if m.wait > now.Mono {
+			st.WaitLeft = m.wait - now.Mono
+		}
+		mono, _ := s.stopAt(m)
+		st.StopIn, st.ConfirmedAgo = max(mono-now.Mono, 0), now.Mono-m.confirmed.Mono
+	}
+	return st
+}
+
+// --- the step -----------------------------------------------------------------
+
+// Step applies e at now and returns the next state and the actions to carry
+// out, in order.
+func Step(s State, now Clock, e Event) (State, []Action) {
+	s = s.clone()
+	var acts []Action
+	if _, ok := e.(Start); !ok && !s.started {
+		return s, nil
+	}
+	switch e := e.(type) {
+	case Start:
+		acts = s.start(now, e)
+	case Read:
+		acts = s.onRead(now, e)
+	case Wrote:
+		acts = s.onWrote(now, e)
+	case Patroni:
+		switch e.Answer {
+		case Yes:
+			s.lastAnswer, s.yesAt = Yes, e.At.Mono
+		case No:
+			// An explicit no: the lock is not this node's (D23). Unknown
+			// changes nothing: a running Synapse rides its lease. A hold
+			// has done its work once the lock is not this node's.
+			s.lastAnswer, s.hold = No, 0
+			acts = s.giveUp(now, "Patroni: "+e.Why)
+		}
+	case Postgres:
+		switch e.Answer {
+		case Yes:
+			s.pgYes, s.pgYesAt, s.pgNo = true, e.At.Mono, false
+		case No:
+			s.pgNo = true
+		}
+	case Synapse:
+		if e.Running {
+			s.down = false
+		} else if e.Seq == s.startSeq && !s.starting {
+			// Begun after the last granted start: nothing started since.
+			s.down = true
+		}
+	case Stopped:
+		if e.Seq == s.startSeq && !s.starting {
+			s.down = true
+		}
+	case StartRequest:
+		st, acts := s.onStartRequest(now)
+		return st, compact(acts)
+	case StartResult:
+		acts = s.onStartResult(now, e)
+	case GiveUp:
+		s.hold = max(s.hold, e.HoldUntil)
+		acts = s.giveUp(now, e.Why)
+	case Resume:
+		s.hold = 0
+	case StoreLost:
+		if s.disk.Lost == "" {
+			s.disk.Lost, s.disk.LostAt = e.Why, now.Wall.Round(0)
+			acts = append(acts, Persist{s.disk})
+		}
+		acts = append(acts, s.giveUp(now, "the coordination store is held as lost: "+e.Why)...)
+	case StoreAccepted:
+		// What was read before is of another store: nothing is written
+		// before a read of this one.
+		s.disk.Lost, s.disk.LostAt = "", time.Time{}
+		s.disk.Highest, s.disk.Known = max(s.disk.Highest, e.Floor), true
+		s.needRead, s.needReadAfter = true, now.Mono
+		acts = append(acts, Persist{s.disk}, ReadStore{})
+	case Tick:
+	}
+	return s, compact(append(acts, s.decide(now)...))
+}
+
+// compact keeps one Persist, the last state, where the first one was: the
+// disk only ever needs the latest, and nothing before it depends on less.
+func compact(acts []Action) []Action {
+	last := -1
+	for i, a := range acts {
+		if _, ok := a.(Persist); ok {
+			last = i
+		}
+	}
+	if last < 0 {
+		return acts
+	}
+	out := make([]Action, 0, len(acts))
+	placed := false
+	for _, a := range acts {
+		if _, ok := a.(Persist); ok {
+			if !placed {
+				out = append(out, acts[last])
+				placed = true
+			}
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// start is process start (rule 5).
+func (s *State) start(now Clock, e Start) []Action {
+	*s = State{p: s.p, started: true, token: e.Token, disk: e.Disk}
+	if s.disk.Version != Version {
+		// Another layout: only the floor and the lost flag are carried.
+		s.disk = Persisted{Version: Version, Highest: e.Disk.Highest, Known: e.Disk.Known || e.Disk.Highest > 0,
+			Lost: e.Disk.Lost, LostAt: e.Disk.LostAt}
+	}
+	var acts []Action
+	if s.disk.StartInDoubt {
+		// An earlier process's start may still be carried out.
+		s.doubtUntil = now.Mono + s.p.DoubtWindow
+	}
+	s.down = !e.SynapseRunning
+	if age, ok := s.keepable(now); e.SynapseRunning && ok {
+		c := now
+		c.Mono, c.Wall, c.Boot = now.Mono-age, s.disk.Confirmed.Wall, s.disk.Confirmed.Boot
+		s.mine = &own{rec: Record{Node: s.p.Node, Epoch: s.disk.Epoch, Nonce: s.disk.Nonce}, rev: s.disk.Rev,
+			confirmed: c, kept: true, status: active}
+		return nil
+	}
+	if s.disk.Epoch != 0 {
+		// Rule 1: a record of an earlier process is not served under.
+		s.clearHeld()
+		acts = append(acts, Persist{s.disk})
+	}
+	if e.SynapseRunning {
+		acts = append(acts, StopSynapse{"Synapse runs, but the agent's state does not show a recent lease under which it may"})
+	}
+	return acts
+}
+
+// keepable is rule 5's test; age is how old the persisted confirmation is,
+// on whichever clock says it is older.
+func (s State) keepable(now Clock) (time.Duration, bool) {
+	d := s.disk
+	c := d.Confirmed
+	if d.Epoch == 0 || d.Nonce == "" || d.StartInDoubt || d.Lost != "" || c.Wall.IsZero() ||
+		c.Boot.ID == "" || c.Boot.ID != now.Boot.ID {
+		return 0, false
+	}
+	age := max(now.Boot.Up-c.Boot.Up, now.Wall.Round(0).Sub(c.Wall.Round(0)))
+	if now.Boot.Up < c.Boot.Up || now.Wall.Round(0).Before(c.Wall.Round(0)) || age >= s.p.Lease-s.p.StopBudget-s.p.StartMargin {
+		return 0, false
+	}
+	if w := d.WaitUntil; !w.zero() && (w.Boot.ID != now.Boot.ID || now.Boot.Up < w.Boot.Up || now.Wall.Round(0).Before(w.Wall)) {
+		return 0, false
+	}
+	return age, true
+}
+
+func (s *State) clearHeld() {
+	s.disk.Epoch, s.disk.Rev, s.disk.Nonce, s.disk.Confirmed, s.disk.WaitUntil = 0, 0, "", Stamp{}, Stamp{}
+}
+
+// hold persists the record this node now holds and serves under.
+func (s *State) holdDisk(now Clock) Action {
+	m := s.mine
+	s.disk.Epoch, s.disk.Rev, s.disk.Nonce = m.rec.Epoch, m.rev, m.rec.Nonce
+	s.disk.Confirmed, s.disk.WaitUntil = stampAt(m.confirmed), Stamp{}
+	if m.wait > now.Mono {
+		s.disk.WaitUntil = stampOf(m.wait, now)
+	}
+	s.disk.Known = true
+	s.persistedAt = m.confirmed.Mono
+	return Persist{s.disk}
+}
+
+func (s *State) onRead(now Clock, r Read) []Action {
+	if !r.OK {
+		// No answer from the store: nothing is known; a lease rides on.
+		return nil
+	}
+	// Reads may come in out of order: what the last read stands for (the
+	// record a claim compares, the lock) is taken only from a read sent no
+	// earlier than the one before; any read settles doubts and renews.
+	newest := !s.haveRead || r.At.Mono >= s.read.At.Mono
+	if newest {
+		s.read, s.haveRead = r, true
+	}
+	if s.needRead && r.At.Mono >= s.needReadAfter {
+		s.needRead = false
+	}
+	var acts []Action
+	// Rule 2: settle the writes in doubt.
+	kept := s.doubt[:0]
+	for _, w := range s.doubt {
+		mineNow := r.Found && r.Valid && r.Rec.Nonce == w.rec.Nonce
+		switch {
+		case mineNow && !w.release:
+			// The claim landed. Its wait counts from now, after the read
+			// that found it; its lease from that read's start.
+			m := &own{rec: w.rec, rev: r.Rev, confirmed: r.At, seenAt: now.Mono, status: active, wait: w.carry}
+			if w.full {
+				m.wait = now.Mono + s.p.Wait()
+			}
+			if w.givenUp != "" {
+				m.status, m.why = givenUp, w.givenUp
+			}
+			s.mine = m
+			if m.status == active {
+				acts = append(acts, s.holdDisk(now))
+			}
+		case mineNow && r.Rec.Released:
+			// The release landed.
+			if s.mine != nil && s.mine.rec.Nonce == w.rec.Nonce {
+				s.mine.status, s.mine.rev = released, max(s.mine.rev, r.Rev)
+			}
+		case r.Rev > w.rev:
+			// The revision it compared has moved past: it can never land. (A
+			// read from before it may show a lower one.)
+		default:
+			kept = append(kept, w)
+		}
+	}
+	s.doubt = kept
+	// The record against this node's own.
+	if m := s.mine; m != nil && m.status != gone {
+		switch {
+		case r.Found && r.Valid && r.Rec.Nonce == m.rec.Nonce:
+			m.rev, m.seenAt = max(m.rev, r.Rev), now.Mono
+			if r.Rec.Released {
+				m.status = released
+			} else if m.status == active && !m.kept && r.At.Mono > m.confirmed.Mono {
+				// A renewal (D20): the read began before any CAS that could
+				// replace the record. A kept record is not renewed (rule 5).
+				m.confirmed = r.At
+				if m.confirmed.Mono-s.persistedAt >= s.p.PersistEvery {
+					acts = append(acts, s.holdDisk(now))
+				}
+			}
+		case s.mayLand(m.rec.Nonce):
+			// Its own write may still land.
+		case !(r.At.Mono > m.seenAt || r.Found && r.Rev > m.rev):
+			// A read from before this process knew its record there.
+		default:
+			// Another record replaced it: it is not served under any more.
+			m.status, m.why = gone, "the leader record changed to "+describe(r)
+			if s.disk.Epoch != 0 {
+				s.clearHeld()
+				acts = append(acts, Persist{s.disk})
+			}
+		}
+	}
+	if r.Found && r.Valid {
+		if !s.disk.Known || r.Rec.Epoch > s.disk.Highest {
+			s.disk.Known, s.disk.Highest = true, max(s.disk.Highest, r.Rec.Epoch)
+			acts = append(acts, Persist{s.disk})
+		}
+	}
+	if !newest {
+		return acts
+	}
+	// The store's lock is the word on who leads (D24): another holder, or
+	// none, is an explicit no.
+	switch {
+	case r.Lock == "":
+		s.hold = 0
+		acts = append(acts, s.giveUp(now, "the store shows no member holding Patroni's leader lock")...)
+	case r.Lock != s.p.Node:
+		s.hold = 0
+		acts = append(acts, s.giveUp(now, "the store shows Patroni's leader lock held by "+r.Lock)...)
+	}
+	return acts
+}
+
+func describe(r Read) string {
+	switch {
+	case !r.Found:
+		return "no record"
+	case !r.Valid:
+		return "a value that is not a record"
+	case r.Rec.Released:
+		return fmt.Sprintf("%s at epoch %d, released", r.Rec.Node, r.Rec.Epoch)
+	}
+	return fmt.Sprintf("%s at epoch %d", r.Rec.Node, r.Rec.Epoch)
+}
+
+// mayLand reports whether a write of nonce is in flight or in doubt.
+func (s State) mayLand(nonce string) bool {
+	if s.inflight != nil && s.inflight.rec.Nonce == nonce {
+		return true
+	}
+	for _, w := range s.doubt {
+		if w.rec.Nonce == nonce {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *State) onWrote(now Clock, e Wrote) []Action {
+	w := s.inflight
+	if w == nil || w.op != e.Op {
+		return nil
+	}
+	s.inflight = nil
+	switch e.Result {
+	case InDoubt:
+		s.doubt = append(s.doubt, *w)
+		s.needRead, s.needReadAfter = true, now.Mono
+		return []Action{ReadStore{}}
+	case Rejected:
+		if w.release && s.mine != nil && s.mine.rec.Nonce == w.rec.Nonce {
+			s.mine.status, s.mine.why = gone, "the leader record changed before it could be released"
+		}
+		s.needRead, s.needReadAfter = true, now.Mono
+		return []Action{ReadStore{}}
+	case NotSent:
+		// Tried again after the next read, not at once.
+		s.needRead, s.needReadAfter = true, now.Mono
+		return nil
+	}
+	// Acked.
+	if w.release {
+		if m := s.mine; m != nil && m.rec.Nonce == w.rec.Nonce {
+			m.status, m.rev, m.seenAt = released, e.Rev, now.Mono
+		}
+		s.read.Found, s.read.Valid, s.read.Rec, s.read.Rev = true, true, w.rec, e.Rev
+		s.read.Rec.Released = true
+		return nil
+	}
+	// A claim: its lease counts from its send, its full wait from now.
+	m := &own{rec: w.rec, rev: e.Rev, confirmed: w.sent, seenAt: now.Mono, status: active, wait: w.carry}
+	if w.full {
+		m.wait = now.Mono + s.p.Wait()
+	}
+	if w.givenUp != "" {
+		m.status, m.why = givenUp, w.givenUp
+	}
+	s.mine = m
+	s.read.Found, s.read.Valid, s.read.Rec, s.read.Rev = true, true, w.rec, e.Rev
+	if m.status != active {
+		return nil
+	}
+	return []Action{s.holdDisk(now)}
+}
+
+// giveUp ends serving under this node's record: it, and any claim of it in
+// flight or in doubt, is never served under again (rule 4).
+func (s *State) giveUp(now Clock, why string) []Action {
+	var acts []Action
+	if m := s.mine; m != nil && m.status == active {
+		m.status, m.why = givenUp, why
+		if s.disk.Epoch != 0 {
+			// On disk first: a restart must not keep a Synapse under it.
+			s.clearHeld()
+			acts = append(acts, Persist{s.disk})
+		}
+	}
+	if w := s.inflight; w != nil && !w.release && w.givenUp == "" {
+		w.givenUp = why
+	}
+	for i := range s.doubt {
+		if !s.doubt[i].release && s.doubt[i].givenUp == "" {
+			s.doubt[i].givenUp = why
+		}
+	}
+	if s.starting {
+		acts = append(acts, CancelStart{})
+	}
+	if s.NeedStop(now) {
+		acts = append(acts, StopSynapse{why})
+	}
+	return acts
+}
+
+func (s *State) onStartRequest(now Clock) (State, []Action) {
+	if why := s.startBlocker(now); why != "" {
+		return *s, []Action{RefuseStart{why}}
+	}
+	// Rule 4's "no start in doubt" needs the start on disk before it is
+	// made, so that a restart knows.
+	s.n++
+	s.startOp, s.starting, s.down = s.n, true, false
+	s.startSeq++
+	s.disk.StartInDoubt = true
+	mono, wall := s.stopAt(s.mine)
+	until := mono
+	if !wall.IsZero() {
+		until = min(until, now.Mono+wall.Sub(now.Wall.Round(0)))
+	}
+	return *s, []Action{Persist{s.disk}, AllowStart{Op: s.startOp, Until: until}}
+}
+
+func (s *State) onStartResult(now Clock, e StartResult) []Action {
+	if !s.starting || e.Op != s.startOp {
+		return nil
+	}
+	s.starting = false
+	switch {
+	case e.NotSent:
+		// The engine was not asked: as if never granted.
+		s.down = true
+	case !e.Started:
+		// A start that returned an error may still be carried out.
+		s.doubtUntil = max(s.doubtUntil, now.Mono+s.p.DoubtWindow)
+	}
+	return nil
+}
+
+// decide makes the writes the state calls for: a release (rule 4) or a claim
+// (rules 1 to 3), never both, and nothing while a write is in flight.
+func (s *State) decide(now Clock) []Action {
+	var acts []Action
+	if s.disk.StartInDoubt && !s.starting && now.Mono >= s.doubtUntil {
+		s.disk.StartInDoubt = false
+		acts = append(acts, Persist{s.disk})
+	}
+	if s.inflight != nil || s.needRead || s.disk.Lost != "" {
+		return acts
+	}
+	if a := s.claim(now); a != nil {
+		return append(acts, a...)
+	}
+	if m := s.mine; m != nil && m.status == givenUp && s.down && !s.starting && now.Mono >= s.doubtUntil &&
+		now.Mono >= m.wait && m.rev != 0 && !m.kept {
+		// Rule 4: confirmed down, no start in doubt, its wait over.
+		s.n++
+		w := &write{op: s.n, release: true, rec: m.rec, rev: m.rev, sent: now}
+		s.inflight = w
+		rec := m.rec
+		rec.Released = true
+		acts = append(acts, Release{Op: w.op, Record: rec, Rev: w.rev})
+	}
+	return acts
+}
+
+// claim returns the actions of a claim when one is due: Patroni's fresh yes
+// and a fresh read's lock name this node, it holds no record it may serve
+// under, no hold is on, and Synapse is confirmed down unless it runs under
+// the record kept at start (rule 5): a new record starts with nothing
+// carried over (finding 11).
+func (s *State) claim(now Clock) []Action {
+	m := s.mine
+	r := s.read
+	if now.Mono < s.hold || s.lastAnswer != Yes || now.Mono-s.yesAt > s.p.Fresh || !s.haveRead || r.Lock != s.p.Node ||
+		now.Mono-r.At.Mono > s.p.Fresh || m != nil && m.status == active && !m.kept || s.NeedStop(now) {
+		return nil
+	}
+	full, carry := s.owed(now)
+	epoch := s.Floor()
+	if r.Found && r.Valid {
+		epoch = max(epoch, r.Rec.Epoch)
+	}
+	epoch++
+	if m != nil && m.kept && r.Found && r.Valid && r.Rec.Nonce == m.rec.Nonce {
+		// Rule 5: the same term goes on under a new nonce.
+		epoch = m.rec.Epoch
+	}
+	s.n++
+	rec := Record{Node: s.p.Node, Epoch: epoch, Nonce: fmt.Sprintf("%s.%d", s.token, s.n)}
+	rev := int64(0)
+	if r.Found {
+		rev = r.Rev
+	}
+	s.inflight = &write{op: s.n, rec: rec, rev: rev, sent: now, full: full, carry: carry}
+	s.disk.Highest = epoch
+	return []Action{Persist{s.disk}, Claim{Op: s.n, Record: rec, Rev: rev}}
+}
+
+// owed is the wait a claim over the record last read owes (rule 3).
+func (s State) owed(now Clock) (full bool, carry time.Duration) {
+	r, m := s.read, s.mine
+	switch {
+	case !r.Found:
+		// No record: owed unless no record ever existed that this node
+		// knows of (a new or a migrated cluster).
+		return s.disk.Known, 0
+	case !r.Valid:
+		return true, 0
+	case m != nil && r.Rec.Nonce != "" && r.Rec.Nonce == m.rec.Nonce && (!m.kept || r.Rev == m.rev):
+		// This process's own record (or the kept one, unchanged): released
+		// or not, nothing is owed but the rest of its own wait.
+		if m.wait > now.Mono {
+			return false, m.wait
+		}
+		return false, 0
+	case r.Rec.Released:
+		return false, 0
+	}
+	return true, 0
+}

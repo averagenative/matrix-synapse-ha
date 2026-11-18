@@ -202,6 +202,13 @@ func etcdChecks(ctx context.Context, cfg config.Config, cl *etcdgw.Client) []che
 	versions, clusterIDs := map[string][]string{}, map[string][]string{}
 	for _, d := range details {
 		name := "etcd " + strings.TrimPrefix(d.Endpoint, "https://")
+		// The node's own member: the operator is on the machine that can
+		// say why it does not answer.
+		own := ""
+		if eps := cfg.EtcdEndpoints(); len(eps) > 0 && d.Endpoint == eps[0] {
+			own = "; this is this node's own member: `compose logs etcd` says why. A member that lost its data " +
+				"refuses to start (\"cannot fetch cluster info from peer urls\"): see \"An etcd member lost its data\" in the runbooks"
+		}
 		switch {
 		case d.Reachable:
 			add(name, resOK, "member %s, etcd %s, leader %s, database %s (%s in use)", d.MemberID, d.Version, d.LeaderID,
@@ -211,9 +218,9 @@ func etcdChecks(ctx context.Context, cfg config.Config, cl *etcdgw.Client) []che
 				clusterIDs[d.ClusterID] = append(clusterIDs[d.ClusterID], d.Endpoint)
 			}
 		case q.HasQuorum:
-			add(name, resWarn, "not reachable: %s; the cluster works but cannot lose another member", d.Err)
+			add(name, resWarn, "not reachable: %s; the cluster works but cannot lose another member%s", d.Err, own)
 		default:
-			add(name, resFail, "not reachable: %s", d.Err)
+			add(name, resFail, "not reachable: %s%s", d.Err, own)
 		}
 	}
 
@@ -242,6 +249,7 @@ func etcdChecks(ctx context.Context, cfg config.Config, cl *etcdgw.Client) []che
 
 	switch len(clusterIDs) {
 	case 0:
+		add("etcd cluster ID", resSkip, "no member answered with a cluster ID")
 	case 1:
 		for id := range clusterIDs {
 			add("etcd cluster ID", resOK, "every member that answers reports cluster %s", id)
@@ -334,8 +342,15 @@ func etcdStorageRows(ctx context.Context, cl *etcdgw.Client, details []etcdgw.St
 		rows = append(rows, checkRow{"etcd alarms", resOK, "none"})
 	}
 	var largest int64
+	measured := 0
 	for _, d := range details {
-		largest = max(largest, d.DBSize)
+		if d.Reachable {
+			measured++
+			largest = max(largest, d.DBSize)
+		}
+	}
+	if measured == 0 {
+		return append(rows, checkRow{"etcd database size", resSkip, "no member answered, so no size was read"})
 	}
 	pct := int(largest * 100 / auto.EtcdQuotaBackendBytes)
 	detail := fmt.Sprintf("largest database %s of the %s quota (%d%%)", bytesText(largest), bytesText(auto.EtcdQuotaBackendBytes), pct)
@@ -421,7 +436,33 @@ func bootstrapRow(ctx context.Context, cfg config.Config, cl *etcdgw.Client) che
 	if err != nil {
 		return checkRow{"cluster in etcd", resSkip, err.Error()}
 	}
-	return checkRow{"cluster in etcd", resOK, describeBootstrap(st, time.Now())}
+	_, _, lock, err := cl.Get(cctx, auto.PatroniLeaderKey(cfg.Auto.Cluster))
+	if err != nil {
+		return checkRow{"cluster in etcd", resSkip, "read Patroni's leader key: " + err.Error()}
+	}
+	return assessBootstrap(st, lock, time.Now())
+}
+
+// assessBootstrap turns the bootstrap state into a check row. lock is whether
+// Patroni's leader key exists.
+func assessBootstrap(st bootstrapState, lock bool, now time.Time) checkRow {
+	desc := describeBootstrap(st, now)
+	initialized := st.initFound && auto.ValidSysID(st.initialized)
+	switch {
+	case initialized && st.desig != nil:
+		return checkRow{"cluster in etcd", resWarn, desc + " The designation is left over: it is ignored while the cluster " +
+			"exists, and the agents remove it; `synha auto bootstrap clear` removes it now"}
+	case initialized:
+		return checkRow{"cluster in etcd", resOK, desc}
+	case lock:
+		return checkRow{"cluster in etcd", resWarn, desc + " But Patroni's leader key exists: a Patroni leads a cluster that " +
+			"is not registered (was `patronictl remove` run?). Do not designate a node before you know why"}
+	case st.desig != nil && st.desigErr == nil && st.desig.Expired(now):
+		return checkRow{"cluster in etcd", resWarn, desc + " Designate again if a node waits for it"}
+	case st.desig != nil && st.desigErr != nil:
+		return checkRow{"cluster in etcd", resWarn, desc}
+	}
+	return checkRow{"cluster in etcd", resOK, desc}
 }
 
 // patroniChecks asks the local Patroni and, through its cluster view, the
@@ -462,13 +503,17 @@ func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needP
 		return append(rows, checkRow{"patroni versions", resSkip, "the other data node's Patroni is not reachable or not a member yet"})
 	}
 	pv, majors, minors := map[string][]string{}, map[int64][]string{}, map[string][]string{}
+	var noPostgres []string
 	for name, in := range infos {
 		pv[in.PatroniVersion] = append(pv[in.PatroniVersion], name)
 		if in.ServerVersion > 0 {
 			majors[in.ServerVersion/10000] = append(majors[in.ServerVersion/10000], name)
 			minors[in.PostgresVersion()] = append(minors[in.PostgresVersion()], name)
+		} else {
+			noPostgres = append(noPostgres, name)
 		}
 	}
+	slices.Sort(noPostgres)
 	describe := func(m map[string][]string) string {
 		var parts []string
 		for v, names := range m {
@@ -484,6 +529,10 @@ func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needP
 			"; streaming replication needs the same major version"})
 	case len(minors) > 1:
 		rows = append(rows, checkRow{"postgres versions", resWarn, "different Postgres minor versions: " + describe(minors) + "; finish the rolling upgrade"})
+	case len(noPostgres) > 0:
+		// One version seen is not "the same version": the other was not read.
+		rows = append(rows, checkRow{"postgres versions", resSkip, fmt.Sprintf("Patroni on %s reports no running Postgres, "+
+			"so its version was not compared", strings.Join(noPostgres, ", "))})
 	case len(minors) == 1:
 		rows = append(rows, checkRow{"postgres versions", resOK, describe(minors)})
 	}

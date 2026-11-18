@@ -297,6 +297,7 @@ func (c *Client) visibleNames(ctx context.Context) string {
 func (c *Client) Inspect(ctx context.Context, id string) (Container, error) {
 	var raw struct {
 		ID    string `json:"Id"`
+		Image string `json:"Image"`
 		Name  string `json:"Name"`
 		State struct {
 			Status    string `json:"Status"`
@@ -328,6 +329,7 @@ func (c *Client) Inspect(ctx context.Context, id string) (Container, error) {
 		ID:            raw.ID,
 		Name:          cleanName(raw.Name),
 		Image:         raw.Config.Image,
+		ImageID:       raw.Image,
 		Running:       raw.State.Running,
 		Status:        raw.State.Status,
 		ExitCode:      raw.State.ExitCode,

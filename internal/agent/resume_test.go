@@ -92,7 +92,7 @@ func TestSwitchoverResumesWhenTheStandbyRefuses(t *testing.T) {
 		peer, info := a.peerClient()
 		noLeader := func(string, error) (SwitchoverResult, error) { return SwitchoverResult{}, ErrNoLeader }
 		log := slog.New(slog.NewTextHandler(io.Discard, nil))
-		_, err := a.resumeAfterRefusal(ctx, log, SwitchoverResult{}, st, info.NodeID, peer, errors.New("refused"), noLeader)
+		_, err := a.resumeAfterRefusal(ctx, log, SwitchoverResult{}, st, info.NodeID, peer, "switchover refused by b", errors.New("refused"), noLeader)
 		if !errors.Is(err, ErrNoLeader) {
 			t.Fatalf("resume beside a leader = %v, want it to stand down", err)
 		}

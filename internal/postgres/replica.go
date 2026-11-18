@@ -22,8 +22,15 @@ func (m *Manager) oneShot(ctx context.Context, user string, env []string, cmd ..
 	if err != nil {
 		return engine.Result{}, err
 	}
+	// The helper must run the very image the database runs: by ID, because
+	// the name can be removed, or moved to another Postgres version by a
+	// pull, while the container keeps running the old image.
+	image := ct.ImageID
+	if image == "" {
+		image = ct.Image
+	}
 	return m.eng.RunOnce(ctx, engine.RunSpec{
-		Image:       ct.Image,
+		Image:       image,
 		Entrypoint:  []string{cmd[0]},
 		Cmd:         cmd[1:],
 		Env:         append([]string{"PGDATA=" + m.opts.DataDir}, env...),

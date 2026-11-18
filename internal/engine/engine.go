@@ -39,9 +39,13 @@ func (r Ref) String() string {
 
 // Container is the subset of container state the agent uses.
 type Container struct {
-	ID            string
-	Name          string
-	Image         string
+	ID   string
+	Name string
+	// Image is the name the container was created from, for people.
+	Image string
+	// ImageID identifies the exact image the container runs. Unlike the
+	// name, it cannot be removed or moved to another image by a pull.
+	ImageID       string
 	Running       bool
 	Status        string // engine status word: running, exited, created, ...
 	ExitCode      int

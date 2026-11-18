@@ -52,6 +52,10 @@
 - **WHEN** the old leader has given up leadership and the standby answers that it did not take over and remains a standby
 - **THEN** the old leader records itself leader at the next epoch, obtains the standby's confirmation that it is a standby at that epoch with no writer, and only then starts Postgres and Synapse; the command reports that the switchover was refused and that the original node is leader again
 
+#### Scenario: Failure before the standby is asked
+- **WHEN** the old leader has given up leadership and a step fails before it has asked the standby to take over
+- **THEN** the old leader resumes in the same way as when the standby refuses, after the standby confirms that it is a standby at the next epoch
+
 #### Scenario: Resume cannot be confirmed
 - **WHEN** the standby refused the takeover and the old leader cannot obtain the standby's confirmation, or the standby answers as a leader
 - **THEN** the old leader starts nothing, returns to `demoting`, and the command reports that no node is leader

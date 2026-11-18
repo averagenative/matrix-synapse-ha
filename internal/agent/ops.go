@@ -71,13 +71,17 @@ func takeoverRefused(err error) bool {
 // this epoch. Only on the answer "standby, at the new epoch, no writer" does
 // this node start Postgres and Synapse. On any other answer, or none, it
 // goes back to demoting and leaves the decision to the operator.
+//
+// It also serves a switchover that failed before the standby was asked to
+// take over at all: the standby is then certainly still a standby, and the
+// same confirmation applies. what says which of the two happened.
 func (a *Agent) resumeAfterRefusal(ctx context.Context, log *slog.Logger, res SwitchoverResult, st leadership.State,
-	peerID string, peer PeerClient, cause error, noLeader func(string, error) (SwitchoverResult, error),
+	peerID string, peer PeerClient, what string, cause error, noLeader func(string, error) (SwitchoverResult, error),
 ) (SwitchoverResult, error) {
-	log.Warn("the standby refused the takeover and did not promote; resuming leadership here", "error", cause)
+	log.Warn(what+"; the standby did not promote, resuming leadership here", "error", cause)
 	nst, err := a.lead.Promote(st.Epoch)
 	if err != nil {
-		return noLeader("resume leadership", fmt.Errorf("%s refused the takeover (%w) and this node could not resume: %w", peerID, cause, err))
+		return noLeader("resume leadership", fmt.Errorf("%s (%w) and this node could not resume: %w", what, cause, err))
 	}
 	a.noteState(nst)
 	standDown := func(why error) (SwitchoverResult, error) {
@@ -85,8 +89,8 @@ func (a *Agent) resumeAfterRefusal(ctx context.Context, log *slog.Logger, res Sw
 			log.Error("standing down after a failed resume", "error", derr)
 		}
 		a.noteState(a.lead.Current())
-		return noLeader("resume leadership", fmt.Errorf("%s refused the takeover (%w) and this node could not confirm that it is safe to resume: %w",
-			peerID, cause, why))
+		return noLeader("resume leadership", fmt.Errorf("%s (%w) and this node could not confirm with %s that it is safe to resume: %w",
+			what, cause, peerID, why))
 	}
 	ns, err := peer.Demote(ctx, api.DemoteRequest{Epoch: nst.Epoch, Reason: "the old leader resumes after a refused switchover takeover"})
 	switch {
@@ -104,11 +108,11 @@ func (a *Agent) resumeAfterRefusal(ctx context.Context, log *slog.Logger, res Sw
 	a.resumeSync()
 	if err := a.reconcile(ctx); err != nil {
 		log.Error("restoring service after resuming", "error", err)
-		return res, fmt.Errorf("%w: switchover refused by %s: %w; %s is leader again at epoch %d, but restoring service failed: %w; the agent keeps trying",
-			ErrResumed, peerID, cause, st.NodeID, nst.Epoch, err)
+		return res, fmt.Errorf("%w: %s: %w; %s is leader again at epoch %d, but restoring service failed: %w; the agent keeps trying",
+			ErrResumed, what, cause, st.NodeID, nst.Epoch, err)
 	}
-	return res, fmt.Errorf("%w: switchover refused by %s: %w; %s is leader again at epoch %d and Synapse was restarted",
-		ErrResumed, peerID, cause, st.NodeID, nst.Epoch)
+	return res, fmt.Errorf("%w: %s: %w; %s is leader again at epoch %d and Synapse was restarted",
+		ErrResumed, what, cause, st.NodeID, nst.Epoch)
 }
 
 // --- init --------------------------------------------------------------------
@@ -599,18 +603,25 @@ func (a *Agent) Switchover(ctx context.Context, _ SwitchoverRequest) (Switchover
 			"Check `synha status` on both nodes, then run `synha promote` on this node (it holds every committed transaction) "+
 			"or on %s", ErrNoLeader, step, cause, info.NodeID)
 	}
+	// Until the standby has been asked to take over it is certainly still a
+	// standby, so a failure up to that point is undone here: this node
+	// resumes, after the standby confirms that it stands by.
+	unasked := func(step string, cause error) (SwitchoverResult, error) {
+		return a.resumeAfterRefusal(ctx, log, res, st, info.NodeID, peer,
+			"switchover failed at "+step+" before the standby was asked to take over", cause, noLeader)
+	}
 	if err := pg.Stop(ctx); err != nil {
 		a.refreshPG(ctx)
-		return noLeader("stop Postgres", err)
+		return unasked("stop Postgres", err)
 	}
 	// The standby checks this node's reported state before it promotes.
 	a.refreshPG(ctx)
 	cd, err := pg.ControlData(ctx)
 	if err != nil {
-		return noLeader("read the control file", err)
+		return unasked("read the control file", err)
 	}
 	if !cd.CleanShutdown() {
-		return noLeader("read the control file", fmt.Errorf("the database did not shut down cleanly (state %q)", cd.State))
+		return unasked("read the control file", fmt.Errorf("the database did not shut down cleanly (state %q)", cd.State))
 	}
 	res.FinalLSN = cd.Checkpoint.String()
 
@@ -622,7 +633,7 @@ func (a *Agent) Switchover(ctx context.Context, _ SwitchoverRequest) (Switchover
 			log.Warn("the takeover request failed but the standby is leader; continuing", "error", err)
 			ns = again
 		} else if takeoverRefused(err) {
-			return a.resumeAfterRefusal(ctx, log, res, st, info.NodeID, peer, err, noLeader)
+			return a.resumeAfterRefusal(ctx, log, res, st, info.NodeID, peer, "switchover refused by "+info.NodeID, err, noLeader)
 		} else {
 			return noLeader("standby takeover", err)
 		}

@@ -61,3 +61,14 @@ The system SHALL use asynchronous replication by default and SHALL support a con
 #### Scenario: Synchronous mode configured on
 - **WHEN** synchronous mode is configured on and the standby is streaming
 - **THEN** the leader sets `synchronous_standby_names` to that standby and `status` shows synchronous mode
+
+### Requirement: Helper containers run the database's exact image
+A helper container that works on the data directory SHALL run the image the database container runs, identified by image ID and not by name, so that removing an image name or pulling a newer image under the same name cannot stop it from starting or make it run another Postgres version.
+
+#### Scenario: Image name removed
+- **WHEN** the name the database container was created from no longer exists on the host
+- **THEN** helper containers still start, from the database container's image
+
+#### Scenario: Name moved to a newer version by a pull
+- **WHEN** a pull moves the image name to a newer Postgres version while the database container keeps running the older one
+- **THEN** helper containers run the older image, the one the database runs

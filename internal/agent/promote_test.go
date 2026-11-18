@@ -136,7 +136,9 @@ func TestPromoteConfirmations(t *testing.T) {
 	t.Run("peer not leader needs confirmation", func(t *testing.T) {
 		c := newCluster(t)
 		c.settle(t)
-		c.w.inject("a", "pg.control", false) // switchover fails past the point of no return
+		// The switchover fails after the standby was asked: its promotion
+		// fails, which leaves no leader.
+		c.w.inject("b", "pg.promote", false)
 		if _, err := c.a.agent().Switchover(ctx, SwitchoverRequest{}); !errors.Is(err, ErrNoLeader) {
 			t.Fatalf("switchover: %v", err)
 		}

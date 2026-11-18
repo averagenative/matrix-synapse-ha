@@ -83,6 +83,10 @@ rehearse a failover. A switchover loses no data.
 - **A step fails before the point of no return.** The command restarts
   Synapse on the original leader and reports that the original node is still
   leader. Check `synha status` to confirm.
+- **A step fails after the point of no return, before the standby is asked
+  to take over.** For example, the old leader cannot read its own database's
+  final position. The standby was never asked, so the old leader resumes by
+  itself, exactly as in the next case.
 - **The standby refuses to take over after the point of no return.** For
   example, it is not caught up, or it cannot read the old leader's state. It
   has changed nothing, so the old leader resumes by itself: it asks the

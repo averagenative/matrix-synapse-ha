@@ -59,6 +59,9 @@ func (a *app) statusCommand() *cobra.Command {
 
 // renderStatus prints the report as aligned label/value lines.
 func renderStatus(w io.Writer, r agent.StatusReport) error {
+	if r.Auto != nil {
+		return renderAutoStatus(w, r)
+	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	line := func(label, format string, args ...any) {
 		_, _ = fmt.Fprintf(tw, "%s\t%s\n", label, fmt.Sprintf(format, args...))
@@ -241,4 +244,166 @@ func peerPostgres(s *api.NodeState) string {
 		return "Postgres replica NOT streaming"
 	}
 	return "Postgres primary at " + s.WALPosition
+}
+
+// renderAutoStatus prints the report of a node in auto or witness mode.
+func renderAutoStatus(w io.Writer, r agent.StatusReport) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	line := func(label, format string, args ...any) {
+		_, _ = fmt.Fprintf(tw, "%s\t%s\n", label, fmt.Sprintf(format, args...))
+	}
+	n, as := r.Node, r.Auto
+	witness := as.Mode == "witness"
+	health := "healthy"
+	if !r.Healthy {
+		health = "UNHEALTHY"
+	}
+	line("Node", "%s  %s  epoch %d  %s", n.NodeID, n.Role, n.Epoch, health)
+	line("Mode", "%s, cluster %s", as.Mode, as.Cluster)
+	if r.Operation != "" {
+		line("Operation", "%s in progress", r.Operation)
+	}
+	if as.MaterialError != "" {
+		line("Material", "NOT USABLE: %s", as.MaterialError)
+	}
+	if e := as.Epoch; e != nil {
+		if e.Confirmed {
+			line("Epoch", "%d, confirmed in the store", e.Epoch)
+		} else {
+			line("Epoch", "not confirmed%s (a new claim takes epoch %d or higher)", prefixed(": ", e.Reason), e.Floor+1)
+		}
+	}
+	if !witness {
+		line("Synapse", "%s", synapseLine(n.Synapse))
+		line("Postgres", "%s", postgresLine(n.Postgres))
+		if p := as.Patroni; p != nil {
+			line("Patroni", "%s", patroniLine(p))
+			for _, m := range p.Members {
+				line("", "%s", patroniMemberLine(m))
+			}
+			if p.ClusterError != "" {
+				line("", "cluster view unavailable: %s", p.ClusterError)
+			}
+		}
+	}
+	switch {
+	case as.LockHolderError != "":
+		line("Lock", "unknown: %s", as.LockHolderError)
+	case as.LockHolder != "":
+		line("Lock", "held by %s", as.LockHolder)
+	case as.Quorum != nil:
+		line("Lock", "held by no member")
+	}
+	switch {
+	case as.LeaderRecordError != "":
+		line("Record", "unreadable: %s", as.LeaderRecordError)
+	case as.LeaderRecord != nil:
+		line("Record", "%s at epoch %d", as.LeaderRecord.Node, as.LeaderRecord.Epoch)
+	case as.Quorum != nil:
+		line("Record", "none yet")
+	}
+	if as.PromotionWithheld != "" {
+		line("Promotion", "WITHHELD (see warnings)")
+	}
+	if q := as.Quorum; q != nil {
+		if q.HasQuorum {
+			line("etcd", "quorum, %d of %d members healthy, tolerates %d more failure(s)", q.Healthy, q.Total, q.Tolerates)
+		} else {
+			line("etcd", "NO QUORUM, %d of %d members healthy", q.Healthy, q.Total)
+		}
+		for _, m := range as.Etcd {
+			line("", "%s", etcdMemberLine(m))
+		}
+	}
+	if !witness {
+		line("Sync", "%s", syncLine(n.Sync))
+		ann := "not announced"
+		if n.Traffic.Announced {
+			ann = "announced"
+		}
+		line("Traffic", "%s backend, %s", n.Traffic.Backend, ann)
+		root := ""
+		if n.Engine.Rootless {
+			root = ", rootless"
+		}
+		line("Engine", "%s %s at %s%s", n.Engine.Kind, n.Engine.Version, n.Engine.Socket, root)
+		if r.Peer != nil {
+			line("Peer", "%s", peerLine(r.Peer))
+		}
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	var b strings.Builder
+	if len(r.Problems) > 0 {
+		b.WriteString("\nProblems:\n")
+		for _, p := range r.Problems {
+			b.WriteString("  - " + p + "\n")
+		}
+	}
+	if len(r.Warnings) > 0 {
+		b.WriteString("\nWarnings:\n")
+		for _, wn := range r.Warnings {
+			fmt.Fprintf(&b, "  - %s (since %s)\n", wn.Message, wn.Since.UTC().Format(time.RFC3339))
+		}
+	}
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+func patroniLine(p *agent.PatroniStatus) string {
+	if !p.Reachable {
+		return "UNREACHABLE at " + p.URL + prefixed(": ", p.Error)
+	}
+	out := fmt.Sprintf("%s, %s, timeline %d", orUnknown(p.Role), orUnknown(p.State), p.Timeline)
+	switch {
+	case p.LockHoldingPrimary:
+		out += ", holds the leader lock"
+	case p.HoldsLock:
+		out += ", holds the leader lock but is not a running primary"
+	}
+	if p.Paused {
+		out += ", PAUSED"
+	}
+	if p.PendingRestart {
+		out += ", restart pending"
+	}
+	return out
+}
+
+func patroniMemberLine(m agent.PatroniMemberStatus) string {
+	out := fmt.Sprintf("member %s: %s, %s", m.Name, orUnknown(m.Role), orUnknown(m.State))
+	if m.Timeline > 0 {
+		out += fmt.Sprintf(", timeline %d", m.Timeline)
+	}
+	if m.Role != "leader" {
+		if m.LagBytes >= 0 {
+			out += fmt.Sprintf(", %d bytes behind", m.LagBytes)
+		} else {
+			out += ", lag unknown"
+		}
+	}
+	return out
+}
+
+func etcdMemberLine(m agent.EtcdMemberStatus) string {
+	name := m.Endpoint
+	if m.Member != "" {
+		name = m.Member + " " + m.Endpoint
+	}
+	if !m.Reachable {
+		return name + ": UNREACHABLE" + prefixed(": ", m.Error)
+	}
+	out := name + ": healthy"
+	if m.Leader {
+		out += ", etcd leader"
+	}
+	return out + prefixed(", version ", m.Version)
+}
+
+func orUnknown(s string) string {
+	if s == "" {
+		return "unknown"
+	}
+	return s
 }

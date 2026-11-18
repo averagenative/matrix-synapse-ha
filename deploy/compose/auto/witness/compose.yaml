@@ -1,0 +1,61 @@
+# The WITNESS of an automatic-mode cluster: the third etcd voter and a minimal
+# synha agent. No Synapse, no Postgres, no file sync, no engine socket, and no
+# data besides etcd's and the agent's state. Works with `docker compose`,
+# `podman compose` and rootless Podman.
+#
+# The etcd service reads config/auto/etcd.env, which `synha witness init`
+# creates: until then, start only the synha service. See ../README.md.
+name: synha-witness
+
+services:
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.21
+    container_name: ${CONTAINER_PREFIX:-}synha-etcd
+    restart: unless-stopped
+    env_file:
+      - ${SYNHA_CONFIG_DIR:-./config}/auto/etcd.env
+    volumes:
+      - etcd-data:/etcd-data:Z
+      # /etc/synha-etcd is auto.EtcdMount; the paths are named in etcd.env.
+      - ${SYNHA_CONFIG_DIR:-./config}/auto/ca.crt:/etc/synha-etcd/ca.crt:ro,z
+      - ${SYNHA_CONFIG_DIR:-./config}/auto/node.crt:/etc/synha-etcd/node.crt:ro,z
+      - ${SYNHA_CONFIG_DIR:-./config}/auto/node.key:/etc/synha-etcd/node.key:ro,z
+    ports:
+      # Private link only. PRIVATE_ADDR is required so a missing value fails
+      # instead of exposing the port.
+      - "${PRIVATE_ADDR:?set PRIVATE_ADDR in .env}:${ETCD_CLIENT_PORT:-2379}:${ETCD_CLIENT_PORT:-2379}"
+      - "${PRIVATE_ADDR}:${ETCD_PEER_PORT:-2380}:${ETCD_PEER_PORT:-2380}"
+
+  synha:
+    image: ${SYNHA_IMAGE:-localhost/synha-agent:latest}
+    container_name: ${CONTAINER_PREFIX:-}synha-agent
+    restart: unless-stopped
+    volumes:
+      # :z: etcd mounts files from auto/ below this directory.
+      - ${SYNHA_CONFIG_DIR:-./config}:/etc/synha:z
+      - synha-state:/var/lib/synha:Z
+    ports:
+      # Private link only. The witness serves no peer API of its own; this
+      # port is published for symmetry with the data nodes and may be removed.
+      - "${PRIVATE_ADDR}:${API_PORT:-7480}:7480"
+
+  # Optional. Starts the agent and etcd if the engine could not start them at
+  # boot because PRIVATE_ADDR did not exist yet. It publishes no ports, so it
+  # always starts. The image is the Docker CLI; with rootless Podman, mount
+  # the Podman socket as ENGINE_SOCKET (see .env.example).
+  boot-helper:
+    image: docker.io/library/docker:28-cli
+    container_name: ${CONTAINER_PREFIX:-}synha-boot
+    restart: always
+    profiles: ["boot-helper"]
+    entrypoint: ["/bin/sh", "/boot-helper.sh"]
+    environment:
+      WATCH: ${CONTAINER_PREFIX:-}synha-agent ${CONTAINER_PREFIX:-}synha-etcd
+    volumes:
+      - ${ENGINE_SOCKET:?set ENGINE_SOCKET in .env}:/var/run/docker.sock
+      - ../../boot-helper.sh:/boot-helper.sh:ro
+    network_mode: none
+
+volumes:
+  etcd-data:
+  synha-state:

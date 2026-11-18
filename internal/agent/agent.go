@@ -80,6 +80,14 @@ type Deps struct {
 	// LingerWarning is shown in status when the engine is rootless Podman
 	// without lingering.
 	LingerWarning string
+
+	// Patroni and Etcd are the local Patroni and the coordination store, in
+	// auto and witness modes only (a witness has no Patroni). When they are
+	// nil, LoadAuto builds them from the cluster material, at start and again
+	// on later ticks until it succeeds.
+	Patroni  PatroniClient
+	Etcd     EtcdClient
+	LoadAuto func() (PatroniClient, EtcdClient, error)
 }
 
 // Agent runs one node.
@@ -103,6 +111,8 @@ type Agent struct {
 	synapseRef  engine.Ref
 	postgresRef engine.Ref
 	warn        *warnings
+	// am is automatic mode's state; nil in manual mode.
+	am *autoMode
 
 	// sem serialises reconcile ticks and operations.
 	sem chan struct{}
@@ -197,6 +207,10 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Agent, erro
 	if log == nil {
 		log = slog.Default()
 	}
+	if cfg.Mode == config.ModeWitness {
+		// No engine, Synapse, Postgres or traffic backend on a witness.
+		return newWitness(cfg, log)
+	}
 	eng, err := engine.Discover(ctx, cfg.Runtime.Engine, cfg.Runtime.Socket)
 	if err != nil {
 		return nil, err
@@ -239,9 +253,14 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Agent, erro
 		KnownHostsFile:     knownHostsFile(cfg),
 		Root:               cfg.Sync.Root,
 	}
+	var loadAuto func() (PatroniClient, EtcdClient, error)
+	if cfg.Mode == config.ModeAuto {
+		loadAuto = autoLoader(cfg)
+	}
 	return NewWithDeps(Deps{
 		Config:      cfg,
 		Logger:      log,
+		LoadAuto:    loadAuto,
 		Leadership:  leadership.NewManual(leadership.NewStore(stateDir), cfg.NodeID),
 		Engine:      eng,
 		Gate:        gate,
@@ -287,6 +306,12 @@ func orDefault(v, def string) string {
 
 // NewWithDeps builds an Agent from injected dependencies.
 func NewWithDeps(d Deps) (*Agent, error) {
+	var am *autoMode
+	if isAutoMode(d.Config.Mode) {
+		// Replaces the manual leadership with a read-only view of auto
+		// mode's, and fills in what a witness does not have.
+		d, am = prepareAuto(d)
+	}
 	switch {
 	case d.Leadership == nil:
 		return nil, errors.New("agent: Leadership is required")
@@ -339,9 +364,10 @@ func NewWithDeps(d Deps) (*Agent, error) {
 		warn:        newWarnings(now),
 		sem:         make(chan struct{}, 1),
 		pg:          d.Postgres,
+		am:          am,
 	}
 	a.warn.set(wLinger, d.LingerWarning)
-	if config.IsWildcardHost(d.Config.Listen.Peer) && d.Config.Listen.Advertise == "" {
+	if (am == nil || !am.witness) && config.IsWildcardHost(d.Config.Listen.Peer) && d.Config.Listen.Advertise == "" {
 		a.warn.set(wAdvertise, fmt.Sprintf("listen.peer %s binds every interface and listen.advertise is not set, "+
 			"so the peer reaches this node at whatever address its connections appear to come from, which is wrong "+
 			"behind container port publishing; set listen.advertise to this node's private address and port", d.Config.Listen.Peer))
@@ -360,15 +386,25 @@ func NewWithDeps(d Deps) (*Agent, error) {
 	a.peerLoadErr = err
 	a.mu.Unlock()
 	a.setCluster(tok, info)
+	if am != nil {
+		a.autoStart()
+	}
 	return a, nil
 }
 
 // setCluster installs the token and the peer and rebuilds what depends on
 // them: the peer API handler, the peer client and the syncer.
 func (a *Agent) setCluster(token string, info *PeerInfo) {
-	srv := api.NewPeerHandler(token, a)
-	srv.Handle("POST /v1/join", http.HandlerFunc(a.serveJoin))
-	srv.Handle("POST /v1/switchover/promote", http.HandlerFunc(a.serveSwitchoverPromote))
+	var srv *api.Server
+	if a.am != nil {
+		// Auto and witness modes serve none of manual mode's peer
+		// operations.
+		srv = a.autoPeerHandler(token)
+	} else {
+		srv = api.NewPeerHandler(token, a)
+		srv.Handle("POST /v1/join", http.HandlerFunc(a.serveJoin))
+		srv.Handle("POST /v1/switchover/promote", http.HandlerFunc(a.serveSwitchoverPromote))
+	}
 	a.peerSrv.Store(srv)
 
 	a.mu.Lock()
@@ -472,6 +508,10 @@ func (a *Agent) release() {
 // runs the reconcile and sync loops, until ctx is cancelled. Stopping the
 // agent leaves every container as it is: a healthy leader keeps serving.
 func (a *Agent) Run(ctx context.Context) error {
+	if a.am != nil {
+		// Auto and witness modes run their own loop (D11, D17).
+		return a.runAuto(ctx)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -592,6 +632,9 @@ func (a *Agent) SyncOnce(ctx context.Context) {
 
 // mayPushLocked returns "" when sync may push, else why not.
 func (a *Agent) mayPushLocked() string {
+	if a.am != nil {
+		return a.autoMayPushLocked()
+	}
 	st := a.lead.Current()
 	switch {
 	case st.Role != leadership.RoleLeader:

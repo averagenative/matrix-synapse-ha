@@ -5,8 +5,10 @@ import (
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/api"
+	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 	"github.com/averagenative/matrix-synapse-ha/internal/filesync"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
+	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
 	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
 	"github.com/averagenative/matrix-synapse-ha/internal/synapse"
 )
@@ -86,14 +88,32 @@ type Credentials interface {
 	EnsureSentinel() error
 }
 
+// PatroniClient is the local Patroni, as the auto loop uses it.
+type PatroniClient interface {
+	Status(ctx context.Context) (patroni.NodeStatus, error)
+	HoldsLeaderLock(ctx context.Context) (bool, error)
+	Cluster(ctx context.Context) (patroni.Cluster, error)
+	Switchover(ctx context.Context, leader, candidate string) error
+	Failover(ctx context.Context, candidate string) error
+}
+
+// EtcdClient is the coordination store, as the agent uses it.
+type EtcdClient interface {
+	Get(ctx context.Context, key string) (value []byte, modRevision int64, found bool, err error)
+	PutIfRevision(ctx context.Context, key string, value []byte, modRevision int64) (bool, error)
+	Status(ctx context.Context) []etcdgw.EndpointStatus
+}
+
 // The real implementations satisfy the interfaces.
 var (
-	_ Leadership = (*leadership.Manual)(nil)
-	_ Gate       = (*synapse.Gate)(nil)
-	_ Postgres   = (*postgres.Manager)(nil)
-	_ Syncer     = (*filesync.Syncer)(nil)
-	_ PeerClient = (*api.PeerClient)(nil)
-	_ PeerClient = (*apiPeer)(nil)
+	_ Leadership    = (*leadership.Manual)(nil)
+	_ Gate          = (*synapse.Gate)(nil)
+	_ Postgres      = (*postgres.Manager)(nil)
+	_ Syncer        = (*filesync.Syncer)(nil)
+	_ PeerClient    = (*api.PeerClient)(nil)
+	_ PeerClient    = (*apiPeer)(nil)
+	_ PatroniClient = (*patroni.Client)(nil)
+	_ EtcdClient    = (*etcdgw.Client)(nil)
 )
 
 // apiPeer is the production PeerClient. Reads use a short timeout; requests

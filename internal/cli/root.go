@@ -66,6 +66,8 @@ func newRoot(opts options) *cobra.Command {
 		a.promoteCommand(),
 		a.rejoinCommand(),
 		a.startCommand(),
+		a.autoCommand(),
+		a.witnessCommand(),
 	)
 	return root
 }

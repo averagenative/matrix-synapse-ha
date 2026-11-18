@@ -22,6 +22,7 @@ linters:
       excludes:
         - G101 # flags file paths that merely contain words like "token"
         - G304 # paths come from the operator's configuration by design
+        - G703 # same paths, reached through taint analysis
         - G704 # requests go to a local Unix socket, not a caller-chosen host
   exclusions:
     rules:

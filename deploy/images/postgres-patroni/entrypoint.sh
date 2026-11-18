@@ -7,6 +7,10 @@ set -eu
 
 SRC_CONF=/etc/patroni/patroni.yml
 RUN_CONF=/run/patroni/patroni.yml
+# TLS files for Patroni's etcd client: the mounted originals are root-owned, so they are copied to
+# a directory the postgres user owns. patroni.yml names the copies.
+SRC_TLS=/etc/patroni/tls
+RUN_TLS=/run/patroni/tls
 
 die() {
     echo "synha-patroni: $*" >&2
@@ -25,12 +29,44 @@ print((cfg.get("postgresql") or {}).get("data_dir") or "")
 [ -n "$DATA_DIR" ] || DATA_DIR=${PGDATA:-}
 [ -n "$DATA_DIR" ] || die "postgresql.data_dir is not set in $SRC_CONF"
 
+# The TLS files patroni.yml names under $RUN_TLS, one per line. Fail when the mounted directory
+# does not hold them, instead of letting Patroni fail later with a certificate error.
+NAMED_TLS=$(/opt/patroni/bin/python -c '
+import sys, yaml
+with open(sys.argv[1]) as f:
+    cfg = yaml.safe_load(f) or {}
+etcd = cfg.get("etcd3") or cfg.get("etcd") or {}
+for k in ("cacert", "cert", "key"):
+    v = etcd.get(k)
+    if v and v.startswith(sys.argv[2] + "/"):
+        print(v[len(sys.argv[2]) + 1:])
+' "$SRC_CONF" "$RUN_TLS") || die "cannot parse $SRC_CONF"
+for f in $NAMED_TLS; do
+    [ -r "$SRC_TLS/$f" ] || die "$SRC_CONF names $RUN_TLS/$f, but $SRC_TLS/$f is missing or not readable; mount the directory that holds patroni.yml and its tls/ directory at /etc/patroni"
+done
+
+# copy_tls OWNER_ARGS...: copy $SRC_TLS/* to $RUN_TLS. Keys get mode 0600, certificates 0644.
+copy_tls() {
+    [ -d "$SRC_TLS" ] || return 0
+    install -d -m 0755 "$@" "$RUN_TLS" || die "cannot create $RUN_TLS"
+    for src in "$SRC_TLS"/*; do
+        [ -f "$src" ] || continue
+        name=$(basename "$src")
+        case "$name" in
+        *.key) mode=0600 ;;
+        *) mode=0644 ;;
+        esac
+        install -m "$mode" "$@" "$src" "$RUN_TLS/$name" || die "cannot copy $src to $RUN_TLS/$name"
+    done
+}
+
 if [ "$(id -u)" != 0 ]; then
     # Started with --user: nothing to chown, Patroni just runs as that user.
     [ -d "$DATA_DIR" ] || mkdir -p "$DATA_DIR" || die "cannot create $DATA_DIR"
     chmod 0700 "$DATA_DIR" || die "cannot chmod $DATA_DIR"
     mkdir -p /run/patroni 2>/dev/null || true
     install -m 0600 "$SRC_CONF" "$RUN_CONF" || die "cannot copy $SRC_CONF to $RUN_CONF"
+    copy_tls
     exec /opt/patroni/bin/patroni "$RUN_CONF"
 fi
 
@@ -57,6 +93,7 @@ mkdir -p /run/patroni
 chown postgres:postgres /run/patroni
 chmod 0700 /run/patroni
 install -o postgres -g postgres -m 0600 "$SRC_CONF" "$RUN_CONF" || die "cannot copy $SRC_CONF to $RUN_CONF"
+copy_tls -o postgres -g postgres
 
 # exec: Patroni becomes the container's main process and receives SIGTERM from the engine.
 # shellcheck disable=SC2086

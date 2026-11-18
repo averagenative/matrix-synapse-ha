@@ -1,0 +1,453 @@
+package agent
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
+	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
+	"github.com/averagenative/matrix-synapse-ha/internal/version"
+)
+
+// autoStatusTimeout bounds the questions status asks in auto and witness
+// modes; they are asked in parallel.
+const autoStatusTimeout = 5 * time.Second
+
+// AutoStatus is the part of status that exists only in auto and witness
+// modes.
+type AutoStatus struct {
+	Mode    string `json:"mode"`
+	Cluster string `json:"cluster"`
+	// MaterialError says why the cluster material cannot be used.
+	MaterialError string `json:"material_error,omitempty"`
+	// Epoch is this data node's epoch as the auto loop holds it.
+	Epoch *AutoEpochStatus `json:"epoch,omitempty"`
+	// Etcd is every member's etcd endpoint, as it answers itself.
+	Etcd   []EtcdMemberStatus `json:"etcd,omitempty"`
+	Quorum *QuorumStatus      `json:"quorum,omitempty"`
+	// LeaderRecord is synha's leader record (node and epoch) in the store.
+	LeaderRecord      *LeaderRecordStatus `json:"leader_record,omitempty"`
+	LeaderRecordError string              `json:"leader_record_error,omitempty"`
+	// LockHolder is the member holding Patroni's leader lock, read from the
+	// store; empty when no member holds it or it could not be read.
+	LockHolder      string `json:"lock_holder,omitempty"`
+	LockHolderError string `json:"lock_holder_error,omitempty"`
+	// Patroni is this data node's Patroni and its view of the cluster.
+	Patroni *PatroniStatus `json:"patroni,omitempty"`
+	// PromotionWithheld explains, when no member holds the leader lock
+	// while a replica exists, that automatic promotion is being withheld.
+	PromotionWithheld string `json:"promotion_withheld,omitempty"`
+}
+
+// AutoEpochStatus is a data node's epoch in auto mode.
+type AutoEpochStatus struct {
+	// Confirmed is whether the store holds this node's epoch in the current
+	// leadership term; only then does it serve.
+	Confirmed bool   `json:"confirmed"`
+	Epoch     uint64 `json:"epoch"`
+	Reason    string `json:"reason,omitempty"`
+	// Floor is the epoch a new claim has to exceed.
+	Floor uint64 `json:"floor"`
+}
+
+// EtcdMemberStatus is one etcd endpoint.
+type EtcdMemberStatus struct {
+	Endpoint string `json:"endpoint"`
+	// Member is the node the endpoint belongs to, from auto.members.
+	Member    string `json:"member,omitempty"`
+	Reachable bool   `json:"reachable"`
+	Error     string `json:"error,omitempty"`
+	Leader    bool   `json:"leader,omitempty"`
+	Version   string `json:"version,omitempty"`
+}
+
+// QuorumStatus summarises the etcd endpoints.
+type QuorumStatus struct {
+	Total     int  `json:"total"`
+	Healthy   int  `json:"healthy"`
+	HasQuorum bool `json:"has_quorum"`
+	// Tolerates is how many more members may fail with quorum kept.
+	Tolerates int `json:"tolerates"`
+}
+
+// LeaderRecordStatus is the leader record.
+type LeaderRecordStatus struct {
+	Node  string `json:"node"`
+	Epoch uint64 `json:"epoch"`
+}
+
+// PatroniStatus is the local Patroni.
+type PatroniStatus struct {
+	URL       string `json:"url"`
+	Reachable bool   `json:"reachable"`
+	Error     string `json:"error,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Role      string `json:"role,omitempty"`
+	State     string `json:"state,omitempty"`
+	Timeline  int64  `json:"timeline,omitempty"`
+	// HoldsLock is whether Patroni reports this node holds the leader lock.
+	HoldsLock bool `json:"holds_lock"`
+	// LockHoldingPrimary is the auto loop's test: holds the lock, primary,
+	// running.
+	LockHoldingPrimary bool                  `json:"lock_holding_primary"`
+	Paused             bool                  `json:"paused,omitempty"`
+	PendingRestart     bool                  `json:"pending_restart,omitempty"`
+	Members            []PatroniMemberStatus `json:"members,omitempty"`
+	ClusterError       string                `json:"cluster_error,omitempty"`
+	// Leader is the member Patroni's cluster view shows as leader.
+	Leader string `json:"leader,omitempty"`
+}
+
+// PatroniMemberStatus is one member of Patroni's cluster view.
+type PatroniMemberStatus struct {
+	Name     string `json:"name"`
+	Role     string `json:"role"`
+	State    string `json:"state"`
+	Timeline int64  `json:"timeline,omitempty"`
+	// LagBytes is -1 when Patroni does not know it.
+	LagBytes int64 `json:"lag_bytes"`
+}
+
+// autoFacts is what auto-mode problems are judged on.
+type autoFacts struct {
+	witness     bool
+	materialErr error
+	// view is Patroni's answer (data nodes).
+	view       patroniView
+	confirmed  bool
+	epochWhy   string
+	synRunning bool
+	synHealthy bool
+	announced  bool
+	// quorum is known when the endpoints were asked.
+	quorumKnown bool
+	quorum      etcdgw.Quorum
+	// lockKnown is set when it is known whether any member holds the lock.
+	lockKnown  bool
+	lockHolder string
+}
+
+// autoProblems lists how the node, or the cluster as this node sees it, falls
+// short. Any problem makes status exit non-zero.
+func autoProblems(f autoFacts) []string {
+	var out []string
+	add := func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
+	if f.materialErr != nil {
+		add("the cluster material is not usable: %v", f.materialErr)
+	}
+	if f.quorumKnown && !f.quorum.HasQuorum {
+		add("the coordination store has no quorum (%d of %d members healthy): no node can hold the leader lock",
+			f.quorum.Healthy, f.quorum.Total)
+	}
+	if !f.witness && f.materialErr == nil {
+		leader := f.view.leader
+		switch {
+		case !f.view.asked:
+		case f.view.err != nil:
+			add("%s", f.view.why)
+		case leader && !f.confirmed:
+			add("this node holds the leader lock but its epoch is not confirmed in the store: %s", orDefault(f.epochWhy, "not checked yet"))
+		}
+		switch {
+		case leader && !f.synRunning:
+			add("this node holds the leader lock but Synapse is not running")
+		case leader && !f.synHealthy:
+			add("this node holds the leader lock but Synapse is not healthy")
+		case leader && !f.announced:
+			add("not announced to the traffic backend")
+		case !leader && f.synRunning:
+			add("Synapse is running on a node that does not hold the leader lock")
+		}
+	}
+	if f.lockKnown && f.lockHolder == "" && (!f.quorumKnown || f.quorum.HasQuorum) {
+		add("no member holds the leader lock, so nothing serves the homeserver")
+	}
+	return out
+}
+
+// autoCachedFacts are the facts as the last tick left them, for the peer API.
+func (a *Agent) autoCachedFacts() autoFacts {
+	gs := a.gate.Status()
+	a.mu.Lock()
+	announced := a.announced
+	a.mu.Unlock()
+	am := a.am
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	return autoFacts{witness: am.witness, materialErr: am.loadErr, view: am.view,
+		confirmed: am.term.confirmed, epochWhy: am.term.why,
+		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, announced: announced}
+}
+
+// autoStatus is Status in auto and witness modes.
+func (a *Agent) autoStatus(ctx context.Context) StatusReport {
+	am := a.am
+	witness := am.witness
+	pc, ec, lerr := a.autoClients()
+
+	qctx, cancel := context.WithTimeout(ctx, autoStatusTimeout)
+	defer cancel()
+	var (
+		wg          sync.WaitGroup
+		eps         []etcdgw.EndpointStatus
+		rec         leaderRecord
+		recFound    bool
+		recErr      error
+		lockVal     []byte
+		lockFound   bool
+		lockErr     error
+		view        patroniView
+		cl          patroni.Cluster
+		clErr       error
+		snap        pgSnapshot
+		synFound    bool
+		synRunning  bool
+		clusterName = a.cfg.Auto.Cluster
+	)
+	run := func(f func()) {
+		wg.Add(1)
+		go func() { defer wg.Done(); f() }()
+	}
+	if ec != nil {
+		run(func() { eps = ec.Status(qctx) })
+		run(func() { rec, _, recFound, recErr = readLeaderRecord(qctx, ec, leaderKey(clusterName)) })
+		run(func() { lockVal, _, lockFound, lockErr = ec.Get(qctx, patroniLeaderKey(clusterName)) })
+	}
+	if !witness {
+		if pc != nil {
+			run(func() { view = a.evalPatroni(qctx, pc) })
+			run(func() { cl, clErr = pc.Cluster(qctx) })
+		}
+		run(func() { snap = a.refreshPG(qctx) })
+		// The engine's word, not only the gate's last look: something
+		// else may have started Synapse since the last tick.
+		run(func() {
+			if ct, err := a.eng.Find(qctx, a.synapseRef); err == nil {
+				synFound, synRunning = true, ct.Running
+			}
+		})
+	}
+	wg.Wait()
+
+	r := StatusReport{Time: a.now().UTC()}
+	a.mu.Lock()
+	r.Operation = a.op
+	announced := a.announced
+	syncer, why := a.syncer, a.mayPushLocked()
+	info := a.peerInfo
+	a.mu.Unlock()
+
+	st := a.lead.Current()
+	n := &r.Node
+	n.NodeID, n.Role, n.Epoch, n.Version = a.cfg.NodeID, string(st.Role), st.Epoch, version.Version
+
+	as := &AutoStatus{Mode: a.cfg.Mode, Cluster: clusterName}
+	r.Auto = as
+	if lerr != nil {
+		as.MaterialError = lerr.Error()
+	}
+
+	f := autoFacts{witness: witness, materialErr: lerr, announced: announced}
+	if ec != nil {
+		q := etcdgw.Summarise(eps)
+		f.quorumKnown, f.quorum = true, q
+		as.Quorum = &QuorumStatus{Total: q.Total, Healthy: q.Healthy, HasQuorum: q.HasQuorum, Tolerates: q.Tolerates}
+		as.Etcd = a.etcdMembers(eps)
+		a.quorumWarning(q, as.Etcd)
+		switch {
+		case recErr != nil:
+			as.LeaderRecordError = recErr.Error()
+		case recFound:
+			as.LeaderRecord = &LeaderRecordStatus{Node: rec.Node, Epoch: rec.Epoch}
+			if witness {
+				// A witness has no epoch of its own; show the cluster's.
+				n.Epoch = rec.Epoch
+			}
+		}
+		switch {
+		case lockErr != nil:
+			as.LockHolderError = lockErr.Error()
+		case lockFound:
+			as.LockHolder = strings.TrimSpace(string(lockVal))
+			f.lockKnown, f.lockHolder = true, as.LockHolder
+		default:
+			f.lockKnown = true
+		}
+	}
+
+	if witness {
+		a.warn.clear(wAutoLock)
+	} else {
+		gs := a.gate.Status()
+		if synFound && synRunning != gs.Running {
+			gs.Running, gs.Healthy = synRunning, false
+			gs.Reason = "changed since the agent last looked"
+		}
+		n.Synapse = SynapseStatus{
+			Found: gs.Found, Running: gs.Running, Healthy: gs.Running && gs.Healthy, Misconfigured: gs.Misconfigured,
+			Reason: gs.Reason, LastError: gs.LastError, ConsecutiveFailures: gs.ConsecutiveFailures,
+			Restarts: gs.Restarts, LastStart: gs.LastStart,
+		}
+		f.synRunning, f.synHealthy = gs.Running, gs.Running && gs.Healthy
+		n.Postgres = postgresStatus(snap)
+		n.Sync = SyncStatus{Active: why == "" && syncer != nil, Inactive: why}
+		if info != nil {
+			n.Sync.Target = orDefault(a.cfg.Sync.Target, info.SyncTarget)
+		}
+		if syncer != nil {
+			ss := syncer.Status()
+			n.Sync.Running = ss.Running
+			n.Sync.LastConfigSuccess, n.Sync.LastMediaSuccess = ss.LastConfigSuccess, ss.LastMediaSuccess
+			n.Sync.LastError, n.Sync.LastErrorAt = ss.LastError, ss.LastErrorAt
+		}
+		n.Traffic = TrafficStatus{Backend: a.traffic.Name(), Announced: announced, Independent: a.traffic.Independent()}
+		ei := a.eng.Info()
+		n.Engine = EngineStatus{Kind: ei.Kind, Version: ei.Version, Socket: ei.Socket, Rootless: ei.Rootless}
+
+		am.mu.Lock()
+		t, floor := am.term, am.floorLocked()
+		am.mu.Unlock()
+		as.Epoch = &AutoEpochStatus{Confirmed: t.confirmed, Epoch: st.Epoch, Floor: floor}
+		if !t.confirmed {
+			as.Epoch.Reason = t.why
+			if !t.active {
+				as.Epoch.Reason = "this node does not hold the leader lock"
+			}
+		}
+		f.confirmed, f.epochWhy = t.confirmed, t.why
+		if pc != nil {
+			f.view = view
+			as.Patroni = patroniStatus(a.cfg.PatroniURL(), view, cl, clErr)
+			if clErr == nil && !f.lockKnown {
+				f.lockKnown, f.lockHolder = true, cl.Leader
+			}
+			as.PromotionWithheld = a.promotionWithheld(cl, clErr, f)
+		}
+		if as.PromotionWithheld != "" {
+			a.warn.set(wAutoLock, as.PromotionWithheld)
+		} else {
+			a.warn.clear(wAutoLock)
+		}
+		if peer, pi := a.peerClient(); peer != nil {
+			r.Peer = a.autoPeerStatus(ctx, peer, pi)
+		}
+	}
+	r.Problems = autoProblems(f)
+	if !witness && snap.err != nil {
+		r.Problems = append(r.Problems, "cannot read Postgres status: "+snap.err.Error())
+	}
+	r.Warnings = a.warn.list()
+	r.Healthy = len(r.Problems) == 0
+	return r
+}
+
+// autoPeerStatus asks the peer agent for its state, as manual status does.
+func (a *Agent) autoPeerStatus(ctx context.Context, peer PeerClient, pi *PeerInfo) *PeerStatus {
+	ps := &PeerStatus{NodeID: pi.NodeID, Address: pi.APIAddress}
+	pctx, cancel := context.WithTimeout(ctx, autoStatusTimeout)
+	defer cancel()
+	pst, err := peer.State(pctx)
+	if err == nil {
+		ps.Reachable, ps.State = true, &pst
+	} else {
+		ps.Error = err.Error()
+	}
+	if lc := peer.LastContact(); !lc.IsZero() {
+		ps.LastContact = lc.UTC()
+	}
+	return ps
+}
+
+// etcdMembers names the node behind each endpoint.
+func (a *Agent) etcdMembers(eps []etcdgw.EndpointStatus) []EtcdMemberStatus {
+	out := make([]EtcdMemberStatus, 0, len(eps))
+	for _, e := range eps {
+		m := EtcdMemberStatus{Endpoint: e.Endpoint, Reachable: e.Reachable, Error: e.Err, Leader: e.IsLeader, Version: e.Version}
+		if u, err := url.Parse(e.Endpoint); err == nil {
+			host := u.Hostname()
+			for _, mem := range a.cfg.Auto.Members {
+				if ip := net.ParseIP(mem.Address); mem.Address == host || (ip != nil && ip.Equal(net.ParseIP(host))) {
+					m.Member = mem.NodeID
+				}
+			}
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// quorumWarning warns when the store survives no further failure.
+func (a *Agent) quorumWarning(q etcdgw.Quorum, members []EtcdMemberStatus) {
+	if !q.HasQuorum || q.Tolerates > 0 {
+		a.warn.clear(wAutoQuorum)
+		return
+	}
+	var down []string
+	for _, m := range members {
+		if !m.Reachable {
+			down = append(down, orDefault(m.Member, m.Endpoint))
+		}
+	}
+	sort.Strings(down)
+	msg := fmt.Sprintf("the coordination store tolerates no further failure: %d of %d members are healthy", q.Healthy, q.Total)
+	if len(down) > 0 {
+		msg += " (unreachable: " + strings.Join(down, ", ") + ")"
+	}
+	a.warn.set(wAutoQuorum, msg+"; losing one more member stops the homeserver")
+}
+
+// patroniStatus renders Patroni's answers.
+func patroniStatus(u string, v patroniView, cl patroni.Cluster, clErr error) *PatroniStatus {
+	ps := &PatroniStatus{URL: u, Reachable: v.asked && v.err == nil}
+	if v.err != nil {
+		ps.Error = v.err.Error()
+	}
+	s := v.status
+	ps.Name, ps.Role, ps.State, ps.Timeline = s.Name, s.Role, s.State, s.Timeline
+	ps.HoldsLock, ps.LockHoldingPrimary = v.holdsLock, v.leader
+	ps.Paused, ps.PendingRestart = s.Paused || cl.Paused, s.PendingRestart
+	if clErr != nil {
+		ps.ClusterError = clErr.Error()
+		return ps
+	}
+	ps.Leader = cl.Leader
+	for _, m := range cl.Members {
+		ps.Members = append(ps.Members, PatroniMemberStatus{Name: m.Name, Role: m.Role, State: m.State, Timeline: m.Timeline, LagBytes: m.LagBytes})
+	}
+	return ps
+}
+
+// promotionWithheld explains a cluster with replicas and no leader.
+func (a *Agent) promotionWithheld(cl patroni.Cluster, clErr error, f autoFacts) string {
+	if clErr != nil || cl.Leader != "" || (f.lockKnown && f.lockHolder != "") || (f.quorumKnown && !f.quorum.HasQuorum) {
+		return ""
+	}
+	var reps []string
+	for _, m := range cl.Members {
+		if !isReplicaRole(m.Role) {
+			continue
+		}
+		lag := "lag unknown"
+		if m.LagBytes >= 0 {
+			lag = fmt.Sprintf("%d bytes behind", m.LagBytes)
+		}
+		reps = append(reps, fmt.Sprintf("%s (%s, %s)", m.Name, orDefault(m.State, "state unknown"), lag))
+	}
+	if len(reps) == 0 {
+		return ""
+	}
+	are := "is a replica"
+	if len(reps) > 1 {
+		are = "are replicas"
+	}
+	return fmt.Sprintf("no member holds the leader lock although %s %s: Patroni is withholding automatic promotion, "+
+		"for example because the replica is more than auto.patroni.maximum_lag_on_failover (%d bytes) behind. "+
+		"Check the lag (accepting it loses those writes), then run `synha promote` on the replica to make it leader",
+		strings.Join(reps, " and "), are, a.cfg.Auto.Patroni.MaximumLagOnFailover)
+}

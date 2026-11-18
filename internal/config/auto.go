@@ -19,6 +19,10 @@ const (
 	ModeWitness = "witness"
 )
 
+// patroniAskAllowance is the time the agent allows itself to ask Patroni who
+// leads, counted against the leader lock's remaining life.
+const patroniAskAllowance = 2 * time.Second
+
 // Member roles in automatic mode.
 const (
 	RoleData    = "data"
@@ -265,9 +269,13 @@ func (c Config) validateAuto(add func(format string, args ...any)) {
 	if p.HandoverAfterRestarts < 0 {
 		add("auto.patroni.handover_after_restarts must not be negative")
 	}
-	// Synapse must be down before the lock can expire for the other side.
-	if c.Mode == ModeAuto && c.Synapse.StopTimeout >= c.SynapseStopMargin() {
-		add("synapse.stop_timeout (%s) must be shorter than auto.patroni.ttl - loop_wait - retry_timeout (%s): "+
-			"Synapse has to be stopped before the leader lock can expire", c.Synapse.StopTimeout, c.SynapseStopMargin())
+	// Synapse must be down before the lock can expire for the other side:
+	// the agent needs one poll to notice, a couple of seconds to ask
+	// Patroni, and then the stop timeout.
+	if c.Mode == ModeAuto && c.Synapse.StopTimeout+p.PollInterval+patroniAskAllowance >= c.SynapseStopMargin() {
+		add("synapse.stop_timeout (%s) + auto.patroni.poll_interval (%s) + %s to ask Patroni must be shorter than "+
+			"auto.patroni.ttl - loop_wait - retry_timeout (%s): Synapse has to be stopped before the leader lock can expire. "+
+			"Lower synapse.stop_timeout or raise auto.patroni.ttl",
+			c.Synapse.StopTimeout, p.PollInterval, patroniAskAllowance, c.SynapseStopMargin())
 	}
 }

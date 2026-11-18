@@ -22,7 +22,7 @@ podman build \
 
 | Path in the container | What | Mode |
 | --- | --- | --- |
-| `/etc/patroni` | Directory with the rendered `patroni.yml` and, when etcd uses TLS, the CA, certificate and key it names | read-only |
+| `/etc/patroni` | Directory with the rendered `patroni.yml` and, when etcd uses TLS, a `tls/` directory with the CA, certificate and key it names | read-only |
 | `/var/lib/postgresql/data` (or whatever `postgresql.data_dir` says) | The Postgres data volume | read-write |
 
 On start the entrypoint:
@@ -33,8 +33,15 @@ On start the entrypoint:
 - copies `patroni.yml` to a private file owned by `postgres` (it contains passwords, so keep the original at
   mode 0600) and runs Patroni as `postgres` through `su-exec` or `gosu`.
 
-Certificates and keys that `patroni.yml` points to are read by the `postgres` user (uid 70 on Alpine images,
-999 on Debian images), so they must be readable by that uid.
+- copies every file in `/etc/patroni/tls/` to `/run/patroni/tls/`, owned by `postgres`, with mode 0600 for
+  files that end in `.key` and 0644 for the rest. The mounted originals are owned by root, and Patroni runs as
+  `postgres`, so `patroni.yml` names the copies (`synha auto init` renders it that way: `etcd3.cacert`, `cert`
+  and `key` point to `/run/patroni/tls/ca.crt`, `node.crt` and `node.key`);
+- refuses to run, with a message that names the file, when `patroni.yml` names a file under
+  `/run/patroni/tls/` that `/etc/patroni/tls/` does not hold.
+
+When the container runs with `--user` instead of as root, the entrypoint cannot change owners. It copies the
+files as that user, which must be able to read the mounted originals.
 
 ## Running it
 

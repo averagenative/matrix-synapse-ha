@@ -22,6 +22,8 @@ type StatusReport struct {
 	Node      NodeStatus  `json:"node"`
 	Peer      *PeerStatus `json:"peer,omitempty"`
 	Warnings  []Warning   `json:"warnings,omitempty"`
+	// Auto is present in auto and witness modes only.
+	Auto *AutoStatus `json:"auto,omitempty"`
 }
 
 // NodeStatus is the local node.
@@ -147,6 +149,9 @@ type PeerStatus struct {
 // Status reports the node and its peer. It does not wait for an operation
 // in progress, and completes when the peer is unreachable.
 func (a *Agent) Status(ctx context.Context) StatusReport {
+	if a.am != nil {
+		return a.autoStatus(ctx)
+	}
 	st := a.lead.Current()
 	gs := a.gate.Status()
 	var snap pgSnapshot
@@ -236,6 +241,10 @@ func (a *Agent) Status(ctx context.Context) StatusReport {
 
 // problems lists how the node falls short of what its role requires.
 func (a *Agent) problems(st leadership.State, synRunning, synHealthy bool, ps postgres.Status) []string {
+	if a.am != nil {
+		// The peer API's health, from what the last auto tick saw.
+		return autoProblems(a.autoCachedFacts())
+	}
 	var out []string
 	add := func(s string) { out = append(out, s) }
 	a.mu.Lock()

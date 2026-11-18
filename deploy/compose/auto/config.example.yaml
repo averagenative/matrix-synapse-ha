@@ -1,0 +1,132 @@
+# synha configuration of a DATA node in automatic mode. Copy to
+# config/config.yaml next to compose.yaml (it is mounted at
+# /etc/synha/config.yaml in the agent container). Keys not listed take their
+# defaults. Unknown keys are an error. The file is the same on both data nodes
+# except node_id, private_address and the addresses derived from it.
+version: 1
+
+# Unique in the cluster, and one of the node_id values in auto.members.
+node_id: home
+
+# data node: Patroni decides who leads and the agent follows it.
+mode: auto
+
+# This node's address on the private link: the same as PRIVATE_ADDR in .env and
+# the address of this node in auto.members. The addresses the other members use
+# are derived from it: listen.advertise (port 7480), postgres.advertise_address
+# (5432) and sync.advertise_address (2222).
+private_address: 100.64.0.1
+
+# Paths inside the agent container; they match the mounts in compose.yaml.
+state_dir: /var/lib/synha
+cluster_token_file: /etc/synha/cluster-token
+
+listen:
+  peer: 0.0.0.0:7480
+  control: /run/synha/control.sock
+
+peer:
+  # Only for `synha auto join`: the first data node's PRIVATE_ADDR:API_PORT.
+  # May stay empty and be given with --peer.
+  address: ""
+  timeout: 5s
+  operation_timeout: 5m
+
+runtime:
+  engine: auto
+  socket: /run/engine.sock
+
+auto:
+  # etcd's cluster token and Patroni's scope. The same on all three nodes.
+  cluster: synha
+  # Every node lists the same three members: two with role data and one witness.
+  # address is the member's address on the private link.
+  members:
+    - node_id: home
+      address: 100.64.0.1
+      role: data
+    - node_id: vps
+      address: 100.64.0.2
+      role: data
+    - node_id: witness
+      address: 100.64.0.3
+      role: witness
+  # Cluster material written by `synha auto init` / `auto join`. On the host it
+  # is config/auto, which compose.yaml mounts into the etcd and Postgres
+  # containers.
+  dir: /etc/synha/auto
+  etcd:
+    client_port: 2379
+    peer_port: 2380
+  patroni:
+    # The agent reaches Patroni through the container network. Empty means
+    # http://<postgres.container>:8008.
+    url: ""
+    # The host port in compose.yaml (PATRONI_REST_PORT).
+    rest_port: 8009
+    # Patroni requires loop_wait + 2 x retry_timeout <= ttl. A leader that
+    # loses etcd stops writing about ttl - loop_wait seconds after its last
+    # renewal, and the other side promotes after ttl at the latest.
+    ttl: 30s
+    loop_wait: 10s
+    retry_timeout: 10s
+    # How far behind, in bytes, a standby may be and still be promoted
+    # automatically. Above it, `synha promote` decides.
+    maximum_lag_on_failover: 16777216
+    poll_interval: 1s
+    # Hand leadership to the other data node when Synapse stays unhealthy here
+    # after this many restarts. 0 turns it off.
+    handover_after_restarts: 3
+
+synapse:
+  container: synapse            # container_name in compose.yaml
+  health_url: http://synapse:8008/health
+  # Must be shorter than auto.patroni.ttl - loop_wait - retry_timeout (10s with
+  # the values above): Synapse has to be stopped before the leader lock can
+  # expire for the other side.
+  stop_timeout: 5s
+  health_interval: 10s
+  health_failures: 3
+  startup_grace: 2m
+
+postgres:
+  container: synapse-postgres   # container_name in compose.yaml
+  data_dir: /var/lib/postgresql/data
+  database: synapse
+  # The superuser role of the cluster. In a cluster moved from manual mode this
+  # is the existing POSTGRES_USER (synapse in the manual example).
+  superuser: synapse
+  replication_user: synha_repl
+  # `synha auto init` keeps the password in this file when there is one and
+  # writes it otherwise; `auto join` writes it on the second node.
+  replication_password_file: /etc/synha/replication-password
+
+replication:
+  # false: asynchronous. true makes Patroni run synchronous replication, which
+  # protects committed data on failover but stops writes while the standby is
+  # down.
+  synchronous: false
+  max_slot_wal_keep_size: 8GB
+  switchover_max_lag_bytes: 16777216
+
+sync:
+  interval: 30s
+  root: /data
+  # Replace example.org with your server_name.
+  config_paths:
+    - /data/homeserver.yaml
+    - /data/example.org.signing.key
+    - /data/example.org.log.config
+  media_path: /data/media_store
+  max_delete: 1000
+  target: ""
+  key_file: /etc/synha/sync_ed25519
+  host_key_file: /etc/synha-sshd/ssh_host_ed25519_key.pub
+  authorized_keys_file: /etc/synha-sshd/authorized_keys
+  known_hosts_file: /var/lib/synha/sync_known_hosts
+  warn_after: 10m
+
+traffic:
+  backend: proxy
+  proxy:
+    listen: 0.0.0.0:7481

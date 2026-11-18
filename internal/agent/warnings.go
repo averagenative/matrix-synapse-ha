@@ -34,6 +34,18 @@ const (
 	wPeerVersion     = "peer.version"
 	wTraffic         = "traffic"
 	wAdvertise       = "listen.advertise"
+
+	// Automatic and witness modes.
+	wAutoMaterial  = "auto.material"
+	wAutoState     = "auto.state"
+	wAutoPatroni   = "auto.patroni"
+	wAutoPaused    = "auto.paused"
+	wAutoEpoch     = "auto.epoch"
+	wAutoQuorum    = "auto.quorum"
+	wAutoLock      = "auto.lock"
+	wAutoHandover  = "auto.handover"
+	wAutoPeer      = "auto.peer"
+	wAutoPGAccepts = "auto.postgres"
 )
 
 // warnings is the registry that feeds status.

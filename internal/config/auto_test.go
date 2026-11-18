@@ -64,6 +64,7 @@ func TestAutoConfigValidation(t *testing.T) {
 		{"address mismatch", "private_address: 100.64.0.1", "private_address: 100.64.0.9", "differs from this node's address"},
 		{"duplicate address", "address: 100.64.0.2", "address: 100.64.0.1", "listed twice"},
 		{"stop timeout too long", "stop_timeout: 5s", "stop_timeout: 30s", "must be shorter than"},
+		{"stop timeout leaves no time to notice", "stop_timeout: 5s", "stop_timeout: 8s", "to ask Patroni must be shorter than"},
 		{"ttl too small for the loop", "auto:\n", "auto:\n  patroni: {ttl: 20s, loop_wait: 10s, retry_timeout: 10s}\n", "must not exceed ttl"},
 	}
 	for _, tt := range tests {

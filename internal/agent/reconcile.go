@@ -22,6 +22,9 @@ const wRole = "role"
 // ReconcileOnce runs one reconcile tick, waiting for any operation in
 // progress to finish first.
 func (a *Agent) ReconcileOnce(ctx context.Context) error {
+	if a.am != nil {
+		return errors.New("auto mode runs AutoOnce, not the manual reconcile")
+	}
 	if err := a.acquire(ctx, ""); err != nil {
 		return err
 	}

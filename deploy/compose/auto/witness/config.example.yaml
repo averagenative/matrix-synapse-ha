@@ -1,0 +1,46 @@
+# synha configuration of the WITNESS in automatic mode. Copy to
+# config/config.yaml next to compose.yaml (it is mounted at
+# /etc/synha/config.yaml in the agent container). The witness runs etcd and a
+# minimal agent: it needs no Postgres, Synapse or sync settings, and the
+# defaults for those are never used. auto.members is the same as on the data
+# nodes.
+version: 1
+
+node_id: witness
+
+mode: witness
+
+# This node's address on the private link: the same as PRIVATE_ADDR in .env
+# and the address of the witness in auto.members.
+private_address: 100.64.0.3
+
+state_dir: /var/lib/synha
+cluster_token_file: /etc/synha/cluster-token
+
+listen:
+  peer: 0.0.0.0:7480
+  control: /run/synha/control.sock
+
+peer:
+  # Only for `synha witness init`: the first data node's PRIVATE_ADDR:API_PORT.
+  # May stay empty and be given with --peer.
+  address: ""
+  timeout: 5s
+
+auto:
+  cluster: synha
+  members:
+    - node_id: home
+      address: 100.64.0.1
+      role: data
+    - node_id: vps
+      address: 100.64.0.2
+      role: data
+    - node_id: witness
+      address: 100.64.0.3
+      role: witness
+  # Written by `synha witness init`; config/auto on the host.
+  dir: /etc/synha/auto
+  etcd:
+    client_port: 2379
+    peer_port: 2380

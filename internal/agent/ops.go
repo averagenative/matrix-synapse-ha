@@ -141,6 +141,9 @@ type InitResult struct {
 // Init turns the existing single-node deployment into the first cluster
 // node, at epoch 1. It makes no change when a check fails.
 func (a *Agent) Init(ctx context.Context, req InitRequest) (InitResult, error) {
+	if err := a.refuseInAutoMode(RouteInit); err != nil {
+		return InitResult{}, err
+	}
 	var res InitResult
 	if err := a.acquire(ctx, "init"); err != nil {
 		return res, err
@@ -352,6 +355,9 @@ type JoinResult struct {
 
 // Join makes this uninitialised node the leader's standby.
 func (a *Agent) Join(ctx context.Context, req JoinRequest) (JoinResult, error) {
+	if err := a.refuseInAutoMode(RouteJoin); err != nil {
+		return JoinResult{}, err
+	}
 	var res JoinResult
 	if err := a.acquire(ctx, "join"); err != nil {
 		return res, err
@@ -517,6 +523,9 @@ var ErrResumed = errors.New("the old leader resumed")
 // no return a failure restores Synapse here; after it, the node never
 // serves again on its own and the operator recovers with promote.
 func (a *Agent) Switchover(ctx context.Context, _ SwitchoverRequest) (SwitchoverResult, error) {
+	if err := a.refuseInAutoMode(RouteSwitchover); err != nil {
+		return SwitchoverResult{}, err
+	}
 	var res SwitchoverResult
 	if err := a.acquire(ctx, "switchover"); err != nil {
 		return res, err
@@ -743,6 +752,9 @@ func (a *Agent) confirmSilent(ctx context.Context, o observation) observation {
 }
 
 func (a *Agent) Promote(ctx context.Context, req PromoteRequest) (PromoteResult, error) {
+	if err := a.refuseInAutoMode(RoutePromote); err != nil {
+		return PromoteResult{}, err
+	}
 	res := PromoteResult{NodeID: a.cfg.NodeID, LagBytesAtLastContact: -1}
 	if err := a.acquire(ctx, "promote"); err != nil {
 		return res, err
@@ -1059,6 +1071,9 @@ type RejoinResult struct {
 // Rejoin makes this non-leader node a streaming standby of the current
 // leader, discarding local changes the leader does not have.
 func (a *Agent) Rejoin(ctx context.Context, req RejoinRequest) (RejoinResult, error) {
+	if err := a.refuseInAutoMode(RouteRejoin); err != nil {
+		return RejoinResult{}, err
+	}
 	var res RejoinResult
 	if err := a.acquire(ctx, "rejoin"); err != nil {
 		return res, err
@@ -1152,6 +1167,9 @@ type StartResult struct {
 // Start bypasses start confirmation on a leader whose peer cannot be
 // reached. It never overrides evidence of a higher epoch or a conflict.
 func (a *Agent) Start(ctx context.Context, req StartRequest) (StartResult, error) {
+	if err := a.refuseInAutoMode(RouteStart); err != nil {
+		return StartResult{}, err
+	}
 	var res StartResult
 	if err := a.acquire(ctx, "start"); err != nil {
 		return res, err

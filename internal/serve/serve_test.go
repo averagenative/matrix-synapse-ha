@@ -341,9 +341,18 @@ func TestReleaseConditions(t *testing.T) {
 		if _, ok := take[Release](r); ok {
 			t.Fatal("released while a start was in flight or in doubt")
 		}
+		// The window closes: the stops made in it do not count (the engine
+		// may have carried the start out after the last of them).
 		r.adv(time.Second)
-		if !has[Release](r.step(Tick{})) {
-			t.Fatal("no release after the doubt")
+		r.step(Tick{})
+		if _, ok := take[Release](r); ok {
+			t.Fatal("released on a stop made in the doubt window")
+		}
+		if !r.s.NeedStop(r.now) {
+			t.Fatal("not stopped again after the window")
+		}
+		if !has[Release](r.step(Stopped{Seq: r.s.StartSeq()})) {
+			t.Fatal("no release after a stop begun after the doubt")
 		}
 	})
 	t.Run("wait not over", func(t *testing.T) {
@@ -600,6 +609,118 @@ func TestKeptLeaseEndsBeforeTheClaim(t *testing.T) {
 	r.started()
 }
 
+// Found by the model check (TestModelScenarioLateStartAfterTheLastStop): a
+// start that returned an error is carried out by the engine late in its doubt
+// window, after the last stop the guard made in it. A "down" learnt while the
+// engine could still carry the start out does not count after the window: no
+// release before a stop or an observation begun after it, and Synapse is to be
+// stopped until then.
+func TestLateStartAfterTheLastStop(t *testing.T) {
+	r := newRig(t)
+	r.start(Persisted{}, false)
+	c := r.claimed(nil, 0, 1)
+	r.yes()
+	r.writable()
+	a, ok := find[AllowStart](r.step(StartRequest{}))
+	if !ok {
+		t.Fatalf("start refused: %v", r.acts)
+	}
+	// The engine's answer is an error: it may still carry the start out.
+	r.step(StartResult{Op: a.Op, Started: false})
+	// The lock leaves this node: the record is given up.
+	r.adv(time.Second)
+	r.read(&c.Record, 1, "")
+	if !r.s.NeedStop(r.now) {
+		t.Fatal("not to be stopped after the give-up")
+	}
+	// The guard stops Synapse once a second through the window, and each stop
+	// is reported.
+	var seqInWindow uint64
+	for r.now.Mono < params.DoubtWindow-time.Second {
+		r.adv(time.Second)
+		seqInWindow = r.s.StartSeq()
+		r.step(Stopped{Seq: seqInWindow})
+		if _, ok := take[Release](r); ok {
+			t.Fatalf("released during the doubt window, at %s", r.now.Mono)
+		}
+	}
+	// The engine carries the start out now, after the last stop: Synapse runs.
+	// The tick's first event after the window is its read.
+	r.adv(1500 * time.Millisecond)
+	r.all = nil
+	r.read(&c.Record, 1, "")
+	if _, ok := take[Release](r); ok {
+		t.Fatal("released after the doubt window on a down learnt in it, while the late start may run")
+	}
+	if !r.s.NeedStop(r.now) {
+		t.Fatal("not to be stopped after the window, although nothing begun since has shown Synapse down")
+	}
+	// An observation begun in the window and reported after it says nothing.
+	r.step(Synapse{Running: false, Seq: seqInWindow})
+	if _, ok := take[Release](r); ok {
+		t.Fatal("released on an observation begun in the doubt window")
+	}
+	// One begun after the window that finds Synapse down allows the release.
+	r.step(Synapse{Running: false, Seq: r.s.StartSeq()})
+	if _, ok := take[Release](r); !ok {
+		t.Fatalf("no release after a fresh observation: %v (%s)", r.all, r.s.WhyNot(r.now))
+	}
+}
+
+// The same after an agent restart that finds a start in doubt in the state
+// file: what the engine reported at the start does not count after the
+// window, so nothing is claimed before an observation begun after it.
+func TestLateStartAfterARestartInDoubt(t *testing.T) {
+	r := newRig(t)
+	r.step(Start{Disk: Persisted{Version: Version, StartInDoubt: true}, Token: "p1", SynapseRunning: false})
+	r.yes()
+	r.read(nil, 0, "a")
+	if _, ok := take[Claim](r); ok {
+		t.Fatal("claimed while the earlier process's start may still be carried out")
+	}
+	r.adv(params.DoubtWindow + time.Second)
+	r.all = nil
+	r.yes()
+	r.read(nil, 0, "a")
+	if _, ok := take[Claim](r); ok {
+		t.Fatal("claimed after the doubt window on what the engine reported at the start")
+	}
+	r.step(Synapse{Running: false, Seq: r.s.StartSeq()})
+	if _, ok := take[Claim](r); !ok {
+		t.Fatalf("no claim after a fresh observation: %v (%s)", r.all, r.s.WhyNot(r.now))
+	}
+}
+
+// An observation begun while a granted start is in flight says nothing about
+// that start, also when it is reported after the start's result (the model
+// check's raw observations; the gate serialises the two in the agent).
+func TestObservationBegunDuringAStartDoesNotCount(t *testing.T) {
+	r := newRig(t)
+	r.start(Persisted{}, false)
+	c := r.claimed(nil, 0, 1)
+	r.yes()
+	r.writable()
+	a, ok := find[AllowStart](r.step(StartRequest{}))
+	if !ok {
+		t.Fatalf("start refused: %v", r.acts)
+	}
+	seq := r.s.StartSeq() // an observation begins now
+	r.step(StartResult{Op: a.Op, Started: true})
+	r.read(&c.Record, 1, "")
+	r.all = nil
+	r.step(Synapse{Running: false, Seq: seq})
+	if _, ok := take[Release](r); ok {
+		t.Fatal("released on an observation begun while the start was in flight")
+	}
+	if !r.s.NeedStop(r.now) {
+		t.Fatal("not to be stopped")
+	}
+	r.step(Synapse{Running: false, Seq: r.s.StartSeq()})
+	if _, ok := take[Release](r); !ok {
+		t.Fatalf("no release after an observation begun after the start: %v", r.all)
+	}
+}
+
 // A kept record that the store no longer shows is stopped.
 func TestKeptRecordReplaced(t *testing.T) {
 	r := newRig(t)
@@ -671,8 +792,16 @@ func TestStartInDoubtAcrossRestart(t *testing.T) {
 		t.Fatal("a start an earlier process left in doubt is not stopped")
 	}
 	r.adv(params.DoubtWindow)
-	if p, ok := find[Persist](r.step(Tick{})); !ok || p.Disk.StartInDoubt || r.s.NeedStop(r.now) {
+	if p, ok := find[Persist](r.step(Tick{})); !ok || p.Disk.StartInDoubt || r.s.InDoubt(r.now) {
 		t.Fatalf("doubt not over: %v", r.acts)
+	}
+	// The stop made in the window does not count after it.
+	if !r.s.NeedStop(r.now) {
+		t.Fatal("a stop made in the doubt window counts after it")
+	}
+	r.step(Synapse{Running: false, Seq: r.s.StartSeq()})
+	if r.s.NeedStop(r.now) {
+		t.Fatal("still to be stopped after an observation begun after the window")
 	}
 }
 

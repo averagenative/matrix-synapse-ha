@@ -27,8 +27,10 @@
 //     this node knows of, over no record at all.
 //  4. A release is a CAS over this node's own record, written only when
 //     Synapse is confirmed stopped (a stop or an observation that began
-//     after the last start was granted), no start is in flight or in doubt,
-//     and the record's wait is over. A record that was given up is never
+//     after the last start's result and after the doubt window of a start
+//     that returned an error had closed: a stop inside the window does not
+//     show that the engine will not carry the start out after it), no start
+//     is in flight or in doubt, and the record's wait is over. A record that was given up is never
 //     served under again; serving again takes a new claim.
 //  5. A Synapse found running at process start is kept only if the state
 //     file shows this node's record, confirmed recently enough on the boot
@@ -223,7 +225,10 @@ type Postgres struct {
 	At     Clock
 }
 
-// Synapse is an observation of the engine, begun when StartSeq was Seq.
+// Synapse is an observation of the engine, begun when StartSeq was Seq. One
+// that began before a start was granted, before its result came in, or before
+// a doubt window closed says nothing about Synapse after that (Seq no longer
+// matches).
 type Synapse struct {
 	Running bool
 	Seq     uint64
@@ -408,13 +413,20 @@ type State struct {
 	pgNo    bool
 	// hold: no claim before then (mono).
 	hold time.Duration
-	// startSeq counts granted starts; starting is set while one is in
-	// flight (startOp); doubtUntil ends a failed start's doubt (mono).
+	// startSeq advances when a start is granted, when its result comes in
+	// and when a doubt window closes: an observation or a stop counts only
+	// when none of these happened after it began. starting is set while a
+	// start is in flight (startOp). window: a doubt window is open, in which
+	// the engine may still carry out a start whose request returned an error
+	// (or one an earlier process left in doubt); it closes at the first step
+	// at or after doubtUntil (mono).
 	startSeq   uint64
 	starting   bool
 	startOp    uint64
+	window     bool
 	doubtUntil time.Duration
-	// down: Synapse was confirmed down after the last granted start.
+	// down: Synapse was confirmed down by a stop or an observation that
+	// began after the last start's result and after the last doubt window.
 	down bool
 	// persistedAt is the mono time of the confirmation last persisted.
 	persistedAt time.Duration
@@ -520,11 +532,12 @@ func (s State) startBlocker(now Clock) string {
 // NeedStop reports whether Synapse is to be stopped at now: it may not run,
 // and it is not confirmed down, or a start is in flight or in doubt.
 func (s State) NeedStop(now Clock) bool {
-	return s.started && !s.MayRun(now) && (!s.down || s.starting || now.Mono < s.doubtUntil)
+	return s.started && !s.MayRun(now) && (!s.down || s.InDoubt(now))
 }
 
-// InDoubt reports whether a start is in flight or may still be carried out.
-func (s State) InDoubt(now Clock) bool { return s.starting || now.Mono < s.doubtUntil }
+// InDoubt reports whether a start is in flight or may still be carried out:
+// until a step at or after the doubt window's end has closed it.
+func (s State) InDoubt(now Clock) bool { return s.starting || s.window || now.Mono < s.doubtUntil }
 
 // Next is how long until MayRun or NeedStop can change with time alone (a
 // lease's stop, a wait's end, a doubt's end); an hour when nothing is due.
@@ -560,7 +573,9 @@ func (s State) AnswerAge(now Clock) (patroni, postgres time.Duration) {
 	return patroni, postgres
 }
 
-// StartSeq is the number of starts granted; observations and stops carry it.
+// StartSeq is what observations and stops carry: the value when they began.
+// It advances when a start is granted, when its result comes in and when a
+// doubt window closes, so that nothing begun before counts after.
 func (s State) StartSeq() uint64 { return s.startSeq }
 
 // Starting reports whether a start is in flight.
@@ -724,8 +739,9 @@ func (s *State) start(now Clock, e Start) []Action {
 	}
 	var acts []Action
 	if s.disk.StartInDoubt {
-		// An earlier process's start may still be carried out.
-		s.doubtUntil = now.Mono + s.p.DoubtWindow
+		// An earlier process's start may still be carried out: what the
+		// engine reports now does not count after the window either.
+		s.doubtUntil, s.window = now.Mono+s.p.DoubtWindow, true
 	}
 	s.down = !e.SynapseRunning
 	if age, ok := s.keepable(now); e.SynapseRunning && ok {
@@ -1004,13 +1020,17 @@ func (s *State) onStartResult(now Clock, e StartResult) []Action {
 		return nil
 	}
 	s.starting = false
+	// An observation begun while the start was in flight says nothing of it.
+	s.startSeq++
 	switch {
 	case e.NotSent:
 		// The engine was not asked: as if never granted.
 		s.down = true
 	case !e.Started:
-		// A start that returned an error may still be carried out.
-		s.doubtUntil = max(s.doubtUntil, now.Mono+s.p.DoubtWindow)
+		// A start that returned an error may still be carried out, at any
+		// time in the window: a stop made in it does not show that Synapse
+		// stays down after it.
+		s.doubtUntil, s.window = max(s.doubtUntil, now.Mono+s.p.DoubtWindow), true
 	}
 	return nil
 }
@@ -1019,7 +1039,14 @@ func (s *State) onStartResult(now Clock, e StartResult) []Action {
 // (rules 1 to 3), never both, and nothing while a write is in flight.
 func (s *State) decide(now Clock) []Action {
 	var acts []Action
-	if s.disk.StartInDoubt && !s.starting && now.Mono >= s.doubtUntil {
+	if s.window && !s.starting && now.Mono >= s.doubtUntil {
+		// The window closes: the engine can no longer carry the start out.
+		// What was learnt while it could does not count (found by the model
+		// check): the start may have been carried out after the last stop.
+		s.window, s.down = false, false
+		s.startSeq++
+	}
+	if s.disk.StartInDoubt && !s.InDoubt(now) {
 		s.disk.StartInDoubt = false
 		acts = append(acts, Persist{s.disk})
 	}
@@ -1029,7 +1056,7 @@ func (s *State) decide(now Clock) []Action {
 	if a := s.claim(now); a != nil {
 		return append(acts, a...)
 	}
-	if m := s.mine; m != nil && m.status == givenUp && s.down && !s.starting && now.Mono >= s.doubtUntil &&
+	if m := s.mine; m != nil && m.status == givenUp && s.down && !s.InDoubt(now) &&
 		now.Mono >= m.wait && m.rev != 0 && !m.kept {
 		// Rule 4: confirmed down, no start in doubt, its wait over.
 		s.n++

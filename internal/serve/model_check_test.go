@@ -45,6 +45,9 @@ type config struct {
 	rawObs bool
 	// noSymmetry: a world and its mirror image are different states.
 	noSymmetry bool
+	// masks: root causes already found and reported, kept out of the search
+	// by the driver so that it can find others.
+	masks map[string]bool
 	// stop at the first violation (mutation checks).
 	first     bool
 	maxStates int
@@ -76,20 +79,28 @@ func (md *model) succs(w *world, lab, all bool) []succ {
 	}
 	if amp >= 0 {
 		md.locals(w, amp, lab, &out)
-		return out
+	} else {
+		for i := range w.n {
+			md.locals(w, i, lab, &out)
+		}
+		md.globals(w, lab, &out)
 	}
-	for i := range w.n {
-		md.locals(w, i, lab, &out)
+	for _, s := range out {
+		s.w.steps = w.steps + 1
 	}
-	md.globals(w, lab, &out)
-	if md.advanceOK(w) {
+	if amp < 0 && md.advanceOK(w) {
 		nw := w.clone()
 		md.advance(nw)
+		nw.steps = 0
 		nw.tags = append(nw.tags, "advance")
 		out = append(out, succ{nw, fmt.Sprintf("--- T=%d", nw.T)})
 	}
 	return out
 }
+
+// maxSteps bounds the transitions within one unit: more is a livelock (the
+// agents or the store keep acting while time stands still).
+const maxSteps = 300
 
 func (md *model) newX(w *world, i int, lab bool) *x {
 	return &x{md: md, w: w.clone(), lab: lab, node: i, crashAt: -1, failAt: -1}
@@ -151,7 +162,7 @@ func (md *model) locals(w *world, i int, lab bool, out *[]succ) {
 	n := &w.n[i]
 	now := w.clock(i)
 	for j, it := range n.inbox {
-		if it.due > w.T {
+		if !n.deliverable(it, w.T) {
 			continue
 		}
 		md.variants(w, i, lab, out, "delivers", func(t *x) { md.deliver(t, j) })
@@ -194,6 +205,12 @@ func (md *model) locals(w *world, i int, lab bool, out *[]succ) {
 	}
 }
 
+// maskLateStart: an overlap of the two Synapses where one came up from a
+// start carried out after its client was gone (in its doubt window), until
+// the next look of its lease guard and its stop (reported: the doubt window,
+// 30 s, outlasts the other node's wait, 22 s).
+const maskLateStart = "late-start-overlap"
+
 // ownNonce: nonce was written by node i's process proc.
 func ownNonce(i, proc int, nonce string) bool { return strings.HasPrefix(nonce, token(i, proc)+".") }
 
@@ -206,7 +223,31 @@ func (md *model) deliver(t *x, j int) {
 	if it.kind == 'w' {
 		n.write = nil
 	}
+	if it.tick {
+		// The tick goes on: Patroni and Postgres after its read, the
+		// observation after them (when there is one).
+		switch it.kind {
+		case 'r':
+			n.tick = 'p'
+			if !slices.ContainsFunc(n.inbox, func(it item) bool { return it.tick && it.kind == 'p' }) {
+				n.tick = 'o'
+			}
+		case 'p':
+			n.tick = 'o'
+		}
+		if n.tick == 'o' && !slices.ContainsFunc(n.inbox, func(it item) bool { return it.tick && it.kind == 'o' }) || it.kind == 'o' {
+			n.tick = 0
+		}
+	}
 	t.tag("deliver-" + string(it.kind))
+	if it.kind == 'o' && !md.cfg.rawObs {
+		// The gate looks now; while a start is in flight it is busy with
+		// it, and this tick has no observation.
+		it.evs = nil
+		if n.start == nil {
+			it.evs = []serve.Event{serve.Synapse{Running: w.running(i), Seq: n.m.StartSeq()}}
+		}
+	}
 	for _, ev := range it.evs {
 		if t.dead {
 			return
@@ -238,9 +279,6 @@ func (md *model) deliver(t *x, j int) {
 			}
 		case serve.Synapse:
 			n.sawUp = v.Running
-			if v.Running && n.up && n.upBy == 'o' && it.seen == n.opGen && n.opSeenT < n.opStartT {
-				n.opSeenT = w.T
-			}
 		case serve.StartResult:
 			n.sawUp = v.Started
 		case serve.Stopped:
@@ -248,31 +286,43 @@ func (md *model) deliver(t *x, j int) {
 		}
 		t.step(ev)
 	}
-	if !t.dead && n.readWanted && n.outstanding() < 2 {
+	if !t.dead && n.readWanted && n.outstanding() == 0 {
 		n.readWanted = false
 		w.sendRead(i)
 	}
 }
 
-func (md *model) poll(t *x, pa serve.Answer) {
+// poll begins the unit's tick: the store's read and Patroni's answer are
+// asked at once, and stepped in that order when both are in, then the
+// observation of the engine (the gate's, not taken while a start is in
+// flight). A faulty answer from Patroni is not part of the sequence: the
+// tick's watcher can step a no at any time. When the last tick still waits
+// for its read, this unit has none.
+func (md *model) poll(t *x, pa serve.Answer, faulty bool) {
 	w, i := t.w, t.node
 	n := &w.n[i]
 	n.polled = true
+	if n.tick != 0 {
+		t.logf("the last tick still runs")
+		return
+	}
 	now := w.clock(i)
 	pg := serve.No
 	if n.pleader {
 		pg = serve.Yes
 	}
+	n.tick = 'r'
 	n.inbox = append(n.inbox, item{evs: []serve.Event{serve.Patroni{Answer: pa, At: now, Why: "not the leader"}, serve.Postgres{Answer: pg, At: now}},
-		due: w.T, kind: 'p', sent: w.T})
-	if n.start == nil || md.cfg.rawObs {
-		var op uint64
-		if n.up && n.upBy == 'o' {
-			op = n.opGen
-		}
-		n.inbox = append(n.inbox, item{evs: []serve.Event{serve.Synapse{Running: w.running(i), Seq: n.m.StartSeq()}}, due: w.T, kind: 'o', sent: w.T, seen: op})
+		due: w.T, kind: 'p', sent: w.T, tick: !faulty})
+	// The observation is taken when the gate looks, at the tick's end; in
+	// raw mode, when the tick begins (it may then be stepped after a start
+	// granted since).
+	var obs []serve.Event
+	if md.cfg.rawObs {
+		obs = []serve.Event{serve.Synapse{Running: w.running(i), Seq: n.m.StartSeq()}}
 	}
-	w.sendRead(i)
+	n.inbox = append(n.inbox, item{evs: obs, due: w.T, kind: 'o', sent: w.T, tick: true})
+	n.reads = append(n.reads, rreq{at: now, sent: w.T, seen: n.seen, tick: true})
 	t.tag("poll")
 	t.logf("polls: Patroni %s", ans(pa))
 	t.step(serve.Tick{})
@@ -289,18 +339,18 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 				normal = serve.Yes
 			}
 			t := md.newX(w, i, lab)
-			md.poll(t, normal)
+			md.poll(t, normal, false)
 			md.emit(out, t, "poll")
-			if md.can(w, fPatUnknown) {
+			if md.can(w, fPatUnknown) && n.tick == 0 {
 				t := md.newX(w, i, lab)
 				md.faulted(t, fPatUnknown)
-				md.poll(t, serve.Unknown)
+				md.poll(t, serve.Unknown, true)
 				md.emit(out, t, "poll")
 			}
-			if n.pleader && md.can(w, fPatNo) {
+			if n.pleader && md.can(w, fPatNo) && n.tick == 0 {
 				t := md.newX(w, i, lab)
 				md.faulted(t, fPatNo)
-				md.poll(t, serve.No)
+				md.poll(t, serve.No, true)
 				md.emit(out, t, "poll")
 			}
 			if md.can(w, fCrash) {
@@ -342,7 +392,7 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 					md.faulted(t, fWallStep)
 					t.w.n[i].wallOff += d
 					t.logf("the wall clock steps %+d", d)
-					md.poll(t, normal)
+					md.poll(t, normal, false)
 					md.emit(out, t, "poll")
 				}
 			}
@@ -352,13 +402,13 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 			if w.T < r.sent {
 				continue
 			}
-			dues := []int{w.T}
-			if r.sent+b.Dr > w.T {
-				dues = append(dues, r.sent+b.Dr)
-			}
-			for _, due := range dues {
+			t := md.newX(w, i, lab)
+			md.lin(t, k, false, w.T)
+			md.emit(out, t, "store")
+			if r.sent+b.Dr > w.T && md.can(w, fSlowRead) {
 				t := md.newX(w, i, lab)
-				md.lin(t, k, false, due)
+				md.faulted(t, fSlowRead)
+				md.lin(t, k, false, r.sent+b.Dr)
 				md.emit(out, t, "store")
 			}
 			if md.can(w, fReadFail) {
@@ -371,13 +421,14 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 		// The store evaluates node i's write.
 		if wr := n.write; wr != nil && !wr.evald && w.T >= wr.sent {
 			late := max(w.T, wr.sent+b.Dw)
-			dues := []int{w.T}
-			if late > w.T {
-				dues = append(dues, late)
-			}
-			for _, due := range dues {
+			t := md.newX(w, i, lab)
+			md.eval(t, w.T, false, false)
+			md.emit(out, t, "store")
+			if !wr.slow && md.can(w, fSlowWrite) {
 				t := md.newX(w, i, lab)
-				md.eval(t, due, false, false)
+				md.faulted(t, fSlowWrite)
+				t.w.n[i].write.slow = true
+				t.logf("the store is slow with %s: it is evaluated up to T=%d", recStr(wr.rec), wr.sent+b.Dw)
 				md.emit(out, t, "store")
 			}
 			if md.can(w, fWriteLost) {
@@ -413,7 +464,7 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 			t := md.newX(w, i, lab)
 			md.faulted(t, fOpStart)
 			nn := &t.w.n[i]
-			nn.up, nn.upBy, nn.opStartT, nn.opSeenT, nn.opGen = true, 'o', w.T, -1000, nn.opGen+1
+			nn.up, nn.upBy, nn.opEnd = true, 'o', w.T+1+md.b.St
 			t.logf("an operator starts Synapse")
 			md.emit(out, t, "operator")
 		}
@@ -480,13 +531,15 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 		md.faulted(t, fRestore)
 		st := &t.w.st
 		if st.found && !st.rec.Released {
-			st.lostHolder = nodeIndex(st.rec.Node)
+			t.w.n[nodeIndex(st.rec.Node)].erased = true
 		}
 		st.found, st.rec, st.rev, st.next = st.prevFound, st.prevRec, st.prevRev, st.prevRev+1
 		if !st.found {
 			st.rev = 0
 		}
-		st.hasPrev, st.restored = false, true
+		st.hasPrev, st.restored, st.sinceRestore = false, true, false
+		// Writes the old store had not yet committed die with it.
+		t.w.strays = nil
 		t.logf("env: the store is restored to its previous record")
 		md.emit(out, t, "store")
 	}
@@ -523,9 +576,11 @@ func (md *model) engine(w *world, i int, lab bool, out *[]succ) {
 			md.faulted(t, fStartSlow)
 			nn := &t.w.n[i]
 			nn.inbox = append(nn.inbox, item{evs: []serve.Event{serve.StartResult{Op: s.op}}, due: w.T, kind: 's', sent: w.T})
-			nn.late = append(nn.late, elate{deadline: w.T + md.b.D, errT: w.T, slow: true})
+			// The doubt window is [error, error + D): the last unit the
+			// engine may carry the start out in is error + D - 1.
+			nn.late = append(nn.late, elate{deadline: w.T + md.b.D - 1, errT: w.T, slow: true})
 			nn.start = nil
-			t.logf("the start returns an error; the engine may still carry it out until T=%d", w.T+md.b.D)
+			t.logf("the start returns an error; the engine may still carry it out until T=%d", w.T+md.b.D-1)
 			md.emit(out, t, "engine")
 		}
 	}
@@ -533,7 +588,7 @@ func (md *model) engine(w *world, i int, lab bool, out *[]succ) {
 		t := md.newX(w, i, lab)
 		nn := &t.w.n[i]
 		if !nn.up {
-			nn.up, nn.upBy = true, 'g'
+			nn.up, nn.upBy, nn.lateT = true, 'l', w.T
 		}
 		nn.late = slices.Delete(nn.late, j, j+1)
 		t.tag("synapse-up")
@@ -543,8 +598,8 @@ func (md *model) engine(w *world, i int, lab bool, out *[]succ) {
 		if !l.slow && md.can(w, fStartSlow) {
 			t := md.newX(w, i, lab)
 			md.faulted(t, fStartSlow)
-			t.w.n[i].late[j] = elate{deadline: l.errT + md.b.D, errT: l.errT, slow: true}
-			t.logf("the engine may carry out that start until T=%d", l.errT+md.b.D)
+			t.w.n[i].late[j] = elate{deadline: l.errT + md.b.D - 1, errT: l.errT, slow: true}
+			t.logf("the engine may carry out that start until T=%d", l.errT+md.b.D-1)
 			md.emit(out, t, "engine")
 		}
 	}
@@ -581,7 +636,7 @@ func (md *model) lin(t *x, k int, fail bool, due int) {
 	if !fail {
 		ev.Lock = lockName(w.lock)
 	}
-	n.inbox = append(n.inbox, item{evs: []serve.Event{ev}, due: due, kind: 'r', sent: r.sent, seen: r.seen})
+	n.inbox = append(n.inbox, item{evs: []serve.Event{ev}, due: due, kind: 'r', sent: r.sent, seen: r.seen, tick: r.tick})
 	t.tag("lin")
 	t.logf("the store answers its read (due T=%d): %s", due, evStr(ev, w.clock(i)))
 }
@@ -609,30 +664,25 @@ func (md *model) eval(t *x, due int, lost, rejOK bool) {
 
 // --- checks --------------------------------------------------------------------------
 
-// excuse says why node i's Synapse may overlap the other's: its agent is
+// excuse says why node i's Synapse may overlap the other's: its agent was
 // dead or frozen past its lease's stop point (D20: a frozen agent stops
-// nothing); it came back after that point and its stop is still within the
-// stop time; or an operator started it and the agent has not yet seen it,
-// or saw it within the stop time. A node whose machine says it may run needs
-// no excuse and gets none: the other one must have one.
+// nothing), until St after it came back; or an operator started it, until
+// the next tick has seen it and the stop's time has passed. Excuses are
+// world facts that change only at unit boundaries, restarts and operator
+// starts, never in an agent's own steps (see the reduction). An excuse does
+// not ask the machine: a Synapse that its machine says may run, overlapping
+// an excused one, is not reported while the excuse lasts.
 func (md *model) excuse(w *world, i int) string {
 	n := &w.n[i]
-	opStart := n.upBy == 'o' && (n.opSeenT < n.opStartT || w.T <= n.opSeenT+md.b.St)
 	switch {
-	case !w.live(i):
-		switch {
-		case n.upBy == 'o':
-			return "operator-start"
-		case w.T >= n.conf+md.b.L-md.b.SB:
-			return "dead-or-frozen"
-		}
-		return ""
-	case n.m.MayRun(w.clock(i)):
-		return ""
-	case n.revLate && w.T <= n.revT+md.b.St:
-		return "revived-late"
-	case opStart:
+	case n.missed && w.T <= n.deadEnd:
+		return "dead-or-frozen-past-lease"
+	case n.upBy == 'o' && w.T <= n.opEnd:
 		return "operator-start"
+	case n.erased:
+		return "store-restored"
+	case n.upBy == 'l' && w.T <= n.lateT+1+md.b.St && md.cfg.masks[maskLateStart]:
+		return "MASKED-late-start"
 	}
 	return ""
 }
@@ -643,6 +693,9 @@ func (md *model) excuse(w *world, i int) string {
 func (md *model) check(w *world) (string, string) {
 	if w.viol != "" {
 		return w.viol, ""
+	}
+	if w.steps > maxSteps {
+		return fmt.Sprintf("L3: more than %d transitions at T=%d without time passing (a livelock)", maxSteps, w.T), ""
 	}
 	var exc string
 	if w.running(0) && w.running(1) {
@@ -660,10 +713,11 @@ func (md *model) check(w *world) (string, string) {
 			return fmt.Sprintf("S2: %s may run at T=%d, but %s's replaced lease may run until T=%d", names[i], w.T, names[1-i], w.danger[1-i]), ""
 		}
 	}
-	if st := &w.st; st.found && st.rec.Released {
+	// A record the store was restored to is not anyone's release.
+	if st := &w.st; st.found && st.rec.Released && (!st.restored || st.sinceRestore) {
 		h := nodeIndex(st.rec.Node)
 		n := &w.n[h]
-		if n.start != nil || len(n.late) > 0 || n.up && n.upBy == 'g' {
+		if n.start != nil || len(n.late) > 0 || n.up && n.upBy != 'o' {
 			return fmt.Sprintf("S3: the store holds %s while %s's Synapse runs or a start of it is in doubt", recStr(st.rec), names[h]), ""
 		}
 		if n.up && exc == "" {
@@ -720,13 +774,13 @@ func (md *model) prompt(w *world) (*world, bool) {
 			if n.pleader {
 				pa = serve.Yes
 			}
-			md.poll(t, pa)
+			md.poll(t, pa, false)
 			return t.w, true
 		case len(n.reads) > 0:
 			t := md.newX(w, i, false)
 			md.lin(t, 0, false, w.T)
 			return t.w, true
-		case n.write != nil && !n.write.evald:
+		case n.write != nil && !n.write.evald && (!n.write.slow || w.T >= n.write.sent+md.b.Dw):
 			t := md.newX(w, i, false)
 			md.eval(t, w.T, false, false)
 			return t.w, true
@@ -738,9 +792,12 @@ func (md *model) prompt(w *world) (*world, bool) {
 	for i := range w.n {
 		if !w.suspended(i) && (w.n[i].start != nil || w.n[i].stop != nil) {
 			md.engine(w, i, false, &out)
-			if len(out) > 0 {
-				return out[0].w, true
+			for _, s := range out {
+				if !slices.Contains(s.w.tags, names[i]+":late-start") {
+					return s.w, true
+				}
 			}
+			out = out[:0]
 		}
 		md.locals(w, i, false, &out)
 		if len(out) > 0 {
@@ -763,7 +820,7 @@ func (md *model) serving(w *world, h int) bool {
 
 // healthy is md without faults or commands: the healthy continuation's model.
 func (md *model) healthy() *model {
-	return &model{b: md.b, cfg: &config{F: md.cfg.F, K: md.cfg.K, G: md.cfg.G, mk: md.cfg.mk, rawObs: md.cfg.rawObs}}
+	return &model{b: md.b, cfg: &config{mk: md.cfg.mk, rawObs: md.cfg.rawObs, masks: md.cfg.masks}}
 }
 
 // live runs the healthy continuation of w for node h.
@@ -780,6 +837,11 @@ func (md *model) live(w *world, h int, cache *lcache) liveResult {
 		}
 	}
 	for u := 0; u <= bound+md.b.H+2; u++ {
+		if lost(w, h) {
+			// The store lost its record (a restore): only an operator ends
+			// that (D24).
+			return liveResult{units: -2}
+		}
 		for {
 			if md.serving(w, h) {
 				remember(u)
@@ -887,6 +949,16 @@ func (rep *report) String() string {
 	}
 	fmt.Fprintf(&b, "\n  budgets: %d faults of [%s], %d lock moves, %d operator commands; L=%d slack=%d SB=%d St=%d D=%d hold=%d\n",
 		c.F, strings.Join(fs, " "), c.K, c.G, c.b.L, c.b.S, c.b.SB, c.b.St, c.b.D, c.b.Hold)
+	var ms []string
+	for k, on := range c.masks {
+		if on {
+			ms = append(ms, k)
+		}
+	}
+	if len(ms) > 0 {
+		sort.Strings(ms)
+		fmt.Fprintf(&b, "  MASKED (reported root causes kept out by the driver): %s\n", strings.Join(ms, ", "))
+	}
 	var ex []string
 	for k, v := range rep.excuses {
 		ex = append(ex, fmt.Sprintf("%s %d", k, v))
@@ -942,17 +1014,16 @@ func (rep *report) traces() string {
 // agents just started with empty state files, Synapse down.
 func (md *model) fresh(lock int) *world {
 	w := &world{lock: lock}
-	w.st.next, w.st.lostHolder = 1, -1
+	w.st.next = 1
 	for i := range w.n {
 		n := &w.n[i]
 		n.boot, n.bootOff, n.pleader = 1, 5000, i == lock
-		n.opStartT, n.opSeenT, n.conf = -1000, -1000, -1000
+		n.conf, n.deadEnd, n.opEnd = -1000, -1000, -1000
 	}
 	for i := range w.n {
 		t := md.newX(w, i, false)
 		md.restart(t)
 		w = t.w
-		w.n[i].revT, w.n[i].revLate = -1000, false
 	}
 	w.tags = nil
 	return w

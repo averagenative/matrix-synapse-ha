@@ -27,6 +27,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"runtime/pprof"
 	"slices"
 	"strings"
@@ -186,9 +187,9 @@ type searcher struct {
 // counts are a worker's tallies, merged at the end.
 type counts struct {
 	states, covered, liveChecks, liveLost, restoreS4, truncated int64
-	depth, maxT, liveMax                                         int
-	excuses                                                      map[string]int64
-	viol                                                         map[string]*violation
+	depth, maxT, liveMax                                        int
+	excuses                                                     map[string]int64
+	viol                                                        map[string]*violation
 }
 
 func (s *searcher) halt(why string) {
@@ -247,11 +248,12 @@ func search(cfg *config) *report {
 		bits = 24
 	}
 	rep := &report{cfg: cfg, md: md, mode: "exhaustive", viol: map[string]*violation{}, excuses: map[string]int64{}, tableBits: bits}
+	defer softLimit(int64(8) << bits)()
 	s := &searcher{cfg: cfg, md: md, vis: newTable(bits), live: newCache(20), start: time.Now(), rep: rep}
 	s.cond = sync.NewCond(&s.mu)
 	s.workers = cfg.workers
 	if s.workers <= 0 {
-		s.workers = min(runtime.GOMAXPROCS(0), 12)
+		s.workers = min(runtime.GOMAXPROCS(0), 16)
 	}
 	all := make([]*counts, s.workers)
 	for j, r := range cfg.roots {
@@ -356,6 +358,14 @@ func (s *searcher) progress() {
 	}
 }
 
+// softLimit sets the runtime's soft memory limit to a search's fixed table
+// and 768 MB for everything else, so that the collector keeps the garbage of
+// the search's high allocation rate down; it returns the restore.
+func softLimit(table int64) func() {
+	prev := debug.SetMemoryLimit(table + 768<<20)
+	return func() { debug.SetMemoryLimit(prev) }
+}
+
 // watchHeap samples the heap until the returned function is called.
 func watchHeap(max_ *uint64) func() {
 	stop := make(chan struct{})
@@ -407,7 +417,7 @@ func (s *searcher) work(c *counts) {
 	cfg := s.cfg
 	maxDepth := cfg.maxDepth
 	if maxDepth <= 0 {
-		maxDepth = 50000
+		maxDepth = 4000
 	}
 	for {
 		t, ok := s.get()
@@ -485,6 +495,10 @@ func (s *searcher) expand(c *counts, w *world, prefix []uint16, stack []frame) [
 		}
 		c.states++
 		c.maxT = max(c.maxT, nw.T)
+		if dbgT := envInt("SYNHA_MODEL_DEBUG_T", 0); dbgT > 0 && nw.T >= dbgT {
+			_, tr := s.rep.replay(pathOf(prefix, stack, uint16(j)))
+			panic(fmt.Sprintf("DEBUG state at T=%d:\n%s", nw.T, tr))
+		}
 		if cfg.maxStates > 0 && s.vis.used.Load() >= int64(cfg.maxStates) {
 			s.halt(fmt.Sprintf("state limit %d", cfg.maxStates))
 		}
@@ -538,6 +552,10 @@ func (s *searcher) liveness(c *counts, w *world, path []uint16) {
 			continue
 		}
 		r := md.live(w, h, s.live)
+		if r.units == -2 {
+			c.liveLost++
+			continue
+		}
 		if r.units >= 0 {
 			c.liveMax = max(c.liveMax, r.units)
 		}
@@ -566,6 +584,7 @@ func (s *searcher) liveness(c *counts, w *world, path []uint16) {
 func walk(cfg *config, seed uint64, steps int64, pFault float64, maxLen int) *report {
 	md := &model{b: cfg.b, cfg: cfg}
 	rep := &report{cfg: cfg, md: md, mode: fmt.Sprintf("random (seed %d)", seed), viol: map[string]*violation{}, excuses: map[string]int64{}}
+	defer softLimit(0)()
 	start := time.Now()
 	workers := cfg.workers
 	if workers <= 0 {

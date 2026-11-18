@@ -61,11 +61,11 @@ type bounds struct {
 	// freshness, doubt window, persist interval.
 	L, S, SB, M, Fresh, D, Pe int
 	// St: a stop completes within St units of being issued. Ds: an engine
-	// start completes within Ds units of being issued (normal). Dr: a read is
-	// linearized and answered within Dr units of being sent. Dw: a write is
-	// evaluated and answered within Dw units of being sent, unless its answer
-	// is lost. Dc: a write whose answer was lost may still commit up to Dc
-	// units after it was sent.
+	// start completes within Ds units of being issued (normal). A read is
+	// linearized and answered, a write evaluated and answered, in the unit
+	// it is sent; a slow one (a fault) is answered, or evaluated, up to Dr or
+	// Dw units later. Dc: a write whose answer was lost may still commit up
+	// to Dc units after it was sent.
 	St, Ds, Dr, Dw, Dc int
 	// Hold is GiveUp's hold; Rmax the longest an agent stays dead.
 	Hold, Rmax int
@@ -133,12 +133,15 @@ const (
 	fStopFail                 // an engine stop fails
 	fOpStart                  // an operator starts Synapse behind the agent's back
 	fRestore                  // the store is restored to its previous record (a backup)
+	fSlowRead                 // a read is answered only at the store's timeout (Dr), not in the unit it was sent
+	fSlowWrite                // a write is evaluated (and answered) only up to the store's timeout (Dw) later
 	nFaults
 )
 
 var faultNames = [nFaults]string{"read-fail", "write-lost", "write-stray", "write-rejected-committed",
 	"patroni-unknown", "patroni-no", "patroni-hung", "crash", "reboot", "freeze", "persist-fail",
-	"wall-step", "suspend", "start-fail", "start-slow", "stop-fail", "operator-start", "store-restore"}
+	"wall-step", "suspend", "start-fail", "start-slow", "stop-fail", "operator-start", "store-restore",
+	"slow-read", "slow-write"}
 
 func menu(fs ...fault) uint32 {
 	var m uint32
@@ -159,6 +162,7 @@ type machine interface {
 	MayRun(now serve.Clock) bool
 	MayStart(now serve.Clock) bool
 	NeedStop(now serve.Clock) bool
+	InDoubt(now serve.Clock) bool
 	StartSeq() uint64
 	Disk() serve.Persisted
 	WhyNot(now serve.Clock) string
@@ -176,6 +180,7 @@ func (m plain) Step(now serve.Clock, e serve.Event) (machine, []serve.Action) {
 func (m plain) MayRun(now serve.Clock) bool   { return m.s.MayRun(now) }
 func (m plain) MayStart(now serve.Clock) bool { return m.s.MayStart(now) }
 func (m plain) NeedStop(now serve.Clock) bool { return m.s.NeedStop(now) }
+func (m plain) InDoubt(now serve.Clock) bool  { return m.s.InDoubt(now) }
 func (m plain) StartSeq() uint64              { return m.s.StartSeq() }
 func (m plain) Disk() serve.Persisted         { return m.s.Disk() }
 func (m plain) WhyNot(now serve.Clock) string { return m.s.WhyNot(now) }
@@ -193,12 +198,16 @@ type item struct {
 	sent  int
 	seen  uint64
 	claim bool
+	// tick: part of the tick's sequence (its read, then Patroni and
+	// Postgres, then the observation), delivered in that order.
+	tick bool
 }
 
 type rreq struct {
 	at   serve.Clock
 	sent int
 	seen uint64
+	tick bool
 }
 
 type wreq struct {
@@ -208,6 +217,7 @@ type wreq struct {
 	rev     int64
 	sent    int
 	evald   bool
+	slow    bool // evaluated up to Dw after it was sent, not in its unit
 }
 
 type stray struct {
@@ -248,7 +258,8 @@ type wnode struct {
 	proc             int
 	monoOff, wallOff int
 	boot, bootOff    int
-	polled           bool
+	polled           bool // the unit's tick began (or was skipped: the last one still runs)
+	tick             byte // the tick's next delivery: 'r' its read, 'p' Patroni, 'o' the observation; 0 done
 	guarded          bool // the lease guard stopped Synapse in this unit (it acts at most once a second)
 	pleader          bool // n's Patroni takes itself for the leader and primary
 	inbox            []item
@@ -257,40 +268,48 @@ type wnode struct {
 	write            *wreq
 	sawUp            bool // the driver's view: Synapse runs
 	up               bool
-	upBy             byte // g: a granted start, o: an operator
+	upBy             byte // g: a granted start, l: a start carried out after its client was gone, o: an operator
+	lateT            int  // when a start whose client was gone was carried out
 	start            *estart
 	late             []elate
 	stop             *estop
-	opStartT         int
 	gaveUp           bool
 	// The driver's state file: the machine's part, and the highest epoch the
 	// driver saw in a read (auto_store.go).
 	disk serve.Persisted
 	seen uint64
-	// What the world knows of this node, for the excuses of S1: conf is the
+	// What the world knows of this node, for the excuses of S1. conf is the
 	// start of the last read or claim that showed one of this node's agent
-	// processes its own record (not released); revT the last time the agent
-	// came back (restart, thaw), and revLate whether that was after the
-	// lease's stop point (conf + L - SB); opSeenT when a live agent saw an
-	// operator's Synapse.
+	// processes its own record (not released): the lease's stop point is
+	// conf + L - SB. missed: Synapse ran past that point while the agent was
+	// dead or frozen; deadEnd is when that excuse ends (St after the agent
+	// was last seen not live, or came back). opEnd ends an operator's
+	// start's excuse (the next tick sees it, the stop takes St). They change
+	// only at unit boundaries, restarts and operator starts, never in an
+	// agent's own steps, so that the reduction's ample sets stay invisible.
 	conf    int
-	revT    int
-	revLate bool
-	opSeenT int
-	opGen   uint64 // counts operator starts, so an observation counts for the one it saw
+	missed  bool
+	deadEnd int
+	opEnd   int
+	// erased: a restore of the store erased this node's unreleased record.
+	// A node that never saw that record cannot tell (D24), so the holder's
+	// Synapse may overlap until it is down with no start pending (checked at
+	// a unit's start).
+	erased bool
 }
 
 type wstore struct {
-	found      bool
-	rec        serve.Record
-	rev, next  int64
-	maxEpoch   uint64
-	hasPrev    bool
-	prevFound  bool
-	prevRec    serve.Record
-	prevRev    int64
-	lostHolder int // the node whose unreleased record a restore lost, -1 none
-	restored   bool
+	found     bool
+	rec       serve.Record
+	rev, next int64
+	maxEpoch  uint64
+	hasPrev   bool
+	prevFound bool
+	prevRec   serve.Record
+	prevRev   int64
+	// restored: the store was restored from a backup; sinceRestore: a record
+	// was written since.
+	restored, sinceRestore bool
 }
 
 type world struct {
@@ -309,6 +328,8 @@ type world struct {
 	// set by the last transition, not part of the state
 	viol string
 	tags []string
+	// steps: transitions since time last advanced (not part of the state).
+	steps int
 }
 
 func (w *world) clone() *world {
@@ -357,31 +378,73 @@ func (w *world) live(i int) bool {
 // running: Synapse serves on node i now (a suspended node's is frozen).
 func (w *world) running(i int) bool { return w.n[i].up && !w.suspended(i) }
 
-// outstanding: node i's reads not yet delivered.
+// outstanding: node i's reads not yet delivered, the tick's aside.
 func (n *wnode) outstanding() int {
-	k := len(n.reads)
+	k := 0
+	for _, r := range n.reads {
+		if !r.tick {
+			k++
+		}
+	}
 	for _, it := range n.inbox {
-		if it.kind == 'r' {
+		if it.kind == 'r' && !it.tick {
 			k++
 		}
 	}
 	return k
 }
 
-// sendRead sends a read, or queues it when two are out.
+// sendRead sends a read the machine asked for, or queues it while one is
+// out (the tick's own read aside).
 func (w *world) sendRead(i int) {
 	n := &w.n[i]
-	if n.outstanding() >= 2 {
+	if n.outstanding() >= 1 {
 		n.readWanted = true
 		return
 	}
 	n.reads = append(n.reads, rreq{at: w.clock(i), sent: w.T, seen: n.seen})
 }
 
-// revive records an agent coming back at T.
+// revive records an agent coming back at T: an excuse it had lasts St more.
 func (md *model) revive(w *world, i int) {
 	n := &w.n[i]
-	n.revT, n.revLate = w.T, w.T > n.conf+md.b.L-md.b.SB
+	if (n.up || n.start != nil || len(n.late) > 0) && w.T > n.conf+md.b.L-md.b.SB {
+		n.missed = true
+	}
+	if n.missed {
+		n.deadEnd = max(n.deadEnd, w.T+1+md.b.St)
+	}
+	if n.up && n.upBy == 'o' {
+		n.opEnd = max(n.opEnd, w.T+1+md.b.St)
+	}
+}
+
+// unitStart updates the excuses at the start of a unit.
+func (md *model) unitStart(w *world, i int) {
+	n := &w.n[i]
+	if n.up && n.upBy == 'o' && n.tick != 0 && n.opEnd >= w.T-1 {
+		// A tick still runs (a slow read holds it): nothing has seen the
+		// operator's Synapse yet.
+		n.opEnd = max(n.opEnd, w.T+1+md.b.St)
+	}
+	pending := n.start != nil || len(n.late) > 0
+	if !n.up && !pending {
+		n.missed = false
+	}
+	if !w.live(i) && (n.up || pending) {
+		if w.T > n.conf+md.b.L-md.b.SB {
+			n.missed = true
+		}
+		if n.missed {
+			n.deadEnd = w.T + 1 + md.b.St
+		}
+		if n.upBy == 'o' {
+			n.opEnd = w.T + 1 + md.b.St
+		}
+	}
+	if !n.up && n.start == nil && len(n.late) == 0 {
+		n.erased = false
+	}
 }
 
 func lockName(l int) string {
@@ -754,8 +817,8 @@ func (md *model) encode(e *enc, w *world) {
 		e.rec(st.prevRec)
 		e.i(st.prevRev)
 	}
-	e.node(st.lostHolder)
 	e.bit(st.restored)
+	e.bit(st.sinceRestore)
 	e.node(w.lock)
 	e.i(int64(w.faults))
 	e.i(int64(w.moves))
@@ -804,12 +867,14 @@ func (md *model) encode(e *enc, w *world) {
 		e.i(int64(n.proc))
 		e.i(int64(n.boot))
 		e.bit(n.polled)
+		e.b = append(e.b, n.tick)
 		e.bit(n.guarded)
 		e.bit(n.pleader)
 		e.u(uint64(len(n.inbox)))
 		for _, it := range n.inbox {
 			e.b = append(e.b, it.kind)
 			e.i(int64(it.due - w.T))
+			e.bit(it.tick)
 			switch it.kind {
 			case 'r':
 				e.i(stop(it.sent))
@@ -817,8 +882,6 @@ func (md *model) encode(e *enc, w *world) {
 			case 'w':
 				e.i(stop(it.sent))
 				e.bit(it.claim)
-			case 'o':
-				e.bit(it.seen != 0 && it.seen == n.opGen)
 			}
 			for _, ev := range it.evs {
 				e.event(ev)
@@ -829,6 +892,7 @@ func (md *model) encode(e *enc, w *world) {
 			e.clock(r.at)
 			e.i(int64(w.T - r.sent))
 			e.u(r.seen)
+			e.bit(r.tick)
 		}
 		e.bit(n.readWanted)
 		if x := n.write; x != nil {
@@ -839,6 +903,7 @@ func (md *model) encode(e *enc, w *world) {
 			e.i(x.rev)
 			e.i(int64(w.T - x.sent))
 			e.bit(x.evald)
+			e.bit(x.slow)
 		} else {
 			e.b = append(e.b, 0)
 		}
@@ -868,18 +933,17 @@ func (md *model) encode(e *enc, w *world) {
 		} else {
 			e.b = append(e.b, 0)
 		}
-		if n.upBy == 'o' {
-			e.bit(n.opSeenT < n.opStartT)
-			e.i(ago(n.opSeenT, b.St))
-		}
 		e.bit(n.gaveUp)
 		e.u(n.seen)
-		// For the excuses only the lease's stop point against now matters,
-		// and how long ago a late revival was.
+		// For the excuses only the lease's stop point and the ends of the
+		// excuses against now matter.
 		e.i(stop(n.conf))
-		e.bit(n.revLate)
-		if n.revLate {
-			e.i(ago(n.revT, b.St))
+		e.bit(n.missed)
+		e.i(int64(min(max(n.deadEnd-w.T, -1), b.St+1)))
+		e.i(int64(min(max(n.opEnd-w.T, -1), b.St+2)))
+		e.bit(n.erased)
+		if n.upBy == 'l' {
+			e.i(ago(n.lateT, b.St+1))
 		}
 		d := n.disk
 		e.run(diskPlan, unsafe.Pointer(&d))
@@ -1191,7 +1255,7 @@ func (md *model) crash(w *world, i int) {
 	if n.stop != nil {
 		n.stop.proc = -1
 	}
-	n.sawUp, n.gaveUp, n.frozenTo = false, false, 0
+	n.sawUp, n.gaveUp, n.frozenTo, n.tick = false, false, 0, 0
 	n.polled = true
 }
 
@@ -1225,6 +1289,9 @@ func (md *model) commit(w *world, node int, release bool, rec serve.Record, rev 
 			w.viol = fmt.Sprintf("S3b: %s released its record at T=%d, before the wait it owed for %s's lease ended (T=%d)",
 				names[node], w.T, names[1-node], w.danger[1-node])
 		}
+		// Its own release says its Synapse is down and no start of it in
+		// doubt (S3 checks that): nothing of an older lease of it runs.
+		w.danger[node] = 0
 	} else {
 		// Epochs only grow; the one exception is rule 5's claim over the
 		// node's own record, which goes on at its epoch under a new nonce.
@@ -1241,13 +1308,8 @@ func (md *model) commit(w *world, node int, release bool, rec serve.Record, rev 
 			o := nodeIndex(st.rec.Node)
 			w.danger[o] = max(w.danger[o], w.T+md.W())
 		}
-		if st.lostHolder >= 0 && st.lostHolder != node {
-			// A restore lost a record that was not released: its holder may
-			// still serve, whatever the restored record says.
-			w.danger[st.lostHolder] = max(w.danger[st.lostHolder], w.T+md.W())
-		}
-		st.lostHolder = -1
 	}
+	st.sinceRestore = true
 	st.hasPrev, st.prevFound, st.prevRec, st.prevRev = true, st.found, st.rec, st.rev
 	st.found, st.rec, st.rev = true, rec, st.next
 	st.next++
@@ -1278,12 +1340,17 @@ func (md *model) localDue(w *world, i int) bool {
 	}
 	n := &w.n[i]
 	for _, it := range n.inbox {
-		if it.due <= w.T {
+		if n.deliverable(it, w.T) {
 			return true
 		}
 	}
 	now := w.clock(i)
 	return md.guardNeeded(w, i, now) || md.startNeeded(w, i, now) || md.cancelNeeded(w, i, now)
+}
+
+// deliverable: it is due and, if it is the tick's, its turn.
+func (n *wnode) deliverable(it item, T int) bool {
+	return it.due <= T && (!it.tick || it.kind == n.tick)
 }
 
 // ownGlobal: a transition that is not node i's agent's own is enabled and
@@ -1310,15 +1377,17 @@ func (md *model) advanceOK(w *world) bool {
 		if md.localDue(w, i) || w.live(i) && !n.polled {
 			return false
 		}
+		if w.live(i) && n.tick == 'r' && !slices.ContainsFunc(n.reads, func(r rreq) bool { return r.tick }) &&
+			!slices.ContainsFunc(n.inbox, func(it item) bool { return it.tick && it.kind == 'r' }) {
+			panic("model: a tick waits for a read that is not out")
+		}
 		if !n.alive && w.T >= n.deadSince+md.b.Rmax {
 			return false
 		}
-		for _, r := range n.reads {
-			if w.T >= r.sent+md.b.Dr {
-				return false
-			}
+		if len(n.reads) > 0 {
+			return false
 		}
-		if x := n.write; x != nil && !x.evald && w.T >= x.sent+md.b.Dw {
+		if x := n.write; x != nil && !x.evald && (!x.slow || w.T >= x.sent+md.b.Dw) {
 			return false
 		}
 		if w.suspended(i) {
@@ -1353,12 +1422,16 @@ func (md *model) advance(w *world) {
 			}
 		}
 	}
+	for i := range w.n {
+		md.unitStart(w, i)
+	}
 	w.T++
 	w.strays = slices.DeleteFunc(w.strays, func(s stray) bool { return w.T > s.sent+md.b.Dc })
 	for i := range w.n {
 		n := &w.n[i]
 		n.polled, n.guarded = false, false
 		n.late = slices.DeleteFunc(n.late, func(l elate) bool { return w.T > l.deadline })
+		md.unitStart(w, i)
 		if n.alive && (w.T == n.frozenTo || w.T == n.suspTo) && w.live(i) {
 			md.revive(w, i)
 		}

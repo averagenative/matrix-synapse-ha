@@ -349,3 +349,99 @@ func TestSummarise(t *testing.T) {
 		})
 	}
 }
+
+func TestPutIfSeveralCompares(t *testing.T) {
+	f := newFake(t, fixed(200, `{"succeeded":true}`))
+	c := New([]string{f.URL}, nil, time.Second)
+	ok, err := c.PutIf(context.Background(), "rec", []byte("v"), ModIs("rec", 7), ValueIs("/service/c/leader", []byte("a")))
+	if err != nil || !ok {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(f.lastBody()), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []any{
+		map[string]any{"key": enc("rec"), "result": "EQUAL", "target": "MOD", "mod_revision": "7"},
+		map[string]any{"key": enc("/service/c/leader"), "result": "EQUAL", "target": "VALUE", "value": enc("a")},
+	}
+	if !reflect.DeepEqual(got["compare"], want) {
+		t.Errorf("compare\n got %v\nwant %v", got["compare"], want)
+	}
+	if _, err := c.PutIf(context.Background(), "k", nil, Compare{Key: "k"}); err == nil {
+		t.Error("a compare without a target must be refused")
+	}
+}
+
+func TestPutIfNotRetriedAfterMaybeSent(t *testing.T) {
+	first := newFake(t, fixed(503, `{"message":"etcdserver: request timed out"}`))
+	second := newFake(t, fixed(200, `{"succeeded":true}`))
+	c := New([]string{first.URL, second.URL}, nil, time.Second)
+	_, err := c.PutIf(context.Background(), "k", []byte("v"), ModIs("k", 0))
+	if err == nil || !strings.Contains(err.Error(), "outcome unknown") || second.count() != 0 {
+		t.Fatalf("err = %v, second endpoint hit %d times", err, second.count())
+	}
+}
+
+func TestGetKeys(t *testing.T) {
+	f := newFake(t, fixed(200, `{"header":{"revision":"20"},"succeeded":true,"responses":[`+
+		`{"response_range":{"header":{},"kvs":[{"key":"`+enc("/synha/c/leader")+`","mod_revision":"11","value":"`+enc(`{"node":"a"}`)+`"}],"count":"1"}},`+
+		`{"response_range":{"header":{},"kvs":[{"key":"`+enc("/service/c/leader")+`","mod_revision":"19","lease":"7587869","value":"`+enc("a")+`"}],"count":"1"}},`+
+		`{"response_range":{"header":{}}}]}`))
+	c := New([]string{f.URL}, nil, time.Second)
+	got, err := c.GetKeys(context.Background(), "/synha/c/leader", "/service/c/leader", "/missing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || string(got["/synha/c/leader"].Value) != `{"node":"a"}` || got["/synha/c/leader"].ModRevision != 11 {
+		t.Fatalf("got %+v", got)
+	}
+	if kv := got["/service/c/leader"]; string(kv.Value) != "a" || kv.Lease != 7587869 || kv.ModRevision != 19 {
+		t.Fatalf("lock = %+v", kv)
+	}
+	var req struct {
+		Compare []any `json:"compare"`
+		Success []map[string]map[string]any
+	}
+	if err := json.Unmarshal([]byte(f.lastBody()), &req); err != nil {
+		t.Fatal(err)
+	}
+	if len(req.Compare) != 0 || len(req.Success) != 3 || req.Success[1]["request_range"]["key"] != enc("/service/c/leader") {
+		t.Fatalf("request = %s", f.lastBody())
+	}
+	if _, ok := req.Success[0]["request_range"]["serializable"]; ok {
+		t.Error("the read must be linearizable")
+	}
+}
+
+func TestGetKeysRetriesElsewhere(t *testing.T) {
+	bad := newFake(t, fixed(503, `{"message":"etcdserver: no leader"}`))
+	good := newFake(t, fixed(200, `{"succeeded":true,"responses":[{"response_range":{}}]}`))
+	c := New([]string{bad.URL, good.URL}, nil, time.Second)
+	got, err := c.GetKeys(context.Background(), "k")
+	if err != nil || len(got) != 0 || good.count() != 1 {
+		t.Fatalf("got %v err %v", got, err)
+	}
+}
+
+func TestLeaseTimeToLive(t *testing.T) {
+	f := newFake(t, fixed(200, `{"header":{},"ID":"7587869","TTL":"23","grantedTTL":"30"}`))
+	c := New([]string{f.URL}, nil, time.Second)
+	ttl, err := c.LeaseTimeToLive(context.Background(), 7587869)
+	if err != nil || ttl != 23 {
+		t.Fatalf("ttl %d err %v", ttl, err)
+	}
+	if f.hits[0] != "/v3/lease/timetolive" || !strings.Contains(f.lastBody(), `"ID":"7587869"`) {
+		t.Fatalf("request %s %s", f.hits[0], f.lastBody())
+	}
+	for _, body := range []string{`{"ID":"1","TTL":"-1"}`} {
+		f := newFake(t, fixed(200, body))
+		if ttl, err := New([]string{f.URL}, nil, time.Second).LeaseTimeToLive(context.Background(), 1); err != nil || ttl != -1 {
+			t.Fatalf("%s: ttl %d err %v", body, ttl, err)
+		}
+	}
+	gone := newFake(t, fixed(404, `{"error":"etcdserver: requested lease not found","code":5,"message":"etcdserver: requested lease not found"}`))
+	if ttl, err := New([]string{gone.URL}, nil, time.Second).LeaseTimeToLive(context.Background(), 1); err != nil || ttl != -1 {
+		t.Fatalf("not found: ttl %d err %v", ttl, err)
+	}
+}

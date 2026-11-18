@@ -19,9 +19,10 @@ const (
 	ModeWitness = "witness"
 )
 
-// patroniAskAllowance is the time the agent allows itself to ask Patroni who
-// leads, counted against the leader lock's remaining life.
-const patroniAskAllowance = 2 * time.Second
+// ServeLeaseSlack is the time the serving lease (design D20) leaves for the
+// engine on top of Synapse's stop timeout: a leader starts stopping Synapse
+// this long plus the stop timeout before its lease ends.
+const ServeLeaseSlack = 2 * time.Second
 
 // Member roles in automatic mode.
 const (
@@ -43,6 +44,17 @@ type Auto struct {
 	Dir     string      `yaml:"dir"`
 	Etcd    AutoEtcd    `yaml:"etcd"`
 	Patroni AutoPatroni `yaml:"patroni"`
+	// ServeLease is how long one confirmation of the leader record in the
+	// store lets Synapse run (design D20). A leader that cannot confirm the
+	// record again stops Synapse before the lease ends, and a node that takes
+	// over from a leader that did not hand over waits this long plus two
+	// seconds before it starts Synapse.
+	ServeLease time.Duration `yaml:"serve_lease"`
+	// FencePostgres makes the agent the database's software watchdog
+	// (design D21): it kills the local Postgres container when the leader
+	// lock has passed to the other node, or is about to expire, while the
+	// local Postgres may still accept writes.
+	FencePostgres bool `yaml:"fence_postgres"`
 }
 
 // Member is one node of an automatic-mode cluster.
@@ -84,7 +96,25 @@ type AutoPatroni struct {
 	// Synapse stays unhealthy here after this many restarts while that
 	// node is healthy and caught up. Zero disables it.
 	HandoverAfterRestarts int `yaml:"handover_after_restarts"`
+	// Watchdog is Patroni's own watchdog mode: off, automatic (use
+	// /dev/watchdog when Patroni can open it) or required (Patroni does not
+	// lead without it). The container needs the device passed in.
+	Watchdog string `yaml:"watchdog"`
+	// Parameters are Postgres parameters for the whole cluster, such as
+	// max_connections or shared_buffers. They are rendered into patroni.yml:
+	// into the dynamic configuration Patroni writes to etcd when it creates
+	// the cluster, and, except Patroni's command-line options, into the local
+	// parameters. Values are strings in Postgres syntax. Both data nodes must
+	// list the same values; enrolment refuses otherwise.
+	Parameters map[string]string `yaml:"parameters"`
 }
+
+// Patroni watchdog modes.
+const (
+	WatchdogOff       = "off"
+	WatchdogAutomatic = "automatic"
+	WatchdogRequired  = "required"
+)
 
 func defaultAuto() Auto {
 	return Auto{
@@ -99,7 +129,14 @@ func defaultAuto() Auto {
 			MaximumLagOnFailover:  16 << 20,
 			PollInterval:          time.Second,
 			HandoverAfterRestarts: 3,
+			Watchdog:              WatchdogOff,
 		},
+		// What is left of the lease after the stop budget is how long the
+		// agent rides out etcd being unreadable: with stop_timeout 5s that
+		// is 13s, more than etcd's worst-case leader election (twice the 5s
+		// election timeout).
+		ServeLease:    20 * time.Second,
+		FencePostgres: true,
 	}
 }
 
@@ -156,12 +193,20 @@ func (c Config) PatroniURL() string {
 	return "http://" + c.Postgres.Container + ":8008"
 }
 
-// SynapseStopMargin is how long Synapse may take to stop in automatic mode:
-// the part of the lock's life that is left after Patroni has noticed that it
-// cannot renew the lock and has stopped retrying.
-func (c Config) SynapseStopMargin() time.Duration {
-	p := c.Auto.Patroni
-	return p.TTL - p.LoopWait - p.RetryTimeout
+// SynapseStopBudget is how long before the end of its serving lease a leader
+// starts stopping Synapse: the stop timeout as the engine applies it (rounded
+// up to a whole second, at least one) plus ServeLeaseSlack.
+func (c Config) SynapseStopBudget() time.Duration {
+	return CeilSecond(c.Synapse.StopTimeout) + ServeLeaseSlack
+}
+
+// CeilSecond rounds d up to a whole second, with a minimum of one second, as
+// the engines apply a stop timeout.
+func CeilSecond(d time.Duration) time.Duration {
+	if r := d % time.Second; r != 0 {
+		d += time.Second - r
+	}
+	return max(d, time.Second)
 }
 
 // validateAuto checks mode and, outside manual mode, the auto section.
@@ -269,13 +314,21 @@ func (c Config) validateAuto(add func(format string, args ...any)) {
 	if p.HandoverAfterRestarts < 0 {
 		add("auto.patroni.handover_after_restarts must not be negative")
 	}
-	// Synapse must be down before the lock can expire for the other side:
-	// the agent needs one poll to notice, a couple of seconds to ask
-	// Patroni, and then the stop timeout.
-	if c.Mode == ModeAuto && c.Synapse.StopTimeout+p.PollInterval+patroniAskAllowance >= c.SynapseStopMargin() {
-		add("synapse.stop_timeout (%s) + auto.patroni.poll_interval (%s) + %s to ask Patroni must be shorter than "+
-			"auto.patroni.ttl - loop_wait - retry_timeout (%s): Synapse has to be stopped before the leader lock can expire. "+
-			"Lower synapse.stop_timeout or raise auto.patroni.ttl",
-			c.Synapse.StopTimeout, p.PollInterval, patroniAskAllowance, c.SynapseStopMargin())
+	switch p.Watchdog {
+	case WatchdogOff, WatchdogAutomatic, WatchdogRequired:
+	default:
+		add("auto.patroni.watchdog %q must be %s, %s or %s", p.Watchdog, WatchdogOff, WatchdogAutomatic, WatchdogRequired)
+	}
+	if a.ServeLease%time.Second != 0 || a.ServeLease < 5*time.Second {
+		add("auto.serve_lease %s must be a whole number of seconds, at least 5s", a.ServeLease)
+	}
+	// The serving lease (D20): a leader begins to stop Synapse the stop
+	// timeout plus two seconds before its lease ends, and that point has to
+	// leave at least two seconds after the confirmation that began the lease.
+	if c.Mode == ModeAuto && c.SynapseStopBudget()+2*time.Second >= a.ServeLease {
+		add("synapse.stop_timeout (%s, %s as the engine applies it) + 4s must be shorter than auto.serve_lease (%s): "+
+			"a leader that cannot confirm its leadership has to stop Synapse before its lease ends. "+
+			"Lower synapse.stop_timeout or raise auto.serve_lease",
+			c.Synapse.StopTimeout, CeilSecond(c.Synapse.StopTimeout), a.ServeLease)
 	}
 }

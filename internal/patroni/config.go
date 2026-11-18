@@ -6,6 +6,7 @@ import (
 	"net"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -48,11 +49,42 @@ type Config struct {
 	// the existing pg_hba.conf allowed must be listed here.
 	ExtraHBA []string
 
+	// Parameters are Postgres parameters on top of the ones replication and pg_rewind need
+	// (pgParameters). They are rendered into bootstrap.dcs, so the node that creates the cluster
+	// in the DCS writes them into Patroni's dynamic configuration, and, except Patroni's
+	// command-line options (CommandLineOptions), which Patroni accepts only from the dynamic
+	// configuration, also into the local postgresql.parameters, where they win over the DCS.
+	Parameters map[string]string
+	// IgnoreSlots are physical replication slots Patroni must neither manage nor drop
+	// (bootstrap.dcs ignore_slots), for example the slot a manual-mode standby still streams
+	// from while the cluster moves to Patroni.
+	IgnoreSlots []string
+
 	TTL, LoopWait, RetryTimeout int   // seconds; dynamic configuration, used when this node bootstraps the DCS; 0 means the Patroni default
 	MaximumLagOnFailover        int64 // bytes; 0 means 1 MiB
 	SynchronousMode             bool
 
 	Watchdog bool // configure the watchdog section (mode: automatic, /dev/watchdog) when true, mode off when false
+	// WatchdogMode, when set, is Patroni's watchdog mode ("off", "automatic" or "required") and
+	// takes precedence over Watchdog.
+	WatchdogMode string
+}
+
+// Watchdog modes Patroni accepts.
+const (
+	WatchdogOff       = "off"
+	WatchdogAutomatic = "automatic"
+	WatchdogRequired  = "required"
+)
+
+func (c Config) watchdogMode() string {
+	switch {
+	case c.WatchdogMode != "":
+		return c.WatchdogMode
+	case c.Watchdog:
+		return WatchdogAutomatic
+	}
+	return WatchdogOff
 }
 
 var (
@@ -197,6 +229,19 @@ func (c Config) Validate() error {
 	if d.MaximumLagOnFailover < 0 {
 		return errors.New("MaximumLagOnFailover must not be negative")
 	}
+	if err := validateParameters(c.Parameters); err != nil {
+		return err
+	}
+	for i, s := range c.IgnoreSlots {
+		if !reSlot.MatchString(s) {
+			return fmt.Errorf("IgnoreSlots[%d] %q is not a valid replication slot name", i, s)
+		}
+	}
+	switch c.WatchdogMode {
+	case "", WatchdogOff, WatchdogAutomatic, WatchdogRequired:
+	default:
+		return fmt.Errorf("WatchdogMode %q must be %s, %s or %s", c.WatchdogMode, WatchdogOff, WatchdogAutomatic, WatchdogRequired)
+	}
 	return nil
 }
 
@@ -212,15 +257,91 @@ func (c Config) HBALines() []string {
 	return append(lines, c.ExtraHBA...)
 }
 
-// Postgres parameters that streaming replication and pg_rewind need.
-func pgParameters() *yaml.Node {
-	return mapNode(
-		"wal_level", str("replica"),
-		"hot_standby", str("on"),
-		"wal_log_hints", str("on"),
-		"max_wal_senders", num(10),
-		"max_replication_slots", num(10),
-	)
+// CommandLineOptions are the Postgres parameters Patroni 4.1.5 passes on the postmaster command
+// line (ConfigHandler.CMDLINE_OPTIONS in patroni/postgresql/config.py). They override
+// postgresql.conf and postgresql.auto.conf, Patroni takes them only from its dynamic
+// configuration (a value in the local postgresql.parameters is discarded), and it uses its own
+// defaults when the dynamic configuration has none: max_connections 100,
+// max_worker_processes 8, max_locks_per_transaction 64, max_prepared_transactions 0,
+// wal_keep_size 128MB, track_commit_timestamp off. listen_addresses, port, cluster_name and
+// hot_standby come from Patroni itself.
+var CommandLineOptions = []string{
+	"listen_addresses", "port", "cluster_name", "wal_level", "hot_standby", "max_connections",
+	"max_wal_senders", "wal_keep_segments", "wal_keep_size", "max_prepared_transactions",
+	"max_locks_per_transaction", "track_commit_timestamp", "max_replication_slots",
+	"max_worker_processes", "wal_log_hints",
+}
+
+// IsCommandLineOption reports whether name is one of CommandLineOptions.
+func IsCommandLineOption(name string) bool {
+	return slices.Contains(CommandLineOptions, strings.ToLower(name))
+}
+
+// reservedParameters may not be set through Config.Parameters: Patroni or synha sets them, and
+// another value would break replication, pg_rewind or Patroni's own handling.
+var reservedParameters = []string{
+	"listen_addresses", "port", "cluster_name", "hot_standby", "wal_log_hints",
+	"synchronous_standby_names", "hba_file", "ident_file", "config_file", "data_directory",
+	"primary_conninfo", "primary_slot_name", "restore_command", "recovery_target_timeline",
+}
+
+var (
+	reParam = regexp.MustCompile(`^[a-z_][a-z0-9_.]*$`)
+	reSlot  = regexp.MustCompile(`^[a-z0-9_]{1,63}$`)
+)
+
+func validateParameters(params map[string]string) error {
+	for name, v := range params {
+		switch {
+		case !reParam.MatchString(name):
+			return fmt.Errorf("parameter %q is not a Postgres parameter name (lower case letters, digits, '_' and '.')", name)
+		case slices.Contains(reservedParameters, name):
+			return fmt.Errorf("parameter %s is set by Patroni or synha and cannot be configured", name)
+		case strings.TrimSpace(v) == "" || strings.ContainsAny(v, "\r\n\x00"):
+			return fmt.Errorf("parameter %s must be one non-empty line", name)
+		case name == "wal_level" && v != "replica" && v != "logical":
+			return fmt.Errorf("parameter wal_level %q: replication needs replica or logical", v)
+		}
+	}
+	return nil
+}
+
+// pgParameters returns the Postgres parameters: the ones streaming replication and pg_rewind
+// need, then c.Parameters in name order (which may raise max_wal_senders or
+// max_replication_slots, or set wal_level to logical). With local, Patroni's command-line
+// options from c.Parameters are left out, because Patroni discards them there.
+func (c Config) pgParameters(local bool) *yaml.Node {
+	base := []struct {
+		name string
+		v    *yaml.Node
+	}{
+		{"wal_level", str("replica")},
+		{"hot_standby", str("on")},
+		{"wal_log_hints", str("on")},
+		{"max_wal_senders", num(10)},
+		{"max_replication_slots", num(10)},
+	}
+	n := mapNode()
+	seen := map[string]bool{}
+	for _, b := range base {
+		v := b.v
+		if p, ok := c.Parameters[b.name]; ok && (!local || !IsCommandLineOption(b.name)) {
+			v = str(p)
+		}
+		n.Content = append(n.Content, key(b.name), v)
+		seen[b.name] = true
+	}
+	names := make([]string, 0, len(c.Parameters))
+	for name := range c.Parameters {
+		if !seen[name] && (!local || !IsCommandLineOption(name)) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		n.Content = append(n.Content, key(name), str(c.Parameters[name]))
+	}
+	return n
 }
 
 // --- yaml.Node helpers: they keep key order and let yaml.v3 pick safe quoting ---
@@ -295,10 +416,7 @@ func Render(c Config) ([]byte, error) {
 			mapNode("username", str(c.RESTUsername), "password", str(c.RESTPassword)))
 	}
 
-	watchdog := "off"
-	if c.Watchdog {
-		watchdog = "automatic"
-	}
+	watchdog := c.watchdogMode()
 
 	dcs := mapNode(
 		"ttl", num(int64(c.TTL)),
@@ -309,9 +427,16 @@ func Render(c Config) ([]byte, error) {
 		"postgresql", mapNode(
 			"use_pg_rewind", boolean(true),
 			"use_slots", boolean(true),
-			"parameters", pgParameters(),
+			"parameters", c.pgParameters(false),
 		),
 	)
+	if len(c.IgnoreSlots) > 0 {
+		ign := seq()
+		for _, s := range c.IgnoreSlots {
+			ign.Content = append(ign.Content, mapNode("name", str(s), "type", str("physical")))
+		}
+		dcs.Content = append(dcs.Content, key("ignore_slots"), ign)
+	}
 
 	root := mapNode(
 		"scope", str(c.Scope),
@@ -341,7 +466,7 @@ func Render(c Config) ([]byte, error) {
 				"replication", mapNode("username", str(c.ReplicationUser), "password", str(c.ReplicationPassword)),
 				"rewind", mapNode("username", str(c.RewindUser), "password", str(c.RewindPassword)),
 			),
-			"parameters", pgParameters(),
+			"parameters", c.pgParameters(true),
 			"pg_hba", strSeq(c.HBALines()),
 		),
 		"watchdog", mapNode("mode", str(watchdog), "device", str("/dev/watchdog")),

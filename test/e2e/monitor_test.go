@@ -119,10 +119,15 @@ type monitor struct {
 	e     *env
 	start time.Time
 
-	mu        sync.Mutex
-	timeline  []mEntry
-	synapse   map[string]*track // by node name
-	writable  map[string]*track
+	mu       sync.Mutex
+	timeline []mEntry
+	synapse  map[string]*track // by node name
+	writable map[string]*track
+	// notBefore holds, for every writable interval of a node in order, the
+	// start of the last sample before it that saw that node's Postgres not
+	// writable for certain (a query that answered, or a container the
+	// engine reported stopped): the database became writable after that.
+	notBefore map[string][]time.Time
 	pgRunning map[string]bool
 	starts    map[string][]time.Time // container name -> start events
 	dies      map[string][]time.Time // container name -> die events
@@ -137,7 +142,7 @@ type monitor struct {
 func newMonitor(e *env) *monitor {
 	m := &monitor{
 		e: e, start: time.Now(),
-		synapse: map[string]*track{}, writable: map[string]*track{},
+		synapse: map[string]*track{}, writable: map[string]*track{}, notBefore: map[string][]time.Time{},
 		pgRunning: map[string]bool{}, starts: map[string][]time.Time{}, dies: map[string][]time.Time{}, reported: map[string]bool{},
 	}
 	for _, n := range e.dataNodes() {
@@ -241,6 +246,7 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 		}
 	}()
 	writable := false
+	var lastNot time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -252,6 +258,7 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 		m.mu.Unlock()
 		began := time.Now()
 		w := false
+		certain := known && !running
 		if !known || running {
 			if id == "" {
 				fctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -268,6 +275,10 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 						panic("e2e monitor: the engine cannot stream exec")
 					}
 					sess = postgres.NewSession(st, "synapse", "postgres")
+					// The monitor keeps the short ceiling it was designed
+					// with (the agent's default is 30 s): a Postgres that
+					// comes up writable is seen at most 5 s late.
+					sess.SetBackoffMax(5 * time.Second)
 				}
 				ectx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				out, err := sess.Query(ectx, id, "SELECT pg_is_in_recovery(), current_setting('default_transaction_read_only')")
@@ -280,6 +291,7 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 					// not held read-only.
 					f := strings.FieldsFunc(strings.TrimSpace(out), func(r rune) bool { return r == '\x1f' || r == '|' })
 					w = len(f) == 2 && f[0] == "f" && f[1] == "off"
+					certain = true
 				} else {
 					// The container may have been recreated; look it up again.
 					id = ""
@@ -287,6 +299,9 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 			}
 		}
 		ended := time.Now()
+		if !w && certain {
+			lastNot = began
+		}
 		if w == writable {
 			continue
 		}
@@ -294,6 +309,7 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 		m.mu.Lock()
 		if w {
 			m.writable[n.name].begin(began)
+			m.notBefore[n.name] = append(m.notBefore[n.name], lastNot)
 			m.addLocked(began, "%s postgres writable", n.id)
 		} else {
 			m.writable[n.name].end(ended)
@@ -494,6 +510,33 @@ func (m *monitor) writableSince(n *node, since time.Time) (began, ended []time.T
 		}
 	}
 	return began, ended
+}
+
+// writableBegan is the start of a writable interval, as writableSince has
+// it, and the start of the last sample before it that saw the database not
+// writable for certain: it became writable after notBefore.
+type writableBegan struct {
+	from, notBefore time.Time
+}
+
+// writableBeganSince returns the writable intervals that began since t.
+func (m *monitor) writableBeganSince(n *node, since time.Time) []writableBegan {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tr := m.writable[n.name]
+	ivs := slices.Clone(tr.done)
+	if tr.cur != nil {
+		ivs = append(ivs, *tr.cur)
+	}
+	var out []writableBegan
+	nb := m.notBefore[n.name]
+	for i, iv := range ivs {
+		if iv.from.Before(since) || i >= len(nb) {
+			continue
+		}
+		out = append(out, writableBegan{from: iv.from, notBefore: nb[i]})
+	}
+	return out
 }
 
 // writableEndedAt returns when the node's Postgres last stopped being

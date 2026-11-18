@@ -245,16 +245,58 @@ func (c *Client) Get(ctx context.Context, key string) (value []byte, modRevision
 // If the request fails after it may have reached etcd, the error says the outcome is
 // unknown and nothing is retried on another endpoint; the caller should re-read the key.
 func (c *Client) PutIfRevision(ctx context.Context, key string, value []byte, modRevision int64) (ok bool, err error) {
-	k := b64([]byte(key))
+	return c.PutIf(ctx, key, value, ModIs(key, modRevision))
+}
+
+// Compare is one condition of a transaction.
+type Compare struct {
+	Key string
+	// Exactly one of these is the target: the key's mod revision (0 for a
+	// key that does not exist), or its value. A value compare on a key that
+	// does not exist always fails.
+	ModRevision *int64
+	Value       []byte
+}
+
+// ModIs holds when key's mod revision is rev; rev 0 means the key does not exist.
+func ModIs(key string, rev int64) Compare { return Compare{Key: key, ModRevision: &rev} }
+
+// ValueIs holds when key exists and its value is exactly value.
+func ValueIs(key string, value []byte) Compare {
+	return Compare{Key: key, Value: append([]byte{}, value...)}
+}
+
+func (cmp Compare) wire() (map[string]any, error) {
+	m := map[string]any{"key": b64([]byte(cmp.Key)), "result": "EQUAL"}
+	switch {
+	case cmp.ModRevision != nil && cmp.Value == nil:
+		m["target"], m["mod_revision"] = "MOD", strconv.FormatInt(*cmp.ModRevision, 10)
+	case cmp.ModRevision == nil && cmp.Value != nil:
+		m["target"], m["value"] = "VALUE", b64(cmp.Value)
+	default:
+		return nil, fmt.Errorf("etcd compare on %q: set exactly one of ModRevision and Value", cmp.Key)
+	}
+	return m, nil
+}
+
+// PutIf writes key=value in one transaction, only if every compare holds. ok is false
+// when one did not. With no compares the write is unconditional.
+//
+// If the request fails after it may have reached etcd, the error says the outcome is
+// unknown and nothing is retried on another endpoint; the caller should re-read the key.
+func (c *Client) PutIf(ctx context.Context, key string, value []byte, compares ...Compare) (ok bool, err error) {
+	cmps := make([]any, 0, len(compares))
+	for _, cmp := range compares {
+		w, err := cmp.wire()
+		if err != nil {
+			return false, err
+		}
+		cmps = append(cmps, w)
+	}
 	txn := map[string]any{
-		"compare": []any{map[string]any{
-			"key":          k,
-			"result":       "EQUAL",
-			"target":       "MOD",
-			"mod_revision": strconv.FormatInt(modRevision, 10),
-		}},
+		"compare": cmps,
 		"success": []any{map[string]any{
-			"request_put": map[string]any{"key": k, "value": b64(value)},
+			"request_put": map[string]any{"key": b64([]byte(key)), "value": b64(value)},
 		}},
 	}
 	reqBody, err := json.Marshal(txn)
@@ -272,6 +314,111 @@ func (c *Client) PutIfRevision(ctx context.Context, key string, value []byte, mo
 		return false, fmt.Errorf("etcd txn: bad response, outcome unknown (re-read the key): %w", err)
 	}
 	return r.Succeeded, nil
+}
+
+// KV is one key as a read returns it.
+type KV struct {
+	Value       []byte
+	ModRevision int64
+	// Lease is the ID of the lease the key is attached to, 0 for none.
+	Lease int64
+}
+
+type wireKV struct {
+	Key         string `json:"key"`
+	Value       string `json:"value"`
+	ModRevision jint   `json:"mod_revision"`
+	Lease       jint   `json:"lease"`
+}
+
+func (w wireKV) decode() (string, KV, error) {
+	k, err := base64.StdEncoding.DecodeString(w.Key)
+	if err != nil {
+		return "", KV{}, fmt.Errorf("bad key encoding: %w", err)
+	}
+	v, err := base64.StdEncoding.DecodeString(w.Value)
+	if err != nil {
+		return "", KV{}, fmt.Errorf("bad value encoding: %w", err)
+	}
+	return string(k), KV{Value: v, ModRevision: int64(w.ModRevision), Lease: int64(w.Lease)}, nil
+}
+
+// GetKeys reads several keys in one linearizable transaction, so that the values belong to
+// the same revision of the store. Keys that do not exist are absent from the result.
+func (c *Client) GetKeys(ctx context.Context, keys ...string) (map[string]KV, error) {
+	ops := make([]any, 0, len(keys))
+	for _, k := range keys {
+		ops = append(ops, map[string]any{"request_range": map[string]any{"key": b64([]byte(k)), "limit": "1"}})
+	}
+	reqBody, err := json.Marshal(map[string]any{"compare": []any{}, "success": ops})
+	if err != nil {
+		return nil, err
+	}
+	// Read-only, so it may go to another endpoint after a failure.
+	data, err := c.do(ctx, "/v3/kv/txn", reqBody, true)
+	if err != nil {
+		return nil, err
+	}
+	var r struct {
+		Succeeded bool `json:"succeeded"`
+		Responses []struct {
+			ResponseRange *struct {
+				KVs []wireKV `json:"kvs"`
+			} `json:"response_range"`
+		} `json:"responses"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return nil, fmt.Errorf("etcd txn read: bad response: %w", err)
+	}
+	if !r.Succeeded || len(r.Responses) != len(keys) {
+		return nil, fmt.Errorf("etcd txn read: %d responses for %d keys (succeeded %v)", len(r.Responses), len(keys), r.Succeeded)
+	}
+	out := make(map[string]KV, len(keys))
+	for i, key := range keys {
+		resp := r.Responses[i]
+		if resp.ResponseRange == nil {
+			return nil, fmt.Errorf("etcd txn read: response %d is not a range response", i)
+		}
+		for _, w := range resp.ResponseRange.KVs {
+			k, kv, err := w.decode()
+			if err != nil {
+				return nil, fmt.Errorf("etcd txn read: %w", err)
+			}
+			if k == key {
+				out[k] = kv
+			}
+		}
+	}
+	return out, nil
+}
+
+// LeaseTimeToLive returns how long the lease has left, as etcd's leader counts it, in whole
+// seconds rounded down; -1 when the lease has expired or does not exist.
+func (c *Client) LeaseTimeToLive(ctx context.Context, id int64) (int64, error) {
+	reqBody, err := json.Marshal(map[string]any{"ID": strconv.FormatInt(id, 10)})
+	if err != nil {
+		return 0, err
+	}
+	data, err := c.do(ctx, "/v3/lease/timetolive", reqBody, true)
+	var ae *apiError
+	if errors.As(err, &ae) && strings.Contains(ae.msg, "lease not found") {
+		// etcd's leader answers NotFound for a lease it has revoked.
+		return -1, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var r struct {
+		ID  jint `json:"ID"`
+		TTL jint `json:"TTL"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return 0, fmt.Errorf("etcd lease time-to-live: bad response: %w", err)
+	}
+	if r.TTL < 0 {
+		return -1, nil
+	}
+	return int64(r.TTL), nil
 }
 
 // Member is one cluster member.

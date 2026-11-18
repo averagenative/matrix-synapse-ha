@@ -43,6 +43,29 @@ type AutoStatus struct {
 	// PromotionWithheld explains, when no member holds the leader lock
 	// while a replica exists, that automatic promotion is being withheld.
 	PromotionWithheld string `json:"promotion_withheld,omitempty"`
+	// Lease is this data node's serving lease (D20).
+	Lease *LeaseStatus `json:"lease,omitempty"`
+	// Fence is the database watchdog (D21).
+	Fence *PostgresFenceStatus `json:"fence,omitempty"`
+	// PatroniConfig is the check of Patroni's dynamic configuration (D22).
+	PatroniConfig *PatroniConfigStatus `json:"patroni_config,omitempty"`
+}
+
+// LeaseStatus is the serving lease of a data node.
+type LeaseStatus struct {
+	// Epoch is the epoch the lease belongs to; 0 when there is none.
+	Epoch uint64 `json:"epoch"`
+	// Valid is whether Synapse may run under it now.
+	Valid bool `json:"valid"`
+	// Durations, as status renders them.
+	Length       string `json:"length"`
+	ConfirmedAgo string `json:"confirmed_ago,omitempty"`
+	// StopIn is how long until the agent begins to stop Synapse unless the
+	// record is confirmed again.
+	StopIn  string `json:"stop_in,omitempty"`
+	Revoked string `json:"revoked,omitempty"`
+	// WaitLeft is the rest of a claim's wait before Synapse may start.
+	WaitLeft string `json:"wait_left,omitempty"`
 }
 
 // AutoEpochStatus is a data node's epoch in auto mode.
@@ -78,8 +101,9 @@ type QuorumStatus struct {
 
 // LeaderRecordStatus is the leader record.
 type LeaderRecordStatus struct {
-	Node  string `json:"node"`
-	Epoch uint64 `json:"epoch"`
+	Node     string `json:"node"`
+	Epoch    uint64 `json:"epoch"`
+	Released bool   `json:"released,omitempty"`
 }
 
 // PatroniStatus is the local Patroni.
@@ -131,6 +155,10 @@ type autoFacts struct {
 	// lockKnown is set when it is known whether any member holds the lock.
 	lockKnown  bool
 	lockHolder string
+	// waitLeft is the rest of a claim's wait.
+	waitLeft time.Duration
+	// extra problems (Patroni's configuration).
+	extra []string
 }
 
 // autoProblems lists how the node, or the cluster as this node sees it, falls
@@ -155,6 +183,9 @@ func autoProblems(f autoFacts) []string {
 			add("this node holds the leader lock but its epoch is not confirmed in the store: %s", orDefault(f.epochWhy, "not checked yet"))
 		}
 		switch {
+		case leader && f.waitLeft > 0:
+			add("this node holds the leader lock and waits %s more for the previous leader's serving lease to end before it starts Synapse",
+				f.waitLeft.Round(time.Second))
 		case leader && !f.synRunning:
 			add("this node holds the leader lock but Synapse is not running")
 		case leader && !f.synHealthy:
@@ -168,7 +199,7 @@ func autoProblems(f autoFacts) []string {
 	if f.lockKnown && f.lockHolder == "" && (!f.quorumKnown || f.quorum.HasQuorum) {
 		add("no member holds the leader lock, so nothing serves the homeserver")
 	}
-	return out
+	return append(out, f.extra...)
 }
 
 // autoCachedFacts are the facts as the last tick left them, for the peer API.
@@ -264,7 +295,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		case recErr != nil:
 			as.LeaderRecordError = recErr.Error()
 		case recFound:
-			as.LeaderRecord = &LeaderRecordStatus{Node: rec.Node, Epoch: rec.Epoch}
+			as.LeaderRecord = &LeaderRecordStatus{Node: rec.Node, Epoch: rec.Epoch, Released: rec.Released}
 			if witness {
 				// A witness has no epoch of its own; show the cluster's.
 				n.Epoch = rec.Epoch
@@ -321,6 +352,9 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 			}
 		}
 		f.confirmed, f.epochWhy = t.confirmed, t.why
+		as.Lease, f.waitLeft = a.leaseStatus()
+		as.Fence = a.fenceStatus(view)
+		as.PatroniConfig, f.extra = a.patroniConfigStatus()
 		if pc != nil {
 			f.view = view
 			as.Patroni = patroniStatus(a.cfg.PatroniURL(), view, cl, clErr)
@@ -345,6 +379,30 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 	r.Warnings = a.warn.list()
 	r.Healthy = len(r.Problems) == 0
 	return r
+}
+
+// leaseStatus is the serving lease's part of status.
+func (a *Agent) leaseStatus() (*LeaseStatus, time.Duration) {
+	am := a.am
+	am.mu.Lock()
+	l := am.lease
+	am.mu.Unlock()
+	now, budget := a.now(), a.stopBudget()
+	ls := &LeaseStatus{Epoch: l.epoch, Length: a.cfg.Auto.ServeLease.String(), Revoked: l.revoked}
+	if l.epoch == 0 {
+		return ls, 0
+	}
+	over, _ := l.over(now, budget)
+	ls.Valid = !over
+	ls.ConfirmedAgo = now.Sub(l.confirmedAt).Round(100 * time.Millisecond).String()
+	if !over {
+		ls.StopIn = l.stopAt(budget).Sub(now).Round(100 * time.Millisecond).String()
+	}
+	w := l.waitLeft(now)
+	if w > 0 {
+		ls.WaitLeft = w.Round(100 * time.Millisecond).String()
+	}
+	return ls, w
 }
 
 // autoPeerStatus asks the peer agent for its state, as manual status does.

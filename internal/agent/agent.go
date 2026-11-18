@@ -465,9 +465,9 @@ func (a *Agent) peerClient() (PeerClient, *PeerInfo) {
 
 // PeerHandler serves the authenticated inter-agent API.
 func (a *Agent) PeerHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		a.peerSrv.Load().ServeHTTP(w, r)
-	})
+	// peerHandler also offers enrolment over TLS on a data node in
+	// automatic mode (api.TLSSplitter, see enroll.go).
+	return peerHandler{a}
 }
 
 // acquire takes the node for a reconcile tick or an operation, waiting at
@@ -509,7 +509,12 @@ func (a *Agent) release() {
 // agent leaves every container as it is: a healthy leader keeps serving.
 func (a *Agent) Run(ctx context.Context) error {
 	if a.am != nil {
-		// Auto and witness modes run their own loop (D11, D17).
+		// Auto and witness modes run their own loop (D11, D17), and next to
+		// it the etcd housekeeping (etcd_record.go).
+		hctx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); a.etcdHousekeeping(hctx) }()
+		defer func() { stop(); <-done }()
 		return a.runAuto(ctx)
 	}
 	ctx, cancel := context.WithCancel(ctx)

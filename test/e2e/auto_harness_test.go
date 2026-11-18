@@ -300,8 +300,10 @@ func (n *node) prepareAuto() {
 	}
 	if n.data {
 		p := parsed.Auto.Patroni
-		e.logf("%s: auto.patroni ttl %v, loop_wait %v, retry_timeout %v, poll %v; synapse.stop_timeout %v (margin %v)",
-			n, p.TTL, p.LoopWait, p.RetryTimeout, p.PollInterval, parsed.Synapse.StopTimeout, parsed.SynapseStopMargin())
+		e.logf("%s: auto.patroni ttl %v, loop_wait %v, retry_timeout %v, poll %v; synapse.stop_timeout %v; serve_lease %v "+
+			"(the agent rides out %v of unreadable etcd); fence_postgres %v",
+			n, p.TTL, p.LoopWait, p.RetryTimeout, p.PollInterval, parsed.Synapse.StopTimeout, parsed.Auto.ServeLease,
+			parsed.Auto.ServeLease-parsed.SynapseStopBudget(), parsed.Auto.FencePostgres)
 	}
 	if err := os.WriteFile(filepath.Join(n.dir, "config", "config.yaml"), cfg, 0o644); err != nil {
 		t.Fatal(err)
@@ -813,4 +815,19 @@ func (n *node) waitAutoCheck(timeout time.Duration, args []string, want ...strin
 	})
 	n.e.logf("%s: %s", n, last)
 	return last
+}
+
+// joinLineRE matches one join command that `synha auto init` and
+// `synha auto allow-enroll` print, for example
+// "  node-b: synha auto join --peer site-a.e2e:7480 --token 3f9a1c2e.8d... --ca-hash sha256:6b1f...".
+var joinLineRE = regexp.MustCompile(`(?m)^\s+(\S+): synha (?:auto join|witness init) --peer \S+ --token (\S+) --ca-hash (\S+)\s*$`)
+
+// parseJoinCommands returns the join token and CA pin printed for each
+// member, by node ID.
+func parseJoinCommands(out string) map[string][2]string {
+	got := map[string][2]string{}
+	for _, m := range joinLineRE.FindAllStringSubmatch(out, -1) {
+		got[m[1]] = [2]string{m[2], m[3]}
+	}
+	return got
 }

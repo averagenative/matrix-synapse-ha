@@ -46,6 +46,9 @@ const (
 	wAutoHandover  = "auto.handover"
 	wAutoPeer      = "auto.peer"
 	wAutoPGAccepts = "auto.postgres"
+	wAutoWait      = "auto.wait"
+	wAutoLease     = "auto.lease"
+	wAutoFence     = "auto.fence"
 )
 
 // warnings is the registry that feeds status.

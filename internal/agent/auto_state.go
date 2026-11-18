@@ -18,10 +18,16 @@ import (
 	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
 )
 
-// leaderRecord is the value of the leader key (D14).
+// leaderRecord is the value of the leader key (D14, D20).
 type leaderRecord struct {
 	Node  string `json:"node"`
 	Epoch uint64 `json:"epoch"`
+	// Released is set by the node the record names, by compare-and-swap,
+	// once its Synapse is confirmed stopped and no earlier holder's lease can
+	// still be running: no Synapse runs under this record or any before it,
+	// and none will until a new claim. A released epoch is over; its node
+	// serves again only under a new claim.
+	Released bool `json:"released,omitempty"`
 }
 
 // leaderKey is the key of the leader record.
@@ -43,20 +49,29 @@ func readLeaderRecord(ctx context.Context, ec EtcdClient, key string) (leaderRec
 	if !found {
 		return leaderRecord{}, 0, false, nil
 	}
+	rec, err := parseLeaderRecord(v)
+	return rec, rev, true, err
+}
+
+// parseLeaderRecord decodes a record; a value that is not one is errBadRecord.
+func parseLeaderRecord(v []byte) (leaderRecord, error) {
 	var rec leaderRecord
 	if err := json.Unmarshal(v, &rec); err != nil || rec.Node == "" || rec.Epoch == 0 {
 		s := string(v)
 		if len(s) > 80 {
 			s = s[:80] + "..."
 		}
-		return leaderRecord{}, rev, true, fmt.Errorf("%w: %q", errBadRecord, s)
+		return leaderRecord{}, fmt.Errorf("%w: %q", errBadRecord, s)
 	}
-	return rec, rev, true, nil
+	return rec, nil
 }
 
 func describeRecord(rec leaderRecord, found bool) string {
 	if !found || rec.Node == "" {
 		return "no record"
+	}
+	if rec.Released {
+		return fmt.Sprintf("%s at epoch %d, released", rec.Node, rec.Epoch)
 	}
 	return fmt.Sprintf("%s at epoch %d", rec.Node, rec.Epoch)
 }
@@ -72,8 +87,13 @@ type autoStateDisk struct {
 	// Highest is the highest epoch this node has seen in the store or tried
 	// to write. With Epoch it is the floor for the next claim, so that a
 	// wiped store cannot make the epoch go backwards.
-	Highest   uint64    `json:"highest_epoch"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Highest uint64 `json:"highest_epoch"`
+	// PostgresRestartPending is set while the watchdog (D21) has killed the
+	// Postgres container and not yet started it again: an engine kill
+	// disables the container's restart policy, so the agent starts it, also
+	// after an agent restart.
+	PostgresRestartPending bool      `json:"postgres_restart_pending,omitempty"`
+	UpdatedAt              time.Time `json:"updated_at"`
 }
 
 func loadAutoState(path, nodeID string) (autoStateDisk, error) {
@@ -121,8 +141,39 @@ type autoMode struct {
 	clusterErr error
 	clusterAt  time.Time
 	handover   handoverState
-	recordAt   time.Time
 	peerAt     time.Time
+
+	// procStart is when this agent process started (monotonic): a claim or a
+	// wait of an earlier process ended before procStart + lease + 2 s.
+	procStart time.Time
+	// store is the last read of the leader record and Patroni's lock.
+	store storeView
+	// lastYes is when the last explicit yes from Patroni was asked, and
+	// writableYes when Postgres last answered that it accepts writes.
+	lastYes, writableYes time.Time
+	lease                serveLease
+	// claims are the epochs this process wrote or adopted, with the time
+	// before which Synapse must not start under them.
+	claims map[uint64]time.Time
+	// pendingClaim is a claim whose outcome is unknown.
+	pendingClaim *pendingClaim
+	// released is the last epoch this process marked released.
+	released uint64
+	fence    pgFenceState
+	pcfg     patroniConfigState
+	// kick wakes the guard goroutine.
+	kick chan struct{}
+	// startMu is held across an engine start of Synapse, and taken by the
+	// guard before it stops Synapse at the end of a lease, so that a start
+	// in flight has returned before the stop.
+	startMu sync.Mutex
+	// fenceMu serialises the watchdog's checks and kills.
+	fenceMu sync.Mutex
+}
+
+type pendingClaim struct {
+	epoch    uint64
+	needWait bool
 }
 
 // autoTerm is one stretch of ticks in which Patroni reported this node the
@@ -153,9 +204,13 @@ type patroniView struct {
 	err       error
 	status    patroni.NodeStatus
 	holdsLock bool
-	leader    bool
-	role      string
-	why       string
+	// leader is an explicit yes: this node holds the lock as the running
+	// primary. no is an explicit no. Neither, with err set, is unknown: no
+	// answer about the lock (D23).
+	leader bool
+	no     bool
+	role   string
+	why    string
 }
 
 // floorLocked is the lowest epoch this node may claim above.
@@ -240,6 +295,8 @@ func prepareAuto(d Deps) (Deps, *autoMode) {
 		etcd:    d.Etcd,
 		role:    autoRoleUnknown,
 		why:     "Patroni has not been asked yet",
+		claims:  map[uint64]time.Time{},
+		kick:    make(chan struct{}, 1),
 	}
 	if am.witness {
 		am.role, am.why = autoRoleWitness, ""
@@ -257,6 +314,7 @@ func prepareAuto(d Deps) (Deps, *autoMode) {
 
 // autoStart runs at the end of NewWithDeps.
 func (a *Agent) autoStart() {
+	a.am.procStart = a.now()
 	if err := a.am.diskErr; err != nil {
 		a.log.Error("auto-mode state file unusable", "error", err)
 		a.warn.set(wAutoState, "the auto-mode state file is unusable, so the epoch floor it held is not known: "+err.Error())

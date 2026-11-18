@@ -7,6 +7,7 @@ import (
 
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
 	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
+	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
 )
 
 // Ports inside the Patroni container.
@@ -68,9 +69,46 @@ func PatroniConfig(cfg config.Config, s Secrets) (patroni.Config, error) {
 		RetryTimeout:         int(p.RetryTimeout.Seconds()),
 		MaximumLagOnFailover: p.MaximumLagOnFailover,
 		SynchronousMode:      cfg.Replication.Synchronous,
-		Watchdog:             false,
+		WatchdogMode:         p.Watchdog,
+	}
+	params, err := ClusterParameters(cfg)
+	if err != nil {
+		return patroni.Config{}, err
+	}
+	pc.Parameters = params
+	// Manual mode's slots: the standby of a cluster that moves from manual
+	// mode keeps streaming from its slot until it is converted, and Patroni
+	// would drop the slot as unknown (slots.py, _drop_incorrect_slots).
+	// `synha auto finish-migration` drops them once both nodes run Patroni.
+	for _, m := range cfg.Auto.Members {
+		if m.Role == config.RoleData {
+			pc.IgnoreSlots = append(pc.IgnoreSlots, postgres.SlotName(m.NodeID))
+		}
 	}
 	return pc, pc.Validate()
+}
+
+// ClusterParameters returns the Postgres parameters patroni.yml carries on
+// this node, lowest precedence first: replication.max_slot_wal_keep_size,
+// then the values `synha auto bootstrap adopt` read from the running primary
+// (adopted-parameters.yaml, on the adopting node only), then
+// auto.patroni.parameters.
+func ClusterParameters(cfg config.Config) (map[string]string, error) {
+	out := map[string]string{}
+	if v := cfg.Replication.MaxSlotWALKeepSize; v != "" {
+		out["max_slot_wal_keep_size"] = v
+	}
+	adopted, err := LoadAdopted(cfg.Auto.Dir)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range adopted.Parameters {
+		out[k] = v
+	}
+	for k, v := range cfg.Auto.Patroni.Parameters {
+		out[k] = v
+	}
+	return out, nil
 }
 
 // RenderPatroni returns the patroni.yml contents for this data node.

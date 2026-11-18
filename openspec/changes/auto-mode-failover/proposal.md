@@ -9,7 +9,7 @@ Manual mode needs a person awake to fail over. With a third, data-less witness n
 - Add a witness role: a node that runs only etcd and a minimal agent, holds no Synapse data, and can never become leader.
 - Add auto-mode fencing: Synapse stops when the node loses the leader lock or contact with the quorum, within the lock's time-to-live.
 - Add Synapse-failure handling: when Synapse cannot be kept healthy on the leader while the standby is healthy, hand leadership over.
-- Add CLI: `synha witness init`, `synha enable-auto` (migrate a manual-mode cluster), and auto-mode behaviour for `switchover`, `promote`, `rejoin` and `status`.
+- Add CLI: `synha auto init`, `auto join`, `witness init` (TLS enrolment with a pinned CA and one-time join tokens), `auto check`, `auto bootstrap` (designates the node that creates or adopts the cluster), a per-node migration of a manual-mode cluster (`auto bootstrap adopt`, `auto finish-migration`; this replaces the planned `enable-auto`), repair commands (`auto render`, `renew`, `allow-enroll`, `member replace|rejoin|remove`), and auto-mode behaviour for `switchover`, `promote`, `rejoin` and `status`.
 - Add a Postgres-with-Patroni image, etcd and witness Compose files, and chaos scenarios for three sites.
 - Depends on `manual-mode-failover` and `chaos-harness`. Works with either traffic backend.
 

@@ -1,15 +1,17 @@
 ## 1. Images and deployment files
 
-- [ ] 1.1 Build the Postgres-with-Patroni image per supported Postgres major, and publish it in CI
-- [ ] 1.2 Write the etcd Compose service with WAN-tuned timeouts and TLS
-- [ ] 1.3 Write the witness compose file (etcd and minimal agent only), verified on Docker and on rootless Podman
-- [ ] 1.4 Write the Patroni configuration template (lock timing, lag limit, synchronous option, watchdog, `C` collation bootstrap)
+- [x] 1.1a Build the Postgres-with-Patroni image on the operator's own Postgres image (`make image-patroni`, built in CI)
+- [ ] 1.1b Publish the Patroni image from CI (`images.yml` does not publish it yet)
+- [x] 1.2 Write the etcd Compose service with WAN-tuned timeouts and TLS
+- [x] 1.3a Write the witness compose file (etcd and minimal agent only)
+- [ ] 1.3b Verify the witness on Docker and on rootless Podman
+- [x] 1.4 Write the Patroni configuration template (lock timing, lag limit, synchronous option, watchdog, `C` collation bootstrap)
 
 ## 2. Coordination store
 
-- [ ] 2.1 Implement certificate issuance for etcd peers and clients at cluster setup, distributed through `join` and `witness init`
-- [ ] 2.2 Implement the etcd client wrapper: member health, quorum state, and the compare-and-swap epoch key
-- [ ] 2.3 Tests for epoch increment under concurrent callers
+- [x] 2.1 Implement certificate issuance for etcd peers and clients at cluster setup, distributed through `join` and `witness init`
+- [x] 2.2 Implement the etcd client wrapper: member health, quorum state, and the compare-and-swap epoch key
+- [ ] 2.3 Tests for epoch increment under concurrent callers (in the etcd integration test, not yet run; see 9.9)
 
 ## 3. Patroni leadership provider
 
@@ -34,12 +36,12 @@
 
 ## 6. CLI
 
-- [ ] 6.1 `synha witness init` with reachability checks and the placement warning
-- [ ] 6.2 `synha init --mode auto` and `join` for auto-mode clusters
-- [ ] 6.3 `synha enable-auto`: preflight, etcd bring-up, epoch seed, convert standby, convert leader, switch providers; resumable
-- [ ] 6.4 Import existing non-default Postgres settings into Patroni's configuration during migration and list what was not carried over
-- [ ] 6.5 Auto-mode paths for `switchover`, `promote` and `rejoin`
-- [ ] 6.6 Extend `status` with coordination members, quorum, lock holder, lock timing and watchdog
+- [x] 6.1 `synha witness init` with reachability checks and the placement warning
+- [x] 6.2 `synha auto init`, `synha auto join` and `synha witness init`: pinned TLS enrolment (the CA pin that `auto init` prints) and one-time, per-node join tokens; `auto allow-enroll` mints new tokens; `auto bootstrap new` designates the node that creates a new cluster
+- [x] 6.3 Migration as a per-node procedure instead of `enable-auto`: `auto bootstrap adopt` (checks the running primary, designates it), `auto check`, then `auto finish-migration`; documented in the README with a way back
+- [x] 6.4 Settings carried over by `auto bootstrap adopt` (Postgres command-line options, written to `adopted-parameters.yaml`) and listed in its output; manual mode's slots ignored until `finish-migration`
+- [x] 6.5 Auto-mode paths for `switchover`, `promote` and `rejoin`
+- [x] 6.6 Extend `status` with coordination members, quorum, lock holder, lock timing and watchdog
 
 ## 7. Chaos scenarios (three sites)
 
@@ -51,12 +53,26 @@
 - [ ] 7.6 Link latency and loss without failure: assert no leader flapping
 - [ ] 7.7 Standby lagging beyond the limit when the leader dies, then operator `promote`
 - [ ] 7.8 Persistent Synapse failure on the leader triggers handover
-- [ ] 7.9 `enable-auto` migration under workload, including interruption and resume
+- [ ] 7.9 Per-node migration under workload (`auto bootstrap adopt`, convert the leader, convert the standby, `auto finish-migration`), including a missed designation and the way back
 - [ ] 7.10 Add the auto-mode scenarios to the spec-to-scenario mapping check
 
 ## 8. Documentation
 
-- [ ] 8.1 Three-site quickstart using a home server, a VPS and a witness VPS, including witness placement
+- [x] 8.1 Three-site quickstart using a home server, a VPS and a witness VPS, including witness placement
 - [ ] 8.2 How auto mode decides, what each timing setting does, and how to tune for a poor link
-- [ ] 8.3 Runbooks: migrate manual to auto, roll back auto to manual, replace the witness, recover from lost quorum
+- [x] 8.3 Runbooks: migrate manual to auto and roll back (README), replace the witness, recover from lost quorum (`docs/auto-runbooks.md`)
 - [ ] 8.4 Update the failure-modes table for auto mode
+
+## 9. Setup hardening (second review)
+
+- [x] 9.1 Start guard in the Patroni image: only a designated node creates or adopts the cluster (D25)
+- [x] 9.2 Enrolment over TLS with a pinned CA and one-time, per-node join tokens; settings compared at enrolment (D26)
+- [x] 9.3 Migration carry-over of Patroni command-line settings, `ignore_slots` for manual mode's slots, refusal of md5 password roles, SCRAM verifiers computed in synha (D27)
+- [x] 9.4 etcd compaction and quota, `existing` cluster state, `auto member replace`, `rejoin` and `remove`, certificate directory mount (D28)
+- [x] 9.5 `auto render`, `auto renew` and `auto init --force` semantics (D29)
+- [x] 9.6 `auto check` and `status` additions: member list, cluster ID, alarms, database size, clocks, versions, files, roles, slots, certificate expiry (D30)
+- [x] 9.7 Runbooks for automatic mode (`docs/auto-runbooks.md`)
+- [x] 9.8 `SECURITY.md` and `CONTRIBUTING.md`
+- [ ] 9.9 Run the guard integration test (`internal/patroni/guard_integration_test.go`) and the etcd integration test against containers
+- [ ] 9.10 An end-to-end run of the migration procedure
+- [ ] 9.11 etcd role-based access control (not built; documented as a known limit)

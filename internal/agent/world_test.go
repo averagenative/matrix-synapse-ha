@@ -556,6 +556,8 @@ func (s *syncBuffer) String() string {
 type recEngine struct {
 	*enginetest.Fake
 	n *node
+	// hook runs after a successful lifecycle call, before it is recorded.
+	hook func(id, verb string)
 }
 
 func (e *recEngine) Find(ctx context.Context, ref engine.Ref) (engine.Container, error) {
@@ -590,6 +592,9 @@ func (e *recEngine) lifecycle(id, verb string, f func() error) error {
 		return err
 	}
 	err := f()
+	if err == nil && e.hook != nil {
+		e.hook(id, verb)
+	}
 	e.n.w.record(e.n.id, op)
 	return err
 }
@@ -751,6 +756,12 @@ type fakePG struct {
 	hold        bool
 	prereqs     postgres.Prereqs
 	rewindFails bool
+	// probes counts one-shot probes; probeState, when set, is what they find.
+	probes     int
+	probeState postgres.Recovery
+	// held is the reason queries are held (auto mode's Hold), "" when not.
+	held  string
+	holds []string
 }
 
 var _ Postgres = (*fakePG)(nil)
@@ -902,6 +913,23 @@ func (p *fakePG) Writable(context.Context) (bool, error) {
 	}
 	defer p.leave()
 	return p.running && p.primary, nil
+}
+
+func (p *fakePG) ProbeRecovery(context.Context) (postgres.Recovery, string, error) {
+	if err := p.enter("pg.probe"); err != nil {
+		return postgres.RecoveryUnknown, "", err
+	}
+	defer p.leave()
+	p.probes++
+	switch {
+	case p.probeState != "":
+		return p.probeState, "set by the test", nil
+	case !p.running:
+		return postgres.RecoveryNoServer, "no server", nil
+	case p.primary:
+		return postgres.RecoveryPrimary, "pg_is_in_recovery() is false", nil
+	}
+	return postgres.RecoveryReplica, "pg_is_in_recovery() is true", nil
 }
 
 func (p *fakePG) InRecovery(context.Context) (bool, error) {

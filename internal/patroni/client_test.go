@@ -271,7 +271,114 @@ func TestContextCancelAndDefaultTimeout(t *testing.T) {
 	if _, err := c.Status(ctx); err == nil {
 		t.Fatal("want error on cancelled context")
 	}
-	if c.httpClient().Timeout != defaultTimeout {
-		t.Errorf("default timeout %v", c.httpClient().Timeout)
+	// No overall client timeout: a POST /switchover takes up to 2 x max(10 s, loop_wait), and
+	// the caller's context bounds it.
+	if c.httpClient().Timeout != 0 {
+		t.Errorf("the HTTP client caps every request at %v", c.httpClient().Timeout)
+	}
+}
+
+func TestLeaderCarriesStatusWithEitherAnswer(t *testing.T) {
+	code, body := http.StatusOK, primaryBody
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/leader" || r.Method != http.MethodGet {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(body))
+	})
+	ctx := context.Background()
+	a, err := c.Leader(ctx)
+	if err != nil || !a.Holds || !a.Status.IsPrimary() || a.Status.Name != "patroni1" || a.Status.State != "running" {
+		t.Fatalf("200: %+v %v", a, err)
+	}
+	code, body = http.StatusServiceUnavailable, replicaBody
+	a, err = c.Leader(ctx)
+	if err != nil || a.Holds || a.Status.Role != "replica" || !a.Status.ClusterUnlocked {
+		t.Fatalf("503: %+v %v", a, err)
+	}
+	code, body = http.StatusServiceUnavailable, `{"state":"stopped","role":"demoted","watchdog_failed":true,"patroni":{"name":"p","scope":"s"}}`
+	a, err = c.Leader(ctx)
+	if err != nil || a.Holds || a.Status.State != "stopped" || !a.Status.WatchdogFailed {
+		t.Fatalf("503 stopped: %+v %v", a, err)
+	}
+	for _, tc := range []struct {
+		code int
+		body string
+	}{
+		{http.StatusServiceUnavailable, "<html>proxy error</html>"},
+		{http.StatusServiceUnavailable, `{}`},
+		{http.StatusInternalServerError, primaryBody},
+		{http.StatusUnauthorized, `{"state":"running","patroni":{"name":"p"}}`},
+	} {
+		code, body = tc.code, tc.body
+		if a, err := c.Leader(ctx); err == nil {
+			t.Errorf("HTTP %d %q: no error, %+v", tc.code, tc.body, a)
+		}
+	}
+}
+
+func TestDynamicConfig(t *testing.T) {
+	var patched []byte
+	var patchAuth bool
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/config":
+			_, _ = w.Write([]byte(`{"ttl":30,"loop_wait":"10","retry_timeout":10,"maximum_lag_on_failover":16777216,` +
+				`"synchronous_mode":"on","pause":true,"postgresql":{"use_pg_rewind":true}}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/config":
+			_, patchAuth, _ = func() (string, bool, string) { u, p, ok := r.BasicAuth(); return u, ok, p }()
+			b := make([]byte, 1024)
+			n, _ := r.Body.Read(b)
+			patched = b[:n]
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	dc, err := c.Config(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := DynamicConfig{TTL: 30, LoopWait: 10, RetryTimeout: 10, MaximumLagOnFailover: 16777216, SynchronousMode: true, Paused: true}
+	if dc.TTL != want.TTL || dc.LoopWait != want.LoopWait || dc.RetryTimeout != want.RetryTimeout ||
+		dc.MaximumLagOnFailover != want.MaximumLagOnFailover || !dc.SynchronousMode || !dc.Paused || len(dc.Missing) != 0 {
+		t.Fatalf("got %+v", dc)
+	}
+	c.Username, c.Password = "u", "p"
+	if err := c.PatchConfig(context.Background(), map[string]any{"ttl": 45}); err != nil {
+		t.Fatal(err)
+	}
+	if string(patched) != `{"ttl":45}` || !patchAuth {
+		t.Fatalf("patch body %q auth %v", patched, patchAuth)
+	}
+}
+
+func TestDynamicConfigMissingFields(t *testing.T) {
+	c := newClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"ttl":30}`)) })
+	dc, err := c.Config(context.Background())
+	if err != nil || len(dc.Missing) != 4 || dc.Paused {
+		t.Fatalf("got %+v %v", dc, err)
+	}
+	c = newClient(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })
+	if _, err := c.Config(context.Background()); err == nil {
+		t.Fatal("502 must be an error")
+	}
+}
+
+func TestReinitialize(t *testing.T) {
+	var got string
+	c := newClient(t, func(w http.ResponseWriter, r *http.Request) {
+		b := make([]byte, 256)
+		n, _ := r.Body.Read(b)
+		got = r.Method + " " + r.URL.Path + " " + string(b[:n])
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("I am the leader, can not reinitialize"))
+	})
+	err := c.Reinitialize(context.Background(), true)
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Status != 503 || got != `POST /reinitialize {"force":true}` {
+		t.Fatalf("err %v, request %q", err, got)
 	}
 }

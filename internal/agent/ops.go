@@ -523,6 +523,9 @@ var ErrResumed = errors.New("the old leader resumed")
 // no return a failure restores Synapse here; after it, the node never
 // serves again on its own and the operator recovers with promote.
 func (a *Agent) Switchover(ctx context.Context, _ SwitchoverRequest) (SwitchoverResult, error) {
+	if a.am != nil && !a.am.witness {
+		return a.autoSwitchover(ctx)
+	}
 	if err := a.refuseInAutoMode(RouteSwitchover); err != nil {
 		return SwitchoverResult{}, err
 	}
@@ -752,6 +755,9 @@ func (a *Agent) confirmSilent(ctx context.Context, o observation) observation {
 }
 
 func (a *Agent) Promote(ctx context.Context, req PromoteRequest) (PromoteResult, error) {
+	if a.am != nil && !a.am.witness {
+		return a.autoPromote(ctx, req)
+	}
 	if err := a.refuseInAutoMode(RoutePromote); err != nil {
 		return PromoteResult{}, err
 	}
@@ -1071,6 +1077,9 @@ type RejoinResult struct {
 // Rejoin makes this non-leader node a streaming standby of the current
 // leader, discarding local changes the leader does not have.
 func (a *Agent) Rejoin(ctx context.Context, req RejoinRequest) (RejoinResult, error) {
+	if a.am != nil && !a.am.witness {
+		return a.autoRejoin(ctx, req)
+	}
 	if err := a.refuseInAutoMode(RouteRejoin); err != nil {
 		return RejoinResult{}, err
 	}

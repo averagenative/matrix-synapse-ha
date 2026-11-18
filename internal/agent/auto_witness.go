@@ -129,6 +129,9 @@ func (noPostgres) ApplyPrereqs(context.Context, postgres.Prereqs) (bool, error) 
 	return false, errWitness
 }
 func (noPostgres) EnsureReplicationRole(context.Context) error { return errWitness }
+func (noPostgres) ProbeRecovery(context.Context) (postgres.Recovery, string, error) {
+	return postgres.RecoveryUnknown, "", errWitness
+}
 
 type noTraffic struct{}
 

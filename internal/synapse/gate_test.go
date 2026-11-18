@@ -299,3 +299,91 @@ func TestStartFailureIsReported(t *testing.T) {
 		t.Errorf("status = %+v", st)
 	}
 }
+
+type blockingHealth struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *blockingHealth) Check(ctx context.Context) error {
+	close(h.entered)
+	select {
+	case <-h.release:
+	case <-ctx.Done():
+	}
+	return nil
+}
+
+// Status answers while a Reconcile is blocked in a health check.
+func TestStatusDoesNotWaitForReconcile(t *testing.T) {
+	f := newFixture(t, engine.Container{Running: true})
+	h := &blockingHealth{entered: make(chan struct{}), release: make(chan struct{})}
+	f.gate.health = h
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = f.gate.Reconcile(context.Background(), allowed)
+	}()
+	<-h.entered
+	got := make(chan Status, 1)
+	go func() { got <- f.gate.Status() }()
+	select {
+	case <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Status waited for the Reconcile in progress")
+	}
+	close(h.release)
+	<-done
+}
+
+func TestStartGuard(t *testing.T) {
+	t.Run("refusal keeps Synapse down", func(t *testing.T) {
+		f := newFixture(t, engine.Container{})
+		c := allowed
+		c.StartGuard = func(context.Context) (context.Context, func(), error) {
+			return nil, nil, errors.New("the lease ends too soon")
+		}
+		st, err := f.gate.Reconcile(context.Background(), c)
+		if !errors.Is(err, ErrStartRefused) || f.eng.Running("synapse") || st.Running || st.Reason != "start refused" {
+			t.Fatalf("err %v, running %v, status %+v", err, f.eng.Running("synapse"), st)
+		}
+	})
+	t.Run("start runs under the guard", func(t *testing.T) {
+		f := newFixture(t, engine.Container{})
+		var released bool
+		c := allowed
+		c.StartGuard = func(ctx context.Context) (context.Context, func(), error) {
+			return ctx, func() { released = true }, nil
+		}
+		if st := f.reconcile(t, c); !st.Running || !f.eng.Running("synapse") || !released {
+			t.Fatalf("status %+v, released %v", st, released)
+		}
+	})
+	t.Run("a restart is guarded too", func(t *testing.T) {
+		f := newFixture(t, engine.Container{Running: true})
+		f.health.err = errors.New("down")
+		f.clock.advance(2 * time.Minute)
+		calls := 0
+		c := allowed
+		c.StartGuard = func(context.Context) (context.Context, func(), error) {
+			calls++
+			return nil, nil, errors.New("not any more")
+		}
+		for i := 0; i < 3; i++ {
+			f.clock.advance(11 * time.Second)
+			_, _ = f.gate.Reconcile(context.Background(), c)
+		}
+		if calls != 1 || f.eng.Running("synapse") {
+			t.Fatalf("guard calls %d, running %v", calls, f.eng.Running("synapse"))
+		}
+	})
+}
+
+func TestMarkStopped(t *testing.T) {
+	f := newFixture(t, engine.Container{Running: true})
+	f.reconcile(t, allowed)
+	f.gate.MarkStopped("stopped by the serving lease")
+	if st := f.gate.Status(); st.Running || st.Healthy || st.Reason != "stopped by the serving lease" {
+		t.Fatalf("status %+v", st)
+	}
+}

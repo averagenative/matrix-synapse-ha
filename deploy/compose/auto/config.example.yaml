@@ -71,7 +71,9 @@ auto:
     # these values). The other side can take the lock only once ttl has passed
     # since that renewal, and later when the lost node was also etcd's leader:
     # etcd then elects a new leader and gives the lock a full ttl again. With
-    # these values a failover took 30 to 50 seconds in the end-to-end test.
+    # these values, after a power cut of the leader site in the end-to-end
+    # test, the other node's Postgres was writable after 38 to 51 seconds and
+    # Synapse served there about 25 seconds later (auto.serve_lease below).
     ttl: 30s
     loop_wait: 10s
     retry_timeout: 10s
@@ -82,13 +84,44 @@ auto:
     # Hand leadership to the other data node when Synapse stays unhealthy here
     # after this many restarts. 0 turns it off.
     handover_after_restarts: 3
+    # Patroni's own watchdog: off, automatic (use /dev/watchdog when Patroni
+    # can open it) or required (Patroni does not lead without one). The
+    # postgres container needs the device passed in, which rootless Podman
+    # cannot do without extra setup.
+    watchdog: "off"
+    # Postgres parameters for the whole cluster, as strings in Postgres
+    # syntax. They go into patroni.yml: into the dynamic configuration Patroni
+    # writes to etcd when it creates the cluster and, except the ones Patroni
+    # passes on the command line (max_connections, max_worker_processes,
+    # wal_level and the like), into the local parameters. Both data nodes must
+    # list the same values. When a manual-mode cluster moves to Patroni,
+    # `synha auto bootstrap adopt` carries over the values the leader runs with;
+    # an entry here wins over those.
+    # parameters:
+    #   max_connections: "200"
+    #   shared_buffers: "1GB"
+  # How long one confirmation of the leader record in etcd lets Synapse run.
+  # A leader that cannot confirm it again (etcd unreadable from its agent)
+  # stops Synapse before the lease ends; a node that takes over from a leader
+  # that did not hand over waits this long plus 2s before it starts Synapse.
+  # A planned switchover does not wait. Keep serve_lease - stop_timeout - 2s
+  # above etcd's worst-case leader election (2 x its 5s election timeout), or
+  # losing etcd's leader stops Synapse.
+  serve_lease: 20s
+  # The agent kills the local Postgres container (and starts it again) when
+  # Patroni's leader lock has passed to the other node, or is about to
+  # expire, while this database may still accept writes: a frozen or hung
+  # Patroni would otherwise leave it writable.
+  fence_postgres: true
 
 synapse:
   container: synapse            # container_name in compose.yaml
   health_url: http://synapse:8008/health
-  # Must be shorter than auto.patroni.ttl - loop_wait - retry_timeout (10s with
-  # the values above): Synapse has to be stopped before the leader lock can
-  # expire for the other side.
+  # Rounded up to a whole second, plus 4s, it must be shorter than
+  # auto.serve_lease (20s above): a leader begins to stop Synapse this long
+  # plus 2s before its lease ends. What is left of the lease (here 13s) is
+  # how long the agent rides out etcd being unreadable before it stops
+  # Synapse; a shorter stop_timeout or a longer lease leaves more.
   stop_timeout: 5s
   health_interval: 10s
   health_failures: 3
@@ -111,6 +144,8 @@ replication:
   # protects committed data on failover but stops writes while the standby is
   # down.
   synchronous: false
+  # Caps the WAL a replication slot may hold for a standby that cannot
+  # stream. Rendered into Patroni's parameters.
   max_slot_wal_keep_size: 8GB
   switchover_max_lag_bytes: 16777216
 

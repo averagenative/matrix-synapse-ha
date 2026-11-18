@@ -51,3 +51,30 @@ Give it a stop grace period of at least 30 seconds so Patroni can shut Postgres 
 
 The REST API listens where `restapi.listen` says (conventionally 8008). Patroni on the other node and the
 `synha` agent both talk to it, so publish it only on the container network.
+
+## Start guard
+
+The entrypoint does not start Patroni directly. It runs the start guard (`synha-guard.py`) first. The guard
+decides whether Patroni may start on this node, and then replaces itself with Patroni.
+
+The guard reads two things from etcd, over TLS, in one linearizable read: Patroni's `initialize` key and the
+designation at `/synha/<cluster>/bootstrap`. Then it applies these rules:
+
+- etcd holds a cluster: Patroni starts if the data directory is empty (Patroni clones it from the leader) or
+  belongs to that same database. A data directory of another database waits.
+- etcd holds no cluster: Patroni starts only on the node that an operator designated, and only with the data
+  the designation expects. Every other node waits.
+- etcd cannot be read: the guard waits.
+
+A node that waits does not exit, so the engine does not restart it in a loop. The container stays up and logs
+lines that start with `synha-guard:`, which say why it waits. Read them with `compose logs postgres`.
+
+Designate a node with `synha auto bootstrap new` (an empty data directory, for a new cluster),
+`synha auto bootstrap adopt` (a running primary, for a migration from manual mode) or
+`synha auto bootstrap restore --sysid ID` (after etcd lost its data). A designation expires, by default after
+one hour.
+
+Before the guard starts Patroni on an existing data directory, it removes `synchronous_standby_names` and
+`max_slot_wal_keep_size` from `postgresql.auto.conf`. Patroni manages both, and a value in that file would
+override it. A leftover `synchronous_standby_names` from manual mode names a standby that no longer exists, and
+every commit would wait.

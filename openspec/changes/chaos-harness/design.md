@@ -53,6 +53,45 @@ The harness uses the same `engine` package as the agent and runs on Docker, on P
 ### D10. A harness run must not exhaust the machine
 A runaway run has hard-locked a development machine, and Podman keeps exec helper processes for five minutes after each exec. The harness therefore keeps its exec count low (persistent sessions), runs a watchdog that samples process count and free memory and aborts with a full teardown when a limit is crossed, enforces an overall deadline, refuses to start when memory is short, and is run locally under `systemd-run` limits where available. This is built before more scenarios are added.
 
+### D11. Automatic mode: degraded and repair scenarios (specified, to build after the safety core)
+These cover the setup and repair paths of `auto-mode-failover` (D25 to D30 there). Each runs on the three-site auto harness with the background workload and the invariant monitor, and each ends with the monitor's single-writer assertion and `synha auto check` passing on all three nodes. "Leader" is node-a after bring-up unless said otherwise. Commands are the harness's `synha`, `compose` and engine helpers on the named node.
+
+1. **An etcd member loses its data.**
+   - Fault: on node-b `compose stop etcd`, `compose rm -f etcd`, remove the volume `<project>_etcd-data`, `compose up -d etcd`.
+   - Expected: node-b's etcd refuses to start (its state is sealed: existing with an initial cluster of itself alone, so it finds no peer to fetch the cluster from) and does not join under its old ID; quorum stays 2 of 3; node-a's Synapse keeps serving at the same epoch; `auto check` on node-a warns that node-b's member is unreachable and that the cluster cannot lose another member.
+   - Repair: node-a `synha auto member replace node-b`; node-b `synha auto member rejoin --yes`, then `compose up -d --force-recreate etcd`.
+   - Assert: `auto check` 3 of 3 and no FAIL on all nodes; the member list has node-b under a new member ID; node-b's `etcd-state.yaml` names `/etcd-data/gen-1` and is sealed again after the agent's housekeeping round; no Synapse stop on node-a and no epoch change during the whole scenario. Variant: the member that is etcd's leader loses its data.
+2. **etcd NOSPACE.**
+   - Fault: activate the alarm through the maintenance API with a member's certificate (`POST /v3/maintenance/alarm` with `{"action":"ACTIVATE","memberID":"<id>","alarm":"NOSPACE"}`), or, for the real path, append `ETCD_QUOTA_BACKEND_BYTES=16777216` to every member's `etcd.env`, recreate the three etcd containers one at a time, and fill the keyspace with a key writer.
+   - Expected: `synha status` on every node reports the alarm as a problem and exits 1; `auto check` FAILs on `etcd alarms`. The leader keeps serving: the agent's lease reads are reads, and Patroni's lock lives on a lease keepalive, which etcd 3.5 does not check against the quota (to be confirmed here: Patroni's member and status writes fail, and if Patroni demotes on them the scenario records that and the expectation changes). No failover can happen: a planned switchover attempted during the alarm is refused or does not move the lock, and Synapse keeps serving on node-a.
+   - Repair: the runbook "etcd is out of space": `etcdctl compact`, `defrag` one member at a time, `alarm disarm`.
+   - Assert: `auto check` without alarm; a planned switchover afterwards moves the leader (failover works again); single writer throughout.
+3. **A replica falls too far behind (WAL removed).**
+   - Fault: bring up with `replication.max_slot_wal_keep_size: 32MB` and `auto.patroni.parameters: {wal_keep_size: "16MB"}`; stop node-b's Postgres container; write about 200 MB of WAL on node-a (inserts plus `pg_switch_wal()` and two `CHECKPOINT`s); start node-b's Postgres.
+   - Expected: the leader's slot for node-b is invalidated (`wal_status` lost) and Patroni recreates it; node-b's Postgres logs "requested WAL segment ... has already been removed" and does not stream; `synha status` on node-b shows it not streaming, and `auto check` reports the lost slot while it exists; node-a keeps serving.
+   - Repair: node-b `synha rejoin` (confirm).
+   - Assert: node-b streams again with the leader's row count; no Synapse start on node-b.
+4. **The leader's disk fills with WAL.**
+   - Fault: before bring-up, create node-a's `<project>_postgres-data` volume size-limited (tmpfs or a loop device, 1 GB), then fill it from Postgres (large inserts) until Postgres fails with "No space left on device".
+   - Expected: Postgres on node-a stops; Patroni reports it not running, so the agent stops Synapse at once (an explicit no); Patroni hands the lock to node-b only after `primary_start_timeout` (300 s by default) and only if node-b's lag is within `maximum_lag_on_failover`; node-b's agent waits the serving lease before it starts Synapse. The scenario declares and asserts these bounds.
+   - Repair: free space on node-a (drop the filler, or enlarge the volume), then node-a rejoins as a replica (pg_rewind; `synha rejoin` if rewind is not possible).
+   - Assert: single writer throughout; every message acknowledged before the fault is on the new leader; node-a streams afterwards.
+5. **A certificate near expiry, and an expired one.**
+   - Fault: from the issuing node's CA key, the harness issues node-b a certificate with the same names valid for 20 days (FAIL) or 60 days (warn), or one whose NotAfter has passed, and writes it as node-b's `node.crt` and its copies in `etcd/` and `patroni/tls/`.
+   - Expected: near expiry: `auto check` on node-b FAILs (20 days) or warns (60 days) on certificate validity, and `status` shows a certificate warning; the cluster keeps working. Expired: node-b's etcd connections fail, quorum drops to 2 of 3, `auto check` FAILs with EXPIRED; the leader keeps serving.
+   - Repair: on the issuer `synha auto allow-enroll node-b`, on node-b the printed `synha auto join`, `compose restart synha`; then the runbook's rolling Patroni restart (standby, `synha switchover`, the other).
+   - Assert: etcd on node-b presents the new certificate serial to a fresh TLS connection without being restarted (directory mount); `auto check` passes; Synapse was stopped only for the planned switchover; single writer throughout.
+6. **The standby is converted first during a migration.**
+   - Fault: bring up a manual-mode pair with the manual harness, follow the README migration through step 3, then convert S's Postgres to the Patroni image before L's (step 5 before step 4).
+   - Expected: S's start guard waits and logs "no node is designated"; etcd holds no `initialize` key; L's manual Synapse keeps serving; there is never a second writable Postgres.
+   - Repair: none needed: run step 4 on L (`synha auto bootstrap adopt`, then the conversion).
+   - Assert: `initialize` appears with L's system identifier only after L's adopt; S's guard then starts Patroni by itself and S streams; every message acknowledged before and during the migration is on both nodes; `auto finish-migration` drops the manual slots.
+7. **etcd loses all its data.**
+   - Fault: on all three nodes stop etcd, remove the containers and their volumes, then follow the runbook "Restore after losing etcd entirely" up to the restart of etcd.
+   - Expected: Patroni on the leader demotes when it loses etcd; Synapse stops within the serving lease; the replica's Patroni exits through Patroni's own check and waits in the guard; after `compose restart postgres`, both guards log their data directory's system identifier and checkpoint, and nobody starts Patroni.
+   - Repair: `synha auto bootstrap restore --sysid <id> --yes` on the node that led last.
+   - Assert: that node becomes the leader at an epoch above the one before the loss; every message acknowledged before the loss is there; the other node rejoins and streams; single writer throughout; a second `bootstrap restore` is refused once the cluster exists.
+
 ## Risks / Trade-offs
 
 - **Flaky tests from timing on shared CI runners** → Scenarios wait on observed conditions with generous timeouts, never fixed sleeps; invariant checks are timing-independent.

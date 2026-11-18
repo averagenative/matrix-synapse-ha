@@ -16,6 +16,14 @@ set -u
 [ $# -ge 2 ] || { echo "usage: $0 <log-dir> <command...>" >&2; exit 2; }
 dir=$1; shift
 mkdir -p "$dir"
+# One guarded run per user at a time: the suites share container names and
+# image tags, so two runs destroy each other.
+lock=${XDG_RUNTIME_DIR:-/tmp}/synha-guarded-run.lock
+exec 9> "$lock"
+if ! flock -n 9; then
+	echo "another guarded run is in progress (lock $lock); not starting" >&2
+	exit 3
+fi
 : > "$dir/run.log"; : > "$dir/watch.log"
 max_conmon=${GUARD_MAX_CONMON:-300}
 max_procs=${GUARD_MAX_PROCS:-2500}
@@ -23,7 +31,7 @@ min_avail=${GUARD_MIN_AVAIL_GB:-6}
 filter=${GUARD_NAME_FILTER:-synha-e2e}
 engine=${SYNHA_TEST_ENGINE:-$(command -v podman >/dev/null 2>&1 && echo podman || echo docker)}
 
-setsid "$@" > "$dir/run.log" 2>&1 &
+setsid "$@" > "$dir/run.log" 2>&1 9>&- &
 pid=$!
 while kill -0 "$pid" 2>/dev/null; do
 	conmon=$(pgrep -xc conmon)

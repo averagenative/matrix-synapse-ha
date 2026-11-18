@@ -3,6 +3,11 @@
 #
 # It deliberately does not call the official image's docker-entrypoint.sh: Patroni decides
 # whether to initialise a new database, clone a replica or start an existing data directory.
+#
+# Patroni does not start directly: the start guard (synha-guard.py, installed as $GUARD) runs
+# first, as the container's main process, and replaces itself with Patroni only when etcd holds
+# this node's cluster, or when an operator designated this node with `synha auto bootstrap` to
+# create or adopt it. Until then it waits and says why. See the comment at the top of the guard.
 set -eu
 
 SRC_CONF=/etc/patroni/patroni.yml
@@ -11,6 +16,8 @@ RUN_CONF=/run/patroni/patroni.yml
 # a directory the postgres user owns. patroni.yml names the copies.
 SRC_TLS=/etc/patroni/tls
 RUN_TLS=/run/patroni/tls
+PY=/opt/patroni/bin/python
+GUARD=/usr/local/lib/synha/guard.py
 
 die() {
     echo "synha-patroni: $*" >&2
@@ -67,7 +74,7 @@ if [ "$(id -u)" != 0 ]; then
     mkdir -p /run/patroni 2>/dev/null || true
     install -m 0600 "$SRC_CONF" "$RUN_CONF" || die "cannot copy $SRC_CONF to $RUN_CONF"
     copy_tls
-    exec /opt/patroni/bin/patroni "$RUN_CONF"
+    exec "$PY" -I "$GUARD" "$RUN_CONF" "$DATA_DIR" /opt/patroni/bin/patroni "$RUN_CONF"
 fi
 
 if command -v su-exec >/dev/null 2>&1; then
@@ -95,6 +102,8 @@ chmod 0700 /run/patroni
 install -o postgres -g postgres -m 0600 "$SRC_CONF" "$RUN_CONF" || die "cannot copy $SRC_CONF to $RUN_CONF"
 copy_tls -o postgres -g postgres
 
-# exec: Patroni becomes the container's main process and receives SIGTERM from the engine.
+# exec: the guard becomes the container's main process, and then Patroni does (the guard execs
+# it), so SIGTERM from the engine reaches whichever runs. The guard runs as root so it can read
+# the data directory and keep the owner of postgresql.auto.conf when it edits it.
 # shellcheck disable=SC2086
-exec $DROP /opt/patroni/bin/patroni "$RUN_CONF"
+exec "$PY" -I "$GUARD" "$RUN_CONF" "$DATA_DIR" $DROP /opt/patroni/bin/patroni "$RUN_CONF"

@@ -109,9 +109,8 @@ func TestIntegrationAutoEtcdCluster(t *testing.T) {
 			"--env-file", Path(d, FileEtcdEnv),
 			"-p", "127.0.0.1::2379",
 		}
-		for _, f := range []string{FileCACert, FileCert, FileKey} {
-			args = append(args, "-v", Path(d, f)+":"+EtcdMount+"/"+f+":ro,z")
-		}
+		// The directory, as the compose files mount it.
+		args = append(args, "-v", Path(d, DirEtcd)+":"+EtcdMount+":ro,z")
 		args = append(args, etcdImage)
 		if out, err := engineRun(t, args...); err != nil {
 			t.Fatalf("start %s: %v\n%s", names[i], err, out)

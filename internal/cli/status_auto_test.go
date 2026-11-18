@@ -94,3 +94,34 @@ func TestAutoStatusExitCodes(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoStatusRendersLeaseAndFencing(t *testing.T) {
+	r := autoReport(true)
+	r.Auto.Lease = &agent.LeaseStatus{Epoch: 4, Valid: true, Length: "20s", ConfirmedAgo: "400ms", StopIn: "12.6s"}
+	r.Auto.Fence = &agent.PostgresFenceStatus{Enabled: true, Armed: true, LockDeadlineIn: "24.1s", PatroniWatchdog: "off",
+		Kills: 1, LastKill: time.Date(2026, 11, 17, 11, 0, 0, 0, time.UTC), LastKillReason: "the store shows the leader lock held by b"}
+	r.Auto.PatroniConfig = &agent.PatroniConfigStatus{CheckedAt: r.Time}
+	var b strings.Builder
+	if err := renderStatus(&b, r); err != nil {
+		t.Fatal(err)
+	}
+	out := b.String()
+	for _, want := range []string{
+		"Lease", "epoch 4, confirmed 400ms ago; Synapse is stopped in 12.6s unless confirmed again (lease 20s)",
+		"Fencing", "agent watchdog armed, lock ends in 24.1s unless renewed, KILLED Postgres 1 time(s)", "Patroni watchdog off",
+		"Patroni cfg", "matches this node's configuration",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	r.Auto.Lease = &agent.LeaseStatus{Epoch: 5, Length: "20s", WaitLeft: "14.2s"}
+	r.Auto.LeaderRecord.Released = true
+	b.Reset()
+	if err := renderStatus(&b, r); err != nil {
+		t.Fatal(err)
+	}
+	if out := b.String(); !strings.Contains(out, "WAITING 14.2s more") || !strings.Contains(out, "released (its Synapse is stopped)") {
+		t.Errorf("wait or release not shown:\n%s", out)
+	}
+}

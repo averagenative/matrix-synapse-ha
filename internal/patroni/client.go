@@ -18,6 +18,9 @@ import (
 	"time"
 )
 
+// defaultTimeout bounds a request whose context has no deadline. The HTTP client itself has
+// no overall timeout: a switchover blocks for up to 2 x max(10 s, loop_wait) in Patroni, so
+// the caller's context is what bounds a request.
 const defaultTimeout = 5 * time.Second
 
 // maxBody bounds how much of a response we read; Patroni documents are small.
@@ -28,7 +31,7 @@ type Client struct {
 	BaseURL  string       // e.g. "http://synapse-postgres:8008"
 	Username string       // for the unsafe (POST) endpoints; "" means none
 	Password string       //
-	HTTP     *http.Client // nil means a client with a 5 second timeout
+	HTTP     *http.Client // nil means http.DefaultClient's transport; requests are bounded by their context
 }
 
 // APIError is returned when Patroni answers with an unexpected status code.
@@ -59,6 +62,11 @@ type NodeStatus struct {
 	PendingRestart                                  bool
 	DCSLastSeen                                     int64 // unix seconds; 0 when not reported
 	ServerVersion                                   int64
+	// WatchdogFailed is Patroni's report that its watchdog device is unhealthy.
+	WatchdogFailed bool
+	// ClusterUnlocked is set when Patroni's last view of the store had no member holding the
+	// leader lock.
+	ClusterUnlocked bool
 }
 
 // IsPrimary reports whether Role means primary on any supported Patroni version.
@@ -85,14 +93,21 @@ type Cluster struct {
 	Paused  bool
 }
 
+var defaultHTTP = &http.Client{}
+
 func (c *Client) httpClient() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return &http.Client{Timeout: defaultTimeout}
+	return defaultHTTP
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultTimeout)
+		defer cancel()
+	}
 	var rdr io.Reader
 	if body != nil {
 		rdr = bytes.NewReader(body)
@@ -105,7 +120,7 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte) (int,
 		req.Header.Set("Content-Type", "application/json")
 	}
 	// Credentials protect the unsafe endpoints only; never send them with reads.
-	if method == http.MethodPost && c.Username != "" {
+	if method != http.MethodGet && c.Username != "" {
 		req.SetBasicAuth(c.Username, c.Password)
 	}
 	resp, err := c.httpClient().Do(req)
@@ -134,6 +149,12 @@ func (c *Client) Status(ctx context.Context) (NodeStatus, error) {
 	if status != http.StatusOK {
 		return NodeStatus{}, apiError(http.MethodGet, path, status, body)
 	}
+	return parseNodeStatus(path, body)
+}
+
+// parseNodeStatus reads the status document that GET /patroni, /leader and the other health
+// endpoints return.
+func parseNodeStatus(path string, body []byte) (NodeStatus, error) {
 	var raw struct {
 		State          string `json:"state"`
 		Role           string `json:"role"`
@@ -142,6 +163,8 @@ func (c *Client) Status(ctx context.Context) (NodeStatus, error) {
 		Pause          bool   `json:"pause"`
 		PendingRestart bool   `json:"pending_restart"`
 		DCSLastSeen    int64  `json:"dcs_last_seen"`
+		WatchdogFailed bool   `json:"watchdog_failed"`
+		Unlocked       bool   `json:"cluster_unlocked"`
 		Xlog           struct {
 			Location         *int64 `json:"location"`
 			ReceivedLocation *int64 `json:"received_location"`
@@ -168,6 +191,8 @@ func (c *Client) Status(ctx context.Context) (NodeStatus, error) {
 		PendingRestart:   raw.PendingRestart,
 		DCSLastSeen:      raw.DCSLastSeen,
 		ServerVersion:    raw.ServerVersion,
+		WatchdogFailed:   raw.WatchdogFailed,
+		ClusterUnlocked:  raw.Unlocked,
 	}, nil
 }
 
@@ -187,6 +212,147 @@ func (c *Client) HoldsLeaderLock(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return status == http.StatusOK, nil
+}
+
+// LeaderAnswer is one GET /leader: whether Patroni answers that this node holds the leader
+// lock (HTTP 200) and the node's status, which Patroni sends with either answer.
+type LeaderAnswer struct {
+	Holds  bool
+	Status NodeStatus
+}
+
+// Leader asks GET /leader. Patroni answers 200 when this node holds the leader lock and 503
+// otherwise, with the node's status document in both cases, so one request carries the lock
+// answer and the role and state it goes with. Any other answer, or a body that is not a
+// status document, is an error: it is no answer about the lock.
+func (c *Client) Leader(ctx context.Context) (LeaderAnswer, error) {
+	const path = "/leader"
+	status, body, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return LeaderAnswer{}, err
+	}
+	if status != http.StatusOK && status != http.StatusServiceUnavailable {
+		return LeaderAnswer{}, apiError(http.MethodGet, path, status, body)
+	}
+	st, err := parseNodeStatus(path, body)
+	if err != nil {
+		return LeaderAnswer{}, err
+	}
+	if st.Name == "" || st.State == "" {
+		return LeaderAnswer{}, fmt.Errorf("patroni GET %s: HTTP %d without a status document: %s", path, status, trimBody(body))
+	}
+	return LeaderAnswer{Holds: status == http.StatusOK, Status: st}, nil
+}
+
+func trimBody(b []byte) string {
+	s := strings.TrimSpace(string(b))
+	if len(s) > 200 {
+		s = s[:200] + "..."
+	}
+	return s
+}
+
+// DynamicConfig is the part of Patroni's dynamic configuration (GET /config) that synha
+// sets and checks. Fields Patroni does not report are left at their zero value and listed
+// in Missing.
+type DynamicConfig struct {
+	TTL, LoopWait, RetryTimeout int // seconds
+	MaximumLagOnFailover        int64
+	SynchronousMode             bool
+	Paused                      bool
+	// Missing names the fields above that the document did not have.
+	Missing []string
+}
+
+// Config returns Patroni's dynamic configuration as stored in the DCS (GET /config).
+func (c *Client) Config(ctx context.Context) (DynamicConfig, error) {
+	const path = "/config"
+	status, body, err := c.do(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return DynamicConfig{}, err
+	}
+	if status != http.StatusOK {
+		return DynamicConfig{}, apiError(http.MethodGet, path, status, body)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return DynamicConfig{}, fmt.Errorf("patroni GET %s: bad JSON: %w", path, err)
+	}
+	var out DynamicConfig
+	num := func(k string) int64 {
+		v, ok := raw[k]
+		if !ok {
+			out.Missing = append(out.Missing, k)
+			return 0
+		}
+		// Patroni accepts and keeps numbers given as strings.
+		var n json.Number
+		dec := json.NewDecoder(bytes.NewReader(bytes.Trim(v, `"`)))
+		dec.UseNumber()
+		if dec.Decode(&n) != nil {
+			out.Missing = append(out.Missing, k)
+			return 0
+		}
+		i, err := n.Int64()
+		if err != nil {
+			f, ferr := n.Float64()
+			if ferr != nil {
+				out.Missing = append(out.Missing, k)
+				return 0
+			}
+			i = int64(f)
+		}
+		return i
+	}
+	flag := func(k string, required bool) bool {
+		v, ok := raw[k]
+		if !ok {
+			if required {
+				out.Missing = append(out.Missing, k)
+			}
+			return false
+		}
+		var b bool
+		if json.Unmarshal(v, &b) == nil {
+			return b
+		}
+		var s string
+		if json.Unmarshal(v, &s) == nil {
+			switch strings.ToLower(s) {
+			case "true", "on", "yes", "1":
+				return true
+			}
+		}
+		return false
+	}
+	out.TTL, out.LoopWait, out.RetryTimeout = int(num("ttl")), int(num("loop_wait")), int(num("retry_timeout"))
+	out.MaximumLagOnFailover = num("maximum_lag_on_failover")
+	out.SynchronousMode = flag("synchronous_mode", true)
+	out.Paused = flag("pause", false)
+	return out, nil
+}
+
+// PatchConfig changes Patroni's dynamic configuration (PATCH /config); patch holds only the
+// keys to change.
+func (c *Client) PatchConfig(ctx context.Context, patch map[string]any) error {
+	body, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	status, resp, err := c.do(ctx, http.MethodPatch, "/config", body)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return apiError(http.MethodPatch, "/config", status, resp)
+	}
+	return nil
+}
+
+// Reinitialize asks this node's Patroni to rebuild its replica from the leader
+// (POST /reinitialize). force cancels a task Patroni is already running.
+func (c *Client) Reinitialize(ctx context.Context, force bool) error {
+	return c.post(ctx, "/reinitialize", map[string]bool{"force": force})
 }
 
 // Cluster returns GET /cluster.

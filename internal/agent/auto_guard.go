@@ -50,11 +50,7 @@ func (a *Agent) autoRefusals() map[string]string {
 	return map[string]string{
 		RouteInit: p + "`synha init` sets up a manual-mode cluster. Set up the first data node of an automatic-mode cluster with `synha auto init`",
 		RouteJoin: p + "`synha join` joins a manual-mode cluster. Enroll the second data node with `synha auto join`",
-		RouteSwitchover: p + "Patroni decides which node leads, and the manual-mode switchover does not apply. " +
-			"The auto-mode switchover is not available in this version",
-		RoutePromote: p + "Synapse runs only on the node that holds Patroni's leader lock, and the manual-mode promote does not apply. " +
-			"The auto-mode promote (a Patroni failover) is not available in this version",
-		RouteRejoin: p + "Patroni rejoins a former leader as a replica by itself, and the manual-mode rejoin does not apply",
+		// switchover, promote and rejoin have auto-mode versions (auto_ops.go).
 		RouteStart: p + "Synapse starts only on the node that holds Patroni's leader lock, with its epoch confirmed in the store; " +
 			"it cannot be forced",
 	}

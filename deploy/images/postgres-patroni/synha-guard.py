@@ -1,0 +1,418 @@
+"""Start guard of the synha Patroni image.
+
+The entrypoint runs this script, as the container's main process, right
+before Patroni. It decides whether Patroni may start on this node, and then
+replaces itself with Patroni (the command given after the configuration path
+and the data directory).
+
+Why it exists. Patroni 4.1.5 refuses to start on a replica when etcd holds no
+cluster yet only if Postgres is already running as a replica at that moment
+(ha.py, "Please first start Patroni on the node running as primary"). In this
+image Postgres never runs before Patroni does, so that check never fires: a
+replica's data directory started under Patroni with an empty etcd writes its
+own system identifier into etcd, starts Postgres without an upstream, finds no
+better member and promotes. Started on the standby of a manual-mode cluster
+whose leader still serves, that is two primaries. The same happens when etcd
+loses its data and a replica restarts before the primary has registered again,
+and an empty data directory would initialise a fresh, empty database.
+
+The rule enforced here:
+
+* When etcd holds the cluster's initialize key with a valid system
+  identifier, Patroni starts, provided this data directory is empty (Patroni
+  clones it from the leader) or belongs to that same database. A data
+  directory of another database waits with an explanation instead of letting
+  Patroni exit and the engine restart it in a loop.
+* When etcd holds no usable initialize key, Patroni starts only on the one
+  node an operator designated with `synha auto bootstrap`. The designation is
+  a key in etcd (/synha/<cluster>/bootstrap) that names the node, the mode and,
+  for an adoption, the system identifier of the primary's data. It expires.
+  A designated node that adopts must hold a primary's data directory (no
+  standby.signal, recovery.signal or recovery.conf) with that system
+  identifier; a designated node that creates a new database must have an
+  empty data directory. Every other node waits.
+* After etcd lost all its data, no data directory is a primary's any more
+  (Patroni demotes a primary that loses etcd). An operator then compares the
+  nodes (the guard logs each data directory's system identifier and latest
+  checkpoint) and designates one with `synha auto bootstrap restore`: mode
+  restore lets that node start from a standby's data directory, with the
+  system identifier in the designation.
+* When etcd cannot be read with a linearizable read (no quorum, no
+  connection), the script waits: Patroni could not do anything safe either.
+
+Because the designation lives in etcd, losing etcd's data loses it too, so
+after such a loss no node can create or adopt a cluster until an operator
+designates one again.
+
+Before it starts Patroni on an existing data directory, the script also removes
+from postgresql.auto.conf the parameters Patroni manages through its own
+configuration but that ALTER SYSTEM would silently override (see
+MANAGED_AUTO_CONF). Manual mode sets synchronous_standby_names that way, and
+under Patroni a leftover value names a standby that no longer exists, so every
+commit would wait forever.
+
+Only the standard library and PyYAML (a Patroni dependency) are used. Run it
+with the Patroni virtualenv's interpreter and -I.
+"""
+
+import base64
+import json
+import os
+import re
+import signal
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+import yaml
+
+PREFIX = "synha-guard: "
+POLL_SECONDS = 5
+REPEAT_SECONDS = 60
+REQUEST_TIMEOUT = 5
+
+# Parameters removed from postgresql.auto.conf before Patroni starts. Patroni
+# passes its command-line options (max_connections, wal_level, ...) on the
+# postmaster command line, which wins over postgresql.auto.conf, and it
+# removes recovery parameters itself. These two it writes to postgresql.conf,
+# which postgresql.auto.conf overrides.
+MANAGED_AUTO_CONF = ("synchronous_standby_names", "max_slot_wal_keep_size")
+
+# Patroni's own parameter pattern for postgresql.auto.conf lines
+# (patroni/postgresql/config.py, PARAMETER_RE).
+PARAMETER_RE = re.compile(r"([a-z_]+)\s*=\s*")
+
+STANDBY_FILES = ("standby.signal", "recovery.signal", "recovery.conf")
+
+
+def log(msg):
+    sys.stderr.write(PREFIX + msg + "\n")
+    sys.stderr.flush()
+
+
+def die(msg):
+    log(msg)
+    sys.exit(1)
+
+
+class DCSError(Exception):
+    pass
+
+
+def sysid_valid(sysid):
+    # Patroni's Ha.sysid_valid.
+    s = str(sysid)
+    return len(s) >= 10 and s.isdigit()
+
+
+def b64(s):
+    return base64.b64encode(s.encode()).decode()
+
+
+class Etcd:
+    """Reads two keys from etcd's v3 JSON gateway, as Patroni's etcd3 client
+    would reach it: same hosts, protocol and certificates."""
+
+    def __init__(self, conf):
+        etcd = conf.get("etcd3")
+        if not isinstance(etcd, dict):
+            die("the configuration has no etcd3 section; this guard only supports etcd v3")
+        hosts = etcd.get("hosts") or etcd.get("host")
+        if isinstance(hosts, str):
+            hosts = [h.strip() for h in hosts.split(",") if h.strip()]
+        if not hosts:
+            die("etcd3.hosts is empty; this guard needs the etcd hosts listed in the configuration")
+        self.protocol = etcd.get("protocol") or "http"
+        self.hosts = hosts
+        self.ctx = None
+        if self.protocol == "https":
+            ctx = ssl.create_default_context(cafile=etcd.get("cacert"))
+            if etcd.get("cert"):
+                ctx.load_cert_chain(etcd["cert"], etcd.get("key"))
+            self.ctx = ctx
+
+    def read(self, keys):
+        """Returns {key: value or None} from one linearizable transaction."""
+        body = json.dumps({"success": [{"request_range": {"key": b64(k)}} for k in keys]}).encode()
+        errors = []
+        for host in self.hosts:
+            url = "%s://%s/v3/kv/txn" % (self.protocol, host)
+            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT, context=self.ctx) as resp:
+                    data = json.loads(resp.read().decode() or "{}")
+            except urllib.error.HTTPError as e:
+                try:
+                    detail = e.read().decode(errors="replace")[:200]
+                finally:
+                    e.close()
+                errors.append("%s: HTTP %d %s" % (host, e.code, detail.strip()))
+                continue
+            except Exception as e:  # connection refused, TLS, timeout, bad JSON
+                errors.append("%s: %s" % (host, e))
+                continue
+            out = {}
+            responses = data.get("responses") or []
+            if len(responses) != len(keys):
+                errors.append("%s: unexpected reply %r" % (host, data))
+                continue
+            for k, r in zip(keys, responses):
+                kvs = (r.get("response_range") or {}).get("kvs") or []
+                out[k] = base64.b64decode(kvs[0].get("value") or "").decode() if kvs else None
+            return out
+        raise DCSError("; ".join(errors) or "no etcd host answered")
+
+
+def data_dir_empty(data_dir):
+    # Patroni's data_directory_empty: no pg_control and nothing but hidden
+    # files or lost+found.
+    if os.path.isfile(os.path.join(data_dir, "global", "pg_control")):
+        return False
+    if not os.path.exists(data_dir):
+        return True
+    return all(n.startswith(".") or n == "lost+found" for n in os.listdir(data_dir))
+
+
+def read_sysid(data_dir):
+    # system_identifier is the first field of ControlFileData (uint64, host
+    # byte order) in every supported Postgres version.
+    try:
+        with open(os.path.join(data_dir, "global", "pg_control"), "rb") as f:
+            raw = f.read(8)
+    except OSError:
+        return None
+    if len(raw) != 8:
+        return None
+    return str(struct.unpack("=Q", raw)[0])
+
+
+def standby_marker(data_dir):
+    for f in STANDBY_FILES:
+        if os.path.exists(os.path.join(data_dir, f)):
+            return f
+    return None
+
+
+def parse_designation(raw):
+    if raw is None:
+        return None
+    try:
+        d = json.loads(raw)
+    except ValueError:
+        return {"invalid": raw}
+    return d if isinstance(d, dict) else {"invalid": raw}
+
+
+HOW_TO_DESIGNATE = (
+    "If this node holds the primary's data of a cluster that moves from manual mode, run "
+    "`synha auto bootstrap adopt` on this node. For a new cluster, run `synha auto bootstrap new` "
+    "on the node that should create the database. Every other node waits here until that node "
+    "has registered the cluster in etcd."
+)
+
+
+def decide(etcd, keys, name, data_dir):
+    """Returns (start, message)."""
+    init_key, desig_key = keys
+    empty = data_dir_empty(data_dir)
+    marker = None if empty else standby_marker(data_dir)
+    sysid = None if empty else read_sysid(data_dir)
+    try:
+        values = etcd.read([init_key, desig_key])
+    except DCSError as e:
+        return False, "cannot read the cluster state from etcd (%s); Patroni starts once etcd answers with quorum" % e
+    init = values.get(init_key)
+    desig = parse_designation(values.get(desig_key))
+
+    if init is not None and sysid_valid(init):
+        if empty:
+            return True, "etcd holds cluster %s and this data directory is empty: Patroni clones it from the leader" % init
+        if sysid is None:
+            # Not a valid data directory; Patroni reports it and asks for a
+            # reinitialisation, which only the operator can decide.
+            return True, "etcd holds cluster %s; this data directory has no readable pg_control" % init
+        if sysid != init:
+            return False, ("this data directory belongs to the database with system identifier %s, but the cluster "
+                           "in etcd is %s. It is not part of this cluster. Find out why before you touch it; to make "
+                           "this node a replica of the cluster, move the data directory aside so that it is empty "
+                           "and start the container again." % (sysid, init))
+        return True, "etcd holds cluster %s, which this data directory belongs to" % init
+
+    if init is None:
+        state = "etcd has no cluster yet (no %s key)" % init_key
+    else:
+        state = "etcd's %s key holds %r, not a system identifier (another node may be creating the cluster)" % (init_key, init)
+
+    if desig is None:
+        return False, "%s, and no node is designated to create or adopt one. %s" % (state, HOW_TO_DESIGNATE)
+    if "invalid" in desig:
+        return False, "%s, and the designation in %s is unreadable (%r)" % (state, desig_key, desig["invalid"])
+    node, mode = desig.get("node"), desig.get("mode")
+    expires = desig.get("expires_unix")
+    if not isinstance(expires, (int, float)) or expires <= time.time():
+        return False, "%s, and the designation of %s (%s) has expired. %s" % (state, node, mode, HOW_TO_DESIGNATE)
+    if node != name:
+        verb = {"new": "create", "restore": "restore"}.get(mode, "adopt")
+        return False, ("%s. %s is designated to %s it; this node (%s) waits until %s has registered the cluster"
+                       % (state, node, verb, name, node))
+    if mode == "new":
+        if not empty:
+            return False, ("%s. This node is designated to create a new database, but its data directory is not "
+                           "empty (system identifier %s). Refusing: that data would be replaced or adopted by "
+                           "accident. Designate with `synha auto bootstrap adopt` if this is the primary's data."
+                           % (state, sysid))
+        return True, "%s. This node is designated to create a new database: Patroni runs initdb" % state
+    if mode == "restore":
+        want = str(desig.get("sysid") or "")
+        if empty:
+            return False, "%s. This node is designated to restore the cluster from its data, but its data directory is empty" % state
+        if sysid is None:
+            return False, "%s. This node is designated to restore the cluster, but pg_control is unreadable" % state
+        if not sysid_valid(want) or want != sysid:
+            return False, ("%s. The designation is for the database with system identifier %s, but this data "
+                           "directory has %s. Designate again on this node." % (state, want or "(none)", sysid))
+        return True, "%s. This node is designated to restore the cluster from its data (system identifier %s)" % (state, sysid)
+    if mode == "adopt":
+        want = str(desig.get("sysid") or "")
+        if empty:
+            return False, "%s. This node is designated to adopt existing data, but its data directory is empty" % state
+        if marker:
+            return False, ("%s. This node is designated to adopt its data, but the data directory is a standby's "
+                           "(%s exists). Only a primary's data directory may create the cluster: designate the node "
+                           "whose Postgres is the primary." % (state, marker))
+        if sysid is None:
+            return False, "%s. This node is designated to adopt its data, but pg_control is unreadable" % state
+        if not sysid_valid(want) or want != sysid:
+            return False, ("%s. The designation is for the database with system identifier %s, but this data "
+                           "directory has %s. Designate again on this node." % (state, want or "(none)", sysid))
+        return True, "%s. This node is designated to adopt its primary data (system identifier %s)" % (state, sysid)
+    return False, "%s, and the designation has an unknown mode %r" % (state, mode)
+
+
+def control_summary(data_dir):
+    """Returns pg_controldata's view of the data directory in one line, or
+    "" when it cannot be read. It helps an operator choose the node to
+    restore from after etcd lost its data."""
+    try:
+        out = subprocess.run(["pg_controldata", "-D", data_dir], capture_output=True, text=True,
+                             timeout=10, env=dict(os.environ, LC_ALL="C")).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    want = {
+        "Database system identifier": "system identifier",
+        "Database cluster state": "state",
+        "Latest checkpoint location": "latest checkpoint",
+        "Latest checkpoint's TimeLineID": "timeline",
+        "Minimum recovery ending location": "minimum recovery end",
+    }
+    parts = []
+    for line in out.splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() in want and value.strip():
+            parts.append("%s %s" % (want[key.strip()], value.strip()))
+    return ", ".join(parts)
+
+
+def strip_auto_conf(data_dir):
+    """Removes MANAGED_AUTO_CONF lines from postgresql.auto.conf, keeping its
+    owner and mode. Postgres is not running: this runs before Patroni."""
+    path = os.path.join(data_dir, "postgresql.auto.conf")
+    try:
+        with open(path) as f:
+            lines = f.readlines()
+        st = os.stat(path)
+    except FileNotFoundError:
+        return
+    keep, removed = [], []
+    for raw in lines:
+        m = PARAMETER_RE.match(raw.strip())
+        if m and m.group(1).lower() in MANAGED_AUTO_CONF:
+            removed.append(raw.strip())
+        else:
+            keep.append(raw)
+    if not removed:
+        return
+    fd, tmp = tempfile.mkstemp(prefix=".postgresql.auto.conf.", dir=data_dir)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.writelines(keep)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, st.st_mode & 0o7777)
+        if os.geteuid() == 0:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    dfd = os.open(data_dir, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    for r in removed:
+        log("removed from postgresql.auto.conf, Patroni manages it: %s" % r)
+
+
+def main(argv):
+    if len(argv) < 4:
+        die("usage: synha-guard.py PATRONI_YML DATA_DIR COMMAND [ARG...]")
+    conf_path, data_dir, command = argv[1], argv[2], argv[3:]
+
+    # As PID 1 a process ignores signals it has no handler for: without this,
+    # stopping the container while it waits would take the whole stop timeout.
+    def stop(signum, _frame):
+        log("stopped by signal %d before Patroni started" % signum)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    try:
+        with open(conf_path) as f:
+            conf = yaml.safe_load(f) or {}
+    except Exception as e:
+        die("cannot read %s: %s" % (conf_path, e))
+    scope, name = conf.get("scope"), conf.get("name")
+    if not scope or not name:
+        die("%s must set scope and name" % conf_path)
+    namespace = conf.get("namespace") or "service"
+    # Patroni's AbstractDCS._base_path.
+    base = re.sub("/+", "/", "/".join(["", namespace, scope]))
+    keys = (base + "/initialize", "/synha/" + scope + "/bootstrap")
+    etcd = Etcd(conf)
+
+    last, last_at = None, 0.0
+    while True:
+        start, msg = decide(etcd, keys, name, data_dir)
+        if start:
+            log("starting Patroni: " + msg)
+            break
+        now = time.monotonic()
+        if msg != last or now - last_at >= REPEAT_SECONDS:
+            log("Patroni not started: " + msg)
+            if not data_dir_empty(data_dir):
+                summary = control_summary(data_dir)
+                if summary:
+                    log("this data directory: " + summary)
+            last, last_at = msg, now
+        time.sleep(POLL_SECONDS)
+
+    if not data_dir_empty(data_dir):
+        strip_auto_conf(data_dir)
+    try:
+        os.execvp(command[0], command)
+    except OSError as e:
+        die("cannot run %s: %s" % (command[0], e))
+
+
+if __name__ == "__main__":
+    main(sys.argv)

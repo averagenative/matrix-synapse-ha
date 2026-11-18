@@ -54,6 +54,9 @@ type Postgres interface {
 	CheckPrereqs(ctx context.Context, opts postgres.CheckOptions) (postgres.Prereqs, error)
 	ApplyPrereqs(ctx context.Context, p postgres.Prereqs) (bool, error)
 	EnsureReplicationRole(ctx context.Context) error
+	// ProbeRecovery takes one fresh look, outside any session, at whether
+	// the server could be accepting writes (the auto-mode watchdog, D21).
+	ProbeRecovery(ctx context.Context) (postgres.Recovery, string, error)
 }
 
 // Syncer pushes files to the peer.
@@ -90,17 +93,28 @@ type Credentials interface {
 
 // PatroniClient is the local Patroni, as the auto loop uses it.
 type PatroniClient interface {
-	Status(ctx context.Context) (patroni.NodeStatus, error)
-	HoldsLeaderLock(ctx context.Context) (bool, error)
+	// Leader is GET /leader: the lock answer with the role and state it
+	// goes with, in one request (D23).
+	Leader(ctx context.Context) (patroni.LeaderAnswer, error)
 	Cluster(ctx context.Context) (patroni.Cluster, error)
+	Config(ctx context.Context) (patroni.DynamicConfig, error)
+	PatchConfig(ctx context.Context, patch map[string]any) error
 	Switchover(ctx context.Context, leader, candidate string) error
 	Failover(ctx context.Context, candidate string) error
+	Reinitialize(ctx context.Context, force bool) error
 }
 
 // EtcdClient is the coordination store, as the agent uses it.
 type EtcdClient interface {
 	Get(ctx context.Context, key string) (value []byte, modRevision int64, found bool, err error)
 	PutIfRevision(ctx context.Context, key string, value []byte, modRevision int64) (bool, error)
+	// PutIf writes key in one transaction if every compare holds.
+	PutIf(ctx context.Context, key string, value []byte, compares ...etcdgw.Compare) (bool, error)
+	// GetKeys reads several keys in one linearizable transaction.
+	GetKeys(ctx context.Context, keys ...string) (map[string]etcdgw.KV, error)
+	// LeaseTimeToLive is a lease's remaining life in whole seconds, -1 when
+	// it has expired.
+	LeaseTimeToLive(ctx context.Context, id int64) (int64, error)
 	Status(ctx context.Context) []etcdgw.EndpointStatus
 }
 

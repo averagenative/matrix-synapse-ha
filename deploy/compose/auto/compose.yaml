@@ -6,9 +6,11 @@
 # Only the agent may start Synapse, so Synapse has restart "no" and nothing
 # depends on it. Never run a bare `compose up`; see README.md for the exact
 # commands and their order. The etcd and postgres services read files from
-# config/auto/ (etcd.env, the certificates, patroni/), which `synha auto init`
-# or `synha auto join` creates: compose cannot create those two containers
-# before that, so create and start them only afterwards.
+# config/auto/ (etcd.env, etcd/, patroni/), which `synha auto init` or
+# `synha auto join` creates: compose cannot create those two containers
+# before that, so create and start them only afterwards. The Patroni image
+# starts Patroni only when etcd holds this node's cluster or the node was
+# designated with `synha auto bootstrap`; until then it waits and logs why.
 name: synha
 
 services:
@@ -26,7 +28,10 @@ services:
       - "${SYNAPSE_PORT:-8008}:8008"
 
   # Postgres under Patroni. Patroni, not the engine, decides whether Postgres
-  # is the primary, and it must always run, so this container restarts.
+  # is the primary, and it must always run, so this container restarts. When
+  # the agent fences this database (auto.fence_postgres) it kills the
+  # container through the engine, which Docker and Podman treat as a manual
+  # stop that the restart policy does not undo, so the agent starts it again.
   postgres:
     image: ${SYNHA_PATRONI_IMAGE:-localhost/synha-postgres-patroni:latest}
     container_name: ${CONTAINER_PREFIX:-}synapse-postgres
@@ -47,8 +52,8 @@ services:
       # auto.patroni.rest_port in config.yaml must match this host port.
       - "${PRIVATE_ADDR}:${PATRONI_REST_PORT:-8009}:8008"
 
-  # One of three voters. The certificate files are mounted one by one, so the
-  # CA key and secrets.yaml in the same directory never reach this container.
+  # One of three voters. Only auto/etcd/ is mounted, so the CA key and
+  # secrets.yaml never reach this container.
   etcd:
     image: quay.io/coreos/etcd:v3.5.21
     container_name: ${CONTAINER_PREFIX:-}synha-etcd
@@ -60,9 +65,10 @@ services:
     volumes:
       - etcd-data:/etcd-data:Z
       # /etc/synha-etcd is auto.EtcdMount; the paths are named in etcd.env.
-      - ${SYNHA_CONFIG_DIR:-./config}/auto/ca.crt:/etc/synha-etcd/ca.crt:ro,z
-      - ${SYNHA_CONFIG_DIR:-./config}/auto/node.crt:/etc/synha-etcd/node.crt:ro,z
-      - ${SYNHA_CONFIG_DIR:-./config}/auto/node.key:/etc/synha-etcd/node.key:ro,z
+      # auto/etcd/ holds copies of ca.crt, node.crt and node.key and nothing
+      # else. The directory is mounted, not the files, so that a renewed
+      # certificate (a new file renamed into place) reaches the running etcd.
+      - ${SYNHA_CONFIG_DIR:-./config}/auto/etcd:/etc/synha-etcd:ro,z
     ports:
       # Private link only. The container port is the published port: etcd.env
       # listens on auto.etcd.client_port and auto.etcd.peer_port.

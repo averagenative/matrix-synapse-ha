@@ -272,12 +272,18 @@ func (m *Manager) ApplyPrereqs(ctx context.Context, p Prereqs) (restart bool, er
 // password to the configured one, and grants what pg_rewind requires.
 func (m *Manager) EnsureReplicationRole(ctx context.Context) error {
 	role := quoteIdent(m.opts.ReplicationUser)
-	// The password must not appear in the server log or in psql history;
-	// log_statement is switched off for this session.
+	// The password itself never leaves this process: the statement carries
+	// its SCRAM verifier, which Postgres stores as it is. psql -c puts the
+	// statement on the exec command line, and Postgres evaluates
+	// log_statement once for the whole -c string, before the SET below runs,
+	// so the SET alone would not keep it out of the log.
+	verifier, err := SCRAMVerifier(m.opts.ReplicationPassword)
+	if err != nil {
+		return err
+	}
 	sql := fmt.Sprintf(`
 SET log_statement = 'none';
 SET log_min_duration_statement = -1;
-SET password_encryption = 'scram-sha-256';
 DO $synha$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %[1]s) THEN
@@ -290,7 +296,7 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_ls_dir(text, boolean, boolean) TO %[2]s;
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_stat_file(text, boolean) TO %[2]s;
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_binary_file(text) TO %[2]s;
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_binary_file(text, bigint, bigint, boolean) TO %[2]s;
-`, quoteLiteral(m.opts.ReplicationUser), role, quoteLiteral(m.opts.ReplicationPassword))
+`, quoteLiteral(m.opts.ReplicationUser), role, quoteLiteral(verifier))
 	// One-shot exec: the SETs above must not outlive this call.
 	if _, err := m.queryOnce(ctx, sql); err != nil {
 		return fmt.Errorf("set up replication role: %w", scrub(err, m.opts.ReplicationPassword))
@@ -307,10 +313,14 @@ func (m *Manager) EnsureRewindRole(ctx context.Context, user, password string) e
 		return errors.New("the rewind role needs a name and a password")
 	}
 	role := quoteIdent(user)
+	// As in EnsureReplicationRole, only the SCRAM verifier is sent.
+	verifier, err := SCRAMVerifier(password)
+	if err != nil {
+		return err
+	}
 	sql := fmt.Sprintf(`
 SET log_statement = 'none';
 SET log_min_duration_statement = -1;
-SET password_encryption = 'scram-sha-256';
 DO $synha$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = %[1]s) THEN
@@ -323,7 +333,7 @@ GRANT EXECUTE ON FUNCTION pg_catalog.pg_ls_dir(text, boolean, boolean) TO %[2]s;
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_stat_file(text, boolean) TO %[2]s;
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_binary_file(text) TO %[2]s;
 GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_binary_file(text, bigint, bigint, boolean) TO %[2]s;
-`, quoteLiteral(user), role, quoteLiteral(password))
+`, quoteLiteral(user), role, quoteLiteral(verifier))
 	// One-shot exec: the SETs above must not outlive this call.
 	if _, err := m.queryOnce(ctx, sql); err != nil {
 		return fmt.Errorf("set up rewind role: %w", scrub(err, password))

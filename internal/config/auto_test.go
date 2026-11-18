@@ -41,8 +41,18 @@ func TestAutoConfigDefaultsAndHelpers(t *testing.T) {
 	if got := c.PatroniURL(); got != "http://synapse-postgres:8008" {
 		t.Fatalf("patroni url: %s", got)
 	}
-	if got := c.SynapseStopMargin(); got != 10*time.Second {
-		t.Fatalf("stop margin: %s", got)
+	if c.Auto.ServeLease != 20*time.Second || !c.Auto.FencePostgres || c.Auto.Patroni.Watchdog != WatchdogOff {
+		t.Fatalf("lease %s, fence %v, watchdog %q", c.Auto.ServeLease, c.Auto.FencePostgres, c.Auto.Patroni.Watchdog)
+	}
+	if got := c.SynapseStopBudget(); got != 7*time.Second {
+		t.Fatalf("stop budget: %s", got)
+	}
+	for in, want := range map[time.Duration]time.Duration{
+		0: time.Second, 200 * time.Millisecond: time.Second, 5 * time.Second: 5 * time.Second, 5500 * time.Millisecond: 6 * time.Second,
+	} {
+		if got := CeilSecond(in); got != want {
+			t.Errorf("CeilSecond(%s) = %s, want %s", in, got, want)
+		}
 	}
 }
 
@@ -63,8 +73,12 @@ func TestAutoConfigValidation(t *testing.T) {
 		{"witness in auto mode", "node_id: home\nprivate_address: 100.64.0.1", "node_id: tie\nprivate_address: 100.64.0.3", "mode is auto but"},
 		{"address mismatch", "private_address: 100.64.0.1", "private_address: 100.64.0.9", "differs from this node's address"},
 		{"duplicate address", "address: 100.64.0.2", "address: 100.64.0.1", "listed twice"},
-		{"stop timeout too long", "stop_timeout: 5s", "stop_timeout: 30s", "must be shorter than"},
-		{"stop timeout leaves no time to notice", "stop_timeout: 5s", "stop_timeout: 8s", "to ask Patroni must be shorter than"},
+		{"stop timeout too long", "stop_timeout: 5s", "stop_timeout: 30s", "must be shorter than auto.serve_lease"},
+		{"stop timeout rounded up", "stop_timeout: 5s", "stop_timeout: 15100ms", "16s as the engine applies it"},
+		{"lease too short for the stop", "auto:\n", "auto:\n  serve_lease: 9s\n", "must be shorter than auto.serve_lease (9s)"},
+		{"lease far too short", "auto:\n", "auto:\n  serve_lease: 4s\n", "at least 5s"},
+		{"lease not whole seconds", "auto:\n", "auto:\n  serve_lease: 15500ms\n", "whole number of seconds"},
+		{"unknown watchdog mode", "auto:\n", "auto:\n  patroni: {watchdog: maybe}\n", `auto.patroni.watchdog "maybe"`},
 		{"ttl too small for the loop", "auto:\n", "auto:\n  patroni: {ttl: 20s, loop_wait: 10s, retry_timeout: 10s}\n", "must not exceed ttl"},
 	}
 	for _, tt := range tests {
@@ -89,5 +103,24 @@ func TestWitnessConfig(t *testing.T) {
 	}
 	if o, ok := c.OtherData(); !ok || o.Role != RoleData {
 		t.Fatalf("a witness should see a data member: %+v", o)
+	}
+}
+
+func TestAutoServeLeaseBoundary(t *testing.T) {
+	// 15 s + 2 s slack + 2 s still leaves the 20 s lease; 16 s does not.
+	if _, err := Parse([]byte(strings.Replace(autoBase, "stop_timeout: 5s", "stop_timeout: 15s", 1))); err != nil {
+		t.Fatalf("stop_timeout 15s with the default lease: %v", err)
+	}
+	if _, err := Parse([]byte(strings.Replace(autoBase, "stop_timeout: 5s", "stop_timeout: 16s", 1))); err == nil {
+		t.Fatal("stop_timeout 16s with the default lease must be refused")
+	}
+	// The Patroni timings no longer bound the stop timeout.
+	c, err := Parse([]byte(strings.Replace(autoBase, "auto:\n", "auto:\n  serve_lease: 40s\n  patroni: {ttl: 20s, loop_wait: 5s, retry_timeout: 5s}\n", 1)))
+	if err != nil || c.Auto.ServeLease != 40*time.Second {
+		t.Fatalf("%+v %v", c.Auto, err)
+	}
+	if _, err := Parse([]byte(strings.Replace(autoBase, "stop_timeout: 5s", "stop_timeout: 30s", 1) +
+		"  serve_lease: 40s\n")); err != nil {
+		t.Fatalf("stop_timeout 30s with a 40s lease: %v", err)
 	}
 }

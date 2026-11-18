@@ -18,9 +18,10 @@ services:
     volumes:
       - etcd-data:/etcd-data:Z
       # /etc/synha-etcd is auto.EtcdMount; the paths are named in etcd.env.
-      - ${SYNHA_CONFIG_DIR:-./config}/auto/ca.crt:/etc/synha-etcd/ca.crt:ro,z
-      - ${SYNHA_CONFIG_DIR:-./config}/auto/node.crt:/etc/synha-etcd/node.crt:ro,z
-      - ${SYNHA_CONFIG_DIR:-./config}/auto/node.key:/etc/synha-etcd/node.key:ro,z
+      # auto/etcd/ holds copies of ca.crt, node.crt and node.key and nothing
+      # else. The directory is mounted, not the files, so that a renewed
+      # certificate (a new file renamed into place) reaches the running etcd.
+      - ${SYNHA_CONFIG_DIR:-./config}/auto/etcd:/etc/synha-etcd:ro,z
     ports:
       # Private link only. PRIVATE_ADDR is required so a missing value fails
       # instead of exposing the port.

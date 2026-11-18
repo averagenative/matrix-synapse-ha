@@ -33,11 +33,26 @@ nothing about location, so you must check the placement yourself.
 
 ## Prerequisites
 
-- Three machines with a private link between them (WireGuard, Tailscale, a
-  LAN). Each has an address on it.
+- Three machines with an encrypted private link between them: WireGuard or
+  Tailscale. Each has an address on it. A bare LAN is not enough. etcd and
+  enrolment use TLS, but the agents' peer API, Postgres replication, Patroni's
+  REST API and the file-sync control traffic rely on the link for
+  confidentiality: the peer API is plain HTTP with a bearer token, and
+  replication is plain Postgres (the password itself is protected by SCRAM,
+  the data is not). See `SECURITY.md` at the repository root.
 - The same synha version on all three. The data nodes need the engine socket
   as in manual mode; see `../README.md`. The witness needs none.
-- Time that is in sync on all three, because certificates have validity dates.
+- Time that is in sync on all three (NTP), because certificates have validity
+  dates and the bootstrap designation expires. `synha auto check` warns when a
+  member's clock is more than 3s off.
+- On a rootless Podman host (the witness, typically): lingering for the user
+  that runs the containers, and Podman's restart service, or the containers do
+  not come back after a reboot:
+
+  ```sh
+  sudo loginctl enable-linger "$USER"
+  systemctl --user enable --now podman-restart.service
+  ```
 - Images. From the repository root:
 
   ```sh
@@ -59,15 +74,33 @@ container):
 | File | Nodes | Mode | Used by |
 | --- | --- | --- | --- |
 | `ca.crt` | all | 0644 | everything |
-| `ca.key` | first data node only | 0600 | enrolling members; never leaves the node |
-| `node.crt`, `node.key` | all | 0644, 0600 | etcd and the agent |
-| `etcd.env` | all | 0644 | `env_file` of the etcd container |
+| `ca.key` | first data node only | 0600 | enrolling members; never leaves the node. Back it up (see the runbooks) |
+| `enrolment.yaml` | first data node only | 0600 | join tokens (as hashes) and past enrolments |
+| `node.crt`, `node.key` | all | 0644, 0600 | the agent |
+| `etcd/ca.crt`, `etcd/node.crt`, `etcd/node.key` | all | 0644, 0600 | copies for the etcd container |
+| `etcd-state.yaml` | all | 0644 | how this member's etcd starts: cluster token, `new` or `existing`, data directory |
+| `etcd.env` | all | 0644 | `env_file` of the etcd container, rendered from config.yaml and `etcd-state.yaml` |
 | `secrets.yaml` | data nodes | 0600 | the passwords of the data nodes |
+| `adopted-parameters.yaml` | the migrated leader only | 0644 | Postgres settings carried over by `synha auto bootstrap adopt` |
 | `patroni/patroni.yml`, `patroni/tls/*` | data nodes | 0600 | the Patroni container |
 
-The etcd container sees only `ca.crt`, `node.crt` and `node.key`, mounted
-one by one at `/etc/synha-etcd`. It never sees `ca.key` or `secrets.yaml`.
-The witness gets no `secrets.yaml` and no replication password.
+The etcd container mounts only the directory `etcd/`, at `/etc/synha-etcd`.
+It never sees `ca.key` or `secrets.yaml`. A directory is mounted, not single
+files, so a renewed certificate reaches the running etcd. The witness gets no
+`secrets.yaml`, no replication password and no cluster token.
+
+Never edit the generated files by hand. After a change to `config.yaml` run
+`../synha auto render`: it writes them again from the material that exists,
+never creates a CA or a password, and says what to restart. `synha auto
+check` warns when they no longer match `config.yaml`.
+
+Once an agent has seen its etcd member in a cluster with quorum, it seals
+`etcd-state.yaml` (initial cluster state `existing`, with an initial cluster of
+this member alone) and renders `etcd.env` again. etcd reads those settings only
+when its data directory is empty, so a member that keeps its data starts as
+before. A member whose etcd data is lost refuses to start: it cannot start a
+new, empty cluster, and it cannot rejoin under its old identity, which would be
+unsafe for etcd. It needs the repair in the runbooks.
 
 Each certificate names the member's address, its node ID and `etcd` (the
 service name on the compose network). Add another name with
@@ -78,7 +111,8 @@ service name on the compose network). Add another name with
 Pick the three nodes first. Write down each node ID and private address. The
 examples use `home` (100.64.0.1), `vps` (100.64.0.2) and `witness`
 (100.64.0.3). The first data node is where you run `auto init`. It stays the
-only node that can enroll members, so keep its `config/auto/ca.key` safe.
+only node that can enroll members, so keep its `config/auto/ca.key` safe and
+back it up off the node.
 
 Use `compose.yaml` exactly as it is on both data nodes. Never run a bare
 `compose up`: it would start Synapse, and only the agent may start Synapse.
@@ -113,16 +147,33 @@ that, so you create and start them only after it, with `compose up -d`.
    compose up -d synha sync-sshd
    ```
 
-4. Create the cluster material and note the token it prints:
+4. Create the cluster material:
 
    ```sh
    ../synha auto init
    ```
 
-   It creates the CA, this node's certificate, the passwords, `etcd.env` and
-   `patroni.yml`, and the cluster token if there is none. It also marks the
+   It creates the CA, this node's certificate, the passwords, the etcd files
+   and `patroni.yml`, and the cluster token if there is none. It also marks the
    Synapse volume as the root of file sync, as `synha init` does in manual
    mode. It refuses to run twice.
+
+   It prints the CA pin and one join command for each other member, for
+   example:
+
+   ```text
+   CA pin, which every joining node checks this node against: sha256:6b1f...
+   Join commands. Each token works once, only for its node, until 2026-11-18 21:40 UTC:
+     vps: synha auto join --peer 100.64.0.1:7480 --token 3f9a1c2e.8d... --ca-hash sha256:6b1f...
+     witness: synha witness init --peer 100.64.0.1:7480 --token 77b0e4d1.c2... --ca-hash sha256:6b1f...
+   ```
+
+   Copy each command to its node. A token works once, for that node only, for
+   24 hours (`--token-ttl`). The joining node checks this node's certificate
+   against the pin before it sends the token, over TLS. If a token expires or
+   is used up, `../synha auto allow-enroll <node-id>` here prints a new
+   command. To keep a token off the command line, write it to a file in the
+   joining node's config directory and pass `--token @/etc/synha/<file>`.
 
 5. Restart the agent so it reads the token and the material, then start etcd:
 
@@ -144,16 +195,20 @@ that, so you create and start them only after it, with `compose up -d`.
    compose up -d synha sync-sshd
    ```
 
-3. Enroll with the first node. The peer is its `PRIVATE_ADDR:API_PORT`:
+3. Enroll with the first node: run the command `auto init` printed for `vps`
+   in the agent container:
 
    ```sh
-   ../synha auto join --peer 100.64.0.1:7480 --token <token>
+   ../synha auto join --peer 100.64.0.1:7480 --token <vps token> --ca-hash sha256:<pin>
    ```
 
-   The first node checks that `vps` is listed in `auto.members`, issues its
-   certificate and returns the passwords. The command also sets up file sync
-   with the first node, as `synha join` does in manual mode. Nothing changes if
-   the first node rejects the token.
+   The first node checks the token, that `vps` is listed in `auto.members` and
+   that both nodes have the same cluster settings (the members, ports, Patroni
+   timings, `serve_lease`, synchronous replication and the other cluster-wide
+   keys). A difference is refused with the list of keys. Then it issues the
+   certificate and returns the passwords and the cluster token. The command
+   also sets up file sync with the first node, as `synha join` does in manual
+   mode. Nothing changes if the first node refuses.
 
 4. Restart the agent and start etcd:
 
@@ -172,7 +227,7 @@ cp .env.example .env
 mkdir config
 cp config.example.yaml config/config.yaml
 compose up -d synha
-../../synha witness init --peer 100.64.0.1:7480 --token <token>
+../../synha witness init --peer 100.64.0.1:7480 --token <witness token> --ca-hash sha256:<pin>
 compose restart synha
 compose up -d etcd
 ```
@@ -180,7 +235,9 @@ compose up -d etcd
 `witness init` prints the placement rule. It checks that both data nodes
 answer before it changes anything, and it asks for confirmation (or `--yes`)
 when the addresses suggest a shared network. Set `SYNHA_CONTAINER` if you use
-`CONTAINER_PREFIX`.
+`CONTAINER_PREFIX`. The witness receives the CA certificate, its own
+certificate and key, and the etcd settings. It gets no password and keeps no
+cluster token.
 
 ### 4. Check every node
 
@@ -190,31 +247,36 @@ When etcd runs on all three nodes, run this on each of them:
 ../synha auto check
 ```
 
-It is read-only. It prints a table and exits with status 1 when something is
-missing. It checks that the configuration is valid, that the files exist, that
-the certificate is valid for 30 more days and names this node, that every etcd
-member answers over mutual TLS, and that etcd has quorum. Wait until the
-quorum line says `3 of 3 members; can lose 1 more`. A member that does not
+It is read-only. It prints a table and exits with status 1 when something
+FAILs. Among other things it checks the configuration and the files, that the
+certificates are valid for 30 more days (a warning within 90) and name this
+node, that every etcd member answers over mutual TLS, that etcd has quorum,
+that the etcd member list is exactly `auto.members`, one cluster ID, no etcd
+alarm, the database size, clocks and versions. Wait until the quorum line says
+`3 of 3 members; can lose 1 more` and nothing FAILs. A member that does not
 answer is only a warning when the other two do, because the cluster still
 works, but fix it.
 
 ### 5. Start Patroni
 
-Start the Patroni containers one at a time, first node first. The first node
-finds an empty data directory and an empty etcd, so it creates the database
-and takes the leader lock. The second node finds a leader, copies its data and
-becomes the standby.
+While etcd holds no cluster, the Patroni image starts Patroni only on the one
+node you designate, and every other node waits (its log says why). So first
+designate the first node, which is allowed to create an empty database:
 
 ```sh
+../synha auto bootstrap new   # first node; valid for one hour (--for)
 compose up -d postgres        # first node
 ../synha auto check --patroni # first node, until it shows role primary, state running
-compose up -d postgres        # second node
 ```
 
-On a new cluster the database that Synapse uses does not exist yet. On the
-first node, create it with the superuser role named in `postgres.superuser`
-and give that role the password from `.env`. Adjust the role name if
-`\du` shows another one:
+The first node finds an empty data directory, runs initdb and takes the
+leader lock. The database that Synapse uses does not exist yet. Create it now,
+on the first node, before you start the second node's Patroni. Until then
+Synapse fails to start here, and the agent counts that toward
+`handover_after_restarts`; without a standby there is nothing to hand over to,
+so the lock cannot move while you set the database up. Use the superuser role
+named in `postgres.superuser` and give it the password from `.env`. Adjust
+the role name if `\du` shows another one:
 
 ```sh
 podman exec -i synapse-postgres psql -U synapse -d postgres <<SQL
@@ -223,8 +285,15 @@ CREATE DATABASE synapse OWNER synapse ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C
 SQL
 ```
 
-The standby gets both by replication. Then start the boot helper if you use
-it, and check the cluster:
+Then start the second node's Patroni. Its guard sees the cluster in etcd,
+and Patroni copies the first node's data and becomes the standby, with the
+role and the database included:
+
+```sh
+compose up -d postgres        # second node
+```
+
+Then start the boot helper if you use it, and check the cluster:
 
 ```sh
 ../synha status
@@ -242,19 +311,38 @@ The same rule as in manual mode applies: the engine cannot publish a port on
 `net.ipv4.ip_nonlocal_bind = 1` as root, or run the optional boot helper
 (`compose --profile boot-helper up -d boot-helper`). On a data node it watches
 the agent, the sidecar, etcd and Postgres. On the witness it watches the agent
-and etcd.
+and etcd. On rootless Podman, lingering and `podman-restart.service` must be on
+(see Prerequisites), or nothing starts at boot; `../synha status` on a data
+node then shows the witness's etcd as unreachable.
+
+A Patroni container that starts before etcd has quorum waits in its start
+guard until etcd answers, then starts Patroni. That is normal after a reboot
+of several nodes.
 
 ## Moving a manual-mode cluster to automatic mode
 
-You change one node at a time, and the leader goes first. Patroni can adopt
-an existing database only on the node whose Postgres is the primary. If it
-starts on a running replica before any cluster exists in etcd, it aborts with
-"Please first start Patroni on the node running as primary". So the order is:
-etcd on all three nodes, then the leader (the outage, about a minute), then the
-standby. Until the standby is converted, the cluster has a leader and no
-replica.
+Call the two data nodes `L` (the leader, whose Postgres is the primary) and
+`S` (the standby). The order is fixed:
 
-Call the two data nodes `L` (the leader) and `S` (the standby).
+1. S creates the cluster material. S keeps replicating from L as before.
+2. L enrolls. L's manual agent keeps serving.
+3. The witness enrolls, and all three nodes pass `synha auto check`.
+4. L: `synha auto bootstrap adopt`, then the outage of about a minute, in
+   which L's Postgres moves to the Patroni image.
+5. S: straight after step 4, S's Postgres moves to the Patroni image.
+6. Both: `synha auto finish-migration`.
+
+What keeps the order safe: while etcd holds no cluster, the Patroni image
+starts Patroni only on the node that `synha auto bootstrap adopt` designated,
+and only if that node's data directory is a primary's, with the system
+identifier adopt recorded. Everywhere else Patroni does not start; the
+container waits and logs why (`compose logs postgres`). Without that guard, a
+replica's data directory started under Patroni with an empty etcd would make
+itself a second primary next to L, because Patroni's own check against it
+only fires when Postgres is already running, and in this image it never is.
+So a mistake in the order costs time, not data: S's Patroni, started too
+early, waits until L has registered the cluster in etcd and then starts by
+itself.
 
 ### What Patroni does to an existing database
 
@@ -262,44 +350,81 @@ Call the two data nodes `L` (the leader) and `S` (the standby).
   `synha` puts the replication and rewind lines there, and one line that lets
   Synapse and other clients in (`host all all all scram-sha-256`, the line the
   official image uses). Anything else your old `pg_hba.conf` allowed is lost.
+  Because that line accepts SCRAM only, a role whose password is stored as an
+  md5 hash could not log in any more; `bootstrap adopt` refuses until every
+  such role has a SCRAM password (it lists them and says how).
 - Patroni renames `postgresql.conf` to `postgresql.base.conf` and writes a new
-  `postgresql.conf` that includes it. Your settings stay in effect.
+  `postgresql.conf` that includes it. Settings there and in
+  `postgresql.auto.conf` stay in effect, with two exceptions:
+  - Patroni passes `max_connections`, `max_worker_processes`,
+    `max_wal_senders`, `max_replication_slots`, `max_prepared_transactions`,
+    `max_locks_per_transaction`, `track_commit_timestamp`, `wal_level`,
+    `wal_log_hints`, `wal_keep_size` and the listen settings on the
+    postmaster command line, which wins over every file, with its own defaults
+    (`max_connections` 100, for example). `bootstrap adopt` reads the values
+    L runs with and writes the ones that differ into L's `patroni.yml`
+    (`config/auto/adopted-parameters.yaml`), so they stay as they are. It
+    prints them. To set one yourself, use `auto.patroni.parameters` in
+    `config.yaml` on both data nodes; that wins.
+  - The image removes `synchronous_standby_names` and `max_slot_wal_keep_size`
+    from `postgresql.auto.conf` before Patroni starts: Patroni sets both.
+    Manual mode's `synchronous_standby_names` names the old standby slot,
+    which under Patroni no standby uses, so every commit would wait forever.
 - Patroni creates or changes roles only when it runs `initdb` itself. On
   existing data it never creates the replication or rewind role and never
   changes their passwords. The replication role exists in a manual-mode
-  cluster, and `auto init` keeps its password. The `synha_rewind` role does
-  not exist, so `auto join` creates it on L, as long as L's Postgres is running
-  when you run it (step 2).
+  cluster, and `auto init` keeps its password. `auto join` creates the
+  `synha_rewind` role on L while L's Postgres runs (step 2). `bootstrap adopt`
+  checks both roles against the passwords in `secrets.yaml` without sending
+  the passwords anywhere.
+- Patroni drops replication slots it does not manage. synha's
+  configuration tells it to leave manual mode's slots (`synha_<node>`) alone,
+  so S keeps streaming from L through its old slot between steps 4 and 5.
+  `finish-migration` drops them in step 6. That slot holds WAL for S only up
+  to `replication.max_slot_wal_keep_size`, so do step 5 right after step 4.
 
 ### Before you start
 
 - `./synha status` on both nodes shows a healthy leader and a streaming
-  standby. Fix anything else first.
-- You know the witness's address, and you have read the placement section.
+  standby. Fix anything else first. Note which node is L.
+- Take a backup of L's database that you could restore without synha, for
+  example `pg_dumpall` into a file off the machine, or a snapshot of the
+  volume while Postgres is stopped.
 - The same synha version on all three nodes, and the images from the
-  prerequisites section. Build the Patroni image from the same Postgres image
-  as the data directories. It adds about 80 MB.
-- Plan for about one minute without Synapse in step 4.
+  prerequisites section. Upgrade the manual cluster to it first, standby
+  first. Build the Patroni image from the same Postgres image (same major
+  and minor version) as the data directories. It adds about 80 MB.
+- The private link between all three is encrypted (WireGuard, Tailscale).
+- You know the witness's address, and you have read the placement section.
+- Plan for about one minute without Synapse in step 4, and do steps 4 to 6 in
+  one sitting.
 
 On each data node use `auto/compose.yaml` instead of `../compose.yaml`. Both
 files have the project name `synha`, so the volumes and containers carry over.
 In `.env` set `SYNHA_CONFIG_DIR` to your existing config directory, and keep
 `PRIVATE_ADDR` and `POSTGRES_PASSWORD`. Never run `compose down`. Name only
-the services you mean to change.
+the services you mean to change. If you run the boot helper, stop it on both
+data nodes for the migration (`compose stop boot-helper`) and start it again
+after step 6.
 
 In your existing `config/config.yaml` add the `auto:` section and the
 changes from `config.example.yaml`: the members, `auto.patroni`, and a
-`synapse.stop_timeout` shorter than `ttl - loop_wait - retry_timeout` (5s with
-the defaults). `postgres.superuser` stays the role you use now. Keep
-`mode: manual` on L until step 4. `auto init`, `auto join` and
-`auto check` accept it and check the file as an automatic-mode file.
+`synapse.stop_timeout` that, rounded up to a whole second and plus 4s, is
+shorter than `auto.serve_lease` (at most 15s with the default lease of 20s;
+the example's 5s leaves the agent 13s to ride out an unreadable etcd).
+`postgres.superuser` stays the role you use now. Every cluster-wide setting
+must be the same on both data nodes and the witness; enrolment refuses and
+lists the differences otherwise. Keep `mode: manual` on L until step 4.
+`auto init`, `auto join`, `auto check` and `auto bootstrap adopt` accept it
+and check the file as an automatic-mode file.
 
 ### 1. S: create the cluster material
 
 S issues the certificates. It is a standby, so running it in automatic mode
-disturbs nobody: a restarted agent there has nothing to stop. L cannot issue
-them, because its agent would have to run in automatic mode before Patroni
-exists, and that agent stops Synapse whenever Patroni does not answer.
+disturbs nobody: its agent has no Synapse to stop, and its Postgres keeps
+replicating from L in the old container. L cannot issue them, because its
+agent would have to run in automatic mode before Patroni exists, and that
+agent stops Synapse whenever Patroni does not answer.
 
 On S set `mode: auto` in `config/config.yaml`, then:
 
@@ -309,75 +434,322 @@ compose -f auto/compose.yaml up -d synha etcd
 ```
 
 Your cluster token and replication password are kept. S's Postgres keeps
-running as it is. `auto init` says it did not create the rewind role because
-this Postgres is a replica. That is expected.
+running as it is. `auto init` notices that this Postgres is a replica, says
+that this is the standby of a migration, and prints the join commands for L
+and the witness. Copy them; each works once, for 24 hours.
 
 ### 2. L: enroll, create the rewind role, start etcd
 
 L keeps `mode: manual` and its manual agent keeps serving. Do not restart it.
+Run L's join command from step 1:
 
 ```sh
-../synha auto join --peer <S address>:7480 --token @/etc/synha/cluster-token
+../synha auto join --peer <S address>:7480 --token <L token> --ca-hash sha256:<pin>
 compose -f auto/compose.yaml up -d etcd
 ```
 
-`auto join` writes the material and also creates the `synha_rewind` role in
-L's running Postgres, with the four function grants `pg_rewind` needs. It
-prints that it did. If it prints a warning instead, fix that before step 4:
-Patroni will not create the role on existing data.
+`auto join` checks S's certificate against the pin, writes the material and
+creates the `synha_rewind` role in L's running Postgres, with the four
+function grants `pg_rewind` needs. It prints that it did, and that L is the
+leader to convert first. If it prints a warning instead, fix that before
+step 4: Patroni will not create the role on existing data.
 
 ### 3. The witness, and the check
 
 ```sh
-../../synha witness init --peer <S address>:7480 --token <token>
+../../synha witness init --peer <S address>:7480 --token <witness token> --ca-hash sha256:<pin>
 compose restart synha
 compose up -d etcd
 ```
 
 Run `../synha auto check` on all three nodes. Do not go on until etcd has
-quorum 3 of 3 and every check passes.
+quorum 3 of 3 and nothing FAILs. On L, the `migration` row lists what step 4
+will carry over into `patroni.yml`, and the role and `md5 passwords` rows must
+be ok.
 
-### 4. L: the outage
+### 4. L: adopt, then the outage
 
-Set `mode: auto` on L. Stop Synapse, stop Postgres
-and start the Patroni container in its place:
+Still with L's manual Postgres running:
 
 ```sh
-compose stop synha synapse postgres
+../synha auto bootstrap adopt
+```
+
+It refuses, and changes nothing, unless L's Postgres runs as a primary, the
+replication and rewind roles log in with the passwords in `secrets.yaml`, and
+no role that can log in has an md5 password. Then it writes the settings it
+carries over into L's `patroni.yml`, prints them, and designates L in etcd,
+with L's system identifier, for one hour (`--for`). Go on at once.
+
+Set `mode: auto` in L's `config/config.yaml`. Stop the agent first, so that
+nothing restarts Synapse, then Synapse, then Postgres, and start the Patroni
+container and the agent in automatic mode:
+
+```sh
+compose stop synha
+compose stop synapse
+compose stop postgres
 compose -f auto/compose.yaml rm -f postgres
 compose -f auto/compose.yaml up -d postgres synha
 ```
 
-Patroni adopts L's primary data directory, writes the cluster's identity into
-etcd, and takes the leader lock. The agent then starts Synapse. Watch it with
-`../synha status`. Users are back when Synapse is healthy.
+Watch it:
+
+```sh
+compose -f auto/compose.yaml logs --tail 20 postgres   # the guard's line, then Patroni
+../synha status
+```
+
+The guard logs `starting Patroni: ... designated to adopt its primary data`.
+Patroni adopts L's data directory, writes the cluster's identity into etcd,
+and takes the leader lock. The agent then starts Synapse. Users are back when
+Synapse is healthy.
+
+If the guard logs `Patroni not started` instead, it says why; Postgres has
+not been started and nothing in the data directory has changed. The usual
+reason is that the designation expired. Then put L back the way it was
+(`compose -f auto/compose.yaml stop postgres`, `compose -f auto/compose.yaml
+rm -f postgres`, set `mode: manual`, `compose -f ../compose.yaml up -d
+postgres synha`; the manual agent starts Synapse again, check with
+`../synha status`), and repeat step 4.
 
 ### 5. S: convert the standby
 
-S keeps replicating from L until now, with the old container. Stop its
-Postgres, switch it to the Patroni image and start it. S already runs in
-automatic mode.
+S has kept replicating from L, with the old container, through its old slot.
+Now stop its Postgres, switch it to the Patroni image and start it. S already
+runs in automatic mode.
 
 ```sh
 compose stop postgres
 compose -f auto/compose.yaml rm -f postgres
 compose -f auto/compose.yaml up -d postgres
+compose -f auto/compose.yaml logs --tail 20 postgres
 ../synha auto check --patroni
 ../synha status
 ```
 
-Patroni adopts S's replica data directory and S joins as a replica of the
-same cluster. `status` now shows the full automatic cluster.
+S's guard finds L's cluster in etcd with the same system identifier as S's
+data and starts Patroni, which joins S as a replica of L. `status` now shows
+the full automatic cluster, with S streaming.
+
+### 6. Both: finish
+
+On L, then on S:
+
+```sh
+../synha auto finish-migration
+../synha auto check --patroni
+```
+
+It drops manual mode's replication slots that nothing uses any more, which
+would otherwise hold WAL, and removes the designation. Start the boot helper
+again if you use it.
 
 ### Going back
 
-Before step 4, nothing about the leader changed: stop and remove the etcd
-containers and keep running in manual mode.
+The rule: at no point may two nodes run Postgres as a primary. Patroni can
+promote a node only while that node's Patroni runs, so Patroni is stopped on
+the standby before anything happens to the leader.
 
-After step 4, stop Synapse on both nodes first. Put the manual compose file
-and your old Postgres image back, set `mode: manual`, and start Postgres on L.
-L's data directory is a normal primary directory. Patroni's `pg_hba.conf` has
-the replication lines, but the manual agent expects its own: run
-`../synha init` on L, which applies them again. Rebuild S with
-`../synha rejoin`. Then remove the etcd containers on all three nodes. Keep
-`config/auto/` until you are sure you do not want to try again.
+**Before step 4** nothing about L changed. On all three nodes stop and remove
+etcd and its volume: `compose -f auto/compose.yaml stop etcd`, `compose -f
+auto/compose.yaml rm -f etcd`, `docker volume rm synha_etcd-data` (on the
+witness `synha-witness_etcd-data`; `podman volume rm` with Podman). On S set
+`mode: manual` and start its agent with the manual file again (`compose -f
+../compose.yaml up -d synha`). Keep `config/auto/` until you are sure you do
+not want to try again.
+
+**After step 4.** Call `L` the node that holds the leader lock now
+(`../synha status`, the `Lock` line) and `S` the other one. Stop the boot
+helper on both if you use it. Then, in this order:
+
+1. On S, stop the agent and then Patroni. S's Postgres stops with it; it is a
+   replica, nothing is lost, and nothing can promote it any more:
+
+   ```sh
+   compose -f auto/compose.yaml stop synha
+   compose -f auto/compose.yaml stop postgres
+   ```
+
+2. On L, stop the agent, then Synapse, then Patroni. With no other Patroni
+   running, Patroni shuts L's Postgres down cleanly and nothing takes over:
+
+   ```sh
+   compose -f auto/compose.yaml stop synha
+   compose -f auto/compose.yaml stop synapse
+   compose -f auto/compose.yaml stop postgres
+   ```
+
+3. On all three nodes, stop etcd and remove it with its volume, all three
+   together: a cluster with some etcd volumes removed and others kept cannot
+   start again.
+
+   ```sh
+   compose -f auto/compose.yaml stop etcd
+   compose -f auto/compose.yaml rm -f etcd
+   docker volume rm synha_etcd-data   # synha-witness_etcd-data on the witness
+   ```
+
+4. On L, put Postgres's own configuration back and start it with the manual
+   file. Patroni renamed the original `postgresql.conf` to
+   `postgresql.base.conf`:
+
+   ```sh
+   compose -f auto/compose.yaml rm -f postgres
+   compose -f ../compose.yaml run --rm --no-deps --entrypoint sh postgres \
+     -c 'cd /var/lib/postgresql/data && mv postgresql.base.conf postgresql.conf'
+   compose -f ../compose.yaml up -d postgres
+   ```
+
+   Set `mode: manual` in L's `config/config.yaml` and start the agent with
+   the manual file (`compose -f ../compose.yaml up -d synha`).
+   `../synha status` shows L as the leader at its epoch; if it shows L as a
+   standby, run `../synha promote` on L. The agent starts Synapse. Patroni's
+   `pg_hba.conf` stays; it has the replication and client lines manual mode
+   needs. The image removed `max_slot_wal_keep_size` from
+   `postgresql.auto.conf`, so set it again:
+
+   ```sh
+   docker exec synapse-postgres psql -U synapse -d postgres \
+     -c "ALTER SYSTEM SET max_slot_wal_keep_size = '8GB'" -c "SELECT pg_reload_conf()"
+   ```
+
+5. On S, set `mode: manual`, start the agent and the old Postgres container
+   with the manual file, and rebuild S from L:
+
+   ```sh
+   compose -f auto/compose.yaml rm -f postgres
+   compose -f ../compose.yaml up -d synha
+   compose -f ../compose.yaml up --no-start postgres
+   ../synha rejoin
+   ```
+
+Keep `config/auto/` until you are sure you do not want to try again.
+
+## How one Synapse and one primary are kept
+
+Patroni decides which data node is the primary. On top of that the agent
+keeps two promises that do not depend on Patroni's timing.
+
+**Synapse runs on one node at a time.** The leader's agent reads its leader
+record in etcd every second. Each read that finds the record naming this node
+lets Synapse run for `auto.serve_lease` (20s) more, counted from when the read
+began. If no read confirms it again, the agent stops Synapse before the lease
+ends, whatever else is going on. An explicit "no" stops Synapse at once:
+Patroni says this node does not hold the lock, or etcd shows the lock or the
+record somewhere else. A Patroni that does not answer for a few seconds does
+not restart Synapse.
+
+When leadership moves, the new leader's agent writes the record in one etcd
+transaction that also checks that Patroni's lock names it. If the old leader
+had stopped Synapse and marked the record released, the new leader starts
+Synapse at once. Otherwise it waits the lease plus 2s first, so that the old
+leader's Synapse has certainly stopped. `../synha status` shows the wait and
+its remaining time. An unplanned failover therefore takes about 22s longer
+than Patroni alone; a planned switchover does not wait.
+
+**Postgres is writable on one node at a time.** Patroni demotes a primary that
+cannot renew its lock, but only while it runs. A frozen or hung Patroni would
+leave Postgres writable after the other node has promoted. With
+`auto.fence_postgres` (on by default) the agent watches the lock itself: when
+etcd shows the lock held by the other node, or this node's lock is about to
+expire unrenewed, and the local Postgres may still accept writes, the agent
+kills the Postgres container and starts it again. Patroni comes back and
+rejoins as a replica. The agent never does this on a node that has not held
+the lock, or before any lock exists. `../synha status` shows each kill and its
+reason on the `Fencing` line.
+
+One case kills a healthy Postgres: the agent cannot reach any etcd member for
+about the lock's whole remaining life (about 28s with the defaults) while
+Patroni still can. Synapse has stopped on its lease by then, so the homeserver
+is already down, and it happens once per such outage; Patroni then resumes as
+the primary.
+
+`auto.patroni.watchdog` (`off`, `automatic` or `required`) turns on Patroni's
+own watchdog for hosts that pass `/dev/watchdog` into the postgres container.
+
+Not covered:
+
+- An agent that is itself frozen or stopped cannot stop Synapse. Patroni still
+  demotes Postgres, so that Synapse cannot write.
+- About one isolation of the leader in ten, Patroni renews the lock just
+  before the cut, after the agent's last look. The agent then kills Postgres
+  a few seconds before Patroni would have stopped it. That is safe but less
+  tidy; `auto.patroni.loop_wait: 5s` (with ttl 30s) avoids it.
+- A freeze of the whole node for longer than the lock's ttl: when it thaws,
+  its Postgres can accept commits for up to about two seconds before Patroni
+  or the agent acts. Synchronous replication (`replication.synchronous`) or a
+  hardware watchdog closes that window.
+
+The agent also reads Patroni's dynamic configuration at the start of a term
+and every five minutes. A `ttl`, `loop_wait`, `retry_timeout`,
+`maximum_lag_on_failover` or `synchronous_mode` that differs from this node's
+configuration, and pause mode, are problems in `status`. The leader writes its
+own values back.
+
+## Switchover, promote and rejoin
+
+- `../synha switchover`, on the leader: stops Synapse, runs a final file sync,
+  marks the record released and asks Patroni to switch over to the other data
+  node. The other node starts Synapse without waiting. If anything fails
+  before Patroni has moved the lock, Synapse starts here again.
+- `../synha promote`, on a replica, when no member holds the lock although a
+  replica exists (status shows `Promotion WITHHELD`, usually because the
+  replica is further behind than `maximum_lag_on_failover`): asks Patroni to
+  fail over to this node after you confirm the lag. It refuses without etcd
+  quorum, and while another node holds the lock.
+- `../synha rejoin`, on a replica that cannot catch up: asks Patroni to
+  delete this node's database and copy it again from the leader, after you
+  confirm.
+
+`patronictl switchover` and `patronictl failover` are safe too, but the old
+leader's agent learns of them only from Patroni, so the new leader usually
+waits the lease before it starts Synapse. Prefer `../synha switchover`.
+
+## Repair and maintenance
+
+[`docs/auto-runbooks.md`](../../../docs/auto-runbooks.md) has step-by-step
+procedures, each with what to check before and after:
+
+- replace a dead data node, or the witness;
+- an etcd member lost its data (`synha auto member replace`, then
+  `synha auto member rejoin`);
+- a replica cannot catch up (`synha rejoin`);
+- etcd is out of space (alarms, compaction, defragmentation);
+- restore after losing etcd entirely;
+- back up and restore the CA key;
+- renew certificates (`synha auto renew`, `synha auto allow-enroll`);
+- rolling upgrades of Postgres minor versions, Patroni, etcd and the agent;
+- start over.
+
+Commands that help on a running cluster:
+
+| Command | Where | What it does |
+| --- | --- | --- |
+| `synha auto check` | any node | read-only health check of everything above |
+| `synha auto render` | any node | writes the generated files again from `config.yaml`; never a new CA or password |
+| `synha auto renew` | issuing node | issues this node's certificate again from the same CA |
+| `synha auto allow-enroll NODE` | issuing node | a new one-time join token for NODE |
+| `synha auto member replace NODE` | a healthy node | removes NODE's etcd member and adds it back empty |
+| `synha auto member rejoin` | the repaired node | points etcd at a fresh data directory that joins the running cluster |
+| `synha auto member remove NAME_OR_ID` | a healthy node | removes a stale etcd member that is not in `auto.members` |
+| `synha auto bootstrap show` | any node | whether the cluster exists in etcd, and who is designated |
+
+## Known limits
+
+- etcd has no role-based access control: any certificate the cluster CA
+  issued, the witness's included, may read and write every key and change the
+  membership. The witness holds no password and cannot enroll as a data node,
+  but a compromised witness could still disrupt the cluster through etcd. Keep
+  it as well protected as the data nodes. See `SECURITY.md`.
+- Enrolment, etcd and the start guard use TLS. The agents' peer API, Postgres
+  replication, Patroni's REST API and the file-sync control traffic do not;
+  they rely on the encrypted private link.
+- A re-issued certificate does not revoke the old one: synha keeps no
+  revocation list. Every certificate expires with the CA, ten years after
+  `auto init`; the CA itself cannot be renewed in place (see the runbooks).
+- The start guard protects a Patroni that starts. A Patroni that already runs
+  when etcd loses all its data keeps its own rules: the primary's Patroni
+  registers the cluster again at once, and a running replica's Patroni exits
+  and then waits in the guard. A replica whose Postgres happened not to run
+  at that moment could still take the lock; restore etcd as the runbook says.

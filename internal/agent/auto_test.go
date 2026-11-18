@@ -28,6 +28,32 @@ func serving(t *testing.T, aw *autoWorld, n *node) {
 	}
 }
 
+// servingWithin ticks n every second until it serves, at most k ticks.
+func servingWithin(t *testing.T, aw *autoWorld, n *node, k int) {
+	t.Helper()
+	for i := 0; i < k; i++ {
+		_ = autoTick(t, n)
+		if n.synapseRunning() && n.traffic.isAnnounced() {
+			return
+		}
+		aw.clock.advance(time.Second)
+	}
+	t.Fatalf("%s is not serving after %d ticks: synapse %v, announced %v\n%s", n.id, k, n.synapseRunning(), n.traffic.isAnnounced(),
+		strings.Join(aw.eventsCopy(), "\n"))
+}
+
+// stoppedAndWithdrawn checks that both happened, before the event before
+// ("" for no bound).
+func stoppedAndWithdrawn(t *testing.T, ev []string, id, before string) {
+	t.Helper()
+	b := indexOf(ev, before)
+	for _, e := range []string{id + ":withdraw", id + ":synapse.stop"} {
+		if i := indexOf(ev, e); i < 0 || (b >= 0 && i > b) {
+			t.Fatalf("%s missing or not before %s:\n%s", e, before, strings.Join(ev, "\n"))
+		}
+	}
+}
+
 func firstWithPrefix(events []string, prefix string) int {
 	for i, e := range events {
 		if strings.HasPrefix(e, prefix) {
@@ -135,10 +161,11 @@ func TestAutoLeadershipMovesAToB(t *testing.T) {
 	mark := aw.mark()
 
 	// Patroni on a cannot renew the lock and demotes its database; the agent
-	// sees it on its next poll.
+	// sees it on its next poll, stops Synapse and releases the record.
 	aw.makeReplica("a")
 	mustAutoTick(t, a)
-	// The lock expires and b's Patroni takes it.
+	// The lock expires and b's Patroni takes it: the record is released, so
+	// b starts Synapse in the same tick, without a lease wait.
 	aw.makeLeader("b")
 	mustAutoTick(t, b)
 	aw.clock.advance(time.Second)
@@ -146,7 +173,8 @@ func TestAutoLeadershipMovesAToB(t *testing.T) {
 	mustAutoTick(t, a)
 
 	ev := aw.eventsSince(mark)
-	assertOrder(t, ev, "a:withdraw", "a:synapse.stop", "b:epoch@2", "b:synapse.start", "b:announce@2")
+	stoppedAndWithdrawn(t, ev, "a", "a:released@1")
+	assertOrder(t, ev, "a:released@1", "b:epoch@2", "b:synapse.start", "b:announce@2")
 	if r := aw.etcd.record(); r != (leaderRecord{Node: "b", Epoch: 2}) {
 		t.Fatalf("leader record = %+v", r)
 	}
@@ -159,24 +187,17 @@ func TestAutoLeadershipMovesAToB(t *testing.T) {
 
 // TestAutoLeadershipMoveAnyInterleaving flips the lock from a to b at once and
 // runs every interleaving of six ticks, with and without a failing first
-// epoch write on b. b must never run Synapse before its epoch write has
-// succeeded, and never in the tick whose write failed or whose outcome it did
-// not learn; a always withdraws and then stops Synapse.
-//
-// The world's single-Synapse check is suspended here: interleavings where b
-// ticks before a has noticed the change model an agent that is slower than
-// the lock timing allows, which configuration validation rules out (D15;
-// Patroni demotes a's database before b can take the lock, so a's Synapse
-// cannot write). TestAutoLeadershipMovesAToB keeps the check on.
+// epoch write on b, and then lets b tick until it serves. The world's
+// single-Synapse check stays on: b starts at once only over a record that a
+// released after stopping Synapse, and otherwise waits a serving lease plus
+// two seconds, by which time a has stopped. b never runs Synapse before its
+// epoch write has succeeded.
 func TestAutoLeadershipMoveAnyInterleaving(t *testing.T) {
 	const steps = 6
 	for _, fault := range []string{"", "condfail", "unknown-applied", "unknown-lost", "down"} {
 		for mask := 0; mask < 1<<steps; mask++ {
 			t.Run(fmt.Sprintf("%s/%06b", orDefault(fault, "none"), mask), func(t *testing.T) {
 				aw := newAutoWorld(t)
-				aw.world.mu.Lock()
-				aw.allowDual = true
-				aw.world.mu.Unlock()
 				a := aw.addData("a", autoOpts{leader: true})
 				b := aw.addData("b", autoOpts{})
 				serving(t, aw, a)
@@ -187,16 +208,13 @@ func TestAutoLeadershipMoveAnyInterleaving(t *testing.T) {
 				aw.makeReplica("a")
 				aw.makeLeader("b")
 
-				bTicks := 0
 				tick := func(n *node) {
 					aw.clock.advance(time.Second)
 					_ = autoTick(t, n)
 					ev := aw.eventsSince(mark)
-					if n == b {
-						bTicks++
-						if bTicks == 1 && b.synapseRunning() != (fault == "") {
-							t.Fatalf("after b's first tick (write fault %q) Synapse running = %v\n%s", fault, b.synapseRunning(), strings.Join(ev, "\n"))
-						}
+					if n == b && fault == "" && !b.synapseRunning() && indexOf(ev, "a:released@1") >= 0 &&
+						indexOf(ev, "b:epoch@2") > indexOf(ev, "a:released@1") {
+						t.Fatalf("b claimed a released record and did not start Synapse at once:\n%s", strings.Join(ev, "\n"))
 					}
 					if s := indexOf(ev, "b:synapse.start"); s >= 0 {
 						if e := firstWithPrefix(ev, "b:epoch@"); e < 0 || e > s {
@@ -212,14 +230,13 @@ func TestAutoLeadershipMoveAnyInterleaving(t *testing.T) {
 					}
 				}
 				tick(a)
-				tick(b)
-				tick(b)
-				tick(b)
+				for i := 0; i < 25 && (!b.synapseRunning() || !b.traffic.isAnnounced()); i++ {
+					tick(b)
+				}
 
 				ev := aw.eventsSince(mark)
-				w, s := indexOf(ev, "a:withdraw"), indexOf(ev, "a:synapse.stop")
-				if w < 0 || s < 0 || w > s {
-					t.Fatalf("a did not withdraw and then stop Synapse:\n%s", strings.Join(ev, "\n"))
+				if !hasEvent(ev, "a:withdraw") || !hasEvent(ev, "a:synapse.stop") {
+					t.Fatalf("a did not withdraw and stop Synapse:\n%s", strings.Join(ev, "\n"))
 				}
 				if hasEvent(ev, "a:synapse.start") {
 					t.Fatalf("a started Synapse after losing the lock:\n%s", strings.Join(ev, "\n"))
@@ -229,46 +246,36 @@ func TestAutoLeadershipMoveAnyInterleaving(t *testing.T) {
 					// The first write did not land; its epoch is never reused.
 					want = 3
 				}
-				if r := aw.etcd.record(); r != (leaderRecord{Node: "b", Epoch: want}) {
+				if r := aw.etcd.record(); r.Node != "b" || r.Epoch != want || r.Released {
 					t.Fatalf("leader record = %+v, want b at %d\n%s", r, want, strings.Join(ev, "\n"))
 				}
 				if a.synapseRunning() || !b.synapseRunning() || !b.traffic.isAnnounced() || a.traffic.isAnnounced() {
-					t.Fatalf("end state: a synapse %v announced %v, b synapse %v announced %v",
-						a.synapseRunning(), a.traffic.isAnnounced(), b.synapseRunning(), b.traffic.isAnnounced())
+					t.Fatalf("end state: a synapse %v announced %v, b synapse %v announced %v\n%s",
+						a.synapseRunning(), a.traffic.isAnnounced(), b.synapseRunning(), b.traffic.isAnnounced(), strings.Join(ev, "\n"))
 				}
 				if !hasEvent(ev, fmt.Sprintf("b:announce@%d", want)) {
 					t.Fatalf("b did not announce at epoch %d:\n%s", want, strings.Join(ev, "\n"))
 				}
+				aw.assertNoViolations(t)
 			})
 		}
 	}
 }
 
+// An explicit no from Patroni stops Synapse at once (D23).
 func TestAutoNotLockHoldingPrimaryStopsSynapse(t *testing.T) {
 	cases := []struct {
 		name string
 		set  func(p *fakePatroni)
-		// slow cases wait for the query timeout in real time; it is
-		// shortened for them.
-		slow bool
 	}{
-		{name: "patroni unreachable", set: func(p *fakePatroni) { p.err = errors.New("dial tcp: connection refused") }},
-		{name: "status fails", set: func(p *fakePatroni) { p.statusErr = errors.New("patroni GET /patroni: HTTP 503") }},
-		{name: "lock check fails", set: func(p *fakePatroni) { p.lockErr = errors.New("connection reset by peer") }},
 		{name: "primary without the lock", set: func(p *fakePatroni) { p.holds = false }},
 		{name: "lock but not running", set: func(p *fakePatroni) { p.state = "starting" }},
 		{name: "lock but replica", set: func(p *fakePatroni) { p.role = "replica" }},
 		{name: "answers as another member", set: func(p *fakePatroni) { p.name = "b" }},
 		{name: "another cluster", set: func(p *fakePatroni) { p.scope = "other" }},
-		{name: "patroni hangs", set: func(p *fakePatroni) { p.hang = true }, slow: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.slow {
-				old := autoQueryTimeout
-				autoQueryTimeout = 50 * time.Millisecond
-				t.Cleanup(func() { autoQueryTimeout = old })
-			}
 			aw := newAutoWorld(t)
 			a := aw.addData("a", autoOpts{leader: true})
 			serving(t, aw, a)
@@ -277,7 +284,7 @@ func TestAutoNotLockHoldingPrimaryStopsSynapse(t *testing.T) {
 
 			aw.pat("a").set(tc.set)
 			_ = autoTick(t, a)
-			assertOrder(t, aw.eventsSince(mark), "a:withdraw", "a:synapse.stop")
+			stoppedAndWithdrawn(t, aw.eventsSince(mark), "a", "")
 			for i := 0; i < 3; i++ {
 				a.fake.SetRunning("synapse", true)
 				aw.clock.advance(time.Second)
@@ -290,14 +297,59 @@ func TestAutoNotLockHoldingPrimaryStopsSynapse(t *testing.T) {
 			if hasEvent(ev, "a:synapse.start") || a.traffic.isAnnounced() {
 				t.Fatalf("serving without the lock:\n%s", strings.Join(ev, "\n"))
 			}
-			if aw.etcd.putCount() != puts {
-				t.Fatal("the store was written")
+			// The only write is the release of a's own record.
+			if got := aw.etcd.putCount(); got > puts+1 || aw.etcd.record().Epoch != 1 {
+				t.Fatalf("the store was written %d times, record %+v", got-puts, aw.etcd.record())
 			}
 			if firstWithPrefix(ev, "a:PG-MUTATION") >= 0 {
 				t.Fatal("Postgres was changed")
 			}
 			if st := a.agent().lead.Current(); st.Role == autoRoleLeader {
 				t.Fatalf("role = %s", st.Role)
+			}
+		})
+	}
+}
+
+// No answer from Patroni is unknown, not no: Synapse keeps running while
+// the store confirms the lease, and nothing is restarted (D23, finding 9).
+func TestAutoPatroniUnknownRidesOnTheLease(t *testing.T) {
+	cases := []struct {
+		name string
+		set  func(p *fakePatroni)
+		slow bool
+	}{
+		{name: "patroni unreachable", set: func(p *fakePatroni) { p.err = errors.New("dial tcp: connection refused") }},
+		{name: "status fails", set: func(p *fakePatroni) { p.statusErr = errors.New("patroni GET /leader: HTTP 502") }},
+		{name: "connection reset", set: func(p *fakePatroni) { p.lockErr = errors.New("connection reset by peer") }},
+		{name: "patroni hangs", set: func(p *fakePatroni) { p.hang = true }, slow: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.slow {
+				old := autoQueryTimeout
+				autoQueryTimeout = 50 * time.Millisecond
+				t.Cleanup(func() { autoQueryTimeout = old })
+			}
+			aw := newAutoWorld(t)
+			a := aw.addData("a", autoOpts{leader: true})
+			serving(t, aw, a)
+			mark := aw.mark()
+			aw.pat("a").set(tc.set)
+			aw.ticks(t, a, 40, time.Second)
+			ev := aw.eventsSince(mark)
+			if !a.synapseRunning() || hasEvent(ev, "a:synapse.stop") || hasEvent(ev, "a:synapse.start") {
+				t.Fatalf("a Patroni blip restarted or stopped Synapse:\n%s", strings.Join(ev, "\n"))
+			}
+			if !hasWarning(a, wAutoPatroni) {
+				t.Fatal("no warning about Patroni")
+			}
+			// With the store gone too, nothing confirms the lease: Synapse
+			// stops by the deadline, with no "no" from Patroni.
+			aw.etcd.setDown("a", true)
+			aw.ticks(t, a, 15, time.Second)
+			if a.synapseRunning() || a.traffic.isAnnounced() {
+				t.Fatal("Synapse kept running with neither Patroni nor the store confirming the lease")
 			}
 		})
 	}
@@ -327,9 +379,11 @@ func TestAutoEpochWriteFailures(t *testing.T) {
 		if r := aw.etcd.record(); r != (leaderRecord{Node: "a", Epoch: 6}) {
 			t.Fatalf("record = %+v, want a at 6 after re-reading", r)
 		}
-		if !a.synapseRunning() {
-			t.Fatal("Synapse not started after the claim succeeded")
+		// b's record was not released: a waits before it starts Synapse.
+		if a.synapseRunning() || !hasWarning(a, wAutoWait) {
+			t.Fatal("started Synapse over another node's record without waiting")
 		}
+		servingWithin(t, aw, a, 20)
 	})
 	t.Run("outcome unknown, applied", func(t *testing.T) {
 		aw := newAutoWorld(t)
@@ -381,28 +435,40 @@ func TestAutoEpochWriteFailures(t *testing.T) {
 	})
 }
 
-// A leader that has confirmed its epoch keeps serving while the store is
-// unreachable, on Patroni's word that it still holds the lock: Patroni uses
-// the same store, and demotes Postgres when it cannot renew the lock, at
-// which point the agent stops Synapse.
-func TestAutoConfirmedLeaderKeepsServingWhenStoreIsUnreachable(t *testing.T) {
+// A leader whose agent cannot read the store keeps serving only to the end of
+// its serving lease, although Patroni still says yes: another node may have
+// claimed the record, and it waits a lease before it starts (D20).
+func TestAutoLeaseEndsWhenStoreIsUnreachable(t *testing.T) {
 	aw := newAutoWorld(t)
 	a := aw.addData("a", autoOpts{leader: true})
 	serving(t, aw, a)
 	mark := aw.mark()
 	aw.etcd.setDown("a", true)
-	aw.ticks(t, a, 60, time.Second)
-	ev := aw.eventsSince(mark)
-	if !a.synapseRunning() || !a.traffic.isAnnounced() || hasEvent(ev, "a:synapse.stop") || hasEvent(ev, "a:withdraw") {
-		t.Fatalf("stopped serving while Patroni reports the lock:\n%s", strings.Join(ev, "\n"))
+	lastConfirm := aw.clock.now() // serving() read the store last at this time
+	budget := a.cfg.SynapseStopBudget()
+	for i := 0; i < 30; i++ {
+		aw.clock.advance(500 * time.Millisecond)
+		_ = autoTick(t, a)
+		left := lastConfirm.Add(a.cfg.Auto.ServeLease - budget).Sub(aw.clock.now())
+		switch {
+		case left > time.Second && !a.synapseRunning():
+			t.Fatalf("Synapse stopped %s before its lease required it:\n%s", left, strings.Join(aw.eventsSince(mark), "\n"))
+		case left < 0 && a.synapseRunning():
+			t.Fatalf("Synapse still runs %s after the stop was due", -left)
+		}
 	}
-	if !strings.Contains(warningText(a, wAutoEpoch), "keeps serving at epoch 1") {
+	ev := aw.eventsSince(mark)
+	if !hasEvent(ev, "a:synapse.stop") || a.traffic.isAnnounced() {
+		t.Fatalf("Synapse not stopped at the end of its lease:\n%s", strings.Join(ev, "\n"))
+	}
+	if !strings.Contains(warningText(a, wAutoEpoch), "until its serving lease ends") {
 		t.Fatalf("warning = %q", warningText(a, wAutoEpoch))
 	}
-	aw.makeReplica("a")
-	mustAutoTick(t, a)
-	if a.synapseRunning() {
-		t.Fatal("Synapse kept running after Patroni gave up the lock")
+	// The store answers again and still names a: it serves again.
+	aw.etcd.setDown("a", false)
+	servingWithin(t, aw, a, 3)
+	if r := aw.etcd.record(); r != (leaderRecord{Node: "a", Epoch: 1}) {
+		t.Fatalf("record = %+v", r)
 	}
 }
 
@@ -413,9 +479,15 @@ func TestAutoRecordChangedWhileServing(t *testing.T) {
 	mark := aw.mark()
 	val, _ := json.Marshal(leaderRecord{Node: "b", Epoch: 7})
 	aw.etcd.put(leaderKey("synha"), val)
-	aw.ticks(t, a, 11, time.Second)
+	aw.ticks(t, a, 3, time.Second)
+	if a.synapseRunning() {
+		t.Fatal("Synapse kept running after the record named another node")
+	}
+	// b did not release its record: a waits a lease plus two seconds.
+	aw.ticks(t, a, 18, time.Second)
 	ev := aw.eventsSince(mark)
-	assertOrder(t, ev, "a:withdraw", "a:synapse.stop", "a:epoch@8", "a:synapse.start", "a:announce@8")
+	stoppedAndWithdrawn(t, ev, "a", "a:epoch@8")
+	assertOrder(t, ev, "a:synapse.stop", "a:epoch@8", "a:synapse.start", "a:announce@8")
 	if r := aw.etcd.record(); r != (leaderRecord{Node: "a", Epoch: 8}) {
 		t.Fatalf("record = %+v", r)
 	}
@@ -454,7 +526,9 @@ func TestAutoEpochNeverGoesBackwards(t *testing.T) {
 		b := aw.addData("b", autoOpts{})
 		val, _ := json.Marshal(leaderRecord{Node: "a", Epoch: 9})
 		aw.etcd.put(leaderKey("synha"), val)
-		serving(t, aw, a)
+		// A record naming a that this process did not write: it may come
+		// from a claim whose wait an earlier process had not finished.
+		servingWithin(t, aw, a, 20)
 		mustAutoTick(t, b)
 		aw.etcd.wipe()
 		aw.restartAuto(b)
@@ -479,7 +553,7 @@ func TestAutoEpochNeverGoesBackwards(t *testing.T) {
 		a := aw.addData("a", autoOpts{leader: true})
 		val, _ := json.Marshal(leaderRecord{Node: "a", Epoch: 5})
 		aw.etcd.put(leaderKey("synha"), val)
-		serving(t, aw, a)
+		servingWithin(t, aw, a, 20)
 		old, _ := json.Marshal(leaderRecord{Node: "a", Epoch: 2})
 		aw.etcd.wipe()
 		aw.etcd.put(leaderKey("synha"), old)
@@ -764,7 +838,7 @@ func TestAutoWatcherInterruptsASlowTick(t *testing.T) {
 	mark := aw.mark()
 	aw.hangHealth["a"].Store(false)
 	mustAutoTick(t, a)
-	assertOrder(t, aw.eventsSince(mark), "a:withdraw", "a:synapse.stop")
+	stoppedAndWithdrawn(t, aw.eventsSince(mark), "a", "")
 	if a.synapseRunning() {
 		t.Fatal("Synapse kept running")
 	}

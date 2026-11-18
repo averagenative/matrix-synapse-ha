@@ -1,0 +1,350 @@
+"""Unit tests of synha-guard.py against a fake etcd gateway and fake data
+directories. Run with: python3 -I guard_test.py (needs PyYAML). The Go test
+internal/patroni/guard_script_test.go runs it as part of `go test`."""
+
+import sys
+sys.dont_write_bytecode = True
+
+import base64
+import importlib.util
+import json
+import os
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+GUARD_PATH = os.path.join(HERE, "synha-guard.py")
+
+spec = importlib.util.spec_from_file_location("synha_guard", GUARD_PATH)
+guard = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guard)
+
+SCOPE, NAME = "synha", "vps"
+INIT_KEY = "/service/synha/initialize"
+DESIG_KEY = "/synha/synha/bootstrap"
+SYSID = "7301234567890123456"
+
+
+class FakeEtcd:
+    def __init__(self):
+        self.kv = {}
+        self.fail = False
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if outer.fail or self.path != "/v3/kv/txn":
+                    self.send_response(503)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"etcdserver: no leader"}')
+                    return
+                responses = []
+                for op in body["success"]:
+                    key = base64.b64decode(op["request_range"]["key"]).decode()
+                    rr = {}
+                    if key in outer.kv:
+                        rr = {"kvs": [{"key": op["request_range"]["key"],
+                                       "value": base64.b64encode(outer.kv[key].encode()).decode()}], "count": "1"}
+                    responses.append({"response_range": rr})
+                out = json.dumps({"header": {}, "succeeded": True, "responses": responses}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(out)
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def host(self):
+        return "127.0.0.1:%d" % self.server.server_address[1]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def designate(mode, node=NAME, sysid=SYSID, expires_in=3600):
+    return json.dumps({"node": node, "mode": mode, "sysid": sysid if mode in ("adopt", "restore") else "",
+                       "expires_unix": int(time.time() + expires_in)})
+
+
+class GuardTest(unittest.TestCase):
+    def setUp(self):
+        self.etcd = FakeEtcd()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data = os.path.join(self.tmp.name, "data")
+        os.mkdir(self.data, 0o700)
+        conf = {"scope": SCOPE, "name": NAME, "etcd3": {"hosts": [self.etcd.host]}}
+        self.conf_path = os.path.join(self.tmp.name, "patroni.yml")
+        with open(self.conf_path, "w") as f:
+            json.dump(conf, f)  # JSON is YAML
+        self.client = guard.Etcd(conf)
+        self.keys = (INIT_KEY, DESIG_KEY)
+
+    def tearDown(self):
+        self.etcd.close()
+        self.tmp.cleanup()
+
+    def make_data(self, sysid=SYSID, standby=False):
+        os.makedirs(os.path.join(self.data, "global"), exist_ok=True)
+        with open(os.path.join(self.data, "global", "pg_control"), "wb") as f:
+            f.write(struct.pack("=Q", int(sysid)) + b"\0" * 64)
+        with open(os.path.join(self.data, "PG_VERSION"), "w") as f:
+            f.write("17\n")
+        if standby:
+            open(os.path.join(self.data, "standby.signal"), "w").close()
+
+    def decide(self):
+        return guard.decide(self.client, self.keys, NAME, self.data)
+
+    def assertWaits(self, *fragments):
+        start, msg = self.decide()
+        self.assertFalse(start, msg)
+        for f in fragments:
+            self.assertIn(f, msg)
+        return msg
+
+    def assertStarts(self, *fragments):
+        start, msg = self.decide()
+        self.assertTrue(start, msg)
+        for f in fragments:
+            self.assertIn(f, msg)
+        return msg
+
+    # --- C1: the standby of a manual cluster with an empty etcd -------------
+
+    def test_replica_with_empty_etcd_waits(self):
+        self.make_data(standby=True)
+        self.assertWaits("no node is designated", "synha auto bootstrap adopt")
+
+    def test_primary_data_without_designation_waits(self):
+        self.make_data()
+        self.assertWaits("no node is designated")
+
+    def test_empty_dir_without_designation_waits(self):
+        self.assertWaits("no node is designated")
+
+    def test_designation_for_another_node_waits(self):
+        self.make_data(standby=True)
+        self.etcd.kv[DESIG_KEY] = designate("adopt", node="home")
+        self.assertWaits("home is designated to adopt")
+
+    def test_designated_standby_refuses_to_adopt(self):
+        self.make_data(standby=True)
+        self.etcd.kv[DESIG_KEY] = designate("adopt")
+        self.assertWaits("standby", "standby.signal")
+
+    def test_designated_recovery_signal_refuses(self):
+        self.make_data()
+        open(os.path.join(self.data, "recovery.signal"), "w").close()
+        self.etcd.kv[DESIG_KEY] = designate("adopt")
+        self.assertWaits("recovery.signal")
+
+    def test_designated_primary_adopts(self):
+        self.make_data()
+        self.etcd.kv[DESIG_KEY] = designate("adopt")
+        self.assertStarts("adopt", SYSID)
+
+    def test_adopt_sysid_mismatch_waits(self):
+        self.make_data(sysid="7300000000000000001")
+        self.etcd.kv[DESIG_KEY] = designate("adopt")
+        self.assertWaits("system identifier " + SYSID, "7300000000000000001")
+
+    def test_adopt_without_sysid_waits(self):
+        self.make_data()
+        self.etcd.kv[DESIG_KEY] = designate("adopt", sysid="")
+        self.assertWaits("(none)")
+
+    def test_expired_designation_waits(self):
+        self.make_data()
+        self.etcd.kv[DESIG_KEY] = designate("adopt", expires_in=-1)
+        self.assertWaits("expired")
+
+    def test_unreadable_designation_waits(self):
+        self.make_data()
+        self.etcd.kv[DESIG_KEY] = "not json"
+        self.assertWaits("unreadable")
+
+    def test_restore_from_standby_data_starts(self):
+        self.make_data(standby=True)
+        self.etcd.kv[DESIG_KEY] = designate("restore")
+        self.assertStarts("restore", SYSID)
+
+    def test_restore_sysid_mismatch_waits(self):
+        self.make_data(sysid="7300000000000000001", standby=True)
+        self.etcd.kv[DESIG_KEY] = designate("restore")
+        self.assertWaits("7300000000000000001")
+
+    def test_restore_on_empty_dir_waits(self):
+        self.etcd.kv[DESIG_KEY] = designate("restore")
+        self.assertWaits("empty")
+
+    def test_restore_for_another_node_waits(self):
+        self.make_data(standby=True)
+        self.etcd.kv[DESIG_KEY] = designate("restore", node="home")
+        self.assertWaits("home is designated to restore")
+
+    def test_new_on_empty_dir_starts(self):
+        self.etcd.kv[DESIG_KEY] = designate("new")
+        self.assertStarts("initdb")
+
+    def test_new_on_existing_data_waits(self):
+        self.make_data()
+        self.etcd.kv[DESIG_KEY] = designate("new")
+        self.assertWaits("not empty")
+
+    def test_hidden_files_count_as_empty(self):
+        open(os.path.join(self.data, ".keep"), "w").close()
+        os.mkdir(os.path.join(self.data, "lost+found"))
+        self.etcd.kv[DESIG_KEY] = designate("new")
+        self.assertStarts("initdb")
+
+    # --- the cluster exists in etcd ----------------------------------------
+
+    def test_existing_cluster_and_empty_dir_starts(self):
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.assertStarts("clones")
+
+    def test_existing_cluster_and_matching_replica_starts(self):
+        self.make_data(standby=True)
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.assertStarts("belongs to")
+
+    def test_existing_cluster_and_other_database_waits(self):
+        self.make_data(sysid="7300000000000000001")
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.assertWaits("not part of this cluster")
+
+    def test_designation_ignored_once_cluster_exists(self):
+        self.make_data(sysid="7300000000000000001")
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.etcd.kv[DESIG_KEY] = designate("adopt", sysid="7300000000000000001")
+        self.assertWaits("not part of this cluster")
+
+    def test_initialize_in_progress_waits_without_designation(self):
+        self.make_data(standby=True)
+        self.etcd.kv[INIT_KEY] = ""
+        self.assertWaits("not a system identifier")
+
+    # --- etcd cannot be read --------------------------------------------------
+
+    def test_etcd_without_quorum_waits(self):
+        self.make_data()
+        self.etcd.kv[DESIG_KEY] = designate("adopt")
+        self.etcd.fail = True
+        self.assertWaits("cannot read the cluster state", "503")
+
+    def test_etcd_unreachable_waits(self):
+        self.make_data()
+        client = guard.Etcd({"etcd3": {"hosts": ["127.0.0.1:1"]}})
+        start, msg = guard.decide(client, self.keys, NAME, self.data)
+        self.assertFalse(start)
+        self.assertIn("cannot read the cluster state", msg)
+
+    # --- postgresql.auto.conf ------------------------------------------------
+
+    def test_strip_auto_conf(self):
+        self.make_data()
+        path = os.path.join(self.data, "postgresql.auto.conf")
+        with open(path, "w") as f:
+            f.write("# Do not edit this file manually!\n"
+                    "# It will be overwritten by the ALTER SYSTEM command.\n"
+                    "wal_level = 'replica'\n"
+                    "synchronous_standby_names = '\"synha_vps\"'\n"
+                    "shared_buffers = '1GB'\n"
+                    "max_slot_wal_keep_size = '8GB'\n")
+        os.chmod(path, 0o600)
+        guard.strip_auto_conf(self.data)
+        with open(path) as f:
+            got = f.read()
+        self.assertNotIn("synchronous_standby_names", got)
+        self.assertNotIn("max_slot_wal_keep_size", got)
+        self.assertIn("shared_buffers = '1GB'", got)
+        self.assertIn("wal_level = 'replica'", got)
+        self.assertIn("# Do not edit", got)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual([n for n in os.listdir(self.data) if n.startswith(".postgresql")], [])
+
+    def test_strip_auto_conf_leaves_clean_file_alone(self):
+        self.make_data()
+        path = os.path.join(self.data, "postgresql.auto.conf")
+        with open(path, "w") as f:
+            f.write("shared_buffers = '1GB'\n")
+        before = os.stat(path).st_ino
+        guard.strip_auto_conf(self.data)
+        self.assertEqual(os.stat(path).st_ino, before)
+
+    # --- the script as a process ------------------------------------------------
+
+    def run_guard(self, *command, timeout=20):
+        return subprocess.run([sys.executable, "-I", GUARD_PATH, self.conf_path, self.data, *command],
+                              capture_output=True, text=True, timeout=timeout)
+
+    def test_execs_command_when_allowed(self):
+        self.make_data()
+        with open(os.path.join(self.data, "postgresql.auto.conf"), "w") as f:
+            f.write("synchronous_standby_names = 'x'\n")
+        self.etcd.kv[DESIG_KEY] = designate("adopt")
+        r = self.run_guard(sys.executable, "-c", "print('patroni ran')")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("patroni ran", r.stdout)
+        self.assertIn("starting Patroni", r.stderr)
+        self.assertIn("removed from postgresql.auto.conf", r.stderr)
+
+    def test_waits_and_stops_on_sigterm(self):
+        self.make_data(standby=True)
+        p = subprocess.Popen([sys.executable, "-I", GUARD_PATH, self.conf_path, self.data,
+                              sys.executable, "-c", "print('patroni ran')"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.time() + 10
+            line = ""
+            while time.time() < deadline:
+                line = p.stderr.readline()
+                if "Patroni not started" in line:
+                    break
+            self.assertIn("no node is designated", line)
+            p.send_signal(signal.SIGTERM)
+            out, err = p.communicate(timeout=10)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        self.assertEqual(p.returncode, 0)
+        self.assertNotIn("patroni ran", out)
+
+    def test_starts_once_cluster_appears(self):
+        self.make_data(standby=True)
+        guard.POLL_SECONDS = 0.1
+        timer = threading.Timer(0.5, lambda: self.etcd.kv.__setitem__(INIT_KEY, SYSID))
+        timer.start()
+        try:
+            # In-process, so the shortened poll applies; execvp is replaced.
+            ran = []
+            orig = guard.os.execvp
+            guard.os.execvp = lambda f, args: ran.append(args)
+            try:
+                guard.main(["guard", self.conf_path, self.data, "patroni", "x"])
+            finally:
+                guard.os.execvp = orig
+                guard.POLL_SECONDS = 5
+        finally:
+            timer.cancel()
+        self.assertEqual(ran, [["patroni", "x"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

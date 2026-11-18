@@ -51,6 +51,13 @@ func testConfig(t *testing.T, node string) config.Config {
 	if err := c.Validate(); err != nil {
 		t.Fatalf("test configuration: %v", err)
 	}
+	if node == "home" {
+		// The issuing node's cluster token, which `synha auto init` creates
+		// and data bundles carry.
+		if err := WriteSecretFile(c.ClusterTokenFile, "test-cluster-token"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return c
 }
 
@@ -188,6 +195,10 @@ func TestEtcdEnv(t *testing.T) {
 		"ETCD_PEER_KEY_FILE":               "/etc/synha-etcd/node.key",
 		"ETCD_HEARTBEAT_INTERVAL":          "500",
 		"ETCD_ELECTION_TIMEOUT":            "5000",
+		"ETCD_AUTO_COMPACTION_MODE":        "periodic",
+		"ETCD_AUTO_COMPACTION_RETENTION":   "1h",
+		"ETCD_QUOTA_BACKEND_BYTES":         "2147483648",
+		"ETCD_SNAPSHOT_COUNT":              "10000",
 	}
 	for k, v := range want {
 		if env[k] != v {
@@ -527,10 +538,10 @@ func TestComposeFilesMatchLayout(t *testing.T) {
 	}
 	for _, p := range []string{"../../deploy/compose/auto/compose.yaml", "../../deploy/compose/auto/witness/compose.yaml"} {
 		c := read(p)
-		for _, f := range []string{FileCACert, FileCert, FileKey} {
-			if want := "/auto/" + f + ":" + EtcdMount + "/" + f + ":ro,z"; !strings.Contains(c, want) {
-				t.Errorf("%s does not mount %s", p, want)
-			}
+		// The etcd container sees the copies directory, not the files, so a
+		// renewed certificate reaches it.
+		if want := "/auto/" + DirEtcd + ":" + EtcdMount + ":ro,z"; !strings.Contains(c, want) {
+			t.Errorf("%s does not mount %s", p, want)
 		}
 		if want := "/auto/" + FileEtcdEnv; !strings.Contains(c, want) {
 			t.Errorf("%s: etcd env_file is not %s", p, want)

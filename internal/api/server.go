@@ -149,11 +149,18 @@ func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 }
 
 // Serve runs h on a TCP address until ctx is cancelled, then shuts down
-// gracefully. It returns nil on a clean shutdown.
+// gracefully. It returns nil on a clean shutdown. When h is a TLSSplitter
+// that offers TLS, connections that start with a TLS handshake go to its TLS
+// handler and the rest to h.
 func Serve(ctx context.Context, addr string, h http.Handler) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", addr, err)
+	}
+	if sp, ok := h.(TLSSplitter); ok {
+		if cfg, th := sp.TLSSplit(); cfg != nil && th != nil {
+			return serve(ctx, newSniffListener(ln, cfg), splitHandler{plain: h, tls: th})
+		}
 	}
 	return serve(ctx, ln, h)
 }

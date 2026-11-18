@@ -11,6 +11,15 @@
 //	                  client traffic and for the agent as an etcd client
 //	secrets.yaml      passwords shared by the data nodes (not on the witness)
 //	etcd.env          environment file for this member's etcd container
+//	etcd-state.yaml   how this member's etcd starts (cluster token, new or
+//	                  existing, data directory); etcd.env is rendered from it
+//	etcd/             mounted read-only at /etc/synha-etcd in the etcd container
+//	  ca.crt node.crt node.key
+//	                  copies for etcd (a directory, so a renewal is visible)
+//	enrolment.yaml    join tokens (hashed) and enrolments (issuing node only)
+//	adopted-parameters.yaml
+//	                  Postgres settings carried over from a running primary
+//	                  (the node `synha auto bootstrap adopt` designated)
 //	patroni/          mounted read-only at /etc/patroni in the Patroni container
 //	  patroni.yml     rendered Patroni configuration (data nodes)
 //	  tls/ca.crt tls/node.crt tls/node.key
@@ -40,6 +49,7 @@ const (
 	FileSecrets = "secrets.yaml"
 	FileEtcdEnv = "etcd.env"
 
+	DirEtcd           = "etcd"
 	DirPatroni        = "patroni"
 	FilePatroniConfig = "patroni.yml"
 	DirPatroniTLS     = "tls"
@@ -94,8 +104,9 @@ func (s Secrets) Save(dir string) error {
 	return WriteFile(Path(dir, FileSecrets), b, 0o600)
 }
 
-// WriteFile writes data to path atomically (temporary file, fsync, rename)
-// with the given mode, creating the parent directory with mode 0700.
+// WriteFile writes data to path atomically (temporary file, fsync, rename,
+// fsync of the directory) with the given mode, creating the parent directory
+// with mode 0700.
 func WriteFile(path string, data []byte, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -120,7 +131,17 @@ func WriteFile(path string, data []byte, mode os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return err
+	}
+	// Without this a power cut right after the rename can lose the new
+	// directory entry, and an init or join would be left half written.
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }
 
 // Runtime is what a running agent needs from auto.dir.

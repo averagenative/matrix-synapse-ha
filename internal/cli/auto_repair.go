@@ -1,0 +1,383 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/averagenative/matrix-synapse-ha/internal/auto"
+	"github.com/averagenative/matrix-synapse-ha/internal/config"
+	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
+)
+
+// --- render and renew -------------------------------------------------------------
+
+func (a *app) autoRenderCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "render",
+		Short: "Write this node's generated files again from config.yaml",
+		Long: "Writes etcd.env, the certificate copies in etcd/ and, on a data node, patroni.yml and patroni/tls/ " +
+			"again from config.yaml and the material already in auto.dir. It never creates a CA, a certificate or a " +
+			"password, so it is safe on any node, the issuing node included. Use it after a change to config.yaml. " +
+			"It prints the files that changed and what has to be restarted to use them.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, _, err := a.loadAutoAny()
+			if err != nil {
+				return err
+			}
+			changed, err := auto.Rerender(cfg)
+			if err != nil {
+				return err
+			}
+			return printRendered(cmd, changed)
+		},
+	}
+}
+
+func printRendered(cmd *cobra.Command, changed []string) error {
+	out := &printer{w: cmd.OutOrStdout()}
+	if len(changed) == 0 {
+		out.f("Nothing changed.\n")
+		return out.err
+	}
+	out.f("Changed: %s\n", strings.Join(changed, ", "))
+	has := func(prefix string) bool {
+		return slices.ContainsFunc(changed, func(f string) bool { return strings.HasPrefix(f, prefix) })
+	}
+	switch {
+	case slices.Contains(changed, auto.FileEtcdEnv):
+		out.f("etcd reads etcd.env only when its container is created: `compose up -d --force-recreate etcd`, " +
+			"on one node at a time, waiting for `synha auto check` to show 3 of 3 members in between.\n")
+	case has(auto.DirEtcd + "/"):
+		out.f("etcd reads its certificate again for each new connection; nothing to restart.\n")
+	}
+	if has(auto.DirPatroni + "/") {
+		out.f("Patroni reads patroni.yml and its certificates when its container starts. Restart the standby's " +
+			"Patroni container first (`compose restart postgres`), then move the leader with `synha switchover` and " +
+			"restart the other. Settings under bootstrap.dcs apply only when a cluster is created.\n")
+	}
+	if has(auto.FileCert) || has(auto.FileKey) {
+		out.f("Restart the synha container so the agent uses the new certificate.\n")
+	}
+	return out.err
+}
+
+func (a *app) autoRenewCommand() *cobra.Command {
+	var hosts []string
+	cmd := &cobra.Command{
+		Use:   "renew",
+		Short: "Issue this node's certificate again (issuing node), or say how",
+		Long: "On the issuing node: issues a new certificate for this node from the same CA, with the names of the " +
+			"current one plus --host, and writes it and its copies. No other member is affected. On any other node it " +
+			"prints the two commands that renew its certificate: `synha auto allow-enroll` on the issuing node and the " +
+			"join command it prints, run here. The CA certificate itself cannot be renewed in place; see the README.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, _, err := a.loadAutoAny()
+			if err != nil {
+				return err
+			}
+			if !auto.HasCAKey(cfg) {
+				out := &printer{w: cmd.OutOrStdout()}
+				out.f("This node does not hold the CA key. To renew its certificate:\n"+
+					"  1. On the issuing node: synha auto allow-enroll %s\n"+
+					"  2. Here: run the join command it prints (`synha auto join ...` on a data node, `synha witness init ...` on the witness).\n"+
+					"  3. Here: restart the synha container; etcd picks up the new certificate by itself, and on a data node "+
+					"restart Patroni as `synha auto render` describes.\n", cfg.NodeID)
+				return out.err
+			}
+			changed, err := auto.Rerender(cfg, auto.WithReissue(time.Now(), hosts...))
+			if err != nil {
+				return err
+			}
+			return printRendered(cmd, changed)
+		},
+	}
+	cmd.Flags().StringSliceVar(&hosts, "host", nil, "another name the new certificate must cover (repeatable)")
+	return cmd
+}
+
+// --- etcd membership --------------------------------------------------------------
+
+func (a *app) autoMemberCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "member",
+		Short: "Replace an etcd member that lost its data",
+		Long: "An etcd member whose data directory is lost cannot simply start again: etcd refuses a member that is " +
+			"listed as bootstrapped but has no data. The repair is two commands: `member replace NODE_ID` on a " +
+			"healthy node removes the member from the cluster and adds it back, and `member rejoin` on the repaired " +
+			"node points its etcd at a fresh data directory that joins the running cluster.",
+	}
+	cmd.AddCommand(a.memberReplaceCommand(), a.memberRemoveCommand(), a.memberRejoinCommand())
+	return cmd
+}
+
+// memberHealth reads the member list and which configured members answer.
+func memberHealth(ctx context.Context, cfg config.Config, cl *etcdgw.Client) ([]etcdgw.Member, map[string]bool, error) {
+	members, err := cl.Members(ctx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read the etcd member list: %w", err)
+	}
+	up := map[string]bool{}
+	for _, d := range cl.StatusDetails(ctx) {
+		if d.Reachable {
+			up[d.MemberID] = true
+		}
+	}
+	return members, up, nil
+}
+
+func findEtcdMember(members []etcdgw.Member, name, peerURL string) (etcdgw.Member, bool) {
+	for _, m := range members {
+		if (name != "" && m.Name == name) || slices.Contains(m.PeerURLs, peerURL) {
+			return m, true
+		}
+	}
+	return etcdgw.Member{}, false
+}
+
+func (a *app) memberReplaceCommand() *cobra.Command {
+	var force bool
+	cmd := &cobra.Command{
+		Use:   "replace NODE_ID",
+		Short: "Remove a member that lost its etcd data and add it back (run on a healthy node)",
+		Long: "Run on a node whose etcd is healthy. Refuses unless the cluster has quorum without NODE_ID, and unless " +
+			"NODE_ID's etcd does not answer (it lost its data or its machine; --force overrides the second check). " +
+			"Then removes NODE_ID from the etcd cluster and adds it back with the peer URL from auto.members, so it " +
+			"can rejoin empty. Run `synha auto member rejoin` on NODE_ID next.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, _, err := a.loadAutoAny()
+			if err != nil {
+				return err
+			}
+			target, ok := memberOf(cfg, args[0])
+			if !ok {
+				return fmt.Errorf("%s is not listed in auto.members; for a stale member that is not, use `synha auto member remove`", args[0])
+			}
+			if target.NodeID == cfg.NodeID {
+				return errors.New("run this on another, healthy node: this node's etcd is the one to replace")
+			}
+			cl, err := etcdClient(cfg, etcdCheckTimeout)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), time.Minute)
+			defer cancel()
+			members, up, err := memberHealth(ctx, cfg, cl)
+			if err != nil {
+				return err
+			}
+			peerURL := auto.EtcdPeerURL(cfg, target)
+			old, found := findEtcdMember(members, target.NodeID, peerURL)
+			others := 0
+			for _, m := range members {
+				if m.ID != old.ID && up[m.ID] {
+					others++
+				}
+			}
+			n := len(members)
+			if found {
+				n-- // the cluster after the removal
+			}
+			if others < n/2+1 {
+				return fmt.Errorf("only %d other member(s) answer, and a cluster of %d needs %d: replacing %s now would lose quorum. "+
+					"Bring the other members back first; nothing was changed", others, n, n/2+1, target.NodeID)
+			}
+			if found && up[old.ID] && !force {
+				return fmt.Errorf("%s's etcd answers and is healthy: replacing it would throw away a working member. If its data "+
+					"really is broken, stop its etcd container and run this again, or give --force; nothing was changed", target.NodeID)
+			}
+			out := &printer{w: cmd.OutOrStdout()}
+			if found {
+				if _, err := cl.MemberRemove(ctx, old.ID); err != nil {
+					return fmt.Errorf("remove %s (member %s): %w", target.NodeID, old.ID, err)
+				}
+				out.f("Removed %s (etcd member %s) from the cluster.\n", target.NodeID, old.ID)
+			}
+			added, after, err := cl.MemberAdd(ctx, []string{peerURL})
+			if err != nil {
+				return fmt.Errorf("add %s back with peer URL %s: %w; the cluster now has %d members: run this command again", target.NodeID, peerURL, err, n)
+			}
+			out.f("Added %s back as member %s with peer URL %s. The cluster lists:\n", target.NodeID, added.ID, peerURL)
+			for _, m := range after {
+				name := orDefaultStr(m.Name, "(not started yet)")
+				out.f("  %s  %s  %s\n", m.ID, name, strings.Join(m.PeerURLs, ","))
+			}
+			out.f("\nNext, on %s:\n  synha auto member rejoin\n  compose up -d --force-recreate etcd\n  synha auto check\n", target.NodeID)
+			return out.err
+		},
+	}
+	cmd.Flags().BoolVar(&force, "force", false, "replace the member although its etcd answers")
+	return cmd
+}
+
+func (a *app) memberRemoveCommand() *cobra.Command {
+	var yes bool
+	cmd := &cobra.Command{
+		Use:   "remove NAME_OR_ID",
+		Short: "Remove a stale etcd member that is not in auto.members",
+		Long: "For a member that `synha auto check` reports as not configured, for example one left over from a repair. " +
+			"It refuses to remove a configured member (use `member replace`) and to remove a member when the rest would " +
+			"lose quorum.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, _, err := a.loadAutoAny()
+			if err != nil {
+				return err
+			}
+			cl, err := etcdClient(cfg, etcdCheckTimeout)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), time.Minute)
+			defer cancel()
+			members, up, err := memberHealth(ctx, cfg, cl)
+			if err != nil {
+				return err
+			}
+			i := slices.IndexFunc(members, func(m etcdgw.Member) bool { return m.Name == args[0] || m.ID == args[0] })
+			if i < 0 {
+				return fmt.Errorf("no etcd member is named or has the ID %s", args[0])
+			}
+			victim := members[i]
+			for _, m := range cfg.Auto.Members {
+				if victim.Name == m.NodeID || slices.Contains(victim.PeerURLs, auto.EtcdPeerURL(cfg, m)) {
+					return fmt.Errorf("%s is the configured member %s: use `synha auto member replace %s`", args[0], m.NodeID, m.NodeID)
+				}
+			}
+			others := 0
+			for _, m := range members {
+				if m.ID != victim.ID && up[m.ID] {
+					others++
+				}
+			}
+			if n := len(members) - 1; others < n/2+1 {
+				return fmt.Errorf("only %d member(s) would answer out of %d; nothing was changed", others, n)
+			}
+			if !yes {
+				in := cmd.InOrStdin()
+				c := Confirmer{In: in, Out: cmd.ErrOrStderr(), Interactive: a.opts.interactive(in)}
+				if err := c.Confirm(fmt.Sprintf("Remove etcd member %s (%s, %s) from the cluster?", victim.ID,
+					orDefaultStr(victim.Name, "never started"), strings.Join(victim.PeerURLs, ",")), "--yes"); err != nil {
+					return err
+				}
+			}
+			if _, err := cl.MemberRemove(ctx, victim.ID); err != nil {
+				return err
+			}
+			out := &printer{w: cmd.OutOrStdout()}
+			out.f("Removed etcd member %s.\n", victim.ID)
+			return out.err
+		},
+	}
+	cmd.Flags().BoolVar(&yes, "yes", false, "do not ask for confirmation")
+	return cmd
+}
+
+func (a *app) memberRejoinCommand() *cobra.Command {
+	var yes bool
+	cmd := &cobra.Command{
+		Use:   "rejoin",
+		Short: "Let this node's etcd join the running cluster with a fresh data directory",
+		Long: "Run on the node whose etcd lost its data, after `synha auto member replace` for it on a healthy node. It " +
+			"checks that the running cluster lists this node as added but not started, then, after confirmation, " +
+			"writes etcd.env so that etcd starts in a new, empty data directory inside the same volume, with " +
+			"initial-cluster-state existing and the cluster's current member list. The old data directory is left " +
+			"untouched and unused. Then recreate the etcd container.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, self, err := a.loadAutoAny()
+			if err != nil {
+				return err
+			}
+			rt, err := auto.LoadRuntime(cfg.Auto.Dir)
+			if err != nil {
+				return err
+			}
+			// Ask the other members: this node's etcd is the broken one.
+			var others []string
+			for _, ep := range cfg.EtcdEndpoints() {
+				if ep != cfg.EtcdEndpoints()[0] {
+					others = append(others, ep)
+				}
+			}
+			cl := etcdgw.New(others, rt.TLS, etcdCheckTimeout)
+			ctx, cancel := context.WithTimeout(cmd.Context(), time.Minute)
+			defer cancel()
+			members, err := cl.Members(ctx)
+			if err != nil {
+				return fmt.Errorf("ask the other members for the member list: %w", err)
+			}
+			peerURL := auto.EtcdPeerURL(cfg, self)
+			me, found := findEtcdMember(members, "", peerURL)
+			switch {
+			case !found:
+				return fmt.Errorf("the cluster does not list %s (%s): run `synha auto member replace %s` on a healthy node first",
+					self.NodeID, peerURL, self.NodeID)
+			case me.Name != "":
+				return fmt.Errorf("the cluster lists %s as a started member (%s): its old identity is still in the cluster, and "+
+					"joining with an empty data directory under it is not safe. Run `synha auto member replace %s` on a "+
+					"healthy node first", self.NodeID, me.ID, self.NodeID)
+			}
+			var initial []string
+			for _, m := range members {
+				name := m.Name
+				if m.ID == me.ID {
+					name = self.NodeID
+				}
+				if name == "" {
+					return fmt.Errorf("member %s (%s) has not started either; repair one member at a time", m.ID, strings.Join(m.PeerURLs, ","))
+				}
+				for _, u := range m.PeerURLs {
+					initial = append(initial, name+"="+u)
+				}
+			}
+			st, err := auto.LoadEtcdState(cfg.Auto.Dir)
+			if err != nil {
+				return err
+			}
+			gen := st.Generation + 1
+			dataDir := fmt.Sprintf("%s/gen-%d", auto.EtcdDataDir, gen)
+			if !yes {
+				in := cmd.InOrStdin()
+				c := Confirmer{In: in, Out: cmd.ErrOrStderr(), Interactive: a.opts.interactive(in)}
+				prompt := fmt.Sprintf("This node's etcd will start empty in %s and join the running cluster as member %s. "+
+					"The data in its current directory (%s) is not used again. Continue?", dataDir, me.ID, orDefaultStr(st.DataDir, auto.EtcdDataDir))
+				if err := c.Confirm(prompt, "--yes"); err != nil {
+					return err
+				}
+			}
+			st.ClusterState, st.InitialCluster, st.DataDir, st.Generation = auto.EtcdStateExisting, strings.Join(initial, ","), dataDir, gen
+			st.ClusterID, st.Bootstrapped = "", time.Time{}
+			if err := auto.SaveEtcdState(cfg.Auto.Dir, st); err != nil {
+				return err
+			}
+			changed, err := auto.Rerender(cfg)
+			if err != nil {
+				return err
+			}
+			out := &printer{w: cmd.OutOrStdout()}
+			out.f("Wrote %s: initial-cluster-state existing, data directory %s.\n", strings.Join(changed, ", "), dataDir)
+			out.f("Next:\n  compose up -d --force-recreate etcd\n  synha auto check   (until it shows 3 of 3 members)\n")
+			return out.err
+		},
+	}
+	cmd.Flags().BoolVar(&yes, "yes", false, "do not ask for confirmation")
+	return cmd
+}
+
+func memberOf(cfg config.Config, nodeID string) (config.Member, bool) {
+	for _, m := range cfg.Auto.Members {
+		if m.NodeID == nodeID {
+			return m, true
+		}
+	}
+	return config.Member{}, false
+}

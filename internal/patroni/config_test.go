@@ -298,3 +298,26 @@ func TestRenderWritesToFileMode(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRenderWatchdogMode(t *testing.T) {
+	for _, mode := range []string{WatchdogOff, WatchdogAutomatic, WatchdogRequired} {
+		c := goodConfig()
+		c.Watchdog, c.WatchdogMode = false, mode
+		out, err := Render(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m map[string]any
+		if err := yaml.Unmarshal(out, &m); err != nil {
+			t.Fatal(err)
+		}
+		if got := sub(t, m, "watchdog")["mode"]; got != mode {
+			t.Errorf("mode %s rendered as %v", mode, got)
+		}
+	}
+	c := goodConfig()
+	c.WatchdogMode = "sometimes"
+	if err := c.Validate(); err == nil {
+		t.Error("an unknown watchdog mode must be refused")
+	}
+}

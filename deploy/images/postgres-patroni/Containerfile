@@ -34,7 +34,12 @@ RUN set -eux; \
     rm -rf /root/.cache
 
 COPY entrypoint.sh /usr/local/bin/synha-patroni-entrypoint
-RUN chmod 0755 /usr/local/bin/synha-patroni-entrypoint
+# The start guard: Patroni starts only when etcd holds this node's cluster or an operator
+# designated this node to create or adopt it. See the comment at its top.
+COPY synha-guard.py /usr/local/lib/synha/guard.py
+RUN chmod 0755 /usr/local/bin/synha-patroni-entrypoint; \
+    chmod 0644 /usr/local/lib/synha/guard.py; \
+    /opt/patroni/bin/python -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' /usr/local/lib/synha/guard.py
 
 # Patroni REST API and Postgres. Patroni, not this image, decides whether Postgres is a primary.
 EXPOSE 8008 5432

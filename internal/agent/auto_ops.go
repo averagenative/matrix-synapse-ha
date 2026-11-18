@@ -1,0 +1,372 @@
+package agent
+
+// Operator commands in auto mode (D16): switchover, promote (a Patroni
+// failover) and rejoin (a Patroni reinitialize). Patroni moves the lock; the
+// auto loop does the rest, as it does for a move Patroni makes on its own.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
+	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
+)
+
+// Variables so that tests need not wait.
+var (
+	// autoServeWait bounds waiting, after Patroni has moved the lock, for the
+	// new leader to serve: a claim over an unreleased record waits a lease
+	// plus two seconds on top of Patroni's own time.
+	autoServeWait = 3 * time.Minute
+	// autoRejoinWait bounds waiting for a rebuilt replica to stream.
+	autoRejoinWait = 10 * time.Minute
+	// autoOpPoll is how often an operation looks while it waits.
+	autoOpPoll = time.Second
+)
+
+// autoResume makes the loop start a new term at its next tick, so that this
+// node serves again under a fresh lease (adopting its record, or claiming a
+// new epoch over its own released one, without a wait).
+func (a *Agent) autoResume(log string) {
+	a.am.mu.Lock()
+	a.am.term = autoTerm{}
+	a.am.handover.pendingUntil = time.Time{}
+	a.am.mu.Unlock()
+	a.log.Warn(log)
+}
+
+// autoSwitchover hands leadership to the other data node with no Synapse
+// overlap and no lease wait: stop Synapse here, run a final file sync, mark
+// the leader record released, then ask Patroni for a switchover. Until
+// Patroni has accepted, any failure resumes service here.
+func (a *Agent) autoSwitchover(ctx context.Context) (SwitchoverResult, error) {
+	var res SwitchoverResult
+	if err := a.acquire(ctx, "switchover"); err != nil {
+		return res, err
+	}
+	held := true
+	defer func() {
+		if held {
+			a.release()
+		}
+	}()
+	log := a.log.With("op", "switchover")
+	self := a.cfg.NodeID
+	other, ok := a.cfg.OtherData()
+	if !ok {
+		return res, refuse("auto.members lists no other data node to switch over to")
+	}
+	res.OldLeader, res.NewLeader = self, other.NodeID
+	pc, ec, err := a.autoClients()
+	if err != nil {
+		return res, refuse("the cluster material is not usable: %v", err)
+	}
+	if v := a.askPatroni(ctx, pc); !v.leader {
+		return res, refuse("this node is not the lock-holding primary (%s); run `synha switchover` on the leader", v.why)
+	}
+	am := a.am
+	am.mu.Lock()
+	t := am.term
+	am.mu.Unlock()
+	sv := a.readStore(ctx, ec)
+	switch {
+	case !sv.ok():
+		return res, refuse("the store cannot be read (%v); nothing was changed", sv.err)
+	case sv.notHolder(self) != "":
+		return res, refuse("%s; nothing was changed", sv.notHolder(self))
+	case !t.confirmed || !sv.recordNames(self, t.epoch):
+		return res, refuse("this node does not serve under a confirmed epoch yet (%s); try again when `synha status` shows it serving",
+			describeRecord(sv.rec, sv.recFound))
+	}
+	cl, cerr := a.autoRefreshCluster(ctx, pc, true)
+	if why := handoverBlocker(cl, cerr, other.NodeID, a.cfg.Auto.Patroni.MaximumLagOnFailover); why != "" {
+		return res, refuse("%s cannot take over: %s; nothing was changed", other.NodeID, why)
+	}
+	a.mu.Lock()
+	syncer := a.syncer
+	a.mu.Unlock()
+
+	resume := func(step string, cause error) (SwitchoverResult, error) {
+		a.resumeSync()
+		a.autoResume("switchover aborted before Patroni moved the lock; serving here again")
+		log.Warn("switchover aborted", "step", step, "error", cause)
+		return res, fmt.Errorf("switchover aborted at %s, %s keeps the lock and Synapse is started here again: %w", step, self, cause)
+	}
+
+	// 1. Synapse down here.
+	log.Info("stopping Synapse for the switchover", "to", other.NodeID)
+	a.leaseRevoke("switchover to " + other.NodeID)
+	a.pauseSync()
+	if gst, gerr := a.autoStopAndWithdraw(ctx, "switchover to "+other.NodeID); gerr != nil {
+		a.synapseWarnings(gst, gerr)
+		return resume("stop Synapse", gerr)
+	}
+	// 2. The last files.
+	if syncer != nil {
+		log.Info("final file sync")
+		if err := syncer.Cycle(ctx); err != nil {
+			return resume("final sync", err)
+		}
+	} else {
+		res.Warnings = append(res.Warnings, "file sync is not configured, so no final sync ran: "+a.syncInactive())
+	}
+	// The WAL position with Synapse down; Patroni's shutdown checkpoint
+	// follows it.
+	qctx, cancel := context.WithTimeout(ctx, autoQueryTimeout)
+	if ps, err := a.postgres().Status(qctx); err == nil && ps.Running && !ps.InRecovery {
+		res.FinalLSN = ps.CurrentLSN.String()
+	} else {
+		res.FinalLSN = "unknown"
+	}
+	cancel()
+	// 3. Released: the other node starts Synapse without waiting a lease.
+	// Pending first, so that this node's loop does not claim again.
+	a.autoHandoverPending()
+	sv = a.readStore(ctx, ec)
+	if !sv.recordNames(self, t.epoch) {
+		a.resumeSync()
+		a.autoHandoverDone()
+		return res, fmt.Errorf("the leader record changed during the switchover (%s); see `synha status`", describeRecord(sv.rec, sv.recFound))
+	}
+	if err := a.releaseRecord(ctx, ec, sv.rec, sv.recRev); err != nil {
+		return resume("release the leader record", err)
+	}
+	// 4. Patroni moves the lock.
+	log.Info("asking Patroni for the switchover", "to", other.NodeID)
+	sctx, cancel := context.WithTimeout(ctx, a.switchoverTimeout())
+	err = pc.Switchover(sctx, self, other.NodeID)
+	cancel()
+	var refused *patroni.APIError
+	switch {
+	case errors.As(err, &refused) && switchoverRefused(refused):
+		return resume("Patroni switchover", err)
+	case err != nil:
+		res.Warnings = append(res.Warnings, fmt.Sprintf("Patroni's answer to the switchover was lost (%v); waiting for the outcome", err))
+	}
+	a.resumeSync()
+	// The loop runs again from here: Patroni no longer reports this node,
+	// and the other node's agent takes over.
+	held = false
+	a.release()
+
+	// 5. Wait for the other node to serve.
+	deadline := time.Now().Add(autoServeWait)
+	for {
+		sv = a.readStore(ctx, ec)
+		if sv.ok() && sv.recFound && sv.recErr == nil && sv.rec.Node == other.NodeID && !sv.rec.Released {
+			res.Epoch = sv.rec.Epoch
+			if st, ok := a.peerServing(ctx); ok {
+				log.Info("switchover complete", "leader", other.NodeID, "epoch", st.Epoch)
+				return res, nil
+			}
+		}
+		if sv.ok() && sv.lockFound && sv.lockHolder == self && !a.handoverPending() {
+			return res, fmt.Errorf("the lock stayed with %s: Patroni did not switch over, and Synapse is started here again", self)
+		}
+		if time.Now().After(deadline) {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s did not report serving within %s; see `synha status` on it", other.NodeID, autoServeWait))
+			return res, nil
+		}
+		select {
+		case <-ctx.Done():
+			return res, ctx.Err()
+		case <-time.After(autoOpPoll):
+		}
+	}
+}
+
+func (a *Agent) handoverPending() bool {
+	a.am.mu.Lock()
+	defer a.am.mu.Unlock()
+	return a.now().Before(a.am.handover.pendingUntil)
+}
+
+// peerServing asks the other data node's agent whether it serves.
+func (a *Agent) peerServing(ctx context.Context) (stateEpoch, bool) {
+	peer, _ := a.peerClient()
+	if peer == nil {
+		// No peer API: the record naming it is the best evidence.
+		return stateEpoch{}, true
+	}
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	st, err := peer.State(pctx)
+	if err != nil {
+		return stateEpoch{}, false
+	}
+	return stateEpoch{Epoch: st.Epoch}, st.Role == autoRoleLeader && st.SynapseRunning && st.SynapseHealthy
+}
+
+type stateEpoch struct{ Epoch uint64 }
+
+func (a *Agent) syncInactive() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.syncErr != nil {
+		return a.syncErr.Error()
+	}
+	return "no peer is registered"
+}
+
+// autoPromote asks Patroni for a failover to this node, for when no member
+// holds the lock although this node is a replica (Patroni withheld the
+// promotion, for example over maximum_lag_on_failover). It needs quorum and
+// the operator's confirmation after seeing the lag.
+func (a *Agent) autoPromote(ctx context.Context, req PromoteRequest) (PromoteResult, error) {
+	self := a.cfg.NodeID
+	res := PromoteResult{NodeID: self, LagBytesAtLastContact: -1}
+	if err := a.acquire(ctx, "promote"); err != nil {
+		return res, err
+	}
+	held := true
+	defer func() {
+		if held {
+			a.release()
+		}
+	}()
+	pc, ec, err := a.autoClients()
+	if err != nil {
+		return res, refuse("the cluster material is not usable: %v", err)
+	}
+	if v := a.askPatroni(ctx, pc); v.leader {
+		res.NothingToDo, res.Message, res.Epoch = true, "this node already holds the leader lock", a.termEpoch()
+		return res, nil
+	}
+	qctx, cancel := context.WithTimeout(ctx, autoStatusTimeout)
+	q := etcdgw.Summarise(ec.Status(qctx))
+	cancel()
+	if !q.HasQuorum {
+		return res, refuse("the coordination store has no quorum (%d of %d members healthy): no node can take the leader lock, "+
+			"and a promotion without one would risk two primaries; bring back a second member first", q.Healthy, q.Total)
+	}
+	sv := a.readStore(ctx, ec)
+	switch {
+	case !sv.ok():
+		return res, refuse("the store cannot be read (%v); nothing was changed", sv.err)
+	case sv.lockFound && sv.lockHolder != self:
+		return res, refuse("%s holds the leader lock; to move leadership here run `synha switchover` on %s", sv.lockHolder, sv.lockHolder)
+	}
+	if sv.recFound && sv.recErr == nil {
+		res.OldLeader = sv.rec.Node
+	}
+	cl, cerr := a.autoRefreshCluster(ctx, pc, true)
+	if cerr != nil {
+		return res, refuse("Patroni's view of the cluster is not available: %v", cerr)
+	}
+	m, ok := findMember(cl, self)
+	if !ok || !isReplicaRole(m.Role) {
+		return res, refuse("Patroni does not list this node as a replica (%s); it cannot be promoted", orDefault(m.Role, "not listed"))
+	}
+	res.LagBytesAtLastContact = m.LagBytes
+	if !req.Confirm && !req.ConfirmOldLeaderDown {
+		lag := "an unknown amount"
+		if m.LagBytes >= 0 {
+			lag = fmt.Sprintf("%d bytes", m.LagBytes)
+		}
+		return res, &ConfirmationRequiredError{Operation: "promote", Field: "confirm", Prompt: fmt.Sprintf(
+			"No member holds the leader lock. This node's replica is %s behind the last leader (%s); transactions it has not "+
+				"received are lost. Promote %s?", lag, orDefault(res.OldLeader, "unknown"), self)}
+	}
+	a.log.Warn("asking Patroni for a failover to this node", "op", "promote", "lag_bytes", m.LagBytes)
+	fctx, cancel := context.WithTimeout(ctx, a.switchoverTimeout())
+	err = pc.Failover(fctx, self)
+	cancel()
+	if err != nil {
+		return res, fmt.Errorf("the failover to %s failed: %w", self, err)
+	}
+	held = false
+	a.release()
+	deadline := time.Now().Add(autoServeWait)
+	for {
+		gs := a.gate.Status()
+		a.am.mu.Lock()
+		t := a.am.term
+		a.am.mu.Unlock()
+		if t.confirmed && gs.Running && gs.Healthy {
+			res.Epoch, res.SynapseRunning = t.epoch, true
+			res.Message = fmt.Sprintf("Patroni promoted %s and it serves at epoch %d", self, t.epoch)
+			return res, nil
+		}
+		if time.Now().After(deadline) {
+			res.Epoch = t.epoch
+			res.Message = fmt.Sprintf("Patroni promoted %s; Synapse is not serving yet", self)
+			res.Warnings = append(res.Warnings, "Synapse did not report healthy within "+autoServeWait.String()+"; see `synha status`")
+			return res, nil
+		}
+		select {
+		case <-ctx.Done():
+			return res, ctx.Err()
+		case <-time.After(autoOpPoll):
+		}
+	}
+}
+
+// autoRejoin asks Patroni to rebuild this replica from the leader (POST
+// /reinitialize), for a replica that cannot catch up by itself.
+func (a *Agent) autoRejoin(ctx context.Context, req RejoinRequest) (RejoinResult, error) {
+	self := a.cfg.NodeID
+	res := RejoinResult{Method: "patroni reinitialize"}
+	if err := a.acquire(ctx, "rejoin"); err != nil {
+		return res, err
+	}
+	held := true
+	defer func() {
+		if held {
+			a.release()
+		}
+	}()
+	pc, ec, err := a.autoClients()
+	if err != nil {
+		return res, refuse("the cluster material is not usable: %v", err)
+	}
+	if v := a.askPatroni(ctx, pc); v.leader || v.holdsLock {
+		return res, refuse("this node holds the leader lock; it is the database the other node rebuilds from, not one to rebuild")
+	}
+	sv := a.readStore(ctx, ec)
+	switch {
+	case !sv.ok():
+		return res, refuse("the store cannot be read (%v); nothing was changed", sv.err)
+	case !sv.lockFound:
+		return res, refuse("no member holds the leader lock, so there is no leader to rebuild this node from")
+	case sv.lockHolder == self:
+		return res, refuse("the store shows this node holding the leader lock; it cannot be rebuilt")
+	}
+	res.Leader = sv.lockHolder
+	if sv.recFound && sv.recErr == nil {
+		res.Epoch = sv.rec.Epoch
+	}
+	if !req.Confirm {
+		return res, &ConfirmationRequiredError{Operation: "rejoin", Field: "confirm", Prompt: fmt.Sprintf(
+			"Patroni deletes this node's database and copies it again from %s; changes here that %s does not have are lost. Continue?",
+			res.Leader, res.Leader)}
+	}
+	a.log.Warn("asking Patroni to rebuild this replica from the leader", "op", "rejoin", "leader", res.Leader)
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	err = pc.Reinitialize(rctx, false)
+	cancel()
+	if err != nil {
+		return res, fmt.Errorf("the rebuild did not start: %w", err)
+	}
+	held = false
+	a.release()
+	deadline := time.Now().Add(autoRejoinWait)
+	for {
+		cl, cerr := a.autoRefreshCluster(ctx, pc, true)
+		if m, ok := findMember(cl, self); cerr == nil && ok && isReplicaRole(m.Role) && m.State == "streaming" {
+			res.Streaming = true
+			return res, nil
+		}
+		if time.Now().After(deadline) {
+			res.Warnings = append(res.Warnings, "the replica does not stream yet after "+autoRejoinWait.String()+
+				"; Patroni may still be copying the database, see `synha status`")
+			return res, nil
+		}
+		select {
+		case <-ctx.Done():
+			return res, ctx.Err()
+		case <-time.After(5 * autoOpPoll):
+		}
+	}
+}

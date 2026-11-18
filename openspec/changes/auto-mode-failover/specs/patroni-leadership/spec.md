@@ -79,3 +79,30 @@ The system SHALL NOT move leadership back to a previous leader merely because it
 #### Scenario: Preferred node returns
 - **WHEN** the original leader rejoins as a healthy standby
 - **THEN** leadership stays where it is until an operator runs `switchover` or another failure occurs
+
+### Requirement: Cluster creation needs a designation
+While etcd holds no cluster, Patroni SHALL start only on the node that an operator designated with `synha auto bootstrap`, and only with the data the designation expects. A start guard in the Patroni image SHALL read Patroni's `initialize` key and the designation in one linearizable read. Every other node SHALL wait and log why. A designation SHALL expire and SHALL live in etcd, so that losing etcd's data loses it too.
+
+#### Scenario: Replica with empty etcd waits
+- **WHEN** a node with a replica's data directory starts its Patroni container while etcd holds no cluster and no designation
+- **THEN** the guard does not start Patroni, logs why, and the node does not become a primary
+
+#### Scenario: Designated primary adopts
+- **WHEN** the node designated with `bootstrap adopt` starts with a primary's data directory whose system identifier matches the designation
+- **THEN** the guard starts Patroni, which takes the leader lock without running initdb
+
+#### Scenario: Designated standby refuses
+- **WHEN** the designated node's data directory has `standby.signal` and the designation mode is `adopt`
+- **THEN** the guard does not start Patroni and says that the data directory is a standby's
+
+#### Scenario: Restore after etcd loss
+- **WHEN** etcd lost all its data, Patroni has demoted every primary, and the operator runs `bootstrap restore` with the system identifier of the node with the newest data
+- **THEN** the guard starts Patroni on that node, which takes the lock, and the other node's guard then starts its Patroni, which rewinds or follows
+
+#### Scenario: Cluster exists in etcd
+- **WHEN** etcd holds the cluster's `initialize` key and the node's data directory is empty or belongs to that database
+- **THEN** the guard starts Patroni, which clones or follows the leader
+
+#### Scenario: Data of another database
+- **WHEN** etcd holds a cluster whose system identifier differs from the node's data directory
+- **THEN** the guard waits and explains instead of letting Patroni exit in a restart loop

@@ -497,3 +497,26 @@ func TestEnsureSlotRecreatesOnlyAnInvalidatedInactiveSlot(t *testing.T) {
 		t.Fatalf("err = %v after %d queries", err, calls)
 	}
 }
+
+func TestParseProbe(t *testing.T) {
+	for _, tc := range []struct {
+		out  string
+		want Recovery
+	}{
+		{"rc=0\nout=t\nstandby_signal=1\nisready=0\n", RecoveryReplica},
+		{"rc=0\nout=f\nstandby_signal=0\nisready=0\n", RecoveryPrimary},
+		{"rc=2\nout=psql: error: connection to server on socket \"/var/run/postgresql/.s.PGSQL.5432\" failed: No such file or directory\nstandby_signal=0\nisready=2\n", RecoveryNoServer},
+		{"rc=2\nout=psql: error: FATAL:  the database system is starting up\nstandby_signal=1\nisready=1\n", RecoveryStandbySignal},
+		{"rc=2\nout=psql: error: FATAL:  the database system is starting up\nstandby_signal=0\nisready=1\n", RecoveryUnknown},
+		{"rc=2\nout=FATAL: the database system is shutting down\nstandby_signal=0\nisready=1\n", RecoveryShuttingDown},
+		{"rc=0\nout=\nstandby_signal=0\nisready=0\n", RecoveryUnknown},
+	} {
+		got, detail, err := parseProbe(tc.out)
+		if err != nil || got != tc.want || detail == "" {
+			t.Errorf("%q: %s %q %v, want %s", tc.out, got, detail, err, tc.want)
+		}
+	}
+	if got, _, err := parseProbe("sh: not found\n"); err == nil || got != RecoveryUnknown {
+		t.Errorf("garbage: %s %v", got, err)
+	}
+}

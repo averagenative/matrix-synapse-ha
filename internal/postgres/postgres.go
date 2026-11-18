@@ -50,6 +50,47 @@ type Manager struct {
 
 	mu       sync.Mutex
 	sessions map[string]*Session // by database
+	// held, when set, says why queries are not attempted now (see Hold).
+	held string
+}
+
+// HeldError is a query that was not attempted because the caller said the
+// server is not running (Hold). It is no answer about the database.
+type HeldError struct{ Why string }
+
+func (e *HeldError) Error() string { return "not asked: " + e.Why }
+
+// Hold stops queries from being attempted until Resume: each would be an
+// exec in the container, which on Podman leaves helper processes behind for
+// minutes, and the caller knows from elsewhere (Patroni) that the server is
+// not running. Queries fail at once with a *HeldError.
+func (m *Manager) Hold(why string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.held == "" && why != "" {
+		m.log.Info("not querying Postgres until it runs again", "reason", why)
+	}
+	m.held = why
+}
+
+// Resume undoes Hold and ends any session's backoff, so the next query is
+// tried at once.
+func (m *Manager) Resume() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.held == "" {
+		return
+	}
+	m.held = ""
+	for _, s := range m.sessions {
+		s.ResetBackoff()
+	}
+}
+
+func (m *Manager) heldWhy() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.held
 }
 
 // New returns a Manager.
@@ -174,6 +215,9 @@ func (m *Manager) query(ctx context.Context, sql string) (string, error) {
 }
 
 func (m *Manager) queryDB(ctx context.Context, db, sql string) (string, error) {
+	if why := m.heldWhy(); why != "" {
+		return "", &HeldError{Why: why}
+	}
 	ct, err := m.container(ctx)
 	if err != nil {
 		return "", err
@@ -283,6 +327,87 @@ func (m *Manager) InRecovery(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return out == "t", nil
+}
+
+// Recovery is what a fresh look at the server found.
+type Recovery string
+
+const (
+	// RecoveryReplica: pg_is_in_recovery() answered true.
+	RecoveryReplica Recovery = "replica"
+	// RecoveryPrimary: pg_is_in_recovery() answered false.
+	RecoveryPrimary Recovery = "primary"
+	// RecoveryStandbySignal: no answer, and standby.signal is in the data
+	// directory, so the server that is starting or stopped will run in
+	// recovery.
+	RecoveryStandbySignal Recovery = "standby-signal"
+	// RecoveryNoServer: no answer, no standby.signal, and no server answers
+	// on the socket at all (pg_isready: no response).
+	RecoveryNoServer Recovery = "no-server"
+	// RecoveryShuttingDown: no answer, and the server refuses connections
+	// because it is shutting down. In a fast or immediate shutdown no
+	// session can commit any more; in a smart one, open sessions still can,
+	// so the probe alone cannot call it unable to accept writes.
+	RecoveryShuttingDown Recovery = "shutting-down"
+	// RecoveryUnknown: anything else, for example a server that rejects
+	// connections while it starts up without standby.signal, or a probe that
+	// could not run.
+	RecoveryUnknown Recovery = "unknown"
+	// RecoveryContainerStopped: the container is not running.
+	RecoveryContainerStopped Recovery = "container-stopped"
+)
+
+// ProbeRecovery takes one fresh look, in a one-shot exec rather than the
+// persistent session (whose backoff may hold an old error), at whether the
+// server could be accepting writes: it asks pg_is_in_recovery(), and when
+// that gets no answer it looks for standby.signal and asks pg_isready. The
+// detail says what it saw.
+func (m *Manager) ProbeRecovery(ctx context.Context) (Recovery, string, error) {
+	ct, err := m.container(ctx)
+	if err != nil {
+		return RecoveryUnknown, "", err
+	}
+	if !ct.Running {
+		return RecoveryContainerStopped, "the container is not running", nil
+	}
+	const script = `out=$(psql -X -q -At -U "$1" -d postgres -c 'SELECT pg_is_in_recovery()' 2>&1); rc=$?
+printf 'rc=%s\n' "$rc"
+printf 'out=%s\n' "$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+if [ -e "$2/standby.signal" ]; then echo standby_signal=1; else echo standby_signal=0; fi
+pg_isready -q; echo "isready=$?"`
+	res, err := m.eng.Exec(ctx, ct.ID, engine.ExecOptions{Cmd: []string{"sh", "-c", script, "sh", m.opts.Superuser, m.opts.DataDir}})
+	if err != nil {
+		return RecoveryUnknown, "", fmt.Errorf("probe Postgres: %w", err)
+	}
+	return parseProbe(res.Stdout)
+}
+
+func parseProbe(out string) (Recovery, string, error) {
+	f := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			f[k] = strings.TrimSpace(v)
+		}
+	}
+	if _, ok := f["isready"]; !ok {
+		return RecoveryUnknown, "", fmt.Errorf("probe Postgres: unexpected output %q", out)
+	}
+	detail := fmt.Sprintf("psql exit %s (%s), standby.signal %s, pg_isready exit %s", f["rc"], f["out"], f["standby_signal"], f["isready"])
+	switch {
+	case f["rc"] == "0" && f["out"] == "t":
+		return RecoveryReplica, detail, nil
+	case f["rc"] == "0" && f["out"] == "f":
+		return RecoveryPrimary, detail, nil
+	case f["rc"] == "0":
+		return RecoveryUnknown, detail, nil
+	case f["standby_signal"] == "1":
+		return RecoveryStandbySignal, detail, nil
+	case f["isready"] == "2":
+		return RecoveryNoServer, detail, nil
+	case strings.Contains(f["out"], "the database system is shutting down"):
+		return RecoveryShuttingDown, detail, nil
+	}
+	return RecoveryUnknown, detail, nil
 }
 
 // Writable reports whether Postgres is running as a primary that accepts

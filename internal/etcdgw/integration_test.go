@@ -4,7 +4,10 @@ package etcdgw
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -34,7 +37,7 @@ func TestIntegrationEtcdGateway(t *testing.T) {
 
 	name := fmt.Sprintf("synha-etcdgw-test-%d", time.Now().UnixNano()%1e9)
 	t.Cleanup(func() {
-		_, _ = runEngine(t, engine, 60*time.Second, "rm", "-f", name)
+		_, _ = runEngine(t, engine, 60*time.Second, "rm", "-f", "-v", name)
 	})
 	if out, err := runEngine(t, engine, 5*time.Minute, "run", "-d", "--name", name,
 		"-p", "127.0.0.1::2379", etcdImage,
@@ -92,6 +95,49 @@ func TestIntegrationEtcdGateway(t *testing.T) {
 		t.Fatalf("Get after update: %q rev=%d found=%v err=%v", v, rev2, found, err)
 	}
 
+	// A value compare and a mod compare in one transaction, as the leader
+	// claim uses them; a value compare on a missing key fails.
+	const lock = "/service/test/leader"
+	if ok, err := c.PutIf(ctx, key, []byte("four"), ModIs(key, rev2), ValueIs(lock, []byte("a"))); err != nil || ok {
+		t.Fatalf("value compare on a missing key: ok=%v err=%v", ok, err)
+	}
+	if ok, err := c.PutIfRevision(ctx, lock, []byte("a"), 0); err != nil || !ok {
+		t.Fatalf("create the lock key: ok=%v err=%v", ok, err)
+	}
+	if ok, err := c.PutIf(ctx, key, []byte("four"), ModIs(key, rev2), ValueIs(lock, []byte("b"))); err != nil || ok {
+		t.Fatalf("value compare with another value: ok=%v err=%v", ok, err)
+	}
+	if ok, err := c.PutIf(ctx, key, []byte("four"), ModIs(key, rev2), ValueIs(lock, []byte("a"))); err != nil || !ok {
+		t.Fatalf("both compares hold: ok=%v err=%v", ok, err)
+	}
+	kvs, err := c.GetKeys(ctx, key, lock, "/nothing/here")
+	if err != nil || len(kvs) != 2 || string(kvs[key].Value) != "four" || string(kvs[lock].Value) != "a" || kvs[lock].Lease != 0 {
+		t.Fatalf("GetKeys = %+v err=%v", kvs, err)
+	}
+
+	// A key on a lease, as Patroni writes its leader key.
+	lease := grantLease(ctx, t, endpoint, 30)
+	if _, err := rawPost(ctx, endpoint, "/v3/kv/put", fmt.Sprintf(`{"key":%q,"value":%q,"lease":"%d"}`,
+		b64([]byte(lock)), b64([]byte("a")), lease)); err != nil {
+		t.Fatal(err)
+	}
+	kvs, err = c.GetKeys(ctx, lock)
+	if err != nil || kvs[lock].Lease != lease {
+		t.Fatalf("GetKeys on a leased key = %+v err=%v, want lease %d", kvs, err, lease)
+	}
+	if ttl, err := c.LeaseTimeToLive(ctx, lease); err != nil || ttl < 25 || ttl > 30 {
+		t.Fatalf("LeaseTimeToLive = %d err=%v", ttl, err)
+	}
+	if _, err := rawPost(ctx, endpoint, "/v3/lease/revoke", fmt.Sprintf(`{"ID":"%d"}`, lease)); err != nil {
+		t.Fatal(err)
+	}
+	if ttl, err := c.LeaseTimeToLive(ctx, lease); err != nil || ttl != -1 {
+		t.Fatalf("LeaseTimeToLive of a revoked lease = %d err=%v, want -1", ttl, err)
+	}
+	if kvs, err := c.GetKeys(ctx, lock); err != nil || len(kvs) != 0 {
+		t.Fatalf("the leased key outlived its lease: %+v err=%v", kvs, err)
+	}
+
 	ms, err := c.Members(ctx)
 	if err != nil || len(ms) != 1 {
 		t.Fatalf("Members: %+v err=%v", ms, err)
@@ -111,4 +157,40 @@ func TestIntegrationEtcdGateway(t *testing.T) {
 	if q := Summarise(st); q != (Quorum{Total: 1, Healthy: 1, HasQuorum: true, Tolerates: 0}) {
 		t.Errorf("quorum = %+v", q)
 	}
+}
+
+// rawPost sends one gateway request the client has no method for.
+func rawPost(ctx context.Context, endpoint, path, body string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+path, strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s: HTTP %d: %s", path, res.StatusCode, data)
+	}
+	return data, nil
+}
+
+func grantLease(ctx context.Context, t *testing.T, endpoint string, ttl int) int64 {
+	t.Helper()
+	data, err := rawPost(ctx, endpoint, "/v3/lease/grant", fmt.Sprintf(`{"TTL":"%d"}`, ttl))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r struct {
+		ID jint `json:"ID"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil || r.ID == 0 {
+		t.Fatalf("lease grant: %s (%v)", data, err)
+	}
+	return int64(r.ID)
 }

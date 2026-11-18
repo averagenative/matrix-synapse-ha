@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/engine"
@@ -43,26 +44,34 @@ import (
 // If ctx ends, the session is closed, so a stuck query cannot wedge the
 // caller, and the next query opens a new one. If the stream ends because
 // psql exited (Postgres stopped, container gone) the query fails and the
-// next one reopens, after a backoff of 1s doubling to 5s when the new psql
-// cannot even run a query. The container ID is passed on every query, so a
-// recreated container is picked up at once.
+// next one reopens, after a backoff of 1s doubling to 30s (SetBackoffMax)
+// when the new psql cannot even run a query: every attempt is an exec in the
+// container, and on Podman each one leaves helper processes behind for
+// minutes. ResetBackoff ends the backoff, for when the caller knows the
+// server is back. The container ID is passed on every query, so a recreated
+// container is picked up at once.
 type Session struct {
 	streamer engine.Streamer
 	user, db string
 
-	mu      sync.Mutex
-	cur     *psqlConn
-	curID   string
-	backoff time.Duration
-	nextTry time.Time
-	lastErr error
-	now     func() time.Time
+	// sem is the session's lock, a channel so that a caller waiting for
+	// another's query gives up when its own context ends.
+	sem        chan struct{}
+	cur        *psqlConn
+	curID      string
+	backoff    time.Duration
+	backoffMax time.Duration
+	nextTry    time.Time
+	lastErr    error
+	now        func() time.Time
+	// reset asks the next query to forget the backoff.
+	reset atomic.Bool
 }
 
 // Backoff bounds for reopening a session that cannot run a query.
 const (
 	sessionBackoffMin = time.Second
-	sessionBackoffMax = 5 * time.Second
+	sessionBackoffMax = 30 * time.Second
 	maxResult         = 16 << 20
 	// sessionQueryMax bounds a query whose caller set no deadline.
 	sessionQueryMax = 5 * time.Minute
@@ -70,8 +79,28 @@ const (
 
 // NewSession returns a Session running psql as user against database db.
 func NewSession(s engine.Streamer, user, db string) *Session {
-	return &Session{streamer: s, user: user, db: db, now: time.Now}
+	return &Session{streamer: s, user: user, db: db, now: time.Now, sem: make(chan struct{}, 1), backoffMax: sessionBackoffMax}
 }
+
+// SetBackoffMax sets the longest wait between two attempts to open a session
+// that cannot run a query (default 30s). Call it before the first query.
+func (s *Session) SetBackoffMax(d time.Duration) {
+	s.backoffMax = max(d, sessionBackoffMin)
+}
+
+// ResetBackoff makes the next query try at once, without waiting for it.
+func (s *Session) ResetBackoff() { s.reset.Store(true) }
+
+func (s *Session) lock(ctx context.Context) error {
+	select {
+	case s.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for the session's previous query: %w", ctx.Err())
+	}
+}
+
+func (s *Session) unlock() { <-s.sem }
 
 type psqlConn struct {
 	sess   engine.StreamSession
@@ -140,7 +169,7 @@ func (s *Session) open(ctx context.Context, containerID string) (*psqlConn, erro
 	return c, nil
 }
 
-// drop discards the current connection. Caller holds s.mu.
+// drop discards the current connection. Caller holds the session's lock.
 func (s *Session) drop() {
 	if s.cur != nil {
 		s.cur.close()
@@ -149,13 +178,13 @@ func (s *Session) drop() {
 }
 
 // fail records a failed attempt to get a working session and starts or
-// extends the backoff. Caller holds s.mu.
+// extends the backoff. Caller holds the session's lock.
 func (s *Session) fail(err error) error {
 	switch {
 	case s.backoff == 0:
 		s.backoff = sessionBackoffMin
-	case s.backoff < sessionBackoffMax:
-		s.backoff = min(s.backoff*2, sessionBackoffMax)
+	case s.backoff < s.backoffMax:
+		s.backoff = min(s.backoff*2, s.backoffMax)
 	}
 	s.nextTry = s.now().Add(s.backoff)
 	s.lastErr = err
@@ -164,8 +193,8 @@ func (s *Session) fail(err error) error {
 
 // Close ends the session. A later Query opens a new one.
 func (s *Session) Close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.sem <- struct{}{}
+	defer s.unlock()
 	s.drop()
 }
 
@@ -173,11 +202,16 @@ func (s *Session) Close() {
 // returns psql's output with trailing newlines trimmed, exactly as
 // Manager.queryDB does for the exec path.
 func (s *Session) Query(ctx context.Context, containerID, sql string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := s.lock(ctx); err != nil {
+		return "", err
+	}
+	defer s.unlock()
 
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if s.reset.Swap(false) {
+		s.backoff, s.nextTry, s.lastErr = 0, time.Time{}, nil
 	}
 	// A query whose sentinel never arrives (psql waiting inside an
 	// unterminated quote, say) would otherwise hold the session, and the

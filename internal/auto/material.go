@@ -1,6 +1,7 @@
 package auto
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -20,8 +21,10 @@ import (
 // covers it.
 const EtcdServiceName = "etcd"
 
-// BundleVersion is the format version of Bundle.
-const BundleVersion = 1
+// BundleVersion is the format version of Bundle. Version 2 added the cluster
+// token for the other data node, the etcd initial-cluster token and the
+// certificate serial.
+const BundleVersion = 2
 
 // ErrExists means cluster material is already present.
 var ErrExists = errors.New("cluster material already exists")
@@ -31,12 +34,20 @@ type InitOption func(*initOptions)
 
 type initOptions struct {
 	force      bool
+	newSecrets bool
 	extraHosts []string
 }
 
-// WithForce replaces existing cluster material. It creates a new CA, so
-// every other member has to be enrolled again.
+// WithForce replaces existing cluster material. It creates a new CA and a
+// new etcd cluster token, so every other member has to be enrolled again
+// and every etcd data directory has to be empty. The passwords in
+// secrets.yaml are kept unless WithNewSecrets is given too: a running
+// Postgres and the other data node still use them.
 func WithForce() InitOption { return func(o *initOptions) { o.force = true } }
+
+// WithNewSecrets makes a forced Init generate new Patroni REST and rewind
+// passwords instead of keeping those in secrets.yaml.
+func WithNewSecrets() InitOption { return func(o *initOptions) { o.newSecrets = true } }
 
 // WithExtraHosts adds names to this node's certificate, for example another
 // container name that reaches etcd.
@@ -88,8 +99,9 @@ func Present(cfg config.Config) []string {
 func HasCAKey(cfg config.Config) bool { return exists(Path(cfg.Auto.Dir, FileCAKey)) }
 
 // Init creates the cluster material on the first data node: the CA, this
-// node's certificate, the secrets, etcd.env and patroni.yml. It refuses when
-// material exists, unless WithForce is given.
+// node's certificate, the secrets, the etcd state with a new cluster token,
+// etcd.env and patroni.yml. It refuses when material exists, unless
+// WithForce is given.
 func Init(cfg config.Config, now time.Time, opts ...InitOption) error {
 	var o initOptions
 	for _, f := range opts {
@@ -112,15 +124,32 @@ func Init(cfg config.Config, now time.Time, opts ...InitOption) error {
 	if err != nil {
 		return fmt.Errorf("read the existing replication password: %w", err)
 	}
-	secrets, err := NewSecrets(existing)
-	if err != nil {
-		return err
+	var secrets Secrets
+	old, oldErr := LoadSecrets(cfg.Auto.Dir)
+	switch {
+	case o.force && !o.newSecrets && oldErr == nil && old.Complete() == nil:
+		// A forced init must not change passwords behind a running
+		// Postgres's back: ALTER ROLE would replicate the new rewind
+		// password to the other node, whose patroni.yml keeps the old one.
+		secrets = old
+		if existing != "" && existing != old.ReplicationPassword {
+			return fmt.Errorf("the replication password in %s differs from the one in %s; fix that first",
+				cfg.Postgres.ReplicationPasswordFile, Path(cfg.Auto.Dir, FileSecrets))
+		}
+	default:
+		if secrets, err = NewSecrets(existing); err != nil {
+			return err
+		}
 	}
 	ca, err := pki.NewCA(cfg.Auto.Cluster, now)
 	if err != nil {
 		return err
 	}
 	leaf, err := ca.Issue(self.NodeID, CertHosts(self, o.extraHosts...), now)
+	if err != nil {
+		return err
+	}
+	token, err := NewEtcdToken(cfg.Auto.Cluster)
 	if err != nil {
 		return err
 	}
@@ -133,7 +162,11 @@ func Init(cfg config.Config, now time.Time, opts ...InitOption) error {
 	if err := WriteFile(Path(dir, FileCAKey), ca.KeyPEM, 0o600); err != nil {
 		return err
 	}
-	if err := writeMember(cfg, ca.CertPEM, leaf, &secrets); err != nil {
+	// A new cluster starts with a new etcd: a fresh state, not the old one.
+	if err := SaveEtcdState(dir, EtcdState{Token: token, ClusterState: EtcdStateNew}); err != nil {
+		return err
+	}
+	if err := writeMember(cfg, ca.CertPEM, leaf, &secrets, ""); err != nil {
 		return err
 	}
 	if existing == "" {
@@ -142,9 +175,31 @@ func Init(cfg config.Config, now time.Time, opts ...InitOption) error {
 	return nil
 }
 
-// writeMember writes every file of the layout except ca.key.
-func writeMember(cfg config.Config, caCert []byte, leaf *pki.Leaf, secrets *Secrets) error {
+// writeMember writes every file of the layout except ca.key and
+// FileEtcdState's other fields: the certificates and their copies for etcd
+// and Patroni, etcd.env, and on a data node patroni.yml and secrets.yaml. A
+// non-empty etcdToken is recorded in FileEtcdState first.
+func writeMember(cfg config.Config, caCert []byte, leaf *pki.Leaf, secrets *Secrets, etcdToken string) error {
 	dir := cfg.Auto.Dir
+	if etcdToken != "" {
+		st, err := LoadEtcdState(dir)
+		if err != nil {
+			return err
+		}
+		if st.Token != etcdToken {
+			// Another token is another etcd cluster (a cluster that was
+			// started over): what this member recorded about the old one
+			// (existing, its member list, its data directory) does not
+			// apply.
+			if st.Token != "" {
+				st = EtcdState{ClusterState: EtcdStateNew}
+			}
+			st.Token = etcdToken
+			if err := SaveEtcdState(dir, st); err != nil {
+				return err
+			}
+		}
+	}
 	env, err := EtcdEnv(cfg)
 	if err != nil {
 		return err
@@ -158,6 +213,9 @@ func writeMember(cfg config.Config, caCert []byte, leaf *pki.Leaf, secrets *Secr
 		{Path(dir, FileCACert), caCert, 0o644},
 		{Path(dir, FileCert), leaf.CertPEM, 0o644},
 		{Path(dir, FileKey), leaf.KeyPEM, 0o600},
+		{Path(dir, DirEtcd, FileCACert), caCert, 0o644},
+		{Path(dir, DirEtcd, FileCert), leaf.CertPEM, 0o644},
+		{Path(dir, DirEtcd, FileKey), leaf.KeyPEM, 0o600},
 		{Path(dir, FileEtcdEnv), env, 0o644},
 	}
 	if secrets != nil {
@@ -195,8 +253,14 @@ type Bundle struct {
 	// Cert and Key are the member's certificate and private key.
 	Cert string `json:"cert"`
 	Key  string `json:"key"`
-	// Secrets are for a data member only.
-	Secrets *Secrets `json:"secrets,omitempty"`
+	// Serial is the certificate's serial number, in hex.
+	Serial string `json:"serial"`
+	// EtcdToken is etcd's initial-cluster token (see EtcdState.Token).
+	EtcdToken string `json:"etcd_token,omitempty"`
+	// Secrets and ClusterToken are for a data member only. The cluster
+	// token authenticates the peer API between the two data nodes.
+	Secrets      *Secrets `json:"secrets,omitempty"`
+	ClusterToken string   `json:"cluster_token,omitempty"`
 }
 
 // IssueBundle issues a certificate for the listed member from the stored CA
@@ -208,54 +272,75 @@ func IssueBundle(cfg config.Config, memberNodeID string, now time.Time) (Bundle,
 		return b, fmt.Errorf("mode is %q; only a node in mode auto issues certificates", cfg.Mode)
 	}
 	dir := cfg.Auto.Dir
-	caKey, err := os.ReadFile(Path(dir, FileCAKey))
-	if errors.Is(err, os.ErrNotExist) {
-		return b, fmt.Errorf("%s does not exist: this node did not run `synha auto init`, so it cannot enroll members", Path(dir, FileCAKey))
-	}
+	ca, caCert, err := loadCA(dir)
 	if err != nil {
 		return b, err
 	}
-	caCert, err := os.ReadFile(Path(dir, FileCACert))
-	if err != nil {
-		return b, err
-	}
-	ca, err := pki.LoadCA(caCert, caKey)
-	if err != nil {
-		return b, fmt.Errorf("cluster CA in %s: %w", dir, err)
-	}
-	var m config.Member
-	for _, c := range cfg.Auto.Members {
-		if c.NodeID == memberNodeID {
-			m = c
-		}
-	}
-	switch m.NodeID {
-	case "":
+	m, ok := findMember(cfg, memberNodeID)
+	switch {
+	case !ok:
 		return b, fmt.Errorf("node %q is not listed in auto.members on this node", memberNodeID)
-	case cfg.NodeID:
+	case m.NodeID == cfg.NodeID:
 		return b, fmt.Errorf("node %q is this node", memberNodeID)
 	}
 	leaf, err := ca.Issue(m.NodeID, CertHosts(m), now)
 	if err != nil {
 		return b, err
 	}
+	cert, err := ParseCert(leaf.CertPEM)
+	if err != nil {
+		return b, err
+	}
+	st, err := LoadEtcdState(dir)
+	if err != nil {
+		return b, err
+	}
 	b = Bundle{
 		Version: BundleVersion, Cluster: cfg.Auto.Cluster, NodeID: m.NodeID, Role: m.Role,
 		CACert: string(caCert), Cert: string(leaf.CertPEM), Key: string(leaf.KeyPEM),
+		Serial: cert.SerialNumber.Text(16), EtcdToken: st.Token,
 	}
 	if m.Role == config.RoleData {
 		s, err := LoadSecrets(dir)
 		if err != nil {
 			return Bundle{}, fmt.Errorf("read the cluster secrets: %w", err)
 		}
-		b.Secrets = &s
+		tok, err := ReadSecretFile(cfg.ClusterTokenFile)
+		if err != nil {
+			return Bundle{}, fmt.Errorf("read the cluster token: %w", err)
+		}
+		if tok == "" {
+			return Bundle{}, fmt.Errorf("%s is empty: `synha auto init` creates the cluster token on this node", cfg.ClusterTokenFile)
+		}
+		b.Secrets, b.ClusterToken = &s, tok
 	}
 	return b, nil
 }
 
-// Install writes this node's layout from a bundle: certificates, etcd.env,
-// and on a data node the secrets, patroni.yml and its TLS copies, and the
-// replication password file. It replaces files of an earlier install.
+// loadCA reads the CA certificate and key from dir.
+func loadCA(dir string) (*pki.CA, []byte, error) {
+	caKey, err := os.ReadFile(Path(dir, FileCAKey))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, fmt.Errorf("%s does not exist: this node did not run `synha auto init`, so it cannot issue certificates", Path(dir, FileCAKey))
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	caCert, err := os.ReadFile(Path(dir, FileCACert))
+	if err != nil {
+		return nil, nil, err
+	}
+	ca, err := pki.LoadCA(caCert, caKey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cluster CA in %s: %w", dir, err)
+	}
+	return ca, caCert, nil
+}
+
+// Install writes this node's layout from a bundle: certificates, the etcd
+// token, etcd.env, and on a data node the secrets, patroni.yml and its TLS
+// copies, the replication password file and the cluster token. It replaces
+// files of an earlier install.
 func (b Bundle) Install(cfg config.Config) error {
 	if b.Version != BundleVersion {
 		return fmt.Errorf("the bundle has format version %d and this synha reads %d; install the same synha version on every node", b.Version, BundleVersion)
@@ -273,22 +358,130 @@ func (b Bundle) Install(cfg config.Config) error {
 		return fmt.Errorf("the bundle is for cluster %q but auto.cluster is %q", b.Cluster, cfg.Auto.Cluster)
 	case b.Role != self.Role:
 		return fmt.Errorf("the bundle is for role %s but auto.members lists %s as %s", b.Role, self.NodeID, self.Role)
-	case self.Role == config.RoleData && b.Secrets == nil:
-		return errors.New("the bundle for a data node holds no secrets")
-	case self.Role == config.RoleWitness && b.Secrets != nil:
+	case self.Role == config.RoleData && (b.Secrets == nil || b.ClusterToken == ""):
+		return errors.New("the bundle for a data node lacks the secrets or the cluster token")
+	case self.Role == config.RoleWitness && (b.Secrets != nil || b.ClusterToken != ""):
 		return errors.New("the bundle for a witness holds secrets; refusing to store them")
 	}
 	if _, err := pki.TLSConfig([]byte(b.CACert), []byte(b.Cert), []byte(b.Key)); err != nil {
 		return fmt.Errorf("the bundle's certificates: %w", err)
 	}
 	leaf := &pki.Leaf{CertPEM: []byte(b.Cert), KeyPEM: []byte(b.Key)}
-	if err := writeMember(cfg, []byte(b.CACert), leaf, b.Secrets); err != nil {
+	if err := writeMember(cfg, []byte(b.CACert), leaf, b.Secrets, b.EtcdToken); err != nil {
 		return err
 	}
-	if b.Secrets != nil && cfg.Postgres.ReplicationPasswordFile != "" {
-		return WriteSecretFile(cfg.Postgres.ReplicationPasswordFile, b.Secrets.ReplicationPassword)
+	if b.Secrets == nil {
+		return nil
 	}
-	return nil
+	if cfg.Postgres.ReplicationPasswordFile != "" {
+		if err := WriteSecretFile(cfg.Postgres.ReplicationPasswordFile, b.Secrets.ReplicationPassword); err != nil {
+			return err
+		}
+	}
+	return WriteSecretFile(cfg.ClusterTokenFile, b.ClusterToken)
+}
+
+// RenderOption changes what Rerender does.
+type RenderOption func(*renderOptions)
+
+type renderOptions struct {
+	reissue    bool
+	extraHosts []string
+	now        time.Time
+}
+
+// WithReissue makes Rerender issue a new certificate for this node from the
+// CA key (the issuing node only), for the names CertHosts gives plus hosts.
+// The CA stays the same, so no other member is affected.
+func WithReissue(now time.Time, hosts ...string) RenderOption {
+	return func(o *renderOptions) { o.reissue, o.now, o.extraHosts = true, now, hosts }
+}
+
+// Rerender writes this node's generated files again from the configuration
+// and the material already in auto.dir: the certificate copies for etcd and
+// Patroni, etcd.env and patroni.yml. It never creates a CA or changes a
+// password. It returns the files whose content changed.
+func Rerender(cfg config.Config, opts ...RenderOption) ([]string, error) {
+	var o renderOptions
+	for _, f := range opts {
+		f(&o)
+	}
+	self, ok := cfg.Self()
+	if !ok {
+		return nil, fmt.Errorf("node_id %q is not listed in auto.members", cfg.NodeID)
+	}
+	dir := cfg.Auto.Dir
+	caCert, err := os.ReadFile(Path(dir, FileCACert))
+	if err != nil {
+		return nil, fmt.Errorf("this node has no cluster material to render from: %w", err)
+	}
+	leaf := &pki.Leaf{}
+	if o.reissue {
+		ca, _, err := loadCA(dir)
+		if err != nil {
+			return nil, err
+		}
+		// Keep the extra names the current certificate has.
+		hosts := o.extraHosts
+		if cur, err := os.ReadFile(Path(dir, FileCert)); err == nil {
+			if c, err := ParseCert(cur); err == nil {
+				hosts = append(append(hosts, c.DNSNames...), ipStrings(c)...)
+			}
+		}
+		if leaf, err = ca.Issue(self.NodeID, CertHosts(self, hosts...), o.now); err != nil {
+			return nil, err
+		}
+	} else {
+		if leaf.CertPEM, err = os.ReadFile(Path(dir, FileCert)); err != nil {
+			return nil, err
+		}
+		if leaf.KeyPEM, err = os.ReadFile(Path(dir, FileKey)); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := pki.TLSConfig(caCert, leaf.CertPEM, leaf.KeyPEM); err != nil {
+		return nil, fmt.Errorf("certificates in %s: %w", dir, err)
+	}
+	var secrets *Secrets
+	if self.Role == config.RoleData {
+		s, err := LoadSecrets(dir)
+		if err != nil {
+			return nil, fmt.Errorf("read the cluster secrets: %w", err)
+		}
+		secrets = &s
+		// Fail before anything is written.
+		if _, err := RenderPatroni(cfg, s); err != nil {
+			return nil, err
+		}
+	}
+	tracked := []string{FileCert, FileKey, Path(DirEtcd, FileCACert), Path(DirEtcd, FileCert), Path(DirEtcd, FileKey), FileEtcdEnv}
+	if secrets != nil {
+		tracked = append(tracked, Path(DirPatroni, FilePatroniConfig),
+			Path(DirPatroni, DirPatroniTLS, FileCACert), Path(DirPatroni, DirPatroniTLS, FileCert), Path(DirPatroni, DirPatroniTLS, FileKey))
+	}
+	before := map[string][]byte{}
+	for _, f := range tracked {
+		before[f], _ = os.ReadFile(Path(dir, f))
+	}
+	if err := writeMember(cfg, caCert, leaf, secrets, ""); err != nil {
+		return nil, err
+	}
+	var changed []string
+	for _, f := range tracked {
+		after, _ := os.ReadFile(Path(dir, f))
+		if !bytes.Equal(before[f], after) {
+			changed = append(changed, f)
+		}
+	}
+	return changed, nil
+}
+
+func ipStrings(c *x509.Certificate) []string {
+	var out []string
+	for _, ip := range c.IPAddresses {
+		out = append(out, ip.String())
+	}
+	return out
 }
 
 // ParseCert returns the first certificate in certPEM.

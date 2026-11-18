@@ -19,11 +19,26 @@ A witness node SHALL run a coordination store member and a minimal agent only. I
 - **THEN** it prints a warning explaining that one outage could remove two voters, and asks for confirmation
 
 ### Requirement: Secured coordination traffic
-Coordination store traffic between nodes and from agents SHALL be authenticated and encrypted with credentials issued at cluster setup, independent of the private link.
+Coordination store traffic between nodes and from agents SHALL be authenticated and encrypted with mutual TLS, using certificates that the cluster CA issued at setup, independent of the private link. The store SHALL compact its history periodically and SHALL have a stated space quota, so that it does not fill up.
 
 #### Scenario: Unauthenticated client
 - **WHEN** a client without cluster credentials connects to a coordination store member
 - **THEN** the connection is refused
+
+#### Scenario: History stays short
+- **WHEN** the cluster runs for longer than the compaction retention
+- **THEN** the store compacts old revisions by itself and its database stays below the quota
+
+### Requirement: Witness holds no passwords or cluster token
+The witness SHALL receive only the CA certificate, its own certificate and key, and the coordination store settings. It SHALL NOT receive the database passwords, the Patroni passwords or the cluster token, and SHALL NOT be able to enroll as a data node, because join tokens work once and only for their node.
+
+#### Scenario: Files on the witness
+- **WHEN** the witness's configuration directory is inspected after enrolment
+- **THEN** it holds no `secrets.yaml`, no replication password and no cluster token
+
+#### Scenario: Witness presents a data node's role
+- **WHEN** the witness tries to enroll as a data node
+- **THEN** the issuing node refuses, because its token is bound to the witness's node ID
 
 ### Requirement: Witness health is visible
 `status` on any node SHALL show each coordination store member's health and whether the cluster currently has quorum and can tolerate one more failure.

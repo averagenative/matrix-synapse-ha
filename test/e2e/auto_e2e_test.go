@@ -2,13 +2,17 @@
 
 package e2e
 
-// End-to-end scenarios of automatic mode (design D19). A new three-site
-// cluster is brought up the way deploy/compose/auto/README.md says, then
-// driven through the loss of the leader site, the old leader's return, the
-// loss of the standby site and of the witness, a partition of the leader and
-// the loss of quorum, in that order; each scenario starts from the state the
-// previous one leaves. After the bring-up no synha command changes anything:
-// every failover, demotion and rejoin is Patroni's and the agents' own.
+// End-to-end scenarios of automatic mode (design D19 to D23). A new
+// three-site cluster is brought up the way deploy/compose/auto/README.md
+// says, then driven through a planned `synha switchover`, a short loss of the
+// agent's access to Patroni, a `patronictl switchover` behind the agents'
+// backs, the loss of the leader site, the old leader's return, the loss of
+// the standby site and of the witness, a partition of the leader, a frozen
+// Patroni on the leader, a paused leader cut off the link and the loss of
+// quorum, in that order (auto_safety_e2e_test.go has the scenarios of the
+// serving lease and the watchdog); each scenario starts from the state the
+// previous one leaves. Apart from the switchover command, every failover,
+// demotion and rejoin is Patroni's and the agents' own.
 //
 // The invariant monitor runs for the whole time and declares no expected
 // windows: any overlap of Synapse on the two data nodes, or of writable
@@ -49,12 +53,17 @@ func TestE2EAutoFailover(t *testing.T) {
 		run  func()
 	}{
 		{"BringUp", c.bringUp},
+		{"PlannedSwitchover", c.plannedSwitchover},
+		{"AgentBlip", c.agentBlip},
+		{"PatroniSwitchoverBehindOurBack", c.patroniSwitchoverBehindOurBack},
 		{"LeaderSiteLost", c.leaderSiteLost},
 		{"OldLeaderReturns", c.oldLeaderReturns},
 		{"StandbySiteLost", c.standbySiteLost},
 		{"WitnessLost", c.witnessLost},
 		{"LeaderIsolated", c.leaderIsolated},
-		{"NoQuorum", c.noQuorum},
+		{"PatroniFrozen", c.patroniFrozen},
+		{"LeaderPaused", c.leaderPaused},
+		{"NoQuorum", c.noQuorumWatched},
 	}
 	for _, s := range scenarios {
 		ok := t.Run(s.name, func(t *testing.T) {
@@ -125,10 +134,15 @@ func (c *autoCluster) bringUp() {
 	a.upLinked(svcAgent, svcSSHD)
 	a.waitAgent()
 	r := a.synhaOK("auto", "init")
-	token := parseToken(r.stdout)
-	if token == "" || !strings.Contains(r.stdout, "Created the cluster material for node-a") {
-		t.Fatalf("unexpected auto init output:\n%s", r)
+	joins := parseJoinCommands(r.stdout)
+	if len(joins) != 2 || joins[b.id][0] == "" || joins[w.id][0] == "" || joins[b.id][1] != joins[w.id][1] ||
+		!strings.Contains(r.stdout, "Created the cluster material for node-a") {
+		t.Fatalf("unexpected auto init output (want one join command for %s and one for %s, with one CA pin):\n%s", b, w, r)
 	}
+	if tok := strings.TrimSpace(a.cliExecMust(svcAgent, "cat", "/etc/synha/cluster-token")); tok == "" || strings.Contains(r.stdout, tok) {
+		t.Fatalf("auto init printed the cluster token, or created none:\n%s", r)
+	}
+	pin := joins[b.id][1]
 	if r := a.synha("auto", "init"); r.code == 0 || !strings.Contains(r.output(), "already exists") {
 		t.Fatalf("a second auto init must be refused:\n%s", r)
 	}
@@ -146,13 +160,23 @@ func (c *autoCluster) bringUp() {
 			return err == nil && r.code == 0, "not yet"
 		})
 	}
-	if r := b.synha("auto", "join", "--peer", a.member+":7480", "--token", "wrong-"+token); r.code == 0 ||
+	if r := b.synha("auto", "join", "--peer", a.member+":7480", "--token", "wrong-"+joins[b.id][0], "--ca-hash", pin); r.code == 0 ||
 		!strings.Contains(r.output(), "nothing was changed") {
 		t.Fatalf("auto join with a wrong token must be refused and change nothing:\n%s", r)
 	}
-	r = b.synhaOK("auto", "join", "--peer", a.member+":7480", "--token", token)
+	// The witness's token is bound to the witness.
+	if r := b.synha("auto", "join", "--peer", a.member+":7480", "--token", joins[w.id][0], "--ca-hash", pin); r.code == 0 ||
+		!strings.Contains(r.output(), "nothing was changed") {
+		t.Fatalf("auto join with the witness's token must be refused and change nothing:\n%s", r)
+	}
+	r = b.synhaOK("auto", "join", "--peer", a.member+":7480", "--token", joins[b.id][0], "--ca-hash", pin)
 	if !strings.Contains(r.stdout, "Enrolled node-b as the data of the cluster, with material from node-a") {
 		t.Fatalf("unexpected auto join output:\n%s", r)
+	}
+	// A join token works once.
+	if r := b.synha("auto", "join", "--peer", a.member+":7480", "--token", joins[b.id][0], "--ca-hash", pin); r.code == 0 ||
+		!strings.Contains(r.output(), "not valid") {
+		t.Fatalf("a used join token must be refused:\n%s", r)
 	}
 	b.composeMust("restart", svcAgent)
 	b.upLinked(svcEtcd)
@@ -161,7 +185,7 @@ func (c *autoCluster) bringUp() {
 	w.prepareAuto()
 	w.upLinked(svcAgent)
 	w.waitAgent()
-	r = w.synhaOK("witness", "init", "--peer", a.member+":7480", "--token", token)
+	r = w.synhaOK("witness", "init", "--peer", a.member+":7480", "--token", joins[w.id][0], "--ca-hash", pin)
 	if !containsAll(r.stdout, "Placement rule", "Enrolled node-w as the witness of the cluster, with material from node-a") {
 		t.Fatalf("unexpected witness init output:\n%s", r)
 	}
@@ -170,16 +194,23 @@ func (c *autoCluster) bringUp() {
 	if r := w.cliExecMust(svcAgent, "sh", "-c", "ls /etc/synha/auto"); strings.Contains(r, "secrets.yaml") || strings.Contains(r, "patroni") {
 		t.Fatalf("the witness received data-node secrets: %s", r)
 	}
+	if r := w.cliExecMust(svcAgent, "ls", "/etc/synha"); strings.Contains(r, "cluster-token") {
+		t.Fatalf("the witness keeps a cluster token: %s", r)
+	}
 
 	// 4. Check every node.
 	for _, n := range []*node{a, b, w} {
 		n.waitAutoCheck(3*time.Minute, nil, "3 of 3 members; can lose 1 more")
 	}
 
-	// 5. Patroni, the first node first; then the database Synapse uses.
+	// 5. Designate the first node, start its Patroni, create the database
+	// Synapse uses, and only then start the second node's Patroni.
+	a.synhaOK("auto", "bootstrap", "new")
 	a.upLinked(svcPostgres)
 	a.waitAutoCheck(3*time.Minute, []string{"--patroni"}, "role primary, state running")
-	b.upLinked(svcPostgres)
+	if logs := a.composeMust("logs", svcPostgres); !strings.Contains(logs.output(), "designated to create a new database") {
+		t.Fatalf("%s: the start guard did not log why it started Patroni:\n%s", a, logs.output())
+	}
 	sql := fmt.Sprintf("ALTER ROLE synapse PASSWORD '%s';\n"+
 		"CREATE DATABASE synapse OWNER synapse ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;\n",
 		a.envValue("POSTGRES_PASSWORD"))
@@ -188,6 +219,7 @@ func (c *autoCluster) bringUp() {
 	if err != nil || rr.code != 0 || !containsAll(rr.stdout, "ALTER ROLE", "CREATE DATABASE") {
 		t.Fatalf("create the Synapse database on %s failed: %v\n%s", a, err, rr)
 	}
+	b.upLinked(svcPostgres)
 
 	c.epoch, c.leader = 1, a
 	a.waitAutoLeader(5*time.Minute, 1)

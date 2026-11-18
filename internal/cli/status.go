@@ -35,6 +35,7 @@ func (a *app) statusCommand() *cobra.Command {
 			if err := a.call(cmd.Context(), http.MethodGet, agent.RouteStatus, statusTimeout, nil, &rep); err != nil {
 				return &ExitError{Code: exitNoStatus, Err: err}
 			}
+			a.addAutoHealth(cmd.Context(), &rep)
 			out := cmd.OutOrStdout()
 			var err error
 			if asJSON {
@@ -297,10 +298,28 @@ func renderAutoStatus(w io.Writer, r agent.StatusReport) error {
 	switch {
 	case as.LeaderRecordError != "":
 		line("Record", "unreadable: %s", as.LeaderRecordError)
+	case as.LeaderRecord != nil && as.LeaderRecord.Released:
+		line("Record", "%s at epoch %d, released (its Synapse is stopped)", as.LeaderRecord.Node, as.LeaderRecord.Epoch)
 	case as.LeaderRecord != nil:
 		line("Record", "%s at epoch %d", as.LeaderRecord.Node, as.LeaderRecord.Epoch)
 	case as.Quorum != nil:
 		line("Record", "none yet")
+	}
+	if l := as.Lease; l != nil && !witness {
+		line("Lease", "%s", leaseLine(l))
+	}
+	if f := as.Fence; f != nil && !witness {
+		line("Fencing", "%s", fenceLine(f))
+	}
+	if pc := as.PatroniConfig; pc != nil && !witness {
+		switch {
+		case pc.Error != "":
+			line("Patroni cfg", "unreadable: %s", pc.Error)
+		case len(pc.Differences) > 0:
+			line("Patroni cfg", "DIFFERS from this node's configuration (see problems)")
+		default:
+			line("Patroni cfg", "matches this node's configuration%s", map[bool]string{true: ", PAUSED"}[pc.Paused])
+		}
 	}
 	if as.PromotionWithheld != "" {
 		line("Promotion", "WITHHELD (see warnings)")
@@ -349,6 +368,45 @@ func renderAutoStatus(w io.Writer, r agent.StatusReport) error {
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+func leaseLine(l *agent.LeaseStatus) string {
+	switch {
+	case l.Epoch == 0:
+		return "none (this node does not serve)" + prefixed("; ended: ", l.Revoked)
+	case l.WaitLeft != "":
+		return fmt.Sprintf("epoch %d, WAITING %s more before Synapse may start (the previous leader did not release the record)",
+			l.Epoch, l.WaitLeft)
+	case l.Valid:
+		return fmt.Sprintf("epoch %d, confirmed %s ago; Synapse is stopped in %s unless confirmed again (lease %s)",
+			l.Epoch, l.ConfirmedAgo, l.StopIn, l.Length)
+	case l.Revoked != "":
+		return fmt.Sprintf("epoch %d, ENDED: %s", l.Epoch, l.Revoked)
+	}
+	return fmt.Sprintf("epoch %d, ENDED: last confirmed %s ago (lease %s)", l.Epoch, l.ConfirmedAgo, l.Length)
+}
+
+func fenceLine(f *agent.PostgresFenceStatus) string {
+	var out string
+	switch {
+	case !f.Enabled:
+		out = "agent watchdog OFF (auto.fence_postgres)"
+	case f.Armed:
+		out = "agent watchdog armed"
+	default:
+		out = "agent watchdog on, not armed (this node has not held the lock)"
+	}
+	if f.LockDeadlineIn != "" {
+		out += ", lock ends in " + f.LockDeadlineIn + " unless renewed"
+	}
+	if f.Kills > 0 {
+		out += fmt.Sprintf(", KILLED Postgres %d time(s), last %s: %s", f.Kills, f.LastKill.UTC().Format(time.RFC3339), f.LastKillReason)
+	}
+	out += "; Patroni watchdog " + orUnknown(f.PatroniWatchdog)
+	if f.PatroniWatchdogFailed {
+		out += " (FAILED: the device is unhealthy)"
+	}
+	return out
 }
 
 func patroniLine(p *agent.PatroniStatus) string {

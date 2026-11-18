@@ -17,8 +17,10 @@ or `podman compose`. Run the commands in this directory.
     `loginctl enable-linger "$USER"`.
   - Rootful Podman: `sudo systemctl enable --now podman.socket`.
   - Docker: the socket exists once the daemon runs.
-- A private link between the two nodes (WireGuard, Tailscale, a LAN) and this
-  node's address on it.
+- An encrypted private link between the two nodes (WireGuard or Tailscale)
+  and this node's address on it. Not a bare LAN: the agents' peer API is plain
+  HTTP with a bearer token that also authorizes demotion and joins, and
+  replication is plain Postgres. See `SECURITY.md` at the repository root.
 - SELinux: leave it enforcing. The volume labels and the agent's
   `security_opt: label=disable` in `compose.yaml` are what make it work.
 

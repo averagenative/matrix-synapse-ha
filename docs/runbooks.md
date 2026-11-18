@@ -12,6 +12,8 @@ Operations run inside the agent and block until they finish. Progress goes to
 the agent log. Read it with `docker logs -f synha-agent` or
 `podman logs -f synha-agent`.
 
+The runbooks for automatic mode are in [auto-runbooks.md](auto-runbooks.md).
+
 Before you rely on any of these, read [Failure modes](failure-modes.md),
 especially the [data-loss caveats](failure-modes.md#data-loss-caveats).
 

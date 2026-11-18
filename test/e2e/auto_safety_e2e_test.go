@@ -1,0 +1,606 @@
+//go:build e2e
+
+package e2e
+
+// Scenarios of the serving lease and the database watchdog (design D20 to
+// D23): a planned switchover, a short loss of the agent's access to Patroni,
+// a switchover made with patronictl behind the agents' backs, a frozen
+// Patroni on the leader and a paused leader cut off the link. Each starts
+// from the state the previous scenario left, like the rest of the suite, and
+// the invariant monitor's check after each one fails it on any overlap.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/averagenative/matrix-synapse-ha/internal/agent"
+)
+
+// patronictl runs patronictl in the node's Postgres container, with the
+// configuration the image's entrypoint hands Patroni.
+func (n *node) patronictl(args ...string) cmdResult {
+	n.e.t.Helper()
+	r, err := n.cliExec(2*time.Minute, svcPostgres, append([]string{"patronictl", "-c", "/run/patroni/patroni.yml"}, args...)...)
+	n.e.logf("%s: patronictl %s: %s", n, strings.Join(args, " "), r)
+	if err != nil {
+		n.e.t.Fatalf("%s: patronictl %s: %v", n, strings.Join(args, " "), err)
+	}
+	return r
+}
+
+// hostPID is the host PID of the main process of one of the node's
+// containers.
+func (n *node) hostPID(svc string) string {
+	n.e.t.Helper()
+	ctx, cancel := ctxFor(30 * time.Second)
+	defer cancel()
+	r, err := n.cli(ctx, "inspect", "--format", "{{.State.Pid}}", n.container(svc))
+	pid := strings.TrimSpace(r.stdout)
+	if err != nil || r.code != 0 || pid == "" || pid == "0" {
+		n.e.t.Fatalf("%s: host PID of %s: %v\n%s", n, svc, err, r)
+	}
+	return pid
+}
+
+// needPodman skips a scenario that reaches into a container's processes or
+// network namespace from the host, which this harness does through `podman
+// unshare` (rootless Podman). It reports whether the scenario may run.
+func (c *autoCluster) needPodman(scenario string) bool {
+	if c.e.a.h.cli == "podman" {
+		return true
+	}
+	c.reportf("%s: skipped, it needs rootless Podman's `podman unshare` to signal a process or edit a network namespace", scenario)
+	c.t().Skip("needs podman unshare")
+	return false
+}
+
+// signalPatroni sends sig to Patroni in the node's Postgres container, and not
+// to Postgres. Started as the container's PID 1, Patroni only reaps zombies
+// there and runs its HA loop and REST API in a child started through Python's
+// multiprocessing (by fork or by way of a fork server), and it detaches the
+// postmaster, which also ends up a child of PID 1. So every Python process
+// but PID 1 is signalled; when there is none, Patroni does not fork and PID 1
+// is.
+func (n *node) signalPatroni(sig string) {
+	n.e.t.Helper()
+	ctx, cancel := ctxFor(30 * time.Second)
+	r, err := n.cli(ctx, "top", n.container(svcPostgres), "pid", "ppid", "hpid", "args")
+	cancel()
+	if err != nil || r.code != 0 {
+		n.e.t.Fatalf("%s: processes of the Postgres container: %v\n%s", n, err, r)
+	}
+	n.e.logf("%s: processes of the Postgres container:\n%s", n, r.stdout)
+	var targets []string
+	pid1 := ""
+	for _, line := range strings.Split(strings.TrimSpace(r.stdout), "\n")[1:] {
+		f := strings.Fields(line)
+		if len(f) < 4 {
+			continue
+		}
+		args := strings.Join(f[3:], " ")
+		if !strings.Contains(args, "python") && !strings.Contains(args, "patroni") {
+			continue
+		}
+		if f[0] == "1" {
+			pid1 = f[2]
+			continue
+		}
+		targets = append(targets, f[2])
+	}
+	if len(targets) == 0 {
+		if pid1 == "" {
+			n.e.t.Fatalf("%s: no Patroni process in the Postgres container:\n%s", n, r.stdout)
+		}
+		targets = []string{pid1}
+	}
+	n.cliMust(context.Background(), append([]string{"unshare", "kill", "-" + sig}, targets...)...)
+	n.e.logf("%s: sent SIG%s to Patroni (host PIDs %s)", n, sig, strings.Join(targets, " "))
+}
+
+// blockAgentToPatroni drops, in the agent container's network namespace, the
+// agent's packets to Patroni's REST port on every address of the Postgres
+// container, or removes that rule again.
+func (n *node) blockAgentToPatroni(block bool) {
+	n.e.t.Helper()
+	pid := n.hostPID(svcAgent)
+	nft := func(args ...string) {
+		n.cliMust(context.Background(), append([]string{"unshare", "nsenter", "-t", pid, "-n", "nft"}, args...)...)
+	}
+	if !block {
+		nft("delete", "table", "inet", "synha_e2e_blip")
+		n.e.logf("%s: the agent reaches Patroni's REST API again", n)
+		return
+	}
+	ctx, cancel := ctxFor(30 * time.Second)
+	r, err := n.cli(ctx, "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", n.container(svcPostgres))
+	cancel()
+	ips := strings.Fields(r.stdout)
+	if err != nil || r.code != 0 || len(ips) == 0 {
+		n.e.t.Fatalf("%s: addresses of the Postgres container: %v\n%s", n, err, r)
+	}
+	nft("add", "table", "inet", "synha_e2e_blip")
+	nft("add", "chain", "inet", "synha_e2e_blip", "out", "{ type filter hook output priority 0; policy accept; }")
+	nft("add", "rule", "inet", "synha_e2e_blip", "out", "ip", "daddr", "{ "+strings.Join(ips, ", ")+" }",
+		"tcp", "dport", strconv.Itoa(autoPatroniREST), "drop")
+	n.e.logf("%s: the agent's packets to Patroni's REST API (%s port %d) are dropped", n, strings.Join(ips, ", "), autoPatroniREST)
+}
+
+// postgresKilledSince returns the die events of the node's Postgres container
+// since t: Patroni restarts Postgres inside the container, so only the
+// watchdog (or a power cut) ends the container itself.
+func (c *autoCluster) postgresKilledSince(n *node, t time.Time) []time.Time {
+	return c.e.mon.diesSince(n.container(svcPostgres), t)
+}
+
+// conmonGrowthLimit bounds how many more of Podman's conmon helper processes
+// may exist during a scenario than at its start. While Postgres is down
+// inside a running Patroni container, an agent whose psql session retried
+// every few seconds added two per attempt, each living five minutes; that is
+// how a runaway once exhausted the machine. The agent now holds its queries
+// while Patroni reports Postgres down and backs off to 30 s otherwise.
+const conmonGrowthLimit = 40
+
+// watchConmon samples `pgrep -xc conmon` every two seconds until the returned
+// function is called, which reports the start, the peak and the end, and
+// fails the scenario when the peak exceeds the start by more than
+// conmonGrowthLimit. Only on Podman; elsewhere it does nothing.
+func (c *autoCluster) watchConmon(scenario string) func() {
+	if c.e.a.h.cli != "podman" {
+		return func() {}
+	}
+	count := func() int {
+		out, _ := exec.Command("pgrep", "-xc", "conmon").Output()
+		n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
+		return n
+	}
+	start := count()
+	peak := start
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(2 * time.Second):
+			}
+			if n := count(); n > peak {
+				peak = n
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		<-done
+		end := count()
+		c.reportf("%s: conmon helper processes: %d at the start, peak %d, %d at the end (limit +%d)", scenario, start, peak, end, conmonGrowthLimit)
+		if peak-start > conmonGrowthLimit {
+			c.t().Errorf("%s: %d more conmon helper processes than at the start (%d to %d); something execs into containers in a loop",
+				scenario, peak-start, start, peak)
+		}
+	}
+}
+
+// noQuorumWatched is noQuorum with the conmon count watched: the leader's
+// Postgres is down inside its running container for a while.
+func (c *autoCluster) noQuorumWatched() {
+	stop := c.watchConmon("NoQuorum")
+	defer stop()
+	c.noQuorum()
+}
+
+// noKills fails the scenario if the watchdog killed a node's Postgres since t:
+// in these scenarios every Postgres can accept writes only while its node
+// holds the lock.
+func (c *autoCluster) noKills(scenario string, t time.Time, nodes ...*node) {
+	for _, n := range nodes {
+		if kills := c.postgresKilledSince(n, t); len(kills) > 0 {
+			c.t().Errorf("%s: the watchdog killed %s's Postgres at %s", scenario, n, c.e.mon.rel(kills[0]))
+		}
+	}
+}
+
+// waitLockRenewedAfterMove moves etcd's leader to the witness and waits until
+// the node holding the lock has renewed it since, so that the lease's
+// remaining time is what the next expiry will be (see leaderIsolated).
+func (c *autoCluster) waitLockRenewedAfterMove(holder *node) {
+	cluster := holder.autoConfig().Auto.Cluster
+	c.e.moveEtcdLeader(c.w)
+	moved := time.Now()
+	var prev time.Duration
+	renewed := false
+	c.e.waitFor(time.Minute, "the leader lock renewed by "+holder.id+" after the etcd leader moved", func() (bool, string) {
+		ttl, err := c.e.lockTTL(cluster)
+		if err != nil {
+			return false, err.Error()
+		}
+		if prev > 0 && ttl > prev {
+			renewed = true
+		}
+		prev = ttl
+		return renewed && time.Since(moved) > 2*time.Second, fmt.Sprintf("remaining %v", ttl)
+	})
+}
+
+// lockTTLNow reads the lock's remaining life, retrying a failed etcdctl run
+// (one can time out while etcd settles after a leader move). It returns the
+// time just before the time-to-live request, so that the returned time plus
+// the (rounded down) remaining life is no later than the lock's expiry.
+func (c *autoCluster) lockTTLNow(cluster string) (time.Time, time.Duration) {
+	var asked time.Time
+	var ttl time.Duration
+	c.e.waitFor(30*time.Second, "the leader lock's remaining time", func() (bool, string) {
+		out, err := c.e.etcdctl("get", "/service/"+cluster+"/leader", "-w", "json")
+		if err != nil {
+			return false, err.Error()
+		}
+		var g struct {
+			Kvs []struct {
+				Lease int64 `json:"lease"`
+			} `json:"kvs"`
+		}
+		if err := json.Unmarshal([]byte(out), &g); err != nil || len(g.Kvs) == 0 || g.Kvs[0].Lease == 0 {
+			return false, fmt.Sprintf("no leased leader key: %v %s", err, out)
+		}
+		asked = time.Now()
+		out, err = c.e.etcdctl("lease", "timetolive", strconv.FormatInt(g.Kvs[0].Lease, 16))
+		if err != nil {
+			return false, err.Error()
+		}
+		m := regexp.MustCompile(`remaining\((-?\d+)s\)`).FindStringSubmatch(out)
+		if m == nil {
+			return false, "unexpected lease output: " + out
+		}
+		secs, _ := strconv.Atoi(m[1])
+		ttl = time.Duration(secs) * time.Second
+		return true, ""
+	})
+	return asked, ttl
+}
+
+// newLeaderTimes returns when the node's Postgres first became writable since
+// t (with the start of the last certain not-writable sample before that) and
+// when its Synapse first started since t.
+func (c *autoCluster) newLeaderTimes(n *node, t time.Time) (writableBegan, time.Time) {
+	var wb writableBegan
+	var syn time.Time
+	c.e.waitFor(time.Minute, "the monitor has "+n.id+"'s takeover", func() (bool, string) {
+		ws := c.e.mon.writableBeganSince(n, t)
+		s, ok := first(c.e.mon.synapseStartsSince(n, t))
+		if len(ws) == 0 || !ok {
+			return false, fmt.Sprintf("writable %d, Synapse started %v", len(ws), ok)
+		}
+		wb, syn = ws[0], s
+		return true, ""
+	})
+	return wb, syn
+}
+
+// --- a planned switchover ---------------------------------------------------------
+
+// plannedSwitchover runs `synha switchover` on the leader. The old leader
+// marks the record released after its Synapse is down, so the new leader
+// starts Synapse without waiting for the lease, and nothing is lost.
+func (c *autoCluster) plannedSwitchover() {
+	t := c.t()
+	old, nw := c.leader, c.leader.peer
+	nw.waitAutoStandby(time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the switchover")
+	item := c.uploadMedia()
+	lease := old.autoConfig().Auto.ServeLease
+
+	t0 := time.Now()
+	c.e.mon.note("synha switchover on %s", old)
+	r := old.synhaOK("switchover")
+	done := time.Now()
+	if !strings.Contains(r.stdout, "Switched over: "+nw.id+" is leader") {
+		t.Fatalf("unexpected switchover output:\n%s", r)
+	}
+	c.epoch++
+	c.leader = nw
+	st := nw.waitAutoLeader(2*time.Minute, c.epoch)
+
+	stop, ok := c.e.mon.synapseStoppedAt(old)
+	if !ok || stop.Before(t0) {
+		t.Fatalf("the monitor saw no stop of %s's Synapse during the switchover", old)
+	}
+	wb, start := c.newLeaderTimes(nw, t0)
+	gap := start.Sub(stop)
+	c.reportf("PlannedSwitchover: `synha switchover` took %v; %s's Synapse stopped %s, %s writable %s, its Synapse started %s "+
+		"(%v after the old one stopped; the lease is %v), epoch %d",
+		done.Sub(t0).Round(time.Millisecond), old, since(t0, stop), nw, since(t0, wb.from), since(t0, start),
+		gap.Round(time.Millisecond), lease, st.Node.Epoch)
+	if gap >= lease {
+		t.Errorf("%s waited %v after the old Synapse stopped: a planned switchover releases the record, so no lease wait is due", nw, gap)
+	}
+	c.noKills("PlannedSwitchover", t0, old, nw)
+	if rec := c.w.mustStatus().Auto.LeaderRecord; rec == nil || rec.Node != nw.id || rec.Epoch != c.epoch || rec.Released {
+		t.Fatalf("the leader record is %+v, want %s at epoch %d, not released", rec, nw.id, c.epoch)
+	}
+	// The final sync carried the media uploaded just before.
+	c.waitMediaOn(nw, item)
+	c.assertLeaderEndpoints()
+	c.verifyServes(nw, "PlannedSwitchover", nil)
+	_, failed := c.wl.window(t0, time.Now())
+	c.reportf("PlannedSwitchover: no acknowledged message lost; workload: %s", outage(failed))
+	old.waitAutoStandby(5*time.Minute, c.epoch)
+}
+
+// --- the agent cannot reach Patroni for a few seconds --------------------------------
+
+// agentBlip drops the leader agent's packets to Patroni's REST API for 5 s.
+// Patroni's answers are unknown, not no, and the store still confirms the
+// lease: Synapse keeps running and nothing is restarted.
+func (c *autoCluster) agentBlip() {
+	if !c.needPodman("AgentBlip") {
+		return
+	}
+	t := c.t()
+	ld := c.leader
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the blip")
+	t0 := time.Now()
+	c.e.mon.note("drop %s agent's packets to Patroni for 5s", ld)
+	ld.blockAgentToPatroni(true)
+	// Status asks Patroni too and waits for it up to its own timeout: ask in
+	// the background, so that the blip lasts 5 s.
+	type stRes struct {
+		r   agent.StatusReport
+		err error
+	}
+	midc := make(chan stRes, 1)
+	go func() {
+		time.Sleep(2 * time.Second)
+		r, _, err := ld.status()
+		midc <- stRes{r, err}
+	}()
+	time.Sleep(5 * time.Second)
+	ld.blockAgentToPatroni(false)
+	m := <-midc
+	mid, err := m.r, m.err
+	t1 := time.Now()
+	c.e.mon.note("%s agent reaches Patroni again", ld)
+	if err != nil || !strings.Contains(strings.Join(mid.Problems, "\n"), "Patroni does not answer") {
+		t.Errorf("status during the blip does not show that Patroni does not answer: %v %v", err, mid.Problems)
+	}
+	time.Sleep(10 * time.Second)
+	st := ld.waitAutoLeader(time.Minute, c.epoch)
+	if s := c.e.mon.synapseStopsSince(ld, t0); len(s) > 0 {
+		t.Errorf("Synapse on %s stopped at %s: a 5s blip must not stop it", ld, c.e.mon.rel(s[0]))
+	}
+	if s := c.e.mon.synapseStartsSince(ld, t0); len(s) > 0 {
+		t.Errorf("Synapse on %s started at %s: a 5s blip must not restart it", ld, c.e.mon.rel(s[0]))
+	}
+	c.noKills("AgentBlip", t0, ld, ld.peer)
+	ok, failed := c.wl.window(t0, time.Now())
+	if len(failed) > 0 {
+		t.Errorf("the workload failed during the blip (%d succeeded):\n%s", ok, describeSends(failed, 20))
+	}
+	c.reportf("AgentBlip: %s's agent got no answer from Patroni for %v; Synapse kept running at epoch %d, %d sends, none failed",
+		ld, t1.Sub(t0).Round(time.Millisecond), st.Node.Epoch, ok)
+}
+
+// --- a switchover made with patronictl behind the agents' backs --------------------
+
+// patroniSwitchoverBehindOurBack runs `patronictl switchover` directly. The
+// agents learn of it only from Patroni and the store; Synapse never runs on
+// both nodes, and the new leader waits for the lease unless the old leader
+// released the record before the claim.
+func (c *autoCluster) patroniSwitchoverBehindOurBack() {
+	t := c.t()
+	old, nw := c.leader, c.leader.peer
+	nw.waitAutoStandby(time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the switchover")
+	lastSeq, _ := c.lastReplicated(nw)
+	t0 := time.Now()
+	c.e.mon.note("patronictl switchover on %s", old)
+	r := old.patronictl("switchover", "--leader", old.id, "--candidate", nw.id, "--force")
+	if r.code != 0 || !strings.Contains(r.stdout+r.stderr, "Successfully switched over") {
+		t.Fatalf("patronictl switchover failed:\n%s", r)
+	}
+	c.epoch++
+	c.leader = nw
+	st := nw.waitAutoLeader(3*time.Minute, c.epoch)
+	stop, ok := c.e.mon.synapseStoppedAt(old)
+	if !ok || stop.Before(t0) {
+		t.Fatalf("the monitor saw no stop of %s's Synapse", old)
+	}
+	wb, start := c.newLeaderTimes(nw, t0)
+	waited := "it claimed the record after the old leader released it"
+	if start.Sub(stop) >= old.autoConfig().Auto.ServeLease {
+		waited = "it claimed the record before the old leader released it and waited for the lease"
+	}
+	c.reportf("PatroniSwitchoverBehindOurBack: %s's Synapse stopped %s, %s writable %s, its Synapse started %s "+
+		"(%v after the old one stopped: %s), epoch %d",
+		old, since(t0, stop), nw, since(t0, wb.from), since(t0, start), start.Sub(stop).Round(time.Millisecond), waited, st.Node.Epoch)
+	if !stop.Before(start) {
+		t.Errorf("ORDER BROKEN: %s's Synapse started %s, before the old one stopped (%s)", nw, since(t0, start), since(t0, stop))
+	}
+	c.noKills("PatroniSwitchoverBehindOurBack", t0, old, nw)
+	c.assertLeaderEndpoints()
+	lost := c.verifyServes(nw, "PatroniSwitchoverBehindOurBack", func(s wlSend) bool { return s.via == old.id && s.seq > lastSeq })
+	_, failed := c.wl.window(t0, time.Now())
+	c.reportf("PatroniSwitchoverBehindOurBack: %d acknowledged messages lost; workload: %s", len(lost), outage(failed))
+	old.waitAutoStandby(5*time.Minute, c.epoch)
+}
+
+// --- Patroni frozen on the leader ---------------------------------------------------
+
+// patroniFrozen stops Patroni's process on the leader with SIGSTOP, leaving
+// Postgres running. Patroni no longer renews the lock and never demotes; its
+// REST API does not answer. The leader's agent kills the Postgres container
+// when the lock has less than two seconds left, before the lock expires, and
+// so before the other node's Postgres can become writable.
+func (c *autoCluster) patroniFrozen() {
+	if !c.needPodman("PatroniFrozen") {
+		return
+	}
+	t := c.t()
+	old, nw := c.leader, c.leader.peer
+	nw.waitAutoStandby(time.Minute, c.epoch)
+	stopConmon := c.watchConmon("PatroniFrozen")
+	defer stopConmon()
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the freeze")
+	lastSeq, _ := c.lastReplicated(nw)
+	cluster := old.autoConfig().Auto.Cluster
+	c.waitLockRenewedAfterMove(old)
+	t0 := time.Now()
+	c.e.mon.note("SIGSTOP Patroni on %s", old)
+	old.signalPatroni("STOP")
+	// Read the lock's life after the freeze: a renewal just before it would
+	// make an earlier reading too short. Whole seconds, rounded down: the
+	// lock expires no earlier than this.
+	asked, ttl := c.lockTTLNow(cluster)
+	expiry := asked.Add(ttl)
+	c.e.mon.note("%s's lock lease has %v left", old, ttl)
+
+	var killed time.Time
+	c.e.waitFor(2*time.Minute, old.id+"'s Postgres container killed by its agent", func() (bool, string) {
+		k, ok := first(c.postgresKilledSince(old, t0))
+		killed = k
+		return ok, "not yet"
+	})
+	c.reportf("PatroniFrozen: %s's agent killed its Postgres %s after the freeze, %v before the lock could expire at %s",
+		old, since(t0, killed), expiry.Sub(killed).Round(time.Millisecond), since(t0, expiry))
+	if !killed.Before(expiry) {
+		t.Errorf("the frozen leader's Postgres was killed %s, after its lock could expire (%s)", since(t0, killed), since(t0, expiry))
+	}
+
+	// Usually the lock expires before the restarted Patroni is back, and the
+	// other node takes over; a fast restart may keep the lock here.
+	var leader *node
+	c.e.waitFor(4*time.Minute, "a leader after the freeze", func() (bool, string) {
+		for _, n := range []*node{nw, old} {
+			if r, _, err := n.status(); err == nil && r.Node.Role == "leader" && r.Healthy && r.Node.Synapse.Healthy && r.Node.Traffic.Announced {
+				leader = n
+				return true, ""
+			}
+		}
+		return false, "none yet"
+	})
+	st := leader.waitAutoLeader(time.Minute, 0)
+	if leader == old {
+		c.epoch = st.Node.Epoch
+		c.reportf("PatroniFrozen: the restarted Patroni on %s renewed the lock before it expired; %s stays the leader at epoch %d",
+			old, old, c.epoch)
+		nw.waitAutoStandby(3*time.Minute, c.epoch)
+		return
+	}
+	c.leader, c.epoch = nw, st.Node.Epoch
+	wb, start := c.newLeaderTimes(nw, t0)
+	synStop, _ := c.e.mon.synapseStoppedAt(old)
+	c.reportf("PatroniFrozen: timeline from the freeze: %s's Postgres killed %s, its Synapse stopped %s; %s writable %s "+
+		"(last seen not writable %s), its Synapse started %s (epoch %d); margin from the kill to the last not-writable sample %v",
+		old, since(t0, killed), since(t0, synStop), nw, since(t0, wb.from), since(t0, wb.notBefore), since(t0, start), c.epoch,
+		wb.notBefore.Sub(killed).Round(time.Millisecond))
+	if wb.notBefore.IsZero() || !killed.Before(wb.notBefore) {
+		t.Errorf("ORDER BROKEN: %s's Postgres died %s, not before %s was last seen not writable (%s)",
+			old, since(t0, killed), nw, since(t0, wb.notBefore))
+	}
+	lost := c.verifyServes(nw, "PatroniFrozen", func(s wlSend) bool {
+		return s.via == old.id && (s.seq > lastSeq || !s.start.Before(t0))
+	})
+	_, failed := c.wl.window(t0, time.Now())
+	c.reportf("PatroniFrozen: %d acknowledged messages lost (sent through %s after %s had them); workload: %s",
+		len(lost), old, nw, outage(failed))
+	// The agent started the container again; Patroni rejoins as a replica.
+	old.waitAutoStandby(5*time.Minute, c.epoch)
+	c.assertLeaderEndpoints()
+	r := old.mustStatus()
+	if r.Auto.Fence == nil || r.Auto.Fence.Kills < 1 {
+		t.Errorf("%s's status does not report the kill: %+v", old, r.Auto.Fence)
+	}
+}
+
+// --- a paused leader cut off the link ---------------------------------------------------
+
+// leaderPaused pauses Patroni, cuts the leader off the link and resumes from
+// the other side. A paused Patroni never demotes; the leader's agent stops
+// Synapse on its lease and kills Postgres before the lock expires, and the
+// other node takes over once the lock has expired, after the lease wait.
+func (c *autoCluster) leaderPaused() {
+	t := c.t()
+	old, nw := c.leader, c.leader.peer
+	nw.waitAutoStandby(time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the pause")
+	lastSeq, _ := c.lastReplicated(nw)
+	cluster := old.autoConfig().Auto.Cluster
+
+	if r := old.patronictl("pause", "--wait"); r.code != 0 || !strings.Contains(r.stdout+r.stderr, "Success: cluster management is paused") {
+		t.Fatalf("patronictl pause failed:\n%s", r)
+	}
+	old.waitStatus(time.Minute, "Patroni paused", func(r agent.StatusReport) (bool, string) {
+		return r.Auto != nil && r.Auto.Patroni != nil && r.Auto.Patroni.Paused, "not yet"
+	})
+	c.waitLockRenewedAfterMove(old)
+	c.e.sealNetworks()
+	t0 := time.Now()
+	c.e.mon.note("cut paused %s off the link", old)
+	old.cutLink()
+	// Read the lock's life after the cut, from the side that keeps quorum: a
+	// renewal just before the cut would make an earlier reading too short.
+	asked, ttl := c.lockTTLNow(cluster)
+	expiry := asked.Add(ttl)
+	c.e.mon.note("%s's lock lease has %v left", old, ttl)
+	old.assertCutOff(nw, c.w)
+	// The operator resumes on the side that keeps quorum. Right after the
+	// cut that side's Patroni may still be talking to the cut-off etcd member
+	// and answer 409; patronictl then prints "Failed" and exits 0. Try again
+	// until it reports success.
+	c.e.waitFor(time.Minute, "patronictl resume on "+nw.id, func() (bool, string) {
+		r := nw.patronictl("resume")
+		out := r.stdout + r.stderr
+		return r.code == 0 && strings.Contains(out, "Success: cluster management is resumed"), out
+	})
+	resumed := time.Now()
+
+	var killed time.Time
+	c.e.waitFor(2*time.Minute, old.id+"'s Postgres container killed by its agent", func() (bool, string) {
+		k, ok := first(c.postgresKilledSince(old, t0))
+		killed = k
+		return ok, "not yet"
+	})
+	st := nw.waitAutoLeader(4*time.Minute, c.epoch+1)
+	c.epoch++
+	c.leader = nw
+	synStop, ok := c.e.mon.synapseStoppedAt(old)
+	if !ok || synStop.Before(t0) {
+		t.Fatalf("the monitor saw no stop of %s's Synapse", old)
+	}
+	wb, start := c.newLeaderTimes(nw, t0)
+	c.reportf("LeaderPaused: timeline from the cut (resumed on %s %s): %s's Synapse stopped %s, its Postgres killed %s "+
+		"(%v before the lock could expire at %s); %s writable %s (last seen not writable %s), its Synapse started %s (epoch %d)",
+		nw, since(t0, resumed), old, since(t0, synStop), since(t0, killed), expiry.Sub(killed).Round(time.Millisecond), since(t0, expiry),
+		nw, since(t0, wb.from), since(t0, wb.notBefore), since(t0, start), st.Node.Epoch)
+	if !killed.Before(expiry) {
+		t.Errorf("the paused leader's Postgres was killed %s, after its lock could expire (%s)", since(t0, killed), since(t0, expiry))
+	}
+	if wb.notBefore.IsZero() || !killed.Before(wb.notBefore) {
+		t.Errorf("ORDER BROKEN: %s's Postgres died %s, not before %s was last seen not writable (%s)",
+			old, since(t0, killed), nw, since(t0, wb.notBefore))
+	}
+	if !synStop.Before(start) {
+		t.Errorf("ORDER BROKEN: %s's Synapse started %s, before the old one stopped (%s)", nw, since(t0, start), since(t0, synStop))
+	}
+	lost := c.verifyServes(nw, "LeaderPaused", func(s wlSend) bool {
+		return s.via == old.id && (s.seq > lastSeq || !s.start.Before(t0))
+	})
+	_, failed := c.wl.window(t0, time.Now())
+	c.reportf("LeaderPaused: %d acknowledged messages lost; workload: %s", len(lost), outage(failed))
+
+	c.e.mon.note("heal the link of %s", old)
+	healed := time.Now()
+	old.healLink()
+	old.waitAutoStandby(5*time.Minute, c.epoch)
+	if r := nw.mustStatus(); r.Auto.Patroni == nil || r.Auto.Patroni.Paused {
+		t.Errorf("the cluster is still paused after the resume: %+v", r.Auto.Patroni)
+	}
+	c.assertLeaderEndpoints()
+	c.reportf("LeaderPaused: after the heal %s is a streaming replica again in %v", old, time.Since(healed).Round(time.Second))
+}

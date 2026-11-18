@@ -281,11 +281,17 @@ func TestAutoControlRefusesManualOperations(t *testing.T) {
 	w := newTestWitness(t, aw)
 	mark := aw.mark()
 	for _, tc := range []struct {
-		agent *Agent
-		want  string
-	}{{a.agent(), "auto mode"}, {w, "witness"}} {
+		agent  *Agent
+		want   string
+		routes []string
+	}{
+		// switchover, promote and rejoin have auto-mode versions on a data
+		// node (auto_ops_test.go).
+		{a.agent(), "auto mode", []string{RouteInit, RouteJoin, RouteStart}},
+		{w, "witness", []string{RouteInit, RouteJoin, RouteSwitchover, RoutePromote, RouteRejoin, RouteStart}},
+	} {
 		h := tc.agent.autoControlHandler(tc.agent.ControlHandler())
-		for _, route := range []string{RouteInit, RouteJoin, RouteSwitchover, RoutePromote, RouteRejoin, RouteStart} {
+		for _, route := range tc.routes {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, route, strings.NewReader(`{"force":true,"confirm":true}`)))
 			if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), tc.want) {
@@ -360,8 +366,9 @@ func TestAutoRunServesStatusAndLeavesContainers(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if err := c.Do(runCtx, http.MethodPost, RoutePromote, map[string]any{}, nil); err == nil || !strings.Contains(err.Error(), "auto mode") {
-		t.Fatalf("promote over the control socket: %v", err)
+	var pr PromoteResult
+	if err := c.Do(runCtx, http.MethodPost, RoutePromote, map[string]any{}, &pr); err != nil || !pr.NothingToDo {
+		t.Fatalf("promote on the leader over the control socket: %v %+v", err, pr)
 	}
 	mark := aw.mark()
 	cancel()

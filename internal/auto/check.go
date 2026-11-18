@@ -20,6 +20,8 @@ type Finding struct {
 	Check  string
 	OK     bool
 	Detail string
+	// Warn marks a finding that passes but needs attention.
+	Warn bool
 }
 
 // CheckMaterial inspects the cluster material on this node without changing
@@ -29,7 +31,7 @@ type Finding struct {
 func CheckMaterial(cfg config.Config, now time.Time) []Finding {
 	var out []Finding
 	add := func(check string, ok bool, format string, args ...any) {
-		out = append(out, Finding{check, ok, fmt.Sprintf(format, args...)})
+		out = append(out, Finding{Check: check, OK: ok, Detail: fmt.Sprintf(format, args...)})
 	}
 	dir := cfg.Auto.Dir
 	self, ok := cfg.Self()
@@ -37,7 +39,8 @@ func CheckMaterial(cfg config.Config, now time.Time) []Finding {
 		add("member", false, "node_id %q is not listed in auto.members", cfg.NodeID)
 		return out
 	}
-	files := []string{FileCACert, FileCert, FileKey, FileEtcdEnv}
+	files := []string{FileCACert, FileCert, FileKey, FileEtcdEnv,
+		Path(DirEtcd, FileCACert), Path(DirEtcd, FileCert), Path(DirEtcd, FileKey)}
 	if self.Role == config.RoleData {
 		files = append(files, FileSecrets,
 			Path(DirPatroni, FilePatroniConfig),
@@ -52,14 +55,16 @@ func CheckMaterial(cfg config.Config, now time.Time) []Finding {
 		}
 	}
 	if len(missing) > 0 {
-		add("files", false, "missing in %s: %v; run `synha auto init`, `synha auto join` or `synha witness init`", dir, missing)
+		add("files", false, "missing in %s: %v; run `synha auto init`, `synha auto join` or `synha witness init`, "+
+			"or `synha auto render` when only the copies in %s/ are missing", dir, missing, DirEtcd)
 		return out
 	}
 	add("files", true, "all %d files present in %s", len(files), dir)
 
 	// Secret files must not be readable by others.
 	var loose []string
-	for _, f := range []string{FileKey, FileSecrets, Path(DirPatroni, FilePatroniConfig), Path(DirPatroni, DirPatroniTLS, FileKey), FileCAKey} {
+	for _, f := range []string{FileKey, FileSecrets, Path(DirPatroni, FilePatroniConfig), Path(DirPatroni, DirPatroniTLS, FileKey),
+		FileCAKey, Path(DirEtcd, FileKey), FileEnrolment} {
 		if fi, err := os.Stat(Path(dir, f)); err == nil && fi.Mode().Perm()&0o077 != 0 {
 			loose = append(loose, fmt.Sprintf("%s (%04o)", f, fi.Mode().Perm()))
 		}
@@ -70,6 +75,24 @@ func CheckMaterial(cfg config.Config, now time.Time) []Finding {
 		}
 		return fmt.Sprintf("; too open: %v", loose)
 	}())
+
+	if self.Role == config.RoleWitness {
+		// The witness is trusted less than the data nodes: it must hold no
+		// password and no cluster token.
+		var held []string
+		if exists(Path(dir, FileSecrets)) {
+			held = append(held, Path(dir, FileSecrets))
+		}
+		if tok, _ := ReadSecretFile(cfg.ClusterTokenFile); tok != "" {
+			held = append(held, cfg.ClusterTokenFile)
+		}
+		add("witness secrets", len(held) == 0, "the witness holds no passwords and no cluster token%s", func() string {
+			if len(held) == 0 {
+				return ""
+			}
+			return fmt.Sprintf("; remove %v: it needs neither", held)
+		}())
+	}
 
 	rt, err := LoadRuntime(dir)
 	if err != nil {
@@ -126,14 +149,52 @@ func CheckMaterial(cfg config.Config, now time.Time) []Finding {
 			return fmt.Sprintf("; it lacks %v: was it issued for another node or address?", want)
 		}())
 
+	for _, c := range []struct {
+		name, file string
+		cert       *x509.Certificate
+	}{{"certificate validity", FileCert, cert}, {"CA validity", FileCACert, ca}} {
+		f := Expiring(c.file, c.cert, now)
+		out = append(out, Finding{Check: c.name, OK: f.OK, Detail: f.Detail, Warn: f.Warn})
+	}
+
+	// The copies the etcd container reads must be the files above.
+	var stale []string
+	for _, f := range []string{FileCACert, FileCert, FileKey} {
+		a, _ := os.ReadFile(Path(dir, f))
+		b, _ := os.ReadFile(Path(dir, DirEtcd, f))
+		if string(a) != string(b) {
+			stale = append(stale, Path(DirEtcd, f))
+		}
+	}
+	add("etcd copies", len(stale) == 0, "%s/ holds the current certificates%s", DirEtcd, func() string {
+		if len(stale) == 0 {
+			return ""
+		}
+		return fmt.Sprintf("; %v differ: run `synha auto render`", stale)
+	}())
+	return out
+}
+
+// CertWarnBefore is how long before expiry a certificate is reported.
+const CertWarnBefore = 90 * 24 * time.Hour
+
+// Expiring describes a certificate's remaining validity: a failure when it
+// has expired or expires within MinCertValidity, a warning within
+// CertWarnBefore.
+func Expiring(name string, cert *x509.Certificate, now time.Time) Finding {
 	left := cert.NotAfter.Sub(now)
 	days := int(left.Hours() / 24)
-	add("certificate validity", left >= MinCertValidity, "%s expires %s (%d days)%s", FileCert,
-		cert.NotAfter.UTC().Format("2006-01-02"), days, func() string {
-			if left >= MinCertValidity {
-				return ""
-			}
-			return fmt.Sprintf("; at least %d days are needed", int(MinCertValidity.Hours()/24))
-		}())
-	return out
+	f := Finding{OK: true}
+	f.Detail = fmt.Sprintf("%s expires %s (%d days)", name, cert.NotAfter.UTC().Format("2006-01-02"), days)
+	switch {
+	case left <= 0:
+		f.OK, f.Detail = false, fmt.Sprintf("%s EXPIRED on %s; see Renew certificates in the README", name, cert.NotAfter.UTC().Format("2006-01-02"))
+	case left < MinCertValidity:
+		f.OK = false
+		f.Detail += fmt.Sprintf("; at least %d days are needed: renew it now (`synha auto renew`, see the README)", int(MinCertValidity.Hours()/24))
+	case left < CertWarnBefore:
+		f.Warn = true
+		f.Detail += "; plan the renewal (`synha auto renew`, see the README)"
+	}
+	return f
 }

@@ -25,6 +25,17 @@ type Conditions struct {
 	FencePassed bool
 	// PostgresWritable is whether the local Postgres is a writable primary.
 	PostgresWritable bool
+	// StartGuard, when set, is called right before the engine is asked to
+	// start (or restart) Synapse, so that facts checked earlier in a tick are
+	// checked again at the last moment. It returns the context the start runs
+	// under, which may be shorter than the caller's, and a function to call
+	// once the start request has returned; or an error, which refuses the
+	// start.
+	StartGuard func(ctx context.Context) (context.Context, func(), error)
+	// Why, when set, says why Synapse must not run when the conditions do
+	// not allow it, in the caller's words; the log and the status give it
+	// instead of the generic reason.
+	Why string
 }
 
 // Allowed reports whether Synapse may run.
@@ -33,6 +44,9 @@ func (c Conditions) Allowed() bool {
 }
 
 func (c Conditions) reason() string {
+	if c.Why != "" && !c.Allowed() {
+		return c.Why
+	}
 	switch {
 	case !c.Leader:
 		return "node is not leader"
@@ -125,9 +139,14 @@ type Gate struct {
 	log    *slog.Logger
 	now    func() time.Time
 
+	// mu serialises Reconcile calls; they hold it across engine calls.
 	mu        sync.Mutex
-	status    Status
 	lastCheck time.Time
+
+	// smu guards status alone, so that Status never waits for a Reconcile
+	// in progress.
+	smu    sync.Mutex
+	status Status
 }
 
 // NewGate returns a Gate. It does nothing until Reconcile is called.
@@ -149,12 +168,44 @@ func NewGate(eng engine.Engine, health HealthChecker, opts Options) *Gate {
 	return &Gate{eng: eng, health: health, opts: opts, log: log.With("component", "synapse-gate"), now: now}
 }
 
-// Status returns the most recent status.
+// Status returns the most recent status. It does not wait for a Reconcile in
+// progress.
 func (g *Gate) Status() Status {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	g.smu.Lock()
+	defer g.smu.Unlock()
 	return g.status
 }
+
+func (g *Gate) publish(st Status) {
+	g.smu.Lock()
+	g.status = st
+	g.smu.Unlock()
+}
+
+// MarkStopped records that something other than the gate stopped Synapse, so
+// that Status does not report it running until the next Reconcile looks.
+func (g *Gate) MarkStopped(reason string) {
+	g.smu.Lock()
+	defer g.smu.Unlock()
+	g.status.Running, g.status.Healthy, g.status.ConsecutiveFailures = false, false, 0
+	g.status.Reason = reason
+}
+
+// start asks the engine to start the container, under cond's start guard.
+func (g *Gate) start(ctx context.Context, cond Conditions, id string) error {
+	if cond.StartGuard != nil {
+		sctx, done, err := cond.StartGuard(ctx)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrStartRefused, err)
+		}
+		defer done()
+		ctx = sctx
+	}
+	return g.eng.Start(ctx, id)
+}
+
+// ErrStartRefused reports that the start guard refused a start.
+var ErrStartRefused = errors.New("start refused at the last check")
 
 // Reconcile brings the Synapse container in line with cond. It is safe and
 // cheap to call on every agent tick, and it must be: it is what catches a
@@ -167,10 +218,10 @@ func (g *Gate) Reconcile(ctx context.Context, cond Conditions) (Status, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	st := g.status
+	st := g.Status()
 	st.LastError = ""
 	st.Reason = ""
-	defer func() { g.status = st }()
+	defer func() { g.publish(st) }()
 
 	fail := func(err error) (Status, error) {
 		st.LastError = err.Error()
@@ -201,6 +252,8 @@ func (g *Gate) Reconcile(ctx context.Context, cond Conditions) (Status, error) {
 			return st, nil
 		}
 		g.log.Warn("stopping Synapse: it must not run on this node", "reason", st.Reason)
+		// Not healthy from here on, whatever the stop's outcome.
+		g.publish(st)
 		if err := g.stop(ctx, ct.ID); err != nil {
 			st.Running = true
 			return fail(err)
@@ -222,8 +275,11 @@ func (g *Gate) Reconcile(ctx context.Context, cond Conditions) (Status, error) {
 
 	if !ct.Running {
 		g.log.Info("starting Synapse")
-		if err := g.eng.Start(ctx, ct.ID); err != nil {
+		if err := g.start(ctx, cond, ct.ID); err != nil {
 			st.Reason = "start failed"
+			if errors.Is(err, ErrStartRefused) {
+				st.Reason = "start refused"
+			}
 			return fail(fmt.Errorf("start Synapse: %w", err))
 		}
 		st.Running = true
@@ -271,11 +327,13 @@ func (g *Gate) Reconcile(ctx context.Context, cond Conditions) (Status, error) {
 
 	// A health failure never changes the node's role. Restart in place.
 	g.log.Warn("restarting Synapse after failed health checks", "failures", st.ConsecutiveFailures)
+	g.publish(st)
 	if err := g.stop(ctx, ct.ID); err != nil {
 		return fail(err)
 	}
 	st.Running = false
-	if err := g.eng.Start(ctx, ct.ID); err != nil {
+	g.publish(st)
+	if err := g.start(ctx, cond, ct.ID); err != nil {
 		st.Reason = "restart failed"
 		return fail(fmt.Errorf("restart Synapse: %w", err))
 	}

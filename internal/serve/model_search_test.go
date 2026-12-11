@@ -207,12 +207,16 @@ type searcher struct {
 	idleN    atomic.Int32
 	qlen     atomic.Int32
 	maxDepth atomic.Int64
+	// all are the workers' tallies (the growth log reads their tried).
+	all []*counts
 
 	rep *report
 }
 
 // counts are a worker's tallies, merged at the end.
 type counts struct {
+	// tried: successors looked up in the visited table, new or not.
+	tried                                                       atomic.Int64
 	states, covered, liveChecks, liveLost, restoreS4, truncated int64
 	depth, maxT, liveMax                                        int
 	excuses                                                     map[string]int64
@@ -292,12 +296,6 @@ func search(cfg *config) *report {
 	if os.Getenv("SYNHA_MODEL_PROGRESS") != "" {
 		go s.progress()
 	}
-	growthStop, growthDone := make(chan struct{}), make(chan struct{})
-	if cfg.growth != "" {
-		go s.growthLog(cfg.growth, growthStop, growthDone)
-	} else {
-		close(growthDone)
-	}
 	var wg sync.WaitGroup
 	for k := range s.workers {
 		c := &counts{excuses: map[string]int64{}, viol: map[string]*violation{}}
@@ -308,6 +306,13 @@ func search(cfg *config) *report {
 			defer wg.Done()
 			s.work(c)
 		}()
+	}
+	s.all = all
+	growthStop, growthDone := make(chan struct{}), make(chan struct{})
+	if cfg.growth != "" {
+		go s.growthLog(cfg.growth, growthStop, growthDone)
+	} else {
+		close(growthDone)
 	}
 	if cfg.timeout > 0 {
 		go func() {
@@ -371,8 +376,11 @@ func search(cfg *config) *report {
 
 // growthLog writes the search's growth to path, a line a minute and one at
 // the end: the minutes, the states so far, the new states since the line
-// before, the depth and the shared queue. The sweep keeps one a job, to judge
-// whether a larger table would let a job that filled its table finish.
+// before, the share of the successors looked up since then that were seen
+// already, the depth and the shared queue. The sweep keeps one a job, to
+// judge whether a larger table would let a job that filled its table finish:
+// new states a minute stay flat to the end (the workers search depth first),
+// while the seen share climbs toward 1 as the search nears its end.
 func (s *searcher) growthLog(path string, stop <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
 	f, err := os.Create(path)
@@ -380,17 +388,24 @@ func (s *searcher) growthLog(path string, stop <-chan struct{}, done chan<- stru
 		return
 	}
 	defer f.Close()
-	fmt.Fprintf(f, "# %s: minutes\tstates\tnew states\tdepth\tqueue\n", s.cfg.name)
+	fmt.Fprintf(f, "# %s: minutes\tstates\tnew states\tseen share\tdepth\tqueue\n", s.cfg.name)
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
-	var last int64
+	var last, lastTried int64
 	sample := func() {
-		n := s.vis.used.Load()
+		n, tried := s.vis.used.Load(), int64(0)
+		for _, c := range s.all {
+			tried += c.tried.Load()
+		}
+		seen := 0.0
+		if d := tried - lastTried; d > 0 {
+			seen = 1 - float64(n-last)/float64(d)
+		}
 		s.mu.Lock()
 		q := len(s.queue)
 		s.mu.Unlock()
-		fmt.Fprintf(f, "%.1f\t%d\t%d\t%d\t%d\n", time.Since(s.start).Minutes(), n, n-last, s.maxDepth.Load(), q)
-		last = n
+		fmt.Fprintf(f, "%.1f\t%d\t%d\t%.3f\t%d\t%d\n", time.Since(s.start).Minutes(), n, n-last, seen, s.maxDepth.Load(), q)
+		last, lastTried = n, tried
 	}
 	for {
 		select {
@@ -562,6 +577,7 @@ func (s *searcher) expand(c *counts, w *world, prefix []uint16, stack []frame) [
 	for j, sc := range md.successors(w, false) {
 		nw := sc.w
 		md.track(nw)
+		c.tried.Add(1)
 		added, full := s.vis.add(md.key(nw))
 		if full {
 			s.halt(fmt.Sprintf("the visited table is full (2^%d slots)", s.rep.tableBits))

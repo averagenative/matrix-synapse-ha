@@ -580,25 +580,49 @@ func (m *migrationRun) beforeYouStart() {
 
 	// "Both data nodes' Synapse containers run synha's start gate ... A
 	// container created from an older compose.yaml does not: recreate it from
-	// ../compose.yaml of this release without starting it, on S and then on
-	// L". The harness's containers come from this release's file already;
-	// the test runs the recreate anyway, because a live homeserver migrated
-	// from an older release has to, and measures what it costs on L ("the
-	// manual-mode agent starts it again within seconds").
+	// ../compose.yaml of this release without starting it, first on S", then
+	// on L with its agent stopped. The harness's containers come from this
+	// release's file already; the test runs the recreate anyway, because a
+	// live homeserver migrated from an older release has to, and measures
+	// what it costs on L.
 	for _, n := range []*node{s, l} {
 		since := time.Now()
+		if n == l {
+			n.composeIn(manualCompose, "stop", svcAgent)
+		}
 		n.composeIn(manualCompose, "up", "--no-start", "--force-recreate", svcSynapse)
+		if n == l {
+			n.composeIn(manualCompose, "start", svcAgent)
+		}
 		if n == s {
 			if n.running(svcSynapse) {
 				t.Fatalf("%s: Synapse runs on the standby after the recreate", n)
 			}
 			continue
 		}
+		// The status can still say leader before the agent notices, so wait
+		// for the container's start and for sends to succeed again.
+		m.e.waitFor(2*time.Minute, l.id+"'s manual agent starts the recreated Synapse", func() (bool, string) {
+			_, ok := first(m.e.mon.synapseStartsSince(l, since))
+			return ok, ""
+		})
 		l.waitLeader(m.manualEpoch)
-		stop, _ := first(m.e.mon.synapseStopsSince(l, since))
 		start, _ := first(m.e.mon.synapseStartsSince(l, since))
-		m.reportf("Migrate: before you start: recreating %s's Synapse container from ../compose.yaml stopped Synapse for %v "+
-			"until the manual agent started it again", l, start.Sub(stop).Round(100*time.Millisecond))
+		m.wl.waitAcked(2*time.Minute, start, 5, "the workload runs through "+l.id+"'s recreated Synapse")
+		stop, _ := first(m.e.mon.synapseStopsSince(l, since))
+		ok, failed := m.wl.window(since, time.Time{})
+		down := "no send failed"
+		if len(failed) > 0 {
+			back := time.Now()
+			for _, snd := range m.wl.snapshot() {
+				if snd.acked && snd.start.After(failed[0].start) && snd.start.Before(back) {
+					back = snd.start
+				}
+			}
+			down = fmt.Sprintf("sends failed for %v (%d failed, %d succeeded)", back.Sub(failed[0].start).Round(100*time.Millisecond), len(failed), ok)
+		}
+		m.reportf("Migrate: before you start: recreating %s's Synapse container from ../compose.yaml with the agent stopped stopped it; "+
+			"the agent, started again, started the new one %v later, and %s", l, start.Sub(stop).Round(100*time.Millisecond), down)
 	}
 	s.waitStandby(m.manualEpoch)
 

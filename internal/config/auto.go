@@ -225,13 +225,18 @@ const (
 // (13 s - 2 s - 0.5 s) / 3 = 3.5 s. A slow read never lengthens the lease,
 // which counts from the read's start (D20). Below 5.5 s of lease after the
 // stop budget, the minimum (1 s) applies and one failed read can stop
-// Synapse.
+// Synapse. The witness runs no Synapse, so nothing of its lease goes to a
+// stop: its reads get the maximum with the default lease.
 func (c Config) StoreReadBudget() time.Duration {
 	poll := c.Auto.Patroni.PollInterval
 	if poll <= 0 {
 		poll = time.Second
 	}
-	b := (c.Auto.ServeLease - c.SynapseStopBudget() - 2*poll - StoreReadSlack) / 3
+	stop := c.SynapseStopBudget()
+	if c.Mode == ModeWitness {
+		stop = 0
+	}
+	b := (c.Auto.ServeLease - stop - 2*poll - StoreReadSlack) / 3
 	return min(max(b, StoreReadBudgetMin), StoreReadBudgetMax).Truncate(10 * time.Millisecond)
 }
 

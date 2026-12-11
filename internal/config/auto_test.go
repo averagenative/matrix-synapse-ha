@@ -104,6 +104,38 @@ func TestWitnessConfig(t *testing.T) {
 	if o, ok := c.OtherData(); !ok || o.Role != RoleData {
 		t.Fatalf("a witness should see a data member: %+v", o)
 	}
+	// No Synapse, so no stop budget: (20s - 2s - 0.5s) / 3 caps at 5s, also
+	// without a stop_timeout (whose default, 30s, no lease would leave).
+	if got := c.StoreReadBudget(); got != StoreReadBudgetMax {
+		t.Fatalf("witness read budget %s", got)
+	}
+	c, err = Parse([]byte(strings.Replace(y, "synapse:\n  stop_timeout: 5s\n", "", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.StoreReadBudget(); got != StoreReadBudgetMax {
+		t.Fatalf("witness read budget without a stop_timeout %s", got)
+	}
+}
+
+func TestStoreReadBudget(t *testing.T) {
+	for _, tc := range []struct {
+		extra string
+		want  time.Duration
+	}{
+		{"", 3500 * time.Millisecond},
+		{"  serve_lease: 15s\n", 1830 * time.Millisecond},
+		{"  serve_lease: 25s\n", 5 * time.Second},
+		{"  serve_lease: 40s\n", 5 * time.Second},
+	} {
+		c, err := Parse([]byte(autoBase + tc.extra))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.StoreReadBudget(); got != tc.want {
+			t.Errorf("%q: budget %s, want %s", tc.extra, got, tc.want)
+		}
+	}
 }
 
 func TestAutoServeLeaseBoundary(t *testing.T) {

@@ -742,12 +742,15 @@ func TestModelGrowthLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-	if len(lines) < 2 || !strings.HasPrefix(lines[0], "# growth: minutes") {
+	if len(lines) < 2 || !strings.HasPrefix(lines[0], "# growth: minutes\tstates\tnew states\tseen share") {
 		t.Fatalf("growth file:\n%s", b)
 	}
 	fs := strings.Split(lines[len(lines)-1], "\t")
-	if len(fs) != 5 {
-		t.Fatalf("last line %q: want 5 fields", lines[len(lines)-1])
+	if len(fs) != 6 {
+		t.Fatalf("last line %q: want 6 fields", lines[len(lines)-1])
+	}
+	if share, err := strconv.ParseFloat(fs[3], 64); err != nil || share <= 0 || share >= 1 {
+		t.Errorf("last line %q: seen share %q, want one in (0, 1)", lines[len(lines)-1], fs[3])
 	}
 	if n, _ := strconv.ParseInt(fs[1], 10, 64); rep.complete && n != rep.states || n <= 0 {
 		t.Errorf("last line %q: states %d, the search's %d (complete %v)", lines[len(lines)-1], n, rep.states, rep.complete)

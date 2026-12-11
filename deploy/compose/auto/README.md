@@ -494,10 +494,25 @@ same on the witness only if its `.env` already exists; it has no manual file.
 - Both data nodes' Synapse containers run synha's start gate, which
   `auto init` and `auto join` require. A container created from an older
   `compose.yaml` does not: recreate it from `../compose.yaml` of this release
-  without starting it, on S and then on L, with
-  `compose -f ../compose.yaml up --no-start --force-recreate synapse`. On L
-  this stops Synapse; the manual-mode agent starts it again within seconds,
-  with its token.
+  without starting it, first on S:
+
+  ```sh
+  compose -f ../compose.yaml up --no-start --force-recreate synapse
+  ```
+
+  On L this is a short outage. Stop the agent first, or it may start the old
+  container again in the middle of the recreate, which then fails; started
+  again, the agent starts the new container with its token:
+
+  ```sh
+  compose -f ../compose.yaml stop synha
+  compose -f ../compose.yaml up --no-start --force-recreate synapse
+  compose -f ../compose.yaml start synha
+  ```
+
+  Synapse then needs its usual start time before it answers (about 15s in
+  the test suite). Do it at a quiet moment, and before step 1 wait until the
+  `Synapse` line of `../synha status` on L says `running, healthy`.
 - If you run the boot helper, stop it on both data nodes for the migration,
   and start it again after step 6:
 
@@ -880,12 +895,14 @@ With the defaults that holds for 300ms +/- 100ms of latency each way with 5%
 packet loss, which the test suite checks: reads then take up to about 3.5s,
 and the lease is renewed at least every 4s of its 13s. Without loss it holds
 up to about 500ms each way (a 1s round trip); loss lowers that, since each
-lost packet costs a retransmission of a round trip or more. `../synha status` shows the agent's reads of
-the last minute on the `Store reads` line (the longest, how many failed, the
-budget, and the longest the lease went without a renewal against the 13s),
-and warns once a read took half the budget or more.
+lost packet costs a retransmission of a round trip or more.
+`../synha status` shows the agent's reads of the last minute on the
+`Store reads` line (the longest, how many failed, the budget, and the longest
+the lease went without a renewal against the 13s), and warns once a read
+took half the budget or more, or failed after all of it.
 `../synha auto check` times a read through each member (`etcd read time`)
-and warns on the same threshold. A longer `auto.serve_lease` gives reads more
+and warns on the same threshold. Run it on the data nodes: the witness
+serves no lease, so its own reads may take 5s. A longer `auto.serve_lease` gives reads more
 time (up to 5s from a 25s lease), at the cost of a longer unplanned failover.
 
 Not covered:

@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -101,6 +102,30 @@ func (n *node) signalPatroni(sig string) {
 	}
 	n.cliMust(context.Background(), append([]string{"unshare", "kill", "-" + sig}, targets...)...)
 	n.e.logf("%s: sent SIG%s to Patroni (host PIDs %s)", n, sig, strings.Join(targets, " "))
+	if sig == "STOP" {
+		// The freeze is in effect: every signalled process is stopped (state
+		// T in /proc/<pid>/stat, after the command name in parentheses).
+		for _, pid := range targets {
+			state := ""
+			for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+				b, err := os.ReadFile("/proc/" + pid + "/stat")
+				if err != nil {
+					state = err.Error()
+					break
+				}
+				s := string(b)
+				if i := strings.LastIndexByte(s, ')'); i >= 0 && i+2 < len(s) {
+					state = s[i+2 : i+3]
+				}
+				if state == "T" {
+					break
+				}
+			}
+			if state != "T" {
+				n.e.t.Fatalf("%s: Patroni process %s is not stopped after SIGSTOP (state %q)", n, pid, state)
+			}
+		}
+	}
 }
 
 // blockAgentToPatroni drops, in the agent container's network namespace, the

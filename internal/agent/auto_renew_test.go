@@ -96,6 +96,40 @@ func TestAutoLeaseConfirmedWhileATickIsHeldUp(t *testing.T) {
 	}
 }
 
+// Run auto2, LeaderIsolated: cut off from etcd, the leader's Patroni demoted
+// it, and every read of the store took the whole read budget, longer than
+// the watcher's interval. The watcher interrupted every tick on Patroni's no
+// before the tick reached its watchdog and its role, so the node reported
+// itself the leader for minutes. One interruption per no; then the ticks run
+// to their end and the role follows Patroni.
+func TestAutoWatcherLetsSlowTicksFinishAfterPatroniSaysNo(t *testing.T) {
+	aw := newAutoWorld(t)
+	a := aw.addData("a", autoOpts{leader: true})
+	serving(t, aw, a)
+	aw.etcd.beforeGet = func(node string) {
+		if node == "a" {
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	aw.makeReplica("a")
+	interrupted := 0
+	for i := 0; i < 4; i++ {
+		if !a.agent().autoTickWatched(context.Background(), 10*time.Millisecond) {
+			break
+		}
+		interrupted++
+	}
+	if interrupted > 1 {
+		t.Fatalf("the watcher interrupted %d ticks in a row on the same no from Patroni", interrupted)
+	}
+	if st := a.agent().autoStatus(context.Background()); st.Node.Role == autoRoleLeader {
+		t.Fatalf("a node whose Patroni says no still reports itself the leader: %s", st.Node.Synapse.Reason)
+	}
+	if a.synapseRunning() {
+		t.Fatal("Synapse kept running")
+	}
+}
+
 // A read of the watcher's that shows the lock elsewhere is an explicit no:
 // Synapse stops at once, before the lease ends, and the tick is interrupted,
 // as for Patroni's no. Here Patroni hangs in "leader" while the store shows

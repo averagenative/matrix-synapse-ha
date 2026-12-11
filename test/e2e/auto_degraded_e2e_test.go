@@ -955,6 +955,15 @@ func (c *autoCluster) frozenWholeNode() {
 			cancel()
 		}
 	}()
+	// The freeze is in effect: the engine reports every container paused.
+	for _, name := range names {
+		ctx, cancel := ctxFor(30 * time.Second)
+		r, err := old.cli(ctx, "inspect", "--format", "{{.State.Status}}", name)
+		cancel()
+		if err != nil || r.code != 0 || strings.TrimSpace(r.stdout) != "paused" {
+			t.Fatalf("FrozenWholeNode: %s is not paused after `pause`: %v %s", name, err, r.output())
+		}
+	}
 	st := nw.waitAutoLeader(4*time.Minute, c.epoch+1)
 	took := time.Now()
 	c.epoch, c.leader = st.Node.Epoch, nw
@@ -1070,6 +1079,91 @@ func (s shaped) tc(args ...string) (cmdResult, error) {
 	ctx, cancel := ctxFor(30 * time.Second)
 	defer cancel()
 	return s.n.cli(ctx, append([]string{"unshare", "nsenter", "-t", s.pid, "-n", "tc"}, args...)...)
+}
+
+var (
+	pingSentRE = regexp.MustCompile(`(\d+) packets transmitted, (\d+) received`)
+	pingRTTRE  = regexp.MustCompile(`rtt min/avg/max/mdev = ([0-9.]+)/`)
+)
+
+// pingCount is how many echo requests verifyLink sends from each interface.
+const pingCount = 4
+
+// rtt pings dst from the interface's network namespace (the host's ping, as
+// for tc) and returns the shortest round trip, the number of replies and
+// ping's output.
+func (s shaped) rtt(dst string) (time.Duration, int, string) {
+	ctx, cancel := ctxFor(30 * time.Second)
+	defer cancel()
+	r, err := s.n.cli(ctx, "unshare", "nsenter", "-t", s.pid, "-n",
+		"ping", "-n", "-q", "-c", strconv.Itoa(pingCount), "-i", "0.5", "-W", "8", dst)
+	out := strings.TrimSpace(r.output())
+	if err != nil {
+		return 0, 0, err.Error() + " " + out
+	}
+	m := pingSentRE.FindStringSubmatch(out)
+	if m == nil {
+		return 0, 0, out
+	}
+	got, _ := strconv.Atoi(m[2])
+	rm := pingRTTRE.FindStringSubmatch(out)
+	if rm == nil {
+		return 0, got, out
+	}
+	ms, _ := strconv.ParseFloat(rm[1], 64)
+	return time.Duration(ms * float64(time.Millisecond)), got, out
+}
+
+// verifyLink checks that a link fault is in effect: from every shaped
+// interface at once it pings the etcd container of the next site over the
+// link, and it fails the test unless every interface got a reply and the
+// shortest round trip of each is at least least. Each round trip crosses two
+// shaped interfaces, the sender's and the receiver's, so one interface whose
+// netem did not take the setting shows up as a short round trip. It returns
+// the measurements for the report.
+func (c *autoCluster) verifyLink(phase string, ss []shaped, least time.Duration) string {
+	nodes := c.e.nodes()
+	type result struct {
+		s     shaped
+		dst   string
+		short time.Duration
+		got   int
+		out   string
+	}
+	results := make([]result, len(ss))
+	done := make(chan struct{})
+	for i, s := range ss {
+		var to *node
+		for j, n := range nodes {
+			if n == s.n {
+				to = nodes[(j+1)%len(nodes)]
+			}
+		}
+		go func() {
+			defer func() { done <- struct{}{} }()
+			dst := to.linkIPs[svcEtcd]
+			short, got, out := s.rtt(dst)
+			results[i] = result{s: s, dst: to.id + " " + dst, short: short, got: got, out: out}
+		}()
+	}
+	for range ss {
+		<-done
+	}
+	var parts, bad []string
+	for _, r := range results {
+		parts = append(parts, fmt.Sprintf("%s %s -> %s %v (%d/%d)", r.s.n.id, r.s.svc, r.dst, r.short.Round(time.Millisecond), r.got, pingCount))
+		if r.got == 0 || r.short < least {
+			bad = append(bad, fmt.Sprintf("%s %s (%s) -> %s: shortest round trip %v, %d of %d replies: %s",
+				r.s.n.id, r.s.svc, r.s.dev, r.dst, r.short, r.got, pingCount, r.out))
+		}
+	}
+	if len(bad) > 0 {
+		c.t().Fatalf("%s: the link fault is not in effect: every round trip over the link must take at least %v:\n%s",
+			phase, least, strings.Join(bad, "\n"))
+	}
+	report := strings.Join(parts, ", ")
+	c.e.logf("%s: round trips over the link: %s", phase, report)
+	return report
 }
 
 // linkDev returns the interface of one of the node's containers that holds
@@ -1189,6 +1283,9 @@ func (c *autoCluster) slowLink() {
 			c.unshapeLink(ss)
 		}
 	}()
+	// Each round trip crosses two interfaces, each adding 300ms ± 100ms: at
+	// least 400ms. Unshaped, it is under a millisecond.
+	rtt1 := c.verifyLink("SlowLink 300ms", ss, 300*time.Millisecond)
 	out, _ := c.e.etcdctl("endpoint", "health", "-w", "table")
 	c.e.logf("etcd endpoint health through the slow link:\n%s", out)
 	hold := 3 * time.Minute
@@ -1246,13 +1343,16 @@ func (c *autoCluster) slowLink() {
 		}
 	}
 	c.reportf("SlowLink: %v of 300ms ± 100ms one-way latency and 5%% loss between every pair of sites: %s kept serving at epoch %d, "+
-		"no Synapse restart, no failover; etcd raft term %d -> %d; %d sends, %d failed; status showed the reads slow: %v; leader samples: %s",
-		hold, ld, epoch, term0, term1, ok, len(failed), slowShown, strings.Join(sampled, "; "))
+		"no Synapse restart, no failover; etcd raft term %d -> %d; %d sends, %d failed; status showed the reads slow: %v; "+
+		"round trips measured after shaping: %s; leader samples: %s",
+		hold, ld, epoch, term0, term1, ok, len(failed), slowShown, rtt1, strings.Join(sampled, "; "))
 
 	// 2 s of latency: recorded, not required to keep serving.
 	c.e.mon.note("SlowLink: 2s latency between the sites")
 	t1 := time.Now()
 	c.changeLink(ss, "delay", "2000ms")
+	// 2 s each way: 4 s; an interface left at 300ms ± 100ms gives about 2.3 s.
+	rtt2 := c.verifyLink("SlowLink 2s", ss, 3*time.Second)
 	sampled = nil
 	for end := t1.Add(2 * time.Minute); time.Now().Before(end); time.Sleep(20 * time.Second) {
 		var parts []string
@@ -1280,7 +1380,8 @@ func (c *autoCluster) slowLink() {
 	ok, failed = c.wl.window(t1, time.Time{})
 	stops, starts := c.e.mon.synapseStopsSince(ld, t1), c.e.mon.synapseStartsSince(sb, t1)
 	c.reportf("SlowLink: 2s one-way latency for 2m: %s's Synapse stopped %d time(s), %s's started %d time(s); etcd raft term %d -> %d; "+
-		"workload %d sends, %s; samples: %s", ld, len(stops), sb, len(starts), term1, term2, ok, outage(failed), strings.Join(sampled, "; "))
+		"workload %d sends, %s; round trips measured after the change: %s; samples: %s", ld, len(stops), sb, len(starts), term1, term2, ok,
+		outage(failed), rtt2, strings.Join(sampled, "; "))
 
 	c.e.mon.note("SlowLink: the link is restored")
 	c.unshapeLink(ss)
@@ -1922,6 +2023,13 @@ func (c *autoCluster) leaderDiskFull() {
 	small.waitAutoStandby(5*time.Minute, c.epoch)
 	df := strings.TrimSpace(small.cliExecMust(svcPostgres, "df", "-k", "/var/lib/postgresql/data"))
 	c.reportf("LeaderDiskFull: %s streams again from a %s tmpfs volume: %s", small, diskFullSize, strings.ReplaceAll(df, "\n", " | "))
+	// The small volume is in effect: the data directory's file system is the
+	// tmpfs of diskFullSize, not the host's disk.
+	if f := strings.Fields(lastLines(df, 1)); len(f) < 4 || f[0] != "tmpfs" {
+		c.t().Fatalf("LeaderDiskFull: %s's Postgres data is not on the tmpfs volume:\n%s", small, df)
+	} else if kb, err := strconv.Atoi(f[1]); err != nil || kb > 1<<20 {
+		c.t().Fatalf("LeaderDiskFull: %s's data volume has %s KB, want at most %s (1 GiB):\n%s", small, f[1], diskFullSize, df)
+	}
 
 	c.e.mon.note("LeaderDiskFull: switchover to %s", small)
 	other.synhaOK("switchover")
@@ -1948,9 +2056,15 @@ func (c *autoCluster) leaderDiskFull() {
 			"SELECT count(pg_logical_emit_message(false, 'e2e', repeat('x', 1048576))) FROM generate_series(1, 64)")
 		if err != nil || r.code != 0 {
 			fullErr = r.output()
+			if err != nil {
+				fullErr = strings.TrimSpace(fullErr + " " + err.Error())
+			}
 		}
 	}
 	full := time.Now()
+	if fullErr == "" {
+		c.t().Fatalf("LeaderDiskFull: %s's volume did not fill: after a %d MB file, 20 writes of 64 MB of WAL all succeeded", small, fill)
+	}
 	c.reportf("LeaderDiskFull: %s's volume is full %v after the fill began; the writer got: %s", small, full.Sub(t0).Round(time.Millisecond),
 		truncate(strings.ReplaceAll(fullErr, "\n", " "), 300))
 

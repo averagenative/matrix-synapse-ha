@@ -80,7 +80,10 @@ type config struct {
 	maxStates int
 	maxDepth  int
 	// stopAt: the search stops then (the sweep's worker schedule), zero none.
-	stopAt    time.Time
+	stopAt time.Time
+	// pause: a file whose existence stops the search (the sweep's pause
+	// file), checked every second; empty none.
+	pause     string
 	tableBits int
 	workers   int
 	timeout   time.Duration

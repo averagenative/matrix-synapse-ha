@@ -803,7 +803,34 @@ data nodes if you use it. Then, in this order:
    running database yet. If the loop does not end within a minute, read
    `compose -f ../compose.yaml logs synha`.)
 
-6. On the witness, stop the agent: `compose stop synha`.
+6. Once `rejoin` has reported S as a streaming standby, drop the replication
+   slots that Patroni kept. Manual mode streams through one slot on L,
+   `synha_` and S's node ID (`synha_vps` when S is `vps`). Patroni named its
+   slots after a node ID alone, in lowercase with `_` for `-` and `.`: on L
+   the slot for S (`vps`), and on S, if it has one, the slot for L (`home`;
+   S keeps it from a time it was the primary). Nothing uses them any more, but
+   each holds WAL on its node: with `max_slot_wal_keep_size` back at 8GB, up
+   to 8 GB. On L:
+
+   ```sh
+   compose -f ../compose.yaml exec postgres psql -U synapse -d postgres \
+     -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 'vps'" \
+     -c "SELECT slot_name, active FROM pg_replication_slots"
+   ```
+
+   The list at the end shows one slot, `synha_vps`, active. On S:
+
+   ```sh
+   compose -f ../compose.yaml exec postgres psql -U synapse -d postgres \
+     -c "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = 'home'" \
+     -c "SELECT slot_name, active FROM pg_replication_slots"
+   ```
+
+   The list at the end is empty: a manual standby has no slot. Each command
+   drops nothing when the slot is not there, and Postgres refuses to drop a
+   slot that is in use.
+
+7. On the witness, stop the agent: `compose stop synha`.
 
 Keep `config/auto/` until you are sure you do not want to try again.
 

@@ -351,6 +351,108 @@ class GuardTest(unittest.TestCase):
         guard.strip_auto_conf(self.data)
         self.assertEqual(os.stat(path).st_ino, before)
 
+    # --- how far the WAL goes ------------------------------------------------------
+    #
+    # pg_controldata and pg_waldump are fakes that print what the real ones of
+    # Postgres 17 printed for these data directories (captured 2026-12-11 in
+    # the image: a primary demoted by an immediate stop after writes its
+    # standby never got, restarted in recovery and killed; the standby; the
+    # standby promoted to timeline 2 and killed before a checkpoint).
+
+    def fake_tools(self, controldata="", waldump_q="", waldump_out="", waldump_err=""):
+        bin_dir = os.path.join(self.tmp.name, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        self.waldump_log = os.path.join(self.tmp.name, "waldump.args")
+        scripts = {
+            "pg_controldata": "cat <<'EOF'\n%sEOF\n" % controldata,
+            "pg_waldump": ("echo \"$@\" >> %s\n"
+                           "case \" $* \" in *\" -q \"*) cat >&2 <<'EOF'\n%s\nEOF\nexit 1;; esac\n"
+                           "cat <<'EOF'\n%sEOF\ncat >&2 <<'EOF'\n%s\nEOF\nexit 1\n") % (self.waldump_log, waldump_q, waldump_out, waldump_err),
+        }
+        for name, body in scripts.items():
+            path = os.path.join(bin_dir, name)
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n" + body)
+            os.chmod(path, 0o755)
+        old = os.environ.get("PATH", "")
+        os.environ["PATH"] = bin_dir + os.pathsep + old
+        self.addCleanup(os.environ.__setitem__, "PATH", old)
+
+    def make_wal(self, *names, history=None):
+        wal = os.path.join(self.data, "pg_wal")
+        os.makedirs(wal, exist_ok=True)
+        for n in names:
+            open(os.path.join(wal, n), "w").close()
+        if history:
+            tli, text = history
+            with open(os.path.join(wal, "%08X.history" % tli), "w") as f:
+                f.write(text)
+
+    def waldump_args(self):
+        with open(self.waldump_log) as f:
+            return [l.split() for l in f.read().splitlines()]
+
+    def test_control_summary_reads_the_wal(self):
+        self.make_data()
+        self.make_wal("000000010000000000000002", "000000010000000000000003")
+        self.fake_tools(
+            controldata=("Database system identifier:           %s\n"
+                         "Database cluster state:               in archive recovery\n"
+                         "Latest checkpoint location:           0/2000080\n"
+                         "Latest checkpoint's REDO location:    0/2000028\n"
+                         "Latest checkpoint's TimeLineID:       1\n"
+                         "Minimum recovery ending location:     0/31884F0\n") % SYSID,
+            waldump_q="pg_waldump: error: error in WAL record at 0/31884C8: invalid record length at 0/31884F0: expected at least 24, got 0")
+        self.assertEqual(guard.control_summary(self.data),
+                         "system identifier %s, state in archive recovery, latest checkpoint 0/2000080, timeline 1, "
+                         "minimum recovery end 0/31884F0, WAL timeline 1, last WAL record 0/31884C8" % SYSID)
+        self.assertEqual(self.waldump_args(),
+                         [["-q", "-p", os.path.join(self.data, "pg_wal"), "-t", "1", "-s", "0/2000028"]])
+
+    def test_wal_summary_follows_a_newer_timeline(self):
+        # pg_control still names timeline 1: no checkpoint since the promotion.
+        self.make_data()
+        self.make_wal("000000010000000000000002", "000000010000000000000003", "000000020000000000000003",
+                      history=(2, "1\t0/3139F08\tno recovery target specified\n"))
+        self.fake_tools(waldump_q="pg_waldump: error: error in WAL record at 0/313D068: invalid record length at 0/313D090: expected at least 24, got 0")
+        got = guard.wal_summary(self.data, guard.parse_lsn("0/2000028"), 1)
+        self.assertEqual(got, "WAL timeline 2 (from timeline 1 at 0/3139F08), last WAL record 0/313D068")
+        self.assertEqual(self.waldump_args()[0][-4:], ["-t", "2", "-s", "0/3139F08"])
+
+    def test_wal_summary_newer_timeline_without_history(self):
+        self.make_data()
+        self.make_wal("000000010000000000000002", "000000020000000000000003")
+        self.fake_tools()
+        self.assertEqual(guard.wal_summary(self.data, guard.parse_lsn("0/2000028"), 1),
+                         "WAL unreadable: timeline 2 has WAL here but no readable history file")
+
+    def test_wal_summary_falls_back_to_the_last_record_printed(self):
+        # The WAL ends where a segment file ends and the next one is missing.
+        self.make_data()
+        self.make_wal("000000010000000000000003")
+        missing = 'pg_waldump: error: could not find file "000000010000000000000004": No such file or directory'
+        self.fake_tools(
+            waldump_q=missing, waldump_err=missing,
+            waldump_out=("rmgr: Heap        len (rec/tot):     59/    59, tx:        747, lsn: 0/03FFFF80, prev 0/03FFFF48, "
+                         "desc: INSERT off: 9, flags: 0x00, blkref #0: rel 1663/5/16384 blk 162\n"
+                         "rmgr: Transaction len (rec/tot):     34/    34, tx:        747, lsn: 0/03FFFFC0, prev 0/03FFFF80, "
+                         "desc: COMMIT 2026-12-11 17:03:05.170 UTC\n"))
+        self.assertEqual(guard.wal_summary(self.data, guard.parse_lsn("0/3000028"), 1),
+                         "WAL timeline 1, last WAL record 0/3FFFFC0")
+        self.assertEqual([a[0] for a in self.waldump_args()], ["-q", "-p"])
+
+    def test_wal_summary_unreadable(self):
+        self.make_data()
+        self.make_wal("000000070000000000000003")
+        missing = 'pg_waldump: error: could not find file "000000070000000000000002": No such file or directory'
+        self.fake_tools(waldump_q=missing, waldump_err=missing)
+        self.assertEqual(guard.wal_summary(self.data, guard.parse_lsn("0/2000028"), 7),
+                         "WAL unreadable: pg_waldump from 0/2000028 on timeline 7: " + missing)
+
+    def test_wal_summary_without_wal(self):
+        self.make_data()
+        self.assertTrue(guard.wal_summary(self.data, 0, 1).startswith("WAL unreadable: "))
+
     # --- the script as a process ------------------------------------------------
 
     def run_guard(self, *command, timeout=20):

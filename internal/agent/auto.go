@@ -261,6 +261,15 @@ func (a *Agent) autoTickWatched(ctx context.Context, interval time.Duration) (lo
 					a.log.Warn("Patroni stopped reporting this node as the lock-holding primary during a tick; stopping Synapse",
 						"reason", v.why)
 					a.serveStep(ctx, a.patroniEvent(v))
+					// The role becomes Patroni's, as the tick would set it,
+					// so that this watcher rests until a tick finds this node
+					// the lock holder again. Otherwise, while the tick is
+					// slower than the interval (an unreadable store takes the
+					// whole read budget), every tick would be interrupted
+					// here before its watchdog and its role, and the node
+					// would report itself the leader for as long (run auto2,
+					// LeaderIsolated).
+					a.setRole(v.role, v.why)
 					interrupted.Store(true)
 					cancel()
 					rw.Wait()

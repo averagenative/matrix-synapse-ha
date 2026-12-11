@@ -54,6 +54,7 @@ import (
 
 	"github.com/averagenative/matrix-synapse-ha/internal/agent"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
+	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
 )
 
 const (
@@ -1020,7 +1021,21 @@ func (m *migrationRun) goingBack() {
 		t.Fatalf("unexpected rejoin output on %s:\n%s", sn, rr)
 	}
 
-	// 6. On the witness, stop the agent.
+	// 6. Drop the replication slots that Patroni kept, with the README's
+	// commands: on L its slot for S, on S its slot for L (S has one when it
+	// was the primary in automatic mode, as after FailoverAfterMigration).
+	// Manual mode's slot is synha_<S>; Patroni's is a node ID alone with _
+	// for - and . (for the IDs synha accepts, SlotName without its prefix).
+	manualSlot := postgres.SlotName(sn.id)
+	patroniSlotOf := func(n *node) string { return strings.TrimPrefix(postgres.SlotName(n.id), "synha_") }
+	for _, d := range []struct{ on, of *node }{{ln, sn}, {sn, ln}} {
+		r := d.on.composeIn(manualCompose, "exec", "-T", svcPostgres, "psql", "-U", "synapse", "-d", "postgres",
+			"-c", fmt.Sprintf("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '%s'", patroniSlotOf(d.of)),
+			"-c", "SELECT slot_name, active FROM pg_replication_slots")
+		m.reportf("GoingBack: step 6 on %s:\n%s", d.on, strings.TrimSpace(r.stdout))
+	}
+
+	// 7. On the witness, stop the agent.
 	w.composeMust("stop", svcAgent)
 
 	// A working manual pair: L the manual leader serving Synapse, S a
@@ -1029,7 +1044,20 @@ func (m *migrationRun) goingBack() {
 	sn.waitStandby(m.epoch)
 	m.assertStreaming(ln, sn, "after going back")
 	if w.running(svcAgent) {
-		t.Fatalf("the witness's agent still runs after step 6")
+		t.Fatalf("the witness's agent still runs after step 7")
+	}
+	// After step 6 only manual mode's slot for S is left on L, and S has
+	// none: a slot left on either would hold WAL there.
+	const slotList = "SELECT coalesce(string_agg(slot_name || ' active=' || active, ', ' ORDER BY slot_name), 'none') FROM pg_replication_slots"
+	var lSlots string
+	m.e.waitFor(time.Minute, fmt.Sprintf("only %s, active, on %s", manualSlot, ln), func() (bool, string) {
+		out, err := ln.sqlCLI(slotList)
+		lSlots = out
+		return err == nil && out == manualSlot+" active=true", fmt.Sprintf("%q %v", out, err)
+	})
+	sSlots, err := sn.sqlCLI(slotList)
+	if err != nil || sSlots != "none" {
+		t.Fatalf("%s: replication slots after step 6: %q %v; want none", sn, sSlots, err)
 	}
 	for _, n := range []*node{ln, sn, w} {
 		if _, err := n.inspect(svcEtcd); err == nil {
@@ -1062,9 +1090,8 @@ func (m *migrationRun) goingBack() {
 	item := m.uploadMedia()
 	m.waitMediaOn(sn, item)
 	m.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs through the manual leader")
-	slots, _ := ln.sqlCLI("SELECT coalesce(string_agg(slot_name || ' active=' || active, ', '), 'none') FROM pg_replication_slots")
 	m.reportf("GoingBack: manual pair again: %s leads at epoch %d serving Synapse, %s is a streaming standby after `rejoin` (%s), the witness's agent is stopped, "+
-		"no etcd container remains; replication slots on %s: %s", ln, m.epoch, sn, strings.TrimSpace(rr.stdout), ln, slots)
+		"no etcd container remains; replication slots on %s: %s; on %s: %s", ln, m.epoch, sn, strings.TrimSpace(rr.stdout), ln, lSlots, sn, sSlots)
 }
 
 // etcdVolume checks that the etcd volume the README removes is gone.

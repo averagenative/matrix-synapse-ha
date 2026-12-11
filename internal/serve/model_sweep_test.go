@@ -47,6 +47,10 @@ package serve_test
 //	SYNHA_MODEL_SWEEP_STOP            1: stop after a job that found a violation, and at the milestone
 //	SYNHA_MODEL_SWEEP_FIRST           fault kinds whose pairs run first (comma separated)
 //	SYNHA_MODEL_SWEEP_DEFER           fault kinds whose pairs run last
+//	SYNHA_MODEL_SWEEP_PAUSE           a pause file: while it exists no job starts, and a job running when
+//	                                  it appears stops within about a second and is not recorded (it
+//	                                  runs again); the test then ends with "sweep paused", and the
+//	                                  driver (.notes/model-sweep/sweep-all.sh) waits for the file to go
 
 import (
 	"bufio"
@@ -170,6 +174,7 @@ func TestModelSweep(t *testing.T) {
 	limit := time.Duration(envInt("SYNHA_MODEL_SWEEP_MINUTES", 15)) * time.Minute
 	bits := min(max(envInt("SYNHA_MODEL_SWEEP_BITS", 27), 16), 28)
 	workers := envInt("SYNHA_MODEL_SWEEP_WORKERS", 8)
+	pause := os.Getenv("SYNHA_MODEL_SWEEP_PAUSE")
 	key := func(p [2]fault) string { return fmt.Sprintf("%s/K%d/G%d", pairName(p), moves, ops) }
 
 	recs := sweepResults(t, results)
@@ -204,6 +209,10 @@ func TestModelSweep(t *testing.T) {
 				t.Logf("serve.go changed (%s, this binary is of %s): stopping; run the sweep again", h, hash)
 				return false
 			}
+			if paused(pause) {
+				t.Logf("sweep paused (%s exists) before %s", pause, j.key)
+				return false
+			}
 			if maxJobs > 0 && ran >= maxJobs {
 				t.Logf("stopped after %d jobs (SYNHA_MODEL_SWEEP_MAX)", maxJobs)
 				return false
@@ -214,12 +223,16 @@ func TestModelSweep(t *testing.T) {
 				n, stopAt = sweepWorkers(time.Now(), limit)
 				t.Logf("%s: %d workers (load average %.1f)", j.key, n, loadAverage())
 			}
-			line, again := runSweepJob(t, dir, hash, j, moves, ops, bits, n, limit, stopAt)
-			if again {
+			line, stopped := runSweepJob(t, dir, hash, j, moves, ops, bits, n, limit, stopAt, pause)
+			switch stopped {
+			case scheduleStop:
 				// Stopped by the schedule: run it again with fewer workers.
 				t.Logf("%s: stopped at the end of the night's schedule; again with fewer workers", j.key)
 				todo = append(todo, j)
 				continue
+			case pauseStop:
+				t.Logf("sweep paused (%s exists): %s stopped, not recorded; it runs again", pause, j.key)
+				return false
 			}
 			if _, err := fmt.Fprintln(f, line); err != nil {
 				t.Fatal(err)
@@ -545,10 +558,21 @@ func loadAverage() float64 {
 	return v
 }
 
-// runSweepJob runs one job and returns its result line; again when the
-// schedule stopped it (nothing to record).
+// paused: the pause file is set and exists.
+func paused(path string) bool {
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// runSweepJob runs one job and returns its result line, or, when the
+// schedule (scheduleStop) or the pause file (pauseStop) stopped it, why
+// (nothing to record). A job the pause file stopped after it found a
+// violation is recorded, incomplete, with the violation.
 func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, workers int, limit time.Duration,
-	stopAt time.Time) (string, bool) {
+	stopAt time.Time, pause string) (string, string) {
 	t.Helper()
 	p := j.pair
 	caps := new([nFaults]uint8)
@@ -560,7 +584,7 @@ func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, w
 	}
 	cfg := &config{name: j.key, b: b, faults: menu(p[0], p[1]), F: 2, K: moves, G: ops, caps: caps, nodeCaps: j.nodeCaps,
 		after: j.after, moveAt: j.moveAt, mk: newPlain, liveness: true, tableBits: bits, workers: workers, timeout: limit,
-		masks: masks(), stopAt: stopAt}
+		masks: masks(), stopAt: stopAt, pause: pause}
 	name := strings.NewReplacer("/", "-", "=", "-").Replace(j.key)
 	if err := os.MkdirAll(filepath.Join(dir, "growth"), 0o755); err == nil {
 		cfg.growth = filepath.Join(dir, "growth", fmt.Sprintf("%s-%s.tsv", name, hash))
@@ -570,8 +594,8 @@ func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, w
 	runtime.GC()
 	debug.FreeOSMemory()
 	rep := search(cfg)
-	if rep.stopped == scheduleStop {
-		return "", true
+	if rep.stopped == scheduleStop || rep.stopped == pauseStop && len(rep.viol) == 0 {
+		return "", rep.stopped
 	}
 	status, why := "complete", "-"
 	if !rep.complete {
@@ -603,7 +627,7 @@ func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, w
 	sort.Strings(ms)
 	return strings.Join([]string{time.Now().UTC().Format(time.RFC3339), hash, j.key, strconv.FormatInt(rep.states, 10),
 		status, why, viol, strconv.Itoa(int(rep.elapsed.Seconds())), strconv.FormatUint(rep.heapMax>>20, 10),
-		strconv.Itoa(rep.depth), strconv.Itoa(rep.maxT), strings.Join(ms, ","), j.reductions(), strconv.Itoa(workers), fmt.Sprintf("2^%d", bits)}, "\t"), false
+		strconv.Itoa(rep.depth), strconv.Itoa(rep.maxT), strings.Join(ms, ","), j.reductions(), strconv.Itoa(workers), fmt.Sprintf("2^%d", bits)}, "\t"), ""
 }
 
 // TestModelHorizonCrossCheck checks the shorter horizon (bounds.shortHorizon)
@@ -689,7 +713,7 @@ func TestModelHorizonCrossCheck(t *testing.T) {
 			if h != scaled.H {
 				j.h = h
 			}
-			line, _ := runSweepJob(t, dir, hash, j, 1, 0, 27, workers, limit, time.Time{})
+			line, _ := runSweepJob(t, dir, hash, j, 1, 0, 27, workers, limit, time.Time{}, "")
 			fs := strings.Split(line, "\t")
 			fmt.Fprintf(f, "%s\t%s\t%s\tH=%d\t%s\t%s\t%s\n", fs[0], hash, "pair "+name, h, fs[3], fs[4], fs[6])
 			complete = complete && fs[4] == "complete"
@@ -756,4 +780,83 @@ func TestModelGrowthLog(t *testing.T) {
 		t.Errorf("last line %q: states %d, the search's %d (complete %v)", lines[len(lines)-1], n, rep.states, rep.complete)
 	}
 	t.Logf("%d states, complete %v; growth file:\n%s", rep.states, rep.complete, b)
+}
+
+// TestModelSweepPause: the sweep's pause file. A search begun with the file
+// there stops at once; a job running when it appears stops within seconds
+// and is not recorded; the sweep starts no job while it exists; without it
+// the same sweep records its job (so "nothing recorded" is not vacuous).
+func TestModelSweepPause(t *testing.T) {
+	dir := t.TempDir()
+	pause := filepath.Join(dir, "PAUSE")
+	touch := func() {
+		if err := os.WriteFile(pause, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := func() int {
+		n := 0
+		for _, r := range sweepResults(t, filepath.Join(dir, "results.tsv")) {
+			if r.hash != "" {
+				n++
+			}
+		}
+		return n
+	}
+	hash := serveHash(t)
+	// A job that runs for well over ten seconds at 2^22 slots with two
+	// workers (it fills the table after millions of states).
+	j := pairJob([2]fault{fWallStep, fWriteRefused}, "wall-step+write-refused/K0/G2")
+
+	touch()
+	start := time.Now()
+	line, stopped := runSweepJob(t, dir, hash, j, 0, 2, 22, 2, time.Minute, time.Time{}, pause)
+	if stopped != pauseStop || line != "" || time.Since(start) > 5*time.Second {
+		t.Fatalf("begun with the pause file: stopped %q, line %q after %s; want %q at once", stopped, line,
+			time.Since(start), pauseStop)
+	}
+
+	t.Setenv("SYNHA_MODEL_SWEEP", dir)
+	t.Setenv("SYNHA_MODEL_SWEEP_SET", "with:write-refused")
+	t.Setenv("SYNHA_MODEL_SWEEP_FIRST", "wall-step")
+	t.Setenv("SYNHA_MODEL_SWEEP_MOVES", "0")
+	t.Setenv("SYNHA_MODEL_SWEEP_OPS", "2")
+	t.Setenv("SYNHA_MODEL_SWEEP_WORKERS", "2")
+	t.Setenv("SYNHA_MODEL_SWEEP_MINUTES", "1")
+	t.Setenv("SYNHA_MODEL_SWEEP_BITS", "22")
+	t.Setenv("SYNHA_MODEL_SWEEP_STOP", "1")
+	t.Setenv("SYNHA_MODEL_SWEEP_PAUSE", pause)
+
+	// The file there: no job starts.
+	start = time.Now()
+	TestModelSweep(t)
+	if n := rows(); n != 0 || time.Since(start) > 5*time.Second {
+		t.Fatalf("sweep with the pause file there: %d rows after %s; want none at once", n, time.Since(start))
+	}
+
+	// The file appears 2 s into the first job: it stops, nothing recorded.
+	if err := os.Remove(pause); err != nil {
+		t.Fatal(err)
+	}
+	timer := time.AfterFunc(2*time.Second, touch)
+	defer timer.Stop()
+	start = time.Now()
+	TestModelSweep(t)
+	took := time.Since(start)
+	if n := rows(); n != 0 || took < 2*time.Second || took > 8*time.Second {
+		t.Fatalf("pause file 2 s into a job: %d rows after %s; want none, stopped 1-6 s after it appeared", n, took)
+	}
+
+	// Without the file the same sweep records its first job (the table at
+	// 2^16 so that it ends at once, full).
+	if err := os.Remove(pause); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SYNHA_MODEL_SWEEP_BITS", "16")
+	t.Setenv("SYNHA_MODEL_SWEEP_MAX", "1")
+	TestModelSweep(t)
+	recs := sweepResults(t, filepath.Join(dir, "results.tsv"))
+	if r, ok := recs[j.key]; rows() != 1 || !ok || r.hash != hash {
+		t.Fatalf("without the pause file: %d rows, %s: %+v; want that job recorded", rows(), j.key, r)
+	}
 }

@@ -65,6 +65,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -337,9 +338,10 @@ def decide(etcd, keys, name, data_dir):
 
 
 def control_summary(data_dir):
-    """Returns pg_controldata's view of the data directory in one line, or
-    "" when it cannot be read. It helps an operator choose the node to
-    restore from after etcd lost its data."""
+    """Returns pg_controldata's view of the data directory in one line, and
+    how far its WAL goes (wal_summary), or "" when pg_control cannot be read.
+    It helps an operator choose the node to restore from after etcd lost its
+    data (docs/auto-runbooks.md, "Restore after losing etcd entirely")."""
     try:
         out = subprocess.run(["pg_controldata", "-D", data_dir], capture_output=True, text=True,
                              timeout=10, env=dict(os.environ, LC_ALL="C")).stdout
@@ -352,12 +354,118 @@ def control_summary(data_dir):
         "Latest checkpoint's TimeLineID": "timeline",
         "Minimum recovery ending location": "minimum recovery end",
     }
-    parts = []
+    parts, values = [], {}
     for line in out.splitlines():
         key, _, value = line.partition(":")
-        if key.strip() in want and value.strip():
-            parts.append("%s %s" % (want[key.strip()], value.strip()))
+        key, value = key.strip(), value.strip()
+        values[key] = value
+        if key in want and value:
+            parts.append("%s %s" % (want[key], value))
+    if not parts:
+        return ""
+    try:
+        redo = parse_lsn(values.get("Latest checkpoint's REDO location", ""))
+        tli = int(values.get("Latest checkpoint's TimeLineID", ""))
+    except ValueError:
+        parts.append("WAL unreadable: pg_controldata shows no REDO location or timeline")
+    else:
+        parts.append(wal_summary(data_dir, redo, tli))
     return ", ".join(parts)
+
+
+SEGMENT_RE = re.compile(r"^([0-9A-F]{8})[0-9A-F]{16}$")
+# pg_waldump -q prints only its error, which names the last record it read in
+# full: "error in WAL record at <its start>: <why the next one is not valid>".
+WALDUMP_LAST_RE = re.compile(r"error in WAL record at ([0-9A-Fa-f]+/[0-9A-Fa-f]+)")
+WALDUMP_RECORD_RE = re.compile(r"\blsn: ([0-9A-Fa-f]+/[0-9A-Fa-f]+),")
+
+
+def parse_lsn(s):
+    hi, sep, lo = s.strip().partition("/")
+    if not sep:
+        raise ValueError("not a WAL location: %r" % s)
+    return int(hi, 16) << 32 | int(lo, 16)
+
+
+def format_lsn(v):
+    return "%X/%X" % (v >> 32, v & 0xFFFFFFFF)
+
+
+def read_history(wal_dir, tli):
+    """The timeline tli branched from and where, from its history file:
+    (parent, location), or None when there is no such file."""
+    try:
+        with open(os.path.join(wal_dir, "%08X.history" % tli)) as f:
+            lines = [l.split() for l in f if l.strip() and not l.startswith("#")]
+    except OSError:
+        return None
+    if not lines or len(lines[-1]) < 2:
+        return None
+    try:
+        return int(lines[-1][0]), parse_lsn(lines[-1][1])
+    except ValueError:
+        return None
+
+
+def wal_summary(data_dir, redo, checkpoint_tli, timeout=300):
+    """How far this data directory's WAL goes, read from the WAL itself:
+    pg_waldump from the latest checkpoint's REDO location to the first record
+    that is not valid, on the newest timeline that has WAL here. pg_control
+    lags behind both: its timeline changes only at the first checkpoint after
+    a promotion, and its locations at checkpoints and restartpoints.
+
+    Returns "WAL timeline T[ (from timeline P at X/Y)], last WAL record X/Y",
+    the start of the last valid record, or "WAL unreadable: why"."""
+    wal_dir = os.path.join(data_dir, "pg_wal")
+    try:
+        names = os.listdir(wal_dir)
+    except OSError as e:
+        return "WAL unreadable: %s" % e
+    tlis = {int(m.group(1), 16) for m in map(SEGMENT_RE.match, names) if m}
+    if not tlis:
+        return "WAL unreadable: no WAL segment in %s" % wal_dir
+    tli = max(tlis | {checkpoint_tli})
+    start, fork = redo, read_history(wal_dir, tli)
+    if tli > checkpoint_tli:
+        # The checkpoint is on an older timeline: the newest one begins at
+        # its switch point, in its history file.
+        if fork is None:
+            return "WAL unreadable: timeline %d has WAL here but no readable history file" % tli
+        start = max(redo, fork[1])
+    timeline = "WAL timeline %d" % tli
+    if fork is not None:
+        timeline += " (from timeline %d at %s)" % (fork[0], format_lsn(fork[1]))
+    cmd = ["pg_waldump", "-p", wal_dir, "-t", str(tli), "-s", format_lsn(start)]
+    env = dict(os.environ, LC_ALL="C")
+    try:
+        r = subprocess.run(cmd[:1] + ["-q"] + cmd[1:], capture_output=True, text=True, timeout=timeout, env=env)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "WAL unreadable: pg_waldump: %s" % e
+    m = WALDUMP_LAST_RE.search(r.stderr)
+    if m and parse_lsn(m.group(1)) != 0:
+        return "%s, last WAL record %s" % (timeline, format_lsn(parse_lsn(m.group(1))))
+    # Without that line (the WAL ends where a segment file ends, say, and the
+    # next file is missing), the last record pg_waldump prints is the last
+    # valid one.
+    last, err = None, r.stderr.strip()
+    try:
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) as p:
+            timer = threading.Timer(timeout, p.kill)
+            timer.start()
+            try:
+                for line in p.stdout:
+                    m = WALDUMP_RECORD_RE.search(line)
+                    if m:
+                        last = m.group(1)
+                err = p.stderr.read().strip() or err
+            finally:
+                timer.cancel()
+    except OSError as e:
+        err = str(e)
+    if last is not None and parse_lsn(last) != 0:
+        return "%s, last WAL record %s" % (timeline, format_lsn(parse_lsn(last)))
+    return "WAL unreadable: pg_waldump from %s on timeline %d: %s" % (
+        format_lsn(start), tli, (err.splitlines() or ["no record"])[-1][:300])
 
 
 # Patroni's cache of its dynamic configuration (config.py, __CACHE_FILENAME).
@@ -440,9 +548,15 @@ def main(argv):
 
     # As PID 1 a process ignores signals it has no handler for: without this,
     # stopping the container while it waits would take the whole stop timeout.
+    # The handler may run in the middle of log()'s write to stderr, so it
+    # writes to the descriptor itself (the buffered stream refuses a
+    # reentrant write) and ends the process at once.
     def stop(signum, _frame):
-        log("stopped by signal %d before Patroni started" % signum)
-        sys.exit(0)
+        try:
+            os.write(2, (PREFIX + "stopped by signal %d before Patroni started\n" % signum).encode())
+        except OSError:
+            pass
+        os._exit(0)
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
@@ -462,6 +576,7 @@ def main(argv):
     etcd = Etcd(conf)
 
     last, last_at = None, 0.0
+    summary = None
     while True:
         d = decide(etcd, keys, name, data_dir)
         start, msg = d
@@ -474,7 +589,10 @@ def main(argv):
         if msg != last or now - last_at >= REPEAT_SECONDS:
             log("Patroni not started: " + msg)
             if not data_dir_empty(data_dir):
-                summary = control_summary(data_dir)
+                # Read once: nothing writes the data directory while the
+                # guard waits, and reading the WAL takes a while.
+                if summary is None:
+                    summary = control_summary(data_dir)
                 if summary:
                     log("this data directory: " + summary)
             last, last_at = msg, now

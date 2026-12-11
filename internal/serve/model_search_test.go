@@ -314,19 +314,29 @@ func search(cfg *config) *report {
 	} else {
 		close(growthDone)
 	}
-	if cfg.timeout > 0 {
+	if cfg.timeout > 0 || !cfg.stopAt.IsZero() || cfg.pause != "" {
 		go func() {
-			t := time.NewTimer(cfg.timeout)
-			defer t.Stop()
-			for {
+			var limit <-chan time.Time
+			if cfg.timeout > 0 {
+				t := time.NewTimer(cfg.timeout)
+				defer t.Stop()
+				limit = t.C
+			}
+			for n := 0; ; n++ {
 				select {
-				case <-t.C:
+				case <-limit:
 					s.halt(fmt.Sprintf("time limit %s", cfg.timeout))
 					return
 				case <-time.After(100 * time.Millisecond):
 					if !cfg.stopAt.IsZero() && !time.Now().Before(cfg.stopAt) {
 						s.halt(scheduleStop)
 						return
+					}
+					if cfg.pause != "" && n%10 == 0 {
+						if _, err := os.Stat(cfg.pause); err == nil {
+							s.halt(pauseStop)
+							return
+						}
 					}
 					s.mu.Lock()
 					d := s.done
@@ -486,6 +496,9 @@ func pathOf(prefix []uint16, stack []frame, extra ...uint16) []uint16 {
 
 // scheduleStop is the reason a search stopped at config.stopAt.
 const scheduleStop = "the sweep's worker schedule"
+
+// pauseStop is the reason a search stopped because config.pause exists.
+const pauseStop = "the sweep's pause file"
 
 // keepWindow is how many frames at the top of a stack keep their children's
 // worlds; deeper frames keep the choice indices only and regenerate the

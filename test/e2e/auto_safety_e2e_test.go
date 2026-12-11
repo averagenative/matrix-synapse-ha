@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -261,40 +262,201 @@ func (c *autoCluster) waitLockRenewedAfterMove(holder *node) {
 	})
 }
 
-// lockTTLNow reads the lock's remaining life, retrying a failed etcdctl run
-// (one can time out while etcd settles after a leader move). It returns the
-// time just before the time-to-live request, so that the returned time plus
-// the (rounded down) remaining life is no later than the lock's expiry.
-func (c *autoCluster) lockTTLNow(cluster string) (time.Time, time.Duration) {
-	var asked time.Time
-	var ttl time.Duration
-	c.e.waitFor(30*time.Second, "the leader lock's remaining time", func() (bool, string) {
-		out, err := c.e.etcdctl("get", "/service/"+cluster+"/leader", "-w", "json")
-		if err != nil {
-			return false, err.Error()
+// lockSample is one reading of the leader lock's lease. etcd answered at
+// some moment between asked and returned (a `podman exec` of etcdctl takes
+// from a few hundred milliseconds to seconds under load), with the remaining
+// life rounded down to whole seconds, so the lease expires in
+// [asked+remaining, returned+remaining+1s).
+type lockSample struct {
+	asked, returned    time.Time
+	lease              int64
+	granted, remaining time.Duration
+	gone               bool   // the lease had expired, or the leader key was no longer on it
+	failed             string // the reading failed: why
+}
+
+func (s lockSample) String(t0 time.Time) string {
+	exec := s.returned.Sub(s.asked).Round(time.Millisecond)
+	switch {
+	case s.failed != "":
+		return fmt.Sprintf("asked %s returned %s (exec %v): failed: %s", since(t0, s.asked), since(t0, s.returned), exec, s.failed)
+	case s.gone:
+		return fmt.Sprintf("asked %s returned %s (exec %v): lease %x gone", since(t0, s.asked), since(t0, s.returned), exec, s.lease)
+	}
+	return fmt.Sprintf("asked %s returned %s (exec %v): lease %x TTL %v remaining %v", since(t0, s.asked), since(t0, s.returned),
+		exec, s.lease, s.granted, s.remaining)
+}
+
+// lockWindow is what the readings say about the lock's expiry: no earlier
+// than lo, and before hi. Zero lo means no reading succeeded.
+type lockWindow struct {
+	lo, hi   time.Time
+	first    time.Duration // the remaining life in the first reading used
+	samples  []lockSample
+	restarts []string // readings that did not fit the window before them, and so restarted it
+}
+
+func (w lockWindow) width() time.Duration { return w.hi.Sub(w.lo) }
+
+// String describes the window relative to t0.
+func (w lockWindow) String(t0 time.Time) string {
+	if w.lo.IsZero() {
+		return fmt.Sprintf("unknown (%d readings, none usable)", len(w.samples))
+	}
+	var lo, hi time.Duration
+	for i, s := range w.samples {
+		d := s.returned.Sub(s.asked)
+		if i == 0 || d < lo {
+			lo = d
 		}
+		if d > hi {
+			hi = d
+		}
+	}
+	return fmt.Sprintf("between %s and %s (%d readings, etcdctl exec %v to %v)", since(t0, w.lo), since(t0, w.hi), len(w.samples),
+		lo.Round(time.Millisecond), hi.Round(time.Millisecond))
+}
+
+// startLockExpiry samples the leader lock's lease in the background, from
+// the witness's own etcd member, once a fault has stopped its renewals. It
+// keeps sampling until the window for the expiry is under a second wide, the
+// lease is gone, the window has passed, or limit is up; the returned
+// function waits for that and gives the window.
+//
+// Each reading bounds the expiry (see lockSample) and the window is the
+// intersection of the bounds. A reading that does not fit (the lease's
+// remaining life or granted TTL went up, another lease, a bound outside the
+// window) means something renewed or extended the lease after the fault:
+// the window starts again from that reading, and the restart is recorded.
+func (c *autoCluster) startLockExpiry(cluster string, limit time.Duration) func() lockWindow {
+	done := make(chan lockWindow, 1)
+	go func() { done <- c.sampleLockExpiry(cluster, limit) }()
+	return func() lockWindow { return <-done }
+}
+
+var lockTTLRE = regexp.MustCompile(`lease ([0-9a-f]+) granted with TTL\((\d+)s\), remaining\((-?\d+)s\)(?:, attached keys\(\[(.*)\]\))?`)
+
+func (c *autoCluster) sampleLockExpiry(cluster string, limit time.Duration) lockWindow {
+	key := "/service/" + cluster + "/leader"
+	end := time.Now().Add(limit)
+	etcdctl := func(args ...string) (string, error) {
+		// Only the witness's own member: an endpoint on the far side of a
+		// cut would cost a dial timeout inside the measured interval.
+		full := append([]string{"etcdctl", fmt.Sprintf("--endpoints=https://%s:%d", c.w.member, c.e.etcdClientPort),
+			"--cacert=/etc/synha-etcd/ca.crt", "--cert=/etc/synha-etcd/node.crt", "--key=/etc/synha-etcd/node.key",
+			"--command-timeout=3s", "--dial-timeout=2s"}, args...)
+		r, err := c.w.cliExec(10*time.Second, svcEtcd, full...)
+		if err == nil && r.code != 0 {
+			err = fmt.Errorf("exit %d: %s", r.code, strings.TrimSpace(r.output()))
+		}
+		return r.stdout, err
+	}
+	var w lockWindow
+	var lease int64
+	for lease == 0 && time.Now().Before(end) {
+		out, err := etcdctl("get", key, "-w", "json")
 		var g struct {
 			Kvs []struct {
 				Lease int64 `json:"lease"`
 			} `json:"kvs"`
 		}
-		if err := json.Unmarshal([]byte(out), &g); err != nil || len(g.Kvs) == 0 || g.Kvs[0].Lease == 0 {
-			return false, fmt.Sprintf("no leased leader key: %v %s", err, out)
+		if err == nil {
+			err = json.Unmarshal([]byte(out), &g)
 		}
-		asked = time.Now()
-		out, err = c.e.etcdctl("lease", "timetolive", strconv.FormatInt(g.Kvs[0].Lease, 16))
-		if err != nil {
-			return false, err.Error()
+		if err == nil && len(g.Kvs) > 0 {
+			lease = g.Kvs[0].Lease
 		}
-		m := regexp.MustCompile(`remaining\((-?\d+)s\)`).FindStringSubmatch(out)
-		if m == nil {
-			return false, "unexpected lease output: " + out
+		if lease == 0 {
+			w.samples = append(w.samples, lockSample{asked: time.Now(), returned: time.Now(),
+				failed: fmt.Sprintf("no leased leader key: %v %s", err, strings.TrimSpace(out))})
+			time.Sleep(300 * time.Millisecond)
 		}
-		secs, _ := strconv.Atoi(m[1])
-		ttl = time.Duration(secs) * time.Second
-		return true, ""
-	})
-	return asked, ttl
+	}
+	var prev lockSample
+	for lease != 0 && time.Now().Before(end) {
+		s := lockSample{lease: lease, asked: time.Now()}
+		out, err := etcdctl("lease", "timetolive", strconv.FormatInt(lease, 16), "--keys")
+		s.returned = time.Now()
+		m := lockTTLRE.FindStringSubmatch(out)
+		switch {
+		case err != nil:
+			s.failed = err.Error()
+		case strings.Contains(out, "already expired"):
+			s.gone = true
+		case m == nil:
+			s.failed = "unexpected output: " + strings.TrimSpace(out)
+		default:
+			g, _ := strconv.Atoi(m[2])
+			r, _ := strconv.Atoi(m[3])
+			s.granted, s.remaining = time.Duration(g)*time.Second, time.Duration(r)*time.Second
+			s.gone = r < 0 || !slices.Contains(strings.Fields(m[4]), key)
+		}
+		w.samples = append(w.samples, s)
+		if s.gone {
+			// The lock was over by the time etcd answered.
+			if w.hi.IsZero() || s.returned.Before(w.hi) {
+				w.hi = s.returned
+			}
+			break
+		}
+		if s.failed != "" {
+			time.Sleep(300 * time.Millisecond)
+			continue
+		}
+		lo, hi := s.asked.Add(s.remaining), s.returned.Add(s.remaining+time.Second)
+		switch {
+		case prev.returned.IsZero():
+			w.lo, w.hi, w.first = lo, hi, s.remaining
+		case s.remaining > prev.remaining || s.granted != prev.granted || lo.After(w.hi) || hi.Before(w.lo):
+			w.restarts = append(w.restarts, fmt.Sprintf("reading %d (remaining %v, TTL %v) does not fit the one before "+
+				"(remaining %v, TTL %v) or the window: the lease was renewed or extended after the fault",
+				len(w.samples), s.remaining, s.granted, prev.remaining, prev.granted))
+			w.lo, w.hi = lo, hi
+		default:
+			if lo.After(w.lo) {
+				w.lo = lo
+			}
+			if hi.Before(w.hi) {
+				w.hi = hi
+			}
+		}
+		prev = s
+		if w.width() < time.Second || time.Now().After(w.hi) {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return w
+}
+
+// judgeFence fails the scenario unless the fence (what) came before the
+// earliest moment the lock could expire. A fence at or after the latest
+// moment is a safety failure. A fence inside the window is inconclusive and
+// fails the scenario too, so that an imprecise reading never passes
+// silently. Every reading is logged.
+func (c *autoCluster) judgeFence(scenario, what string, t0, fence time.Time, w lockWindow) {
+	t := c.t()
+	t.Helper()
+	var b strings.Builder
+	for i, s := range w.samples {
+		fmt.Fprintf(&b, "\n    reading %d: %s", i+1, s.String(t0))
+	}
+	for _, r := range w.restarts {
+		fmt.Fprintf(&b, "\n    restart: %s", r)
+	}
+	readings := b.String()
+	t.Logf("%s: the lock's expiry from t0 = the fault: %s%s", scenario, w.String(t0), readings)
+	switch {
+	case w.lo.IsZero():
+		t.Errorf("%s: inconclusive: no usable reading of the lock's lease after the fault; %s %s%s",
+			scenario, what, since(t0, fence), readings)
+	case !fence.Before(w.hi):
+		t.Errorf("%s: SAFETY: %s %s, after the lock had expired at the latest (%s)%s",
+			scenario, what, since(t0, fence), w.String(t0), readings)
+	case !fence.Before(w.lo):
+		t.Errorf("%s: inconclusive: expiry known only to within %v (%s); %s %s, inside that window%s",
+			scenario, w.width().Round(time.Millisecond), w.String(t0), what, since(t0, fence), readings)
+	}
 }
 
 // newLeaderTimes returns when the node's Postgres first became writable since
@@ -496,11 +658,8 @@ func (c *autoCluster) patroniFrozen() {
 	c.e.mon.note("SIGSTOP Patroni on %s", old)
 	old.signalPatroni("STOP")
 	// Read the lock's life after the freeze: a renewal just before it would
-	// make an earlier reading too short. Whole seconds, rounded down: the
-	// lock expires no earlier than this.
-	asked, ttl := c.lockTTLNow(cluster)
-	expiry := asked.Add(ttl)
-	c.e.mon.note("%s's lock lease has %v left", old, ttl)
+	// make an earlier reading too short.
+	lockExpiry := c.startLockExpiry(cluster, 45*time.Second)
 
 	var killed time.Time
 	c.e.waitFor(2*time.Minute, old.id+"'s Postgres container killed by its agent", func() (bool, string) {
@@ -508,11 +667,10 @@ func (c *autoCluster) patroniFrozen() {
 		killed = k
 		return ok, "not yet"
 	})
-	c.reportf("PatroniFrozen: %s's agent killed its Postgres %s after the freeze, %v before the lock could expire at %s",
-		old, since(t0, killed), expiry.Sub(killed).Round(time.Millisecond), since(t0, expiry))
-	if !killed.Before(expiry) {
-		t.Errorf("the frozen leader's Postgres was killed %s, after its lock could expire (%s)", since(t0, killed), since(t0, expiry))
-	}
+	w := lockExpiry()
+	c.reportf("PatroniFrozen: %s's agent killed its Postgres %s after the freeze, %v before the lock could expire, %s",
+		old, since(t0, killed), w.lo.Sub(killed).Round(time.Millisecond), w.String(t0))
+	c.judgeFence("PatroniFrozen", "the frozen leader's Postgres was killed", t0, killed, w)
 
 	// Usually the lock expires before the restarted Patroni is back, and the
 	// other node takes over; a fast restart may keep the lock here.
@@ -587,9 +745,7 @@ func (c *autoCluster) leaderPaused() {
 	old.cutLink()
 	// Read the lock's life after the cut, from the side that keeps quorum: a
 	// renewal just before the cut would make an earlier reading too short.
-	asked, ttl := c.lockTTLNow(cluster)
-	expiry := asked.Add(ttl)
-	c.e.mon.note("%s's lock lease has %v left", old, ttl)
+	lockExpiry := c.startLockExpiry(cluster, 45*time.Second)
 	old.assertCutOff(nw, c.w)
 	// The operator resumes on the side that keeps quorum. Right after the
 	// cut that side's Patroni may still be talking to the cut-off etcd member
@@ -616,13 +772,12 @@ func (c *autoCluster) leaderPaused() {
 		t.Fatalf("the monitor saw no stop of %s's Synapse", old)
 	}
 	wb, start := c.newLeaderTimes(nw, t0)
+	w := lockExpiry()
 	c.reportf("LeaderPaused: timeline from the cut (resumed on %s %s): %s's Synapse stopped %s, its Postgres killed %s "+
-		"(%v before the lock could expire at %s); %s writable %s (last seen not writable %s), its Synapse started %s (epoch %d)",
-		nw, since(t0, resumed), old, since(t0, synStop), since(t0, killed), expiry.Sub(killed).Round(time.Millisecond), since(t0, expiry),
+		"(%v before the lock could expire, %s); %s writable %s (last seen not writable %s), its Synapse started %s (epoch %d)",
+		nw, since(t0, resumed), old, since(t0, synStop), since(t0, killed), w.lo.Sub(killed).Round(time.Millisecond), w.String(t0),
 		nw, since(t0, wb.from), since(t0, wb.notBefore), since(t0, start), st.Node.Epoch)
-	if !killed.Before(expiry) {
-		t.Errorf("the paused leader's Postgres was killed %s, after its lock could expire (%s)", since(t0, killed), since(t0, expiry))
-	}
+	c.judgeFence("LeaderPaused", "the paused leader's Postgres was killed", t0, killed, w)
 	if wb.notBefore.IsZero() || !killed.Before(wb.notBefore) {
 		t.Errorf("ORDER BROKEN: %s's Postgres died %s, not before %s was last seen not writable (%s)",
 			old, since(t0, killed), nw, since(t0, wb.notBefore))

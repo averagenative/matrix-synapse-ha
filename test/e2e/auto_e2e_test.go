@@ -816,18 +816,14 @@ func (c *autoCluster) leaderIsolated() {
 	})
 	c.e.sealNetworks()
 	etcdLeader, _, _ := c.e.etcdLeader()
-	// The lease can expire no earlier than this.
-	asked := time.Now()
-	ttlAtCut, err := c.e.lockTTL(cluster)
-	if err != nil {
-		t.Fatal(err)
-	}
-	expiry := asked.Add(ttlAtCut)
 
-	c.e.mon.note("cut %s off the link (etcd leader %s, lock lease %v left)", old, etcdLeader, ttlAtCut)
+	c.e.mon.note("cut %s off the link (etcd leader %s)", old, etcdLeader)
 	t0 := time.Now()
 	old.cutLink()
 	t1 := time.Now()
+	// Read the lock's life once the cut is complete: a renewal during the
+	// cut would make an earlier reading too short.
+	lockExpiry := c.startLockExpiry(cluster, 45*time.Second)
 	c.e.logf("%s is off the link (%v to disconnect %d containers)", old, t1.Sub(t0).Round(time.Millisecond), len(old.linked()))
 	old.assertCutOff(nw, c.w)
 
@@ -882,13 +878,12 @@ func (c *autoCluster) leaderIsolated() {
 	c.reportf("LeaderIsolated: timeline from the cut of %s (%s to %s): old Synapse stopped %s, old Postgres not writable %s, "+
 		"%s Postgres writable %s, %s Synapse started %s (epoch %d)",
 		old, since(t0, t0), since(t0, t1), since(t0, sb), since(t0, pb), nw, since(t0, pa), nw, since(t0, sa), st.Node.Epoch)
-	c.reportf("LeaderIsolated: etcd leader at the cut %s, lock lease %v left (so the lock could pass at %s at the earliest); "+
-		"margins: the old leader was fenced %v before that, %v before the new Postgres became writable and %v before the new Synapse started",
-		etcdLeader, ttlAtCut, since(t0, expiry), expiry.Sub(fence).Round(time.Millisecond),
+	w := lockExpiry()
+	c.reportf("LeaderIsolated: etcd leader at the cut %s, lock lease %v left after the cut (so the lock could pass %s); "+
+		"margins: the old leader was fenced %v before the earliest of that, %v before the new Postgres became writable and %v before the new Synapse started",
+		etcdLeader, w.first, w.String(t0), w.lo.Sub(fence).Round(time.Millisecond),
 		pa.Sub(fence).Round(time.Millisecond), sa.Sub(fence).Round(time.Millisecond))
-	if !fence.Before(expiry) {
-		t.Errorf("the isolated leader %s was fenced %s, after its lock's lease could expire (%s)", old, since(t0, fence), since(t0, expiry))
-	}
+	c.judgeFence("LeaderIsolated", "the isolated leader "+old.id+" was fenced", t0, fence, w)
 	if !fence.Before(pa) || !fence.Before(sa) {
 		t.Errorf("ORDER BROKEN: the isolated leader %s was not fenced (Synapse stopped %s, Postgres not writable %s) before %s "+
 			"became writable (%s) and started Synapse (%s)", old, since(t0, sb), since(t0, pb), nw, since(t0, pa), since(t0, sa))

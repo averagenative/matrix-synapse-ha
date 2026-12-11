@@ -502,6 +502,51 @@ func TestAutoLapseOldReadResolvesNothing(t *testing.T) {
 		t.Fatalf("a fresh read of the same lease did not resolve the lapse: %+v", lapseOf(a))
 	}
 	lapsedAndResolved(t, a, "on the same lease")
+	// Kill first: one kill, then the held container is started again.
+	servingWithin(t, aw, a, 20)
+	if k := countEvent(aw.eventsSince(mark), "a:synapse-postgres.kill"); k != 1 {
+		t.Fatalf("%d kills, want exactly one", k)
+	}
+	if !hasEvent(aw.eventsSince(mark), "a:synapse-postgres.start") {
+		t.Fatal("the killed Postgres container was not started again")
+	}
+}
+
+// The tick path's hole: the freeze lands between the poll's read and the
+// fence hook, so the lapse is noticed with the tick's own read older than
+// the notice. That read resolves nothing (it shows the same lease); the agent
+// kills; the next tick's read resolves the lapse.
+func TestAutoLapseFreezeAfterThePollRead(t *testing.T) {
+	aw := newAutoWorld(t)
+	a := aw.addData("a", autoOpts{leader: true})
+	serving(t, aw, a)
+	done := false
+	aw.etcd.afterGet = func(node string) {
+		if node == "a" && !done {
+			done = true
+			aw.clock.advance(40 * time.Second)
+		}
+	}
+	mark := aw.mark()
+	_ = autoTick(t, a)
+	aw.etcd.afterGet = nil
+	if !done {
+		t.Fatal("the hook did not run")
+	}
+	if lapseOf(a) == nil {
+		t.Fatal("the tick's read from before the freeze resolved the lapse")
+	}
+	if ev := aw.eventsSince(mark); !hasEvent(ev, "a:synapse-postgres.kill") || hasEvent(ev, "a:delete-lock:a") {
+		t.Fatalf("with only an old read the agent kills and deletes nothing:\n%s", strings.Join(ev, "\n"))
+	}
+	aw.clock.advance(time.Second)
+	_ = autoTick(t, a)
+	if lapseOf(a) != nil {
+		t.Fatalf("a fresh read of the same lease did not resolve the lapse: %+v", lapseOf(a))
+	}
+	lapsedAndResolved(t, a, "on the same lease")
+	servingWithin(t, aw, a, 20)
+	aw.assertNoViolations(t)
 }
 
 // Review B: with the timeline this node had as leader unknown, (ii) needs

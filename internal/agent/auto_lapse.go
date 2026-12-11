@@ -37,7 +37,9 @@ package agent
 // one revision). Only reads begun after the lapse was noticed count (after
 // the process started, for a lapse an earlier process noticed): a read
 // answered before the freeze and evaluated after the thaw, as the guard's
-// can be, says nothing about now; with one, the agent only kills. Patroni's
+// can be, says nothing about now; with one, the agent only kills (kill
+// first: a read first would keep a stale primary writable for up to the
+// store budget, wider than D21's window). Patroni's
 // cluster view for (ii) is asked after the read. The lapse is resolved when
 // such a read, and for (ii) Patroni's cluster view, show
 //

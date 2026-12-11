@@ -315,25 +315,33 @@ func (c *autoCluster) waitAnyLeader(timeout time.Duration) *node {
 }
 
 // noServingChange fails the scenario if the leader's Synapse stopped or
-// started, or the standby's Synapse started, since t, or the epoch moved.
-func (c *autoCluster) noServingChange(scenario string, since time.Time, epoch uint64) {
+// started, or the standby's Synapse started, since t, or the epoch moved. It
+// reports whether nothing changed.
+func (c *autoCluster) noServingChange(scenario string, since time.Time, epoch uint64) bool {
 	t := c.t()
+	ok := true
 	ld, sb := c.leader, c.leader.peer
 	if s := c.e.mon.synapseStopsSince(ld, since); len(s) > 0 {
+		ok = false
 		t.Errorf("%s: Synapse on the leader %s stopped at %s", scenario, ld, c.e.mon.rel(s[0]))
 	}
 	if s := c.e.mon.synapseStartsSince(ld, since); len(s) > 0 {
+		ok = false
 		t.Errorf("%s: Synapse on the leader %s started at %s", scenario, ld, c.e.mon.rel(s[0]))
 	}
 	if s := c.e.mon.synapseStartsSince(sb, since); len(s) > 0 {
+		ok = false
 		t.Errorf("%s: Synapse on the standby %s started at %s", scenario, sb, c.e.mon.rel(s[0]))
 	}
 	if b, _ := c.e.mon.writableSince(sb, since); len(b) > 0 {
+		ok = false
 		t.Errorf("%s: the standby %s's Postgres became writable at %s", scenario, sb, c.e.mon.rel(b[0]))
 	}
 	if r := ld.mustStatus(); r.Node.Epoch != epoch {
+		ok = false
 		t.Errorf("%s: the epoch moved from %d to %d", scenario, epoch, r.Node.Epoch)
 	}
+	return ok
 }
 
 // psqlOn runs SQL in a database of the node's Postgres through the CLI, with
@@ -1551,7 +1559,7 @@ func (c *autoCluster) slowLink() {
 	if hasProblem(rep, "no quorum") {
 		t.Errorf("SlowLink: `synha status` on %s reports no quorum while etcd keeps its leader and %s serves:\n%s", ld, ld, st)
 	}
-	c.noServingChange("SlowLink", t0, epoch)
+	unchanged := c.noServingChange("SlowLink", t0, epoch)
 	if len(failed) > 0 {
 		t.Errorf("SlowLink: the workload failed with 300ms latency and 5%% loss on the link (%d succeeded):\n%s", ok, describeSends(failed, 20))
 		// Who stopped first: Patroni (a demotion; Postgres read-only before
@@ -1580,10 +1588,14 @@ func (c *autoCluster) slowLink() {
 			t.Logf("SlowLink: %s's %s log from 40s before the failed sends at %s:\n%s", ld, svc, at.Format("15:04:05.000"), lastLines(strings.Join(keep, "\n"), 60))
 		}
 	}
-	c.reportf("SlowLink: %v of 300ms ± 100ms one-way latency and 5%% loss between every pair of sites: %s kept serving at epoch %d, "+
-		"no Synapse restart, no failover; etcd raft term %d -> %d; %d sends, %d failed; status showed the reads slow: %v; "+
+	outcome := fmt.Sprintf("%s kept serving at epoch %d, no Synapse restart, no failover", ld, epoch)
+	if !unchanged {
+		outcome = fmt.Sprintf("%s did NOT keep serving unchanged from epoch %d (see the errors above)", ld, epoch)
+	}
+	c.reportf("SlowLink: %v of 300ms ± 100ms one-way latency and 5%% loss between every pair of sites: %s; "+
+		"etcd raft term %d -> %d; %d sends, %d failed; status showed the reads slow: %v; "+
 		"round trips measured after shaping: %s; leader samples: %s",
-		hold, ld, epoch, term0, term1, ok, len(failed), slowShown, rtt1, strings.Join(sampled, "; "))
+		hold, outcome, term0, term1, ok, len(failed), slowShown, rtt1, strings.Join(sampled, "; "))
 
 	// 2 s of latency: recorded, not required to keep serving.
 	c.e.mon.note("SlowLink: 2s latency between the sites")

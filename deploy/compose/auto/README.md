@@ -932,6 +932,19 @@ and warns on the same threshold. Run it on the data nodes: the witness
 serves no lease, so its own reads may take 5s. A longer `auto.serve_lease` gives reads more
 time (up to 5s from a 25s lease), at the cost of a longer unplanned failover.
 
+The 300ms/5% figure assumes that etcd and Patroni get the CPU they need. On a
+host that is also busy (the test suite saw it at load 9 to 15), Patroni on the
+leader can fail to finish its requests to etcd within `retry_timeout` (10s,
+shared by the three members), and then demotes and promotes again although it
+never lost the lock: about 16s without Synapse, nothing lost, the same node
+leading. Its log (`compose logs postgres`) shows `demoting self because DCS is
+not accessible and I was a leader`, followed some seconds later by `promoted
+self to leader because I had the session lock`; etcd's log shows `apply
+request took too long` and slow transactions at the same time. Give the
+machines CPU headroom, or keep the slow link short. (A later version may move
+to `loop_wait 5s` with `retry_timeout 12s`, which gives Patroni more time
+without a longer failover.)
+
 Not covered:
 
 - An agent that is itself frozen or stopped cannot stop Synapse. Patroni still

@@ -1,20 +1,35 @@
 #!/bin/sh
 # Run synha commands inside the agent container: ./synha status
-# Uses podman or docker, whichever is installed (SYNHA_ENGINE overrides);
-# SYNHA_CONTAINER overrides the container name.
+# Finds the engine that runs the agent container: rootless podman, docker
+# (which may be a wrapper around rootful podman), then rootful podman through
+# `sudo -n`. SYNHA_ENGINE overrides the choice (it may contain arguments, such
+# as "sudo -n podman"); SYNHA_CONTAINER overrides the container name.
 set -eu
 
 container=${SYNHA_CONTAINER:-synha-agent}
 
 if [ -n "${SYNHA_ENGINE:-}" ]; then
 	engine=$SYNHA_ENGINE
-elif command -v podman >/dev/null 2>&1; then
-	engine=podman
-elif command -v docker >/dev/null 2>&1; then
-	engine=docker
 else
-	echo "synha: neither podman nor docker found in PATH" >&2
-	exit 127
+	engine=
+	first=
+	for candidate in podman docker "sudo -n podman"; do
+		bin=${candidate##* }
+		command -v "$bin" >/dev/null 2>&1 || continue
+		[ -n "$first" ] || first=$candidate
+		if $candidate container inspect "$container" >/dev/null 2>&1; then
+			engine=$candidate
+			break
+		fi
+	done
+	if [ -z "$engine" ]; then
+		if [ -z "$first" ]; then
+			echo "synha: neither podman nor docker found in PATH" >&2
+			exit 127
+		fi
+		# No engine has the container. Let the first one report it.
+		engine=$first
+	fi
 fi
 
 # Allocate a TTY only when stdin is one, so pipes and scripts work.
@@ -24,4 +39,6 @@ else
 	flags=-i
 fi
 
-exec "$engine" exec $flags "$container" synha "$@"
+# $engine is split on purpose: it may be "sudo -n podman".
+# shellcheck disable=SC2086
+exec $engine exec $flags "$container" synha "$@"

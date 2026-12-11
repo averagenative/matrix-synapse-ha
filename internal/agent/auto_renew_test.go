@@ -99,35 +99,106 @@ func TestAutoLeaseConfirmedWhileATickIsHeldUp(t *testing.T) {
 // Run auto2, LeaderIsolated: cut off from etcd, the leader's Patroni demoted
 // it, and every read of the store took the whole read budget, longer than
 // the watcher's interval. The watcher interrupted every tick on Patroni's no
-// before the tick reached its watchdog and its role, so the node reported
-// itself the leader for minutes. One interruption per no; then the ticks run
-// to their end and the role follows Patroni.
-func TestAutoWatcherLetsSlowTicksFinishAfterPatroniSaysNo(t *testing.T) {
-	aw := newAutoWorld(t)
-	a := aw.addData("a", autoOpts{leader: true})
-	serving(t, aw, a)
-	aw.etcd.beforeGet = func(node string) {
-		if node == "a" {
-			time.Sleep(200 * time.Millisecond)
+// before the tick reached its database watchdog (autoFence) and its role, so
+// the node reported itself the leader for minutes, and only the watchdog's
+// guard looked at the database.
+//
+// Here Patroni says no while its database is still a primary (its demote
+// hangs), so that the watchdog has something to kill. The safety property:
+//   - Through the tick: one interruption, on the first no; the next tick (at
+//     once, as autoLoop ticks again after an interruption) reaches autoFence,
+//     and so does every tick after it. In time that is at most I +
+//     max(B, autoQueryTimeout) after Patroni's no (the watcher sees it
+//     within the interval I, the next tick's poll takes at most the read
+//     budget B or Patroni's 2 s), then at least every tick: 4.5 s and
+//     3.5 s with the defaults. Its kill comes on the first tick at or after
+//     rule (b)'s time, the lock's end less fenceMargin.
+//   - Without any tick: the watchdog's guard kills within guardPoll after
+//     rule (b)'s time. A tick evaluates the watchdog only every 3.5 s or so
+//     while the store is unreadable (D35), more than fenceMargin (2 s), so
+//     D21's schedule (the kill before the lock's end) rests on the guard,
+//     which neither the tick nor the watcher can hold up.
+func TestAutoWatchdogRunsWhilePatroniSaysNoAndTheStoreIsUnreadable(t *testing.T) {
+	const watchEvery = 20 * time.Millisecond // shorter than a read, as I < B
+	setUp := func(t *testing.T) (*autoWorld, *node, time.Time) {
+		aw := newAutoWorld(t)
+		a := aw.addData("a", autoOpts{leader: true})
+		serving(t, aw, a)
+		expiry := aw.clock.now().Add(12 * time.Second)
+		aw.etcd.setLock("a", expiry)
+		mustAutoTick(t, a) // the watchdog reads the lock's end
+		aw.etcd.beforeGet = func(node string) {
+			if node == "a" {
+				time.Sleep(100 * time.Millisecond)
+			}
 		}
+		aw.etcd.setDown("a", true)
+		aw.pat("a").set(func(p *fakePatroni) { p.holds = false }) // still primary and running
+		return aw, a, expiry
 	}
-	aw.makeReplica("a")
-	interrupted := 0
-	for i := 0; i < 4; i++ {
-		if !a.agent().autoTickWatched(context.Background(), 10*time.Millisecond) {
-			break
+	lastEval := func(a *node) time.Time {
+		am := a.agent().am
+		am.mu.Lock()
+		defer am.mu.Unlock()
+		return am.fence.lastEval
+	}
+
+	t.Run("tick", func(t *testing.T) {
+		aw, a, expiry := setUp(t)
+		fireAt, noAt := expiry.Add(-fenceMargin), aw.clock.now()
+		interrupted, reachedAfterNo := 0, 0
+		var killAt time.Time
+		for aw.clock.now().Before(expiry.Add(5 * time.Second)) {
+			mark := aw.mark()
+			now := aw.clock.now()
+			if a.agent().autoTickWatched(context.Background(), watchEvery) {
+				interrupted++
+				if interrupted > 1 {
+					t.Fatalf("the watcher interrupted %d ticks on the same no from Patroni", interrupted)
+				}
+				continue // as autoLoop: tick again at once
+			}
+			if !lastEval(a).Equal(now) {
+				t.Fatalf("a tick %s after Patroni's no ended without the database watchdog", now.Sub(noAt))
+			}
+			reachedAfterNo++
+			if killAt.IsZero() && hasEvent(aw.eventsSince(mark), "a:synapse-postgres.kill") {
+				killAt = now
+			}
+			aw.clock.advance(time.Second)
 		}
-		interrupted++
-	}
-	if interrupted > 1 {
-		t.Fatalf("the watcher interrupted %d ticks in a row on the same no from Patroni", interrupted)
-	}
-	if st := a.agent().autoStatus(context.Background()); st.Node.Role == autoRoleLeader {
-		t.Fatalf("a node whose Patroni says no still reports itself the leader: %s", st.Node.Synapse.Reason)
-	}
-	if a.synapseRunning() {
-		t.Fatal("Synapse kept running")
-	}
+		if killAt.Before(fireAt) || !killAt.Before(fireAt.Add(time.Second)) || !killAt.Before(expiry) {
+			t.Fatalf("the tick killed the database %s after rule (b)'s time; want on the first tick from it, before the lock's end (%s)",
+				killAt.Sub(fireAt), fenceMargin)
+		}
+		if st := a.agent().autoStatus(context.Background()); st.Node.Role == autoRoleLeader {
+			t.Fatalf("a node whose Patroni says no still reports itself the leader: %s", st.Node.Synapse.Reason)
+		}
+		if a.synapseRunning() {
+			t.Fatal("Synapse kept running")
+		}
+		// Usually the watcher sees the no first (one interruption); on a
+		// loaded machine the tick's own poll may finish first (none).
+		t.Logf("%d interruption(s); the watchdog ran on all %d ticks after Patroni's no and killed the database %s before the lock's end",
+			interrupted, reachedAfterNo, expiry.Sub(killAt))
+	})
+
+	t.Run("guard alone", func(t *testing.T) {
+		aw, a, expiry := setUp(t)
+		fireAt := expiry.Add(-fenceMargin)
+		var killAt time.Time
+		for killAt.IsZero() && aw.clock.now().Before(expiry) {
+			aw.clock.advance(guardPoll)
+			mark := aw.mark()
+			a.agent().guardOnce(context.Background())
+			if hasEvent(aw.eventsSince(mark), "a:synapse-postgres.kill") {
+				killAt = aw.clock.now()
+			}
+		}
+		if killAt.IsZero() || killAt.Before(fireAt) || killAt.After(fireAt.Add(guardPoll)) {
+			t.Fatalf("without a tick the guard killed the database at %v, rule (b)'s time is %s", killAt, fireAt)
+		}
+	})
 }
 
 // A read of the watcher's that shows the lock elsewhere is an explicit no:

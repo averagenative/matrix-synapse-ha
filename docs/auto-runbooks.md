@@ -833,31 +833,50 @@ back.
    Each guard logs a line like:
 
    ```text
-   synha-guard: this data directory: system identifier 7412345678901234567, state shut down, latest checkpoint 0/5000028, timeline 4
+   synha-guard: this data directory: system identifier 7412345678901234567, state in archive recovery, latest checkpoint 0/5000028, timeline 4, minimum recovery end 0/52F1C50, WAL timeline 4 (from timeline 3 at 0/40000A0), last WAL record 0/52F1C28
    ```
 
-   It then logs why it waits. Write down both lines.
-6. Choose the node with newer data:
-   - The higher timeline wins: a failover raises the timeline on the node
-     that took over.
-   - On the same timeline, a node whose guard line says `state in
-     production`, `state in crash recovery` or `state shut down` wins over
-     one that says `in recovery` (`shut down in recovery`, `in archive
-     recovery`): the first was the primary when it stopped, and a standby
-     only replays what the primary wrote. That happens when the database
-     watchdog killed the leader's Postgres before Patroni demoted it.
-   - Otherwise, on the same timeline, the node that led last wins: its WAL is
-     ahead of the standby's. `../synha status` on each data node shows `Node <id>
-     <role> epoch <n>` from the agent's own state; the leader with the higher
-     epoch led last.
-   - Only when that does not decide it, compare `minimum recovery end` and
-     `latest checkpoint`: the later location wins. Compare a location `X/Y` as
-     hexadecimal numbers, first `X`, then `Y`. A standby's checkpoint can lag
-     behind what it replayed, and a primary's WAL runs past its last
-     checkpoint, so do not use the locations to overrule the rules above.
+   It then logs why it waits. Write down both lines. The first part is what
+   `pg_controldata` shows. The part from `WAL timeline` on is how far the
+   node's WAL goes: the guard reads the WAL with `pg_waldump`, from the latest
+   checkpoint to the last valid record, on the newest timeline the node has
+   WAL of. With much WAL since the latest checkpoint this takes a while. If
+   the guard cannot read the WAL, the line ends with `WAL unreadable:` and
+   the reason.
+6. Choose the node with newer data. Use the system identifier, the state,
+   and the part from `WAL timeline` on:
+   - The two system identifiers must be the same. If they differ, the nodes
+     hold unrelated databases. Stop and decide which one is the cluster.
+   - The higher `WAL timeline` wins: a failover raises the timeline on the
+     node that took over. If the other node's `last WAL record` is at or
+     after the point where the winner's timeline branched off its own (`from
+     timeline 3 at 0/40000A0` when the other node is on timeline 3), the
+     other node wrote WAL that the winner does not have. That is lost, as in
+     any failover: Patroni rewinds the other node.
+   - On the same `WAL timeline`, the later `last WAL record` wins. Compare a
+     location `X/Y` as hexadecimal numbers, first `X`, then `Y`. If both are
+     the same, both nodes hold the same WAL: take the one whose state is not
+     `in recovery` (see below), or either.
+   - On the same `WAL timeline`, the states must agree with that, or stop. A
+     state of `in production`, `shut down`, `shutting down` or `in crash
+     recovery` means the node was the primary when it stopped; `shut down in
+     recovery` and `in archive recovery` mean a standby, or a primary that
+     Patroni demoted. A standby only replays what the primary wrote, so stop
+     if the node that was the primary is behind the other, or if both were
+     primaries. Stop too if both lines say `from timeline` with different
+     values: the nodes followed different histories.
 
-   The two system identifiers must be the same. If they differ, the nodes hold
-   unrelated databases. Stop and decide which one is the cluster.
+   Do not choose by `timeline`, `latest checkpoint` or `minimum recovery end`,
+   nor by `synha status`. They come from `pg_control` and the agents' state,
+   which lag behind the WAL. After a promotion, until the first checkpoint on
+   the new timeline (Patroni asks for one soon after), `timeline` still shows
+   the old one. After Patroni demotes a primary, its `latest checkpoint` can
+   be as old as the standby's although it has more WAL.
+
+   If a line says `WAL unreadable`, or the rules say stop, do not designate a
+   node. Keep both data directories as they are and find out why before you
+   go on: designating the wrong node loses the newer data when Patroni
+   rewinds the other one.
 7. On the chosen node, designate it. Use its system identifier from the log:
 
    ```sh

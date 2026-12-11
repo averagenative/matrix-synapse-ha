@@ -1396,22 +1396,13 @@ func (c *autoCluster) slowLink() {
 
 // --- etcd loses all its data (D11.7) -----------------------------------------------------
 
-// guardSummary is the start guard's "this data directory: ..." line.
+// guardSummary is the start guard's "this data directory: ..." line, and
+// the reason it waits.
 type guardSummary struct {
-	line                  string
-	sysid, state          string
-	checkpoint, minRecEnd string
-	timeline              int
-	waits                 string
+	line  string
+	waits string
+	auto.GuardSummary
 }
-
-var (
-	reGuardSysid = regexp.MustCompile(`system identifier (\d+)`)
-	reGuardState = regexp.MustCompile(`state ([^,]+)`)
-	reGuardCkpt  = regexp.MustCompile(`latest checkpoint ([0-9A-F]+/[0-9A-F]+)`)
-	reGuardTL    = regexp.MustCompile(`timeline (\d+)`)
-	reGuardMRE   = regexp.MustCompile(`minimum recovery end ([0-9A-F]+/[0-9A-F]+)`)
-)
 
 // guardSummaryOf waits for the start guard's summary of the node's data
 // directory in the Postgres container's log since t.
@@ -1432,33 +1423,12 @@ func (c *autoCluster) guardSummaryOf(n *node, since time.Time) guardSummary {
 		}
 		return g.line != "" && g.waits != "", lastLines(r.output(), 5)
 	})
-	if m := reGuardSysid.FindStringSubmatch(g.line); m != nil {
-		g.sysid = m[1]
+	parsed, err := auto.ParseGuardSummary(g.line)
+	if err != nil {
+		c.e.t.Fatalf("%s: %v", n, err)
 	}
-	if m := reGuardState.FindStringSubmatch(g.line); m != nil {
-		g.state = m[1]
-	}
-	if m := reGuardCkpt.FindStringSubmatch(g.line); m != nil {
-		g.checkpoint = m[1]
-	}
-	if m := reGuardTL.FindStringSubmatch(g.line); m != nil {
-		g.timeline, _ = strconv.Atoi(m[1])
-	}
-	if m := reGuardMRE.FindStringSubmatch(g.line); m != nil {
-		g.minRecEnd = m[1]
-	}
+	g.GuardSummary = parsed
 	return g
-}
-
-// lsnValue reads a Postgres location X/Y.
-func lsnValue(s string) uint64 {
-	hi, lo, ok := strings.Cut(s, "/")
-	if !ok {
-		return 0
-	}
-	h, _ := strconv.ParseUint(hi, 16, 32)
-	l, _ := strconv.ParseUint(lo, 16, 32)
-	return h<<32 | l
 }
 
 // wipeVolume removes everything in one of the node's volumes, through a
@@ -1647,45 +1617,23 @@ func (c *autoCluster) wholeEtcdLost() {
 	}
 	time.Sleep(10 * time.Second)
 	noCluster("after the Patroni containers started")
-	if guards[ld].sysid == "" || guards[ld].sysid != guards[sb].sysid {
-		t.Fatalf("WholeEtcdLost: the system identifiers differ or are missing: %s %q, %s %q", ld, guards[ld].sysid, sb, guards[sb].sysid)
-	}
 
-	// Step 6: choose the node, by the runbook's rules.
-	var chosen *node
-	why := ""
-	ga, gb := guards[ld], guards[sb]
-	ra, rb := statuses[ld].Node, statuses[sb].Node
-	// pg_controldata's states of a server that was the primary when it
-	// stopped; a standby's say "in recovery".
-	primary := func(g guardSummary) bool {
-		return !strings.Contains(g.state, "recovery") || g.state == "in crash recovery"
+	// Step 6: choose the node, by the runbook's rules
+	// (auto.ChooseRestoreNode). The agents' roles are reported only: the
+	// rules do not use them.
+	choice, err := auto.ChooseRestoreNode(auto.RestoreCandidate{Node: ld.id, Guard: guards[ld].GuardSummary},
+		auto.RestoreCandidate{Node: sb.id, Guard: guards[sb].GuardSummary})
+	if err != nil {
+		t.Fatalf("WholeEtcdLost: %v (status shows %s %s epoch %d and %s %s epoch %d)", err,
+			ld, statuses[ld].Node.Role, statuses[ld].Node.Epoch, sb, statuses[sb].Node.Role, statuses[sb].Node.Epoch)
 	}
-	switch {
-	case ga.timeline != gb.timeline:
-		chosen, why = ld, "the higher timeline"
-		if gb.timeline > ga.timeline {
-			chosen = sb
-		}
-	case primary(ga) != primary(gb):
-		chosen, why = ld, fmt.Sprintf("the node that was the primary when it stopped (state %q; the other %q)", ga.state, gb.state)
-		if primary(gb) {
-			chosen, why = sb, fmt.Sprintf("the node that was the primary when it stopped (state %q; the other %q)", gb.state, ga.state)
-		}
-	case ra.Role == "leader" && (rb.Role != "leader" || ra.Epoch > rb.Epoch):
-		chosen, why = ld, "the node that led last (leader at the higher epoch)"
-	case rb.Role == "leader" && (ra.Role != "leader" || rb.Epoch > ra.Epoch):
-		chosen, why = sb, "the node that led last (leader at the higher epoch)"
-	default:
-		pos := func(g guardSummary) uint64 { return max(lsnValue(g.checkpoint), lsnValue(g.minRecEnd)) }
-		chosen, why = ld, fmt.Sprintf("the later location (status shows %s %s epoch %d and %s %s epoch %d, which does not decide)",
-			ld, ra.Role, ra.Epoch, sb, rb.Role, rb.Epoch)
-		if pos(gb) > pos(ga) {
-			chosen = sb
-		}
+	chosen := ld
+	if choice.Node == sb.id {
+		chosen = sb
 	}
-	c.reportf("WholeEtcdLost: the runbook's rules choose %s (%s)", chosen, why)
-	if chosen != ld {
+	c.reportf("WholeEtcdLost: the runbook's rules choose %s (%s); status shows %s %s epoch %d and %s %s epoch %d", chosen, choice.Why,
+		ld, statuses[ld].Node.Role, statuses[ld].Node.Epoch, sb, statuses[sb].Node.Role, statuses[sb].Node.Epoch)
+	if chosen != ld && !choice.Either {
 		t.Errorf("WholeEtcdLost: the runbook's rules choose %s, but %s led last", chosen, ld)
 		chosen = ld
 	}
@@ -1693,7 +1641,7 @@ func (c *autoCluster) wholeEtcdLost() {
 
 	// Steps 7 to 9.
 	c.e.mon.note("WholeEtcdLost: synha auto bootstrap restore on %s", chosen)
-	chosen.synhaOK("auto", "bootstrap", "restore", "--sysid", guards[chosen].sysid, "--yes")
+	chosen.synhaOK("auto", "bootstrap", "restore", "--sysid", guards[chosen].SystemID, "--yes")
 	designated := time.Now()
 	chosen.composeMust("logs", "--tail", "20", svcPostgres)
 	st := chosen.waitAutoLeader(5*time.Minute, 0)
@@ -1706,7 +1654,7 @@ func (c *autoCluster) wholeEtcdLost() {
 		t.Errorf("WholeEtcdLost: %s serves at epoch %d after the restore, not above %d before the loss", chosen, c.epoch, epochBefore)
 	}
 	syn, _ := first(c.e.mon.synapseStartsSince(chosen, designated))
-	if r := chosen.synha("auto", "bootstrap", "restore", "--sysid", guards[chosen].sysid, "--yes"); r.code == 0 {
+	if r := chosen.synha("auto", "bootstrap", "restore", "--sysid", guards[chosen].SystemID, "--yes"); r.code == 0 {
 		t.Errorf("WholeEtcdLost: a second `bootstrap restore` was accepted although the cluster exists again:\n%s", r)
 	} else {
 		c.reportf("WholeEtcdLost: a second `bootstrap restore` is refused: %s", truncate(strings.ReplaceAll(r.output(), "\n", " "), 300))
@@ -1719,7 +1667,7 @@ func (c *autoCluster) wholeEtcdLost() {
 	_, failed := c.wl.window(t0, time.Now())
 	c.reportf("WholeEtcdLost: after `bootstrap restore --sysid %s --yes` on %s it serves at epoch %d (before the loss: %d); Synapse "+
 		"started %s after the designation; %v after the designation and %v after the fault %s streams; %d acknowledged messages lost; "+
-		"workload: %s", guards[chosen].sysid, chosen, c.epoch, epochBefore, since(designated, syn), time.Since(designated).Round(time.Second),
+		"workload: %s", guards[chosen].SystemID, chosen, c.epoch, epochBefore, since(designated, syn), time.Since(designated).Round(time.Second),
 		time.Since(t0).Round(time.Second), other, len(lost), outage(failed))
 	// Verify: `auto check --patroni` on both data nodes.
 	for _, n := range c.e.dataNodes() {

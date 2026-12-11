@@ -235,6 +235,20 @@ func (a *Agent) autoPromote(ctx context.Context, req PromoteRequest) (PromoteRes
 	if why := a.storeLostWhy(); why != "" {
 		return res, refuse("the coordination store is held as lost (%s); restore the cluster first (runbook \"Restore after losing etcd entirely\")", why)
 	}
+	if ls := a.lapseStatus(); ls != nil {
+		// D36: the hold of a node whose lock lapsed ends here only.
+		if !req.Confirm && !req.ConfirmOldLeaderDown {
+			what := orDefault(ls.Stale, "another node may have served since")
+			return res, &ConfirmationRequiredError{Operation: "promote", Field: "confirm", Prompt: fmt.Sprintf(
+				"This node's leader lock lapsed while it was gone (%s). Its database may lack what that node accepted, which is "+
+					"lost if %s leads now. Its Postgres is held stopped. End the hold and let %s lead?", what, self, self)}
+		}
+		accepted := a.lapseAccept()
+		res.Message = fmt.Sprintf("ended the hold of %s after its lock lapsed (accepted: %s); its Postgres starts at the next tick, "+
+			"and Patroni takes the lock if no other member does; run `synha promote --yes` again if this node stays a replica",
+			self, accepted)
+		return res, nil
+	}
 	pc, ec, err := a.autoClients()
 	if err != nil {
 		return res, refuse("the cluster material is not usable: %v", err)

@@ -943,7 +943,11 @@ Not covered:
 - A freeze of the whole node for longer than the lock's ttl: when it thaws,
   its Postgres can accept commits for up to about two seconds before Patroni
   or the agent acts. Synchronous replication (`replication.synchronous`) or a
-  hardware watchdog closes that window.
+  hardware watchdog closes that window. Those commits are lost: the agent
+  then keeps that node's Postgres stopped until the other node holds the lock
+  again, deletes Patroni's leader key if the thawed node's Patroni got it back
+  (design D36), and the node rejoins as a replica. See the runbook "A node
+  frozen longer than the lock".
 
 The agent also reads Patroni's dynamic configuration at the start of a term
 and every five minutes. A `ttl`, `loop_wait`, `retry_timeout`,

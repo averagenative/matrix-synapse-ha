@@ -165,7 +165,9 @@ package agent
 // Not covered: a freeze of the whole node (agent included) for longer than
 // the ttl. On thaw the old primary can accept commits until Patroni's next
 // loop or this agent's next poll, about up to two seconds. Only synchronous
-// replication or a hardware watchdog closes that window.
+// replication or a hardware watchdog closes that window. That the thawed
+// node does not get the lock back on its old timeline is D36
+// (auto_lapse.go).
 
 import (
 	"context"
@@ -214,13 +216,20 @@ type pgFenceState struct {
 	// holder; sawPrimary: it has seen the local Postgres as a primary.
 	sawSelf, sawPrimary bool
 	// deadline is the lock's end from the last read that found this node
-	// holding it, and deadlineAt that read's start.
+	// holding it, deadlineAt that read's start, and deadlineLease the
+	// lease the lock was on (D36).
 	deadline, deadlineAt time.Time
+	deadlineLease        int64
+	// heldTimeline is the timeline Patroni last reported while this node
+	// was the lock-holding primary (D36).
+	heldTimeline int64
 	// freshAt is when the last successful store read began (any reader),
 	// and tickAt when the tick's last one began.
 	freshAt, tickAt time.Time
-	// persisted is the deadline last written to the state file.
-	persisted time.Time
+	// persisted is the deadline last written to the state file, with the
+	// lease and the timeline as leader written with it (D36).
+	persisted                   time.Time
+	persistedLease, persistedTL int64
 	// guardRead is the guard's own last read of the store, and guardEnd
 	// when it returned.
 	guardRead storeView
@@ -279,6 +288,9 @@ type fenceDecision struct {
 	// lead), so only a definite pg_is_in_recovery() = false through the
 	// agent's session counts (P3).
 	definite bool
+	// lapse: this node's lock lapsed while it was gone (D36): no second
+	// read spares the database.
+	lapse bool
 }
 
 // fenceResult is what a check found.
@@ -310,6 +322,7 @@ func (a *Agent) autoFence(ctx context.Context, v patroniView, sv storeView, from
 	now := a.now()
 
 	am.mu.Lock()
+	lapsed := a.lapseNoticeLocked(now)
 	f := &am.fence
 	f.lastEval = now
 	if sv.ok() {
@@ -325,7 +338,7 @@ func (a *Agent) autoFence(ctx context.Context, v patroniView, sv storeView, from
 				} else {
 					f.deadline = sv.at.Add(sv.ttl)
 				}
-				f.deadlineAt = sv.at
+				f.deadlineAt, f.deadlineLease = sv.at, sv.lockLease
 				if sv.ttl > fenceMargin {
 					f.staleKilled = false
 				}
@@ -346,6 +359,10 @@ func (a *Agent) autoFence(ctx context.Context, v patroniView, sv storeView, from
 	am.mu.Unlock()
 	if sv.ok() {
 		a.fencePersistDeadline(deadline)
+	}
+	a.lapseBegan(lapsed)
+	if a.lapseStep(ctx, sv, from) {
+		return
 	}
 
 	var d fenceDecision
@@ -402,10 +419,16 @@ func reached(now, t time.Time) bool {
 func (a *Agent) fencePersistDeadline(d time.Time) {
 	am := a.am
 	am.mu.Lock()
-	last := am.fence.persisted
-	moved := d.IsZero() != last.IsZero() || d.Sub(last) > lockDeadlinePersist || last.Sub(d) > lockDeadlinePersist
+	f := &am.fence
+	last := f.persisted
+	lease, tl := f.deadlineLease, f.heldTimeline
+	if d.IsZero() {
+		lease = 0
+	}
+	moved := d.IsZero() != last.IsZero() || d.Sub(last) > lockDeadlinePersist || last.Sub(d) > lockDeadlinePersist ||
+		lease != f.persistedLease || tl != f.persistedTL
 	if moved {
-		am.fence.persisted = d
+		f.persisted, f.persistedLease, f.persistedTL = d, lease, tl
 	}
 	am.mu.Unlock()
 	if !moved {
@@ -418,7 +441,7 @@ func (a *Agent) fencePersistDeadline(d time.Time) {
 			st.Boot = serve.Boot{ID: id, Up: up + d.Sub(a.now())}
 		}
 	}
-	_ = a.autoSave(func(s *autoStateDisk) { s.LockDeadline = st })
+	_ = a.autoSave(func(s *autoStateDisk) { s.LockDeadline, s.LockLease, s.LeaderTimeline = st, lease, tl })
 }
 
 // fenceRestoreDeadline takes a lock deadline an earlier process persisted,
@@ -427,7 +450,7 @@ func (a *Agent) fencePersistDeadline(d time.Time) {
 func (a *Agent) fenceRestoreDeadline() {
 	am := a.am
 	am.mu.Lock()
-	st := am.disk.LockDeadline
+	st, lease, tl := am.disk.LockDeadline, am.disk.LockLease, am.disk.LeaderTimeline
 	am.mu.Unlock()
 	id, up, err := a.boot()
 	if st.Wall.IsZero() || err != nil || st.Boot.ID == "" || st.Boot.ID != id {
@@ -439,7 +462,9 @@ func (a *Agent) fenceRestoreDeadline() {
 		d = w
 	}
 	am.mu.Lock()
-	am.fence.sawSelf, am.fence.deadline, am.fence.persisted = true, d, d
+	f := &am.fence
+	f.sawSelf, f.deadline, f.persisted = true, d, d
+	f.deadlineLease, f.heldTimeline, f.persistedLease, f.persistedTL = lease, tl, lease, tl
 	am.mu.Unlock()
 	a.log.Info("the watchdog takes the leader lock's deadline from the earlier agent process", "in", d.Sub(now).Round(100*time.Millisecond))
 }
@@ -542,7 +567,7 @@ func (a *Agent) fenceCheck(ctx context.Context, d fenceDecision, from string) fe
 	am.mu.Lock()
 	ec := am.etcd
 	am.mu.Unlock()
-	if ec != nil && !d.stale {
+	if ec != nil && !d.stale && !d.lapse {
 		timeout := fenceRereadTimeout
 		if d.otherHolds {
 			timeout = fenceRereadOther
@@ -690,7 +715,7 @@ func (a *Agent) fenceKill(ctx context.Context, id string, d fenceDecision, state
 	if down {
 		f.kills++
 		f.lastKill, f.lastKillWhy = now, why
-		f.lastUnknown = state != postgres.RecoveryPrimary
+		f.lastUnknown = state != postgres.RecoveryPrimary && !d.lapse
 		if f.lastUnknown && d.otherHolds {
 			f.unknownTenure = d.tenure
 		}
@@ -706,14 +731,25 @@ func (a *Agent) fenceKill(ctx context.Context, id string, d fenceDecision, state
 			"stop it by hand if this node's Postgres is still a primary", killErr, why))
 		return
 	}
-	a.warn.set(wAutoFence, fmt.Sprintf("the Postgres container was killed at %s because %s (Postgres: %s); "+
-		"it is started again so that Patroni rejoins it as a replica", now.UTC().Format(time.RFC3339), why, state))
+	if a.lapseHolds() {
+		a.warn.set(wAutoFence, fmt.Sprintf("the Postgres container was killed at %s because %s; it is kept stopped (D36)",
+			now.UTC().Format(time.RFC3339), why))
+	} else {
+		a.warn.set(wAutoFence, fmt.Sprintf("the Postgres container was killed at %s because %s (Postgres: %s); "+
+			"it is started again so that Patroni rejoins it as a replica", now.UTC().Format(time.RFC3339), why, state))
+	}
 	a.fenceRestart(ctx, id)
 }
 
 // fenceRestart starts the killed container again, unless the store is held
-// as lost (auto_store.go): then it stays stopped.
+// as lost (auto_store.go): then it stays stopped. A lapse (D36) keeps it
+// stopped with the restart pending, until it is resolved or another node
+// holds the lock.
 func (a *Agent) fenceRestart(ctx context.Context, id string) {
+	if a.lapseHolds() {
+		a.log.Warn("the Postgres container stays stopped: this node's lock lapsed while it was gone (D36)")
+		return
+	}
 	if why := a.storeLostWhy(); why != "" {
 		a.log.Warn("the Postgres container is not started again after the kill: the coordination store is held as lost", "reason", why)
 		a.am.mu.Lock()
@@ -742,7 +778,7 @@ func (a *Agent) autoFenceRestartPending(ctx context.Context) {
 	am.mu.Lock()
 	pending := am.disk.PostgresRestartPending || am.fenceRestartPending
 	am.mu.Unlock()
-	if !pending || a.storeLostWhy() != "" {
+	if !pending || a.storeLostWhy() != "" || a.lapseHolds() {
 		return
 	}
 	am.fenceMu.Lock()

@@ -100,7 +100,16 @@ type autoStateDisk struct {
 	// LockDeadline is the watchdog's last deadline of this node's leader
 	// lock, for an agent restart beside a Patroni that does not answer (P4).
 	LockDeadline serve.Stamp `json:"lock_deadline,omitzero"`
-	UpdatedAt    time.Time   `json:"updated_at"`
+	// LockLease is the lease of the tenure LockDeadline belongs to, and
+	// LeaderTimeline the timeline Patroni last reported while this node
+	// led: what an agent that starts after the deadline needs to judge a
+	// lapse (D36).
+	LockLease      int64 `json:"lock_lease,omitempty"`
+	LeaderTimeline int64 `json:"leader_timeline,omitempty"`
+	// Lapse is this node's lapsed tenure while it is not resolved (D36,
+	// auto_lapse.go): an agent restart keeps holding Postgres down.
+	Lapse     *lapseDisk `json:"lapse,omitempty"`
+	UpdatedAt time.Time  `json:"updated_at"`
 }
 
 func loadAutoState(path, nodeID string) (autoStateDisk, error) {
@@ -170,6 +179,9 @@ type autoMode struct {
 	// store is the last read of the leader record and Patroni's lock.
 	store storeView
 	fence pgFenceState
+	// lapse is this node's lapsed tenure while it is not resolved (D36);
+	// nil otherwise.
+	lapse *lapseState
 	pcfg  patroniConfigState
 	// kick wakes the lease guard.
 	kick chan struct{}
@@ -322,6 +334,11 @@ func (a *Agent) autoStart() {
 	if !a.am.witness {
 		a.serveStart()
 		a.fenceRestoreDeadline()
+		a.lapseRestore()
+		a.lapseAtStart()
+		if !a.cfg.Auto.FencePostgres {
+			a.warn.set(wAutoFenceOff, FenceOffWarning)
+		}
 	}
 	if err := a.am.diskErr; err != nil {
 		a.log.Error("auto-mode state file unusable", "error", err)

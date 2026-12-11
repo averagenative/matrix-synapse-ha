@@ -79,6 +79,7 @@ func TestE2EAutoDegraded(t *testing.T) {
 		{"ReplicaTooFarBehind", c.replicaTooFarBehind},
 		{"EtcdNoSpace", c.etcdNoSpace},
 		{"FrozenWholeNode", c.frozenWholeNode},
+		{"FrozenStaleLock", c.frozenStaleLock},
 		{"SlowLink", c.slowLink},
 		{"CertExpiry", c.certExpiry},
 		{"WholeEtcdLost", c.wholeEtcdLost},
@@ -1064,6 +1065,243 @@ func (c *autoCluster) frozenWholeNode() {
 	c.reportf("FrozenWholeNode: %d acknowledged messages lost; workload: %s; %s rejoined as a streaming replica", len(lost), outage(failed), old)
 	nw.psqlMust(time.Minute, "postgres", "DROP TABLE e2e_probe")
 	c.assertFullHealth("FrozenWholeNode")
+}
+
+// frozenStaleLock is design D36: a whole node frozen past the lock's ttl
+// thaws holding Patroni's leader key again, after the other node took over,
+// claimed and served. In the field a thawed etcd member that led raft before
+// the freeze can revoke the new leader's lease, and the thawed Patroni,
+// whose view is from before the freeze, then creates the key again
+// (.notes/etcd-thaw-repro.md). That race is not reproducible on demand, so
+// the test makes its result directly: while the old node is still frozen it
+// puts the leader key naming the old node, on a fresh lease, and thaws at
+// once. Without D36 the old node's Patroni keeps the key, the new leader's
+// Patroni demotes and is rewound onto the old timeline, and everything it
+// acknowledged is lost. With it the old node's agent notices the lapse,
+// kills its Postgres and keeps it stopped, claims nothing, and deletes the
+// key; the new leader's Patroni takes the lock again and its agent claims;
+// the old node rejoins as a replica of the new timeline.
+func (c *autoCluster) frozenStaleLock() {
+	t := c.t()
+	old, nw := c.leader, c.leader.peer
+	nw.waitAutoStandby(time.Minute, c.epoch)
+	cfg := old.autoConfig()
+	cluster := cfg.Auto.Cluster
+	synBound := cfg.SynapseStopBudget() + 3*time.Second
+	pgBound := 5 * time.Second
+	// The witness leads raft, so that the thawed member cannot revoke a
+	// lease (the field's race) and the test's own key is the only change.
+	c.e.moveEtcdLeader(c.w)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the freeze")
+	lastSeq, _ := c.lastReplicated(nw)
+	oldTL := patroniTimeline(old)
+	old.psqlMust(time.Minute, "postgres", "CREATE TABLE IF NOT EXISTS e2e_probe (t timestamptz NOT NULL DEFAULT clock_timestamp())")
+	probe := old.startWriteProbe(6 * time.Minute)
+	c.e.waitFor(time.Minute, "the write probe commits on "+old.id, func() (bool, string) {
+		n, _ := strconv.Atoi(strings.TrimSpace(nw.psqlMust(time.Minute, "postgres", "SELECT count(*) FROM e2e_probe")))
+		return n >= 10, fmt.Sprintf("%d rows replicated", n)
+	})
+
+	var names []string
+	for _, s := range old.services {
+		if old.running(s) {
+			names = append(names, old.container(s))
+		}
+	}
+	release := c.e.mon.expect(fmt.Sprintf("FrozenStaleLock: every container of %s is paused past the lock's ttl; on thaw its Synapse "+
+		"and Postgres run until they notice (design D21's window)", old))
+	released := false
+	defer func() {
+		if !released {
+			release()
+		}
+	}()
+	c.e.mon.note("FrozenStaleLock: pause every container of %s", old)
+	paused := time.Now()
+	old.cliMust(context.Background(), append([]string{"pause"}, names...)...)
+	thawed := false
+	defer func() {
+		if !thawed {
+			ctx, cancel := ctxFor(time.Minute)
+			_, _ = old.cli(ctx, append([]string{"unpause"}, names...)...)
+			cancel()
+		}
+	}()
+	st := nw.waitAutoLeader(4*time.Minute, c.epoch+1)
+	takeover := st.Node.Epoch
+	c.epoch, c.leader = takeover, nw
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs through "+nw.id)
+	nwTL := patroniTimeline(nw)
+
+	// The thaw race's outcome: the key names the frozen node, on a fresh
+	// lease, and the thaw follows at once. Written from the witness, through
+	// its own member only (the frozen node's member does not answer).
+	out, err := c.etcdctlWitness("lease", "grant", "30")
+	m := regexp.MustCompile(`lease ([0-9a-f]+) granted`).FindStringSubmatch(out)
+	if err != nil || m == nil {
+		t.Fatalf("FrozenStaleLock: lease grant: %v %s", err, out)
+	}
+	c.e.mon.note("FrozenStaleLock: put the leader key naming %s on lease %s, then unpause it", old, m[1])
+	if _, err := c.etcdctlWitness("put", "/service/"+cluster+"/leader", old.id, "--lease="+m[1]); err != nil {
+		t.Fatalf("FrozenStaleLock: put the leader key: %v", err)
+	}
+	thaw := time.Now()
+	old.cliMust(context.Background(), append([]string{"unpause"}, names...)...)
+	thawed = true
+	// While the lapse is not resolved, the old node's status exits 1 and
+	// names it (D36). Watched from the thaw on: the lapse may end within
+	// tens of seconds.
+	type lapseLook struct {
+		at      time.Time
+		code    int
+		problem string
+	}
+	lapseSeen := make(chan lapseLook, 1)
+	go func() {
+		var got lapseLook
+		defer func() { lapseSeen <- got }()
+		for end := time.Now().Add(2 * time.Minute); time.Now().Before(end); time.Sleep(time.Second) {
+			rep, res, err := old.status()
+			if err != nil {
+				continue
+			}
+			for _, p := range rep.Problems {
+				if strings.Contains(p, "leader lock ended at") && strings.Contains(p, "(D36)") {
+					got = lapseLook{at: time.Now(), code: res.code, problem: p}
+					return
+				}
+			}
+		}
+	}()
+
+	var synStop time.Time
+	c.e.waitFor(2*time.Minute, old.id+"'s Synapse stops after the thaw", func() (bool, string) {
+		s, ok := c.e.mon.synapseStoppedAt(old)
+		synStop = s
+		return ok && s.After(thaw), "still running"
+	})
+	var writes []probeWrite
+	select {
+	case writes = <-probe:
+	case <-time.After(3 * time.Minute):
+		t.Fatalf("FrozenStaleLock: the write probe on %s did not end within 3m of the thaw", old)
+	}
+	c.e.waitFor(time.Minute, "the monitor sees "+old.id+"'s Postgres not writable", func() (bool, string) {
+		_, ok := c.e.mon.writableEndedAt(old)
+		return ok, "still writable"
+	})
+	var lastOK time.Time
+	afterThaw := 0
+	for _, w := range writes {
+		if w.ok && !w.at.Before(thaw) {
+			afterThaw++
+			lastOK = w.at
+		}
+	}
+	release()
+	released = true
+	kills := c.postgresKilledSince(old, thaw)
+	if len(kills) == 0 {
+		t.Errorf("FrozenStaleLock: %s's agent did not kill its Postgres after the thaw", old)
+	}
+	pgWindow := time.Duration(0)
+	if afterThaw > 0 {
+		pgWindow = lastOK.Sub(thaw)
+	}
+
+	// The new leader leads again, at a later epoch, on its own timeline.
+	l := c.waitAnyLeader(4 * time.Minute)
+	if l != nw {
+		t.Fatalf("FrozenStaleLock: after the thaw %s leads at epoch %d, not %s: the stale node took over", l, c.epoch, nw)
+	}
+	served := time.Now()
+	nwTLAfter := patroniTimeline(nw)
+	old.waitAutoStandby(5*time.Minute, c.epoch)
+	rejoined := time.Now()
+	// After the thaw the old node neither started Synapse nor became
+	// writable again once its Postgres was killed.
+	if s := c.e.mon.synapseStartsSince(old, thaw); len(s) > 0 {
+		t.Errorf("FrozenStaleLock: %s started Synapse at %s after the thaw", old, c.e.mon.rel(s[0]))
+	}
+	if len(kills) > 0 {
+		if b, _ := c.e.mon.writableSince(old, kills[0].Add(time.Second)); len(b) > 0 {
+			t.Errorf("FrozenStaleLock: %s's Postgres became writable at %s, after its agent killed it", old, c.e.mon.rel(b[0]))
+		}
+	}
+	if nwTLAfter < nwTL || nwTL <= oldTL {
+		t.Errorf("FrozenStaleLock: timelines: %s %d before the freeze, %s %d at the takeover and %d after the thaw: the new history did not survive",
+			old, oldTL, nw, nwTL, nwTLAfter)
+	}
+	look := <-lapseSeen
+	switch {
+	case look.at.IsZero():
+		t.Errorf("FrozenStaleLock: `synha status` on %s never named the lapse (D36) within 2m of the thaw", old)
+	case look.code != 1:
+		t.Errorf("FrozenStaleLock: `synha status` on %s named the lapse but exited %d, not 1: %s", old, look.code, look.problem)
+	default:
+		c.reportf("FrozenStaleLock: %s's status exited 1 %s after the thaw: %s", old, look.at.Sub(thaw).Round(time.Second),
+			truncate(look.problem, 300))
+	}
+	// The agent's own account of it.
+	ctx, cancel := ctxFor(30 * time.Second)
+	r, _ := old.cli(ctx, "logs", "--since", thaw.Add(-5*time.Second).Format(time.RFC3339), old.container(svcAgent))
+	cancel()
+	logs := r.output()
+	lapsed := strings.Contains(logs, "LEADER LOCK LAPSED")
+	deleted := strings.Contains(logs, "DELETED PATRONI'S LEADER KEY")
+	if !lapsed {
+		t.Errorf("FrozenStaleLock: %s's agent did not log the lapse after the thaw:\n%s", old, lastLines(logs, 40))
+	}
+	lost := c.verifyServes(nw, "FrozenStaleLock", func(s wlSend) bool {
+		return s.via == old.id && (s.seq > lastSeq || !s.start.Before(paused))
+	})
+	_, failed := c.wl.window(paused, time.Now())
+	c.reportf("FrozenStaleLock: %s paused %v; %s took over at epoch %d (timeline %d; %s was on %d); on thaw %s's Synapse stopped %s "+
+		"(bound %v), its Postgres committed %d probe rows after the thaw, the last %v after it (bound %v), killed %s; lapse logged %v, "+
+		"key deleted by the agent %v; %s leads at epoch %d on timeline %d %s after the thaw; %s rejoined as a replica %s after the thaw",
+		old, thaw.Sub(paused).Round(time.Second), nw, takeover, nwTL, old, oldTL, old, since(thaw, synStop), synBound, afterThaw,
+		pgWindow.Round(time.Millisecond), pgBound, firstSince(thaw, kills), lapsed, deleted, nw, c.epoch, nwTLAfter,
+		served.Sub(thaw).Round(time.Second), old, rejoined.Sub(thaw).Round(time.Second))
+	c.reportf("FrozenStaleLock: %d acknowledged messages lost; workload: %s", len(lost), outage(failed))
+	if synStop.Sub(thaw) > synBound {
+		t.Errorf("FrozenStaleLock: %s's Synapse stopped %v after the thaw, more than %v", old, synStop.Sub(thaw).Round(time.Millisecond), synBound)
+	}
+	if pgWindow > pgBound {
+		t.Errorf("FrozenStaleLock: %s's Postgres accepted commits for %v after the thaw, more than %v", old, pgWindow.Round(time.Millisecond), pgBound)
+	}
+	nw.psqlMust(time.Minute, "postgres", "DROP TABLE e2e_probe")
+	c.assertFullHealth("FrozenStaleLock")
+}
+
+// etcdctlWitness is etcdctl in the witness's etcd container, through the
+// witness's own member only: a member on a paused or cut node would cost a
+// dial timeout.
+func (c *autoCluster) etcdctlWitness(args ...string) (string, error) {
+	full := append([]string{"etcdctl", fmt.Sprintf("--endpoints=https://%s:%d", c.w.member, c.e.etcdClientPort),
+		"--cacert=/etc/synha-etcd/ca.crt", "--cert=/etc/synha-etcd/node.crt", "--key=/etc/synha-etcd/node.key",
+		"--command-timeout=5s", "--dial-timeout=3s"}, args...)
+	r, err := c.w.cliExec(time.Minute, svcEtcd, full...)
+	if err == nil && r.code != 0 {
+		err = fmt.Errorf("exit %d: %s", r.code, strings.TrimSpace(r.output()))
+	}
+	return r.stdout, err
+}
+
+// patroniTimeline is the timeline the node's Patroni reports, 0 when its
+// status has none.
+func patroniTimeline(n *node) int64 {
+	if r := n.mustStatus(); r.Auto != nil && r.Auto.Patroni != nil {
+		return r.Auto.Patroni.Timeline
+	}
+	return 0
+}
+
+// firstSince describes the first of ts relative to t0, or "never".
+func firstSince(t0 time.Time, ts []time.Time) string {
+	if len(ts) == 0 {
+		return "never"
+	}
+	return since(t0, ts[0])
 }
 
 // --- a slow, lossy link ------------------------------------------------------------------

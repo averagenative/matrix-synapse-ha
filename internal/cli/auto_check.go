@@ -161,6 +161,9 @@ func (a *app) runChecks(ctx context.Context, needPatroni bool) []checkRow {
 		return rows
 	}
 
+	if cfg.Mode == config.ModeAuto {
+		rows = append(rows, lapseRow(cfg))
+	}
 	rows = append(rows, patroniChecks(ctx, cfg, rt.Secrets, needPatroni)...)
 	rows = append(rows, postgresChecks(ctx, cfg, rt.Secrets, manual)...)
 	rows = append(rows, startGateRow(ctx, cfg))
@@ -479,6 +482,30 @@ func assessBootstrap(st bootstrapState, lock bool, now time.Time) checkRow {
 	return checkRow{"cluster in etcd", resOK, desc}
 }
 
+// lapseRow says whether this node's leader lock lapsed while it stood still
+// and is not resolved (D36), from the agent's state file, and warns when the
+// agent does not watch the lock at all.
+func lapseRow(cfg config.Config) checkRow {
+	const name = "lock lapse"
+	if !cfg.Auto.FencePostgres {
+		return checkRow{name, resWarn, agent.FenceOffWarning}
+	}
+	l, err := agent.LapseFromStateFile(cfg)
+	switch {
+	case err != nil:
+		return checkRow{name, resSkip, "the agent's state file is not readable here: " + err.Error()}
+	case l == nil:
+		return checkRow{name, resOK, "none: the agent watches this node's leader lock"}
+	}
+	msg := fmt.Sprintf("this node's leader lock ended at %s while the node stood still (noticed %s); the agent keeps its Postgres "+
+		"container, and with it Patroni, stopped unless another node holds the lock, and claims nothing until it is resolved",
+		l.LockEnded.UTC().Format(time.RFC3339), l.Noticed.UTC().Format(time.RFC3339))
+	if l.Stale != "" {
+		msg += "; since then " + l.Stale
+	}
+	return checkRow{name, resFail, msg + " (runbook \"A node frozen longer than the lock\")"}
+}
+
 // patroniChecks asks the local Patroni and, through its cluster view, the
 // other data node's for their versions.
 func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needPatroni bool) []checkRow {
@@ -491,7 +518,11 @@ func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needP
 	case err == nil:
 		rows = append(rows, checkRow{"patroni", resOK, fmt.Sprintf("%s answers: role %s, state %s", pc.BaseURL, ps.Role, ps.State)})
 	case needPatroni:
-		return append(rows, checkRow{"patroni", resFail, fmt.Sprintf("%s: %v", pc.BaseURL, err)})
+		why := fmt.Sprintf("%s: %v", pc.BaseURL, err)
+		if l, _ := agent.LapseFromStateFile(cfg); l != nil {
+			why += " (the agent keeps the Postgres container Patroni runs in stopped after a lapsed lock: see the row \"lock lapse\")"
+		}
+		return append(rows, checkRow{"patroni", resFail, why})
 	default:
 		return append(rows, checkRow{"patroni", resSkip, fmt.Sprintf("%s does not answer yet (%v); start the Patroni container, then run again with --patroni", pc.BaseURL, err)})
 	}

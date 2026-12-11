@@ -389,6 +389,9 @@ func (a *Agent) autoTick(ctx context.Context) error {
 	tr := newTickTrace()
 	defer tr.done(a)
 	a.autoReloadPeer()
+	// A lapse is noticed before the poll: this tick's answer from Patroni
+	// must not count as a yes (D36).
+	a.lapseNotice()
 	a.autoFenceRestartPending(ctx)
 	pc, ec, err := a.autoClients()
 	tr.step("setup")
@@ -398,6 +401,9 @@ func (a *Agent) autoTick(ctx context.Context) error {
 		return gerr
 	}
 	v, sv := a.autoPoll(ctx, pc, ec)
+	a.lapseNoteLeader(v)
+	a.lapseResolve(ctx, pc, sv)
+	v = a.lapseFilter(v)
 	tr.step("poll")
 	if err := ctx.Err(); err != nil {
 		// The agent is stopping, which leaves every container as it is; or
@@ -645,10 +651,12 @@ type storeView struct {
 	recRev   int64
 	recFound bool
 	recErr   error
-	// Patroni's leader key.
+	// Patroni's leader key, with its mod revision (D36 deletes it by
+	// compare-and-swap).
 	lockFound  bool
 	lockHolder string
 	lockLease  int64
+	lockRev    int64
 	// lockTTL is the lock's remaining life, read after the key when this
 	// node holds it, -1 when the lease has expired; ttlErr when it could not
 	// be read.
@@ -719,7 +727,7 @@ func (a *Agent) readStore(ctx context.Context, ec EtcdClient) storeView {
 		sv.rec, sv.recErr = parseLeaderRecord(kv.Value)
 	}
 	if kv, ok := kvs[lockKey]; ok {
-		sv.lockFound, sv.lockHolder, sv.lockLease = true, strings.TrimSpace(string(kv.Value)), kv.Lease
+		sv.lockFound, sv.lockHolder, sv.lockLease, sv.lockRev = true, strings.TrimSpace(string(kv.Value)), kv.Lease, kv.ModRevision
 	}
 	if a.storeIdentity(&sv, hdr); sv.err != nil {
 		return sv

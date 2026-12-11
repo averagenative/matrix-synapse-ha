@@ -121,6 +121,8 @@ type EtcdClient interface {
 	// LeaseTimeToLive is a lease's remaining life in whole seconds, -1 when
 	// it has expired.
 	LeaseTimeToLive(ctx context.Context, id int64) (int64, error)
+	// DeleteIf deletes key in one transaction if every compare holds.
+	DeleteIf(ctx context.Context, key string, compares ...etcdgw.Compare) (bool, error)
 	Status(ctx context.Context) []etcdgw.EndpointStatus
 }
 

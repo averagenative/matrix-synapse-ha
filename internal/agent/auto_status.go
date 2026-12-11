@@ -57,6 +57,8 @@ type AutoStatus struct {
 	// StoreLost why it holds the store as lost (auto_store.go).
 	EtcdClusterID string `json:"etcd_cluster_id,omitempty"`
 	StoreLost     string `json:"store_lost,omitempty"`
+	// Lapse is this node's lapsed tenure while it is not resolved (D36).
+	Lapse *LapseStatus `json:"lapse,omitempty"`
 }
 
 // LeaseStatus is the serving lease of a data node.
@@ -168,6 +170,10 @@ type autoFacts struct {
 	// replica says how this data node, a replica, falls short of streaming
 	// from the leader; "" when it streams or is not a replica.
 	replica string
+	// lapse is an unresolved lapse (D36) as a problem, or ""; lapseHeld: it
+	// keeps the Postgres container, and with it Patroni, stopped.
+	lapse     string
+	lapseHeld bool
 	// extra problems (Patroni's configuration).
 	extra []string
 }
@@ -188,6 +194,8 @@ func autoProblems(f autoFacts) []string {
 		leader := f.view.leader
 		switch {
 		case !f.view.asked:
+		case f.view.err != nil && f.lapseHeld:
+			add("Patroni does not answer because the Postgres container it runs in is kept stopped: this node's lock lapsed (D36)")
 		case f.view.err != nil:
 			add("%s", f.view.why)
 		case leader && !f.confirmed:
@@ -213,6 +221,9 @@ func autoProblems(f autoFacts) []string {
 	if f.replica != "" && !f.witness {
 		add("%s", f.replica)
 	}
+	if f.lapse != "" && !f.witness {
+		add("%s", f.lapse)
+	}
 	return append(out, f.extra...)
 }
 
@@ -229,7 +240,8 @@ func (a *Agent) autoCachedFacts() autoFacts {
 	st := am.sm.Status(now)
 	return autoFacts{witness: am.witness, materialErr: am.loadErr, view: am.view,
 		confirmed: st.Standing == "active", epochWhy: st.Why, waitLeft: st.WaitLeft,
-		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, announced: announced}
+		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, announced: announced,
+		lapseHeld: am.lapse != nil && am.lapse.hold, lapse: lapseText(am.lapse)}
 }
 
 // autoStatus is Status in auto and witness modes.
@@ -300,7 +312,8 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		as.MaterialError = lerr.Error()
 	}
 
-	f := autoFacts{witness: witness, materialErr: lerr, announced: announced}
+	f := autoFacts{witness: witness, materialErr: lerr, announced: announced, lapseHeld: a.lapseHolds(),
+		lapse: a.lapseMessage()}
 	if ec != nil {
 		q := etcdgw.Summarise(eps)
 		f.quorumKnown, f.quorum = true, q
@@ -398,6 +411,9 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 	if why := a.storeLostWhy(); why != "" {
 		as.StoreLost = why
 		r.Problems = append([]string{storeLostMessage(why)}, r.Problems...)
+	}
+	if ls := a.lapseStatus(); ls != nil && !witness {
+		as.Lapse = ls
 	}
 	if !witness {
 		a.am.mu.Lock()

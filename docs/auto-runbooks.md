@@ -51,6 +51,7 @@ Runbooks in this page:
 - [etcd is out of space](#etcd-is-out-of-space)
 - [Back up and restore the CA key](#back-up-and-restore-the-ca-key)
 - [Restore after losing etcd entirely](#restore-after-losing-etcd-entirely)
+- [A node frozen longer than the lock](#a-node-frozen-longer-than-the-lock)
 - [Renew certificates](#renew-certificates)
 - [Rolling upgrade](#rolling-upgrade)
 - [Start over](#start-over)
@@ -949,6 +950,76 @@ back.
   the newest data (step 6). If it is not, stop Patroni on both data nodes
   again (`compose stop postgres`), repeat from step 1, and designate the right
   node; the other node's writes since the race are discarded when it rejoins.
+
+## A node frozen longer than the lock
+
+### When to use it
+
+Use this when a data node stood still as a whole for longer than the lock's
+ttl (30s): the VM was paused or migrated, the host was suspended, or the
+machine was starved. Its agent did not run, so it could not stop its own
+database in time, and the other node took over. When it runs again, its
+agent keeps its Postgres stopped until the other node leads, so that it
+cannot lead with a database that lacks what the other node accepted (design
+D36). Usually this ends by itself within seconds.
+
+Symptoms:
+
+- On the node that stood still, `status` exits with 1 and says `this node's
+  leader lock ended at ... while the node was gone`. When another node served
+  in the meantime it adds `since then <node> has served at epoch <N>`.
+- Its agent's log (`compose logs synha`) says `THIS NODE'S LEADER LOCK
+  LAPSED WHILE IT WAS GONE` (or, when the agent itself restarted after the
+  lock ended, `THIS NODE'S LEADER LOCK ENDED BEFORE THIS AGENT STARTED`),
+  and, if its Patroni had taken the lock again, `DELETED PATRONI'S LEADER
+  KEY`.
+- `../synha auto check` FAILs the row `lock lapse`.
+- The Postgres container on that node is stopped, so Patroni there does not
+  answer; status says that this is why. Once another node holds the lock,
+  the container runs again and Patroni rewinds it.
+
+### Before you start
+
+Run the commands in `deploy/compose/auto`.
+
+1. On the other data node, run `../synha status`. If it leads, holds the lock
+   and Synapse runs, do nothing: the stopped node starts its Postgres as soon
+   as it sees that, Patroni rewinds it and makes it a replica, and the
+   warning goes away. Check again after a minute.
+2. If no node holds the lock, find out why the other node cannot take it.
+   Bring it back if you can: the stopped node then rejoins as above.
+
+### Steps
+
+Only if the other data node cannot come back (its disk or machine is lost):
+
+1. On the stopped node, run `../synha promote`. It asks for confirmation and
+   names the node and epoch whose writes are lost. Everything that node's
+   Synapse accepted after the takeover is lost.
+2. Confirm, or run `../synha promote --yes`. The agent ends the hold and
+   starts Postgres. Patroni takes the lock if no other member can.
+3. If the node stays a replica, run `../synha promote --yes` again.
+4. Replace the lost node ([Replace a dead data node](#replace-a-dead-data-node)).
+
+### Verify
+
+- `../synha status` exits with 0 on the leader, and no longer mentions the
+  lapse.
+- After a rejoin, `status` on the formerly stopped node shows it as a
+  streaming replica on the leader's timeline.
+
+### What can go wrong
+
+- **The agent restarts while it holds Postgres stopped.** The hold is in the
+  state file and continues.
+- **The node rejoins but does not stream.** Follow [A replica cannot catch
+  up](#a-replica-cannot-catch-up).
+- **`auto.fence_postgres: false`.** The agent then does not watch the lock,
+  and this protection is off too. Status warns (`auto.fence_off`) and `auto
+  check` warns on the row `lock lapse`.
+- **The node rebooted, or its state file was lost.** The agent then knows
+  nothing of the lapse and starts like a node without history; Patroni's own
+  rules decide.
 
 ## Renew certificates
 

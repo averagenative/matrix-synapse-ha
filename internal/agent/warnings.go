@@ -57,6 +57,9 @@ const (
 	wAutoFence     = "auto.fence"
 	wAutoReplica   = "auto.replica"
 	wAutoStoreLost = "auto.store_lost"
+	wAutoLapse     = "auto.lapse"
+	// wAutoFenceOff: auto.fence_postgres is false (D21, D36).
+	wAutoFenceOff = "auto.fence_off"
 	// wAutoStoreOther: a member answers for another etcd cluster.
 	wAutoStoreOther = "auto.store_other"
 	// wAutoStoreSlow: reads of the store take half their budget or more.

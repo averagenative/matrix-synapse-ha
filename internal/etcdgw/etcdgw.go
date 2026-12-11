@@ -685,6 +685,40 @@ func (c *Client) PutIfAt(ctx context.Context, key string, value []byte, compares
 	return r.Succeeded, parseHeader(data), nil
 }
 
+// DeleteIf deletes key in one transaction if every compare holds. It
+// reports whether the compares held (and so the key was deleted).
+func (c *Client) DeleteIf(ctx context.Context, key string, compares ...Compare) (ok bool, err error) {
+	cmps := make([]any, 0, len(compares))
+	for _, cmp := range compares {
+		w, err := cmp.wire()
+		if err != nil {
+			return false, err
+		}
+		cmps = append(cmps, w)
+	}
+	txn := map[string]any{
+		"compare": cmps,
+		"success": []any{map[string]any{
+			"request_delete_range": map[string]any{"key": b64([]byte(key))},
+		}},
+	}
+	reqBody, err := json.Marshal(txn)
+	if err != nil {
+		return false, err
+	}
+	data, err := c.do(ctx, "/v3/kv/txn", reqBody, false)
+	if err != nil {
+		return false, err
+	}
+	var r struct {
+		Succeeded bool `json:"succeeded"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return false, fmt.Errorf("etcd txn: bad response, outcome unknown (re-read the key): %w", err)
+	}
+	return r.Succeeded, nil
+}
+
 // KV is one key as a read returns it.
 type KV struct {
 	Value       []byte

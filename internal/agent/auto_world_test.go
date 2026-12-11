@@ -462,6 +462,8 @@ type fakePatroni struct {
 	askDelay time.Duration
 	// lag is how far behind this member is when it is a replica.
 	lag int64
+	// timeline is the timeline it reports (0: 1).
+	timeline int64
 	// absent leaves the member out of every cluster view.
 	absent     bool
 	clusterErr error
@@ -526,7 +528,7 @@ func (p *fakePatroni) Leader(ctx context.Context) (patroni.LeaderAnswer, error) 
 		state = "running"
 	}
 	return patroni.LeaderAnswer{Holds: p.holds, Status: patroni.NodeStatus{Name: orDefault(p.name, p.node), Scope: orDefault(p.scope, "synha"),
-		Role: p.role, State: state, Timeline: 1, Paused: p.paused, WatchdogFailed: p.watchdogFailed}}, nil
+		Role: p.role, State: state, Timeline: max(p.timeline, 1), Paused: p.paused, WatchdogFailed: p.watchdogFailed}}, nil
 }
 
 // Config is the store's dynamic configuration, shared by both fakes.
@@ -593,7 +595,7 @@ func (p *fakePatroni) Cluster(ctx context.Context) (patroni.Cluster, error) {
 			continue
 		}
 		q.mu.Lock()
-		m := patroni.Member{Name: id, Timeline: 1, LagBytes: q.lag}
+		m := patroni.Member{Name: id, Timeline: max(q.timeline, 1), LagBytes: q.lag}
 		switch {
 		case q.holds && (q.role == "primary" || q.role == "master"):
 			m.Role, m.State, m.LagBytes = "leader", q.state, 0
@@ -692,6 +694,10 @@ type fakeEtcd struct {
 	lockHolderOv string
 	lockExpiry   time.Time
 	lockTTL      time.Duration
+	// lockLeaseOv and lockModOv are the key's lease and mod revision (0:
+	// fakeLockLease and 1); lockDeletes counts deletes of the key (D36).
+	lockLeaseOv, lockModOv int64
+	lockDeletes            []string
 	// ttlDown makes lease time-to-live requests fail.
 	ttlDown map[string]bool
 	// patroniCut: the node's Patroni cannot reach the store (clientDown is
@@ -733,6 +739,27 @@ func (e *fakeEtcd) setLock(holder string, expiry time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.lockOverride, e.lockHolderOv, e.lockExpiry = true, holder, expiry
+}
+
+// setLockLease is setLock with the key's lease and mod revision.
+func (e *fakeEtcd) setLockLease(holder string, lease, mod int64, expiry time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lockOverride, e.lockHolderOv, e.lockExpiry, e.lockLeaseOv, e.lockModOv = true, holder, expiry, lease, mod
+}
+
+func (e *fakeEtcd) lockLeaseLocked() int64 {
+	if e.lockLeaseOv != 0 {
+		return e.lockLeaseOv
+	}
+	return fakeLockLease
+}
+
+func (e *fakeEtcd) lockModLocked() int64 {
+	if e.lockModOv != 0 {
+		return e.lockModOv
+	}
+	return 1
 }
 
 // followPatroni makes the store's lock follow the Patroni fakes again.
@@ -896,7 +923,7 @@ func (c etcdFor) getKeys(keys []string) (map[string]etcdgw.KV, etcdgw.Header, er
 	for _, key := range keys {
 		if key == patroniLeaderKey("synha") {
 			if h, _ := c.e.lockLocked(); h != "" {
-				out[key] = etcdgw.KV{Value: []byte(h), ModRevision: 1, Lease: fakeLockLease}
+				out[key] = etcdgw.KV{Value: []byte(h), ModRevision: c.e.lockModLocked(), Lease: c.e.lockLeaseLocked()}
 			}
 			continue
 		}
@@ -917,10 +944,39 @@ func (c etcdFor) LeaseTimeToLive(_ context.Context, id int64) (int64, error) {
 		return 0, err
 	}
 	h, left := c.e.lockLocked()
-	if id != fakeLockLease || h == "" {
+	if id != c.e.lockLeaseLocked() || h == "" {
 		return -1, nil
 	}
 	return int64(left / time.Second), nil
+}
+
+// DeleteIf deletes Patroni's leader key only (the agent deletes nothing
+// else): the lock then has no holder until a test sets one.
+func (c etcdFor) DeleteIf(_ context.Context, key string, compares ...etcdgw.Compare) (bool, error) {
+	c.e.mu.Lock()
+	defer c.e.mu.Unlock()
+	if c.e.clientDown[c.node] {
+		return false, errStoreDown
+	}
+	if key != patroniLeaderKey("synha") {
+		return false, fmt.Errorf("fake etcd: unexpected delete of %s", key)
+	}
+	h, _ := c.e.lockLocked()
+	for _, cmp := range compares {
+		switch {
+		case cmp.ModRevision != nil && (h == "" || *cmp.ModRevision != c.e.lockModLocked()):
+			return false, nil
+		case cmp.Value != nil && h != string(cmp.Value):
+			return false, nil
+		}
+	}
+	if h == "" {
+		return false, nil
+	}
+	c.e.lockOverride, c.e.lockHolderOv = true, ""
+	c.e.lockDeletes = append(c.e.lockDeletes, c.node+":"+h)
+	c.e.aw.record(c.node, "delete-lock:"+h)
+	return true, nil
 }
 
 func (c etcdFor) PutIfRevision(ctx context.Context, key string, value []byte, modRevision int64) (bool, error) {

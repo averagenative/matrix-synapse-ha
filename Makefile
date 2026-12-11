@@ -40,7 +40,8 @@ e2e: image image-sshd
 
 # End to end in automatic mode: two data sites and a witness from
 # deploy/compose/auto (see test/e2e/auto_e2e_test.go). On a development
-# machine run it through test/tools/guarded-run.sh.
+# machine run it through test/tools/guarded-run.sh. SYNHA_E2E_SCENARIOS=Name,Name
+# runs a subset.
 E2E_AUTO_TIMEOUT ?= 60m
 e2e-auto: image image-sshd image-patroni
 	SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_AUTO_TIMEOUT) -v -run E2EAuto -skip 'E2EAutoDegraded|E2EAutoMigration' ./test/e2e/

@@ -65,10 +65,6 @@ const autoStateSchemaVersion = 2
 var autoQueryTimeout = 2 * time.Second
 
 const (
-	// autoStoreTimeout bounds a read of the store for an operator's command
-	// (AcceptStore). The loop's reads and writes have the budget derived
-	// from the lease (storeBudget, auto_budget.go).
-	autoStoreTimeout = 2 * time.Second
 	// autoTrafficTimeout bounds an announcement or a withdrawal.
 	autoTrafficTimeout = 5 * time.Second
 	// autoClusterEvery is how often a leader refreshes Patroni's view of

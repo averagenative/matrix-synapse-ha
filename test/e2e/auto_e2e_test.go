@@ -20,11 +20,15 @@ package e2e
 // shows. A background workload sends a message every 200 ms to whichever
 // node's /leader endpoint answers, and every scenario checks what it was
 // told against what the new leader serves.
+//
+// SYNHA_E2E_SCENARIOS, a comma-separated list of scenario names, runs only
+// those (after BringUp), in the suite's order.
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -68,7 +72,12 @@ func TestE2EAutoFailover(t *testing.T) {
 		{"LeaderPaused", c.leaderPaused},
 		{"NoQuorum", c.noQuorumWatched},
 	}
+	selected := scenarioSelector()
 	for _, s := range scenarios {
+		if !selected(s.name) {
+			c.reportf("%s: not selected (SYNHA_E2E_SCENARIOS)", s.name)
+			continue
+		}
 		ok := t.Run(s.name, func(t *testing.T) {
 			restore := e.use(t)
 			defer restore()
@@ -84,6 +93,23 @@ func TestE2EAutoFailover(t *testing.T) {
 		}
 	}
 	e.mon.check(t, "end of run")
+}
+
+// scenarioSelector reads SYNHA_E2E_SCENARIOS, a comma-separated list of
+// scenario names, and returns whether a scenario runs: BringUp always, the
+// others only if listed, or every scenario if the list is empty. Scenarios
+// start from the state the one before leaves, so a subset fits a scenario
+// that does not depend on its predecessors, or a prefix of the suite.
+func scenarioSelector() func(name string) bool {
+	only := map[string]bool{}
+	for _, s := range strings.Split(os.Getenv("SYNHA_E2E_SCENARIOS"), ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			only[s] = true
+		}
+	}
+	return func(name string) bool {
+		return len(only) == 0 || name == "BringUp" || only[name]
+	}
 }
 
 type autoCluster struct {

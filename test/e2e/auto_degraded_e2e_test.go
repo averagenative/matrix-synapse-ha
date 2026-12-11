@@ -84,14 +84,9 @@ func TestE2EAutoDegraded(t *testing.T) {
 		{"WholeEtcdLost", c.wholeEtcdLost},
 		{"LeaderDiskFull", c.leaderDiskFull},
 	}
-	only := map[string]bool{}
-	for _, s := range strings.Split(os.Getenv("SYNHA_E2E_SCENARIOS"), ",") {
-		if s = strings.TrimSpace(s); s != "" {
-			only[s] = true
-		}
-	}
+	selected := scenarioSelector()
 	for _, s := range scenarios {
-		if len(only) > 0 && s.name != "BringUp" && !only[s.name] {
+		if !selected(s.name) {
 			c.reportf("%s: not selected (SYNHA_E2E_SCENARIOS)", s.name)
 			continue
 		}
@@ -1980,7 +1975,7 @@ func (c *autoCluster) leaderDiskFull() {
 	// The full node reports itself: a replica that does not stream once the
 	// other node took over, or a primary whose Postgres is down.
 	if st, _, rep := c.degradedReport("LeaderDiskFull", small); st.code != 1 ||
-		!(hasProblem(rep, "does not stream from it") || hasProblem(rep, "Postgres")) {
+		!hasProblem(rep, "does not stream from it") && !hasProblem(rep, "Postgres") {
 		c.t().Errorf("LeaderDiskFull: `synha status` on %s with its disk full must exit 1 and name the problem:\n%s", small, st)
 	}
 	reported := false

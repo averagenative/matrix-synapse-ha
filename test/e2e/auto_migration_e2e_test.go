@@ -152,14 +152,6 @@ func (n *node) composeIn(file string, args ...string) cmdResult {
 	return r
 }
 
-// autoFile is the node's automatic-mode compose file.
-func (n *node) autoFile() string {
-	if n.data {
-		return autoComposeData
-	}
-	return autoComposeWitness
-}
-
 // migUp is `compose [-f file] up -d [--force-recreate] svcs` for services on
 // the private link: the containers are created, attached to the link and the
 // site's address network, and then started (see the top of the file).

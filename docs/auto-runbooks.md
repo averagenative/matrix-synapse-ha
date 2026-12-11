@@ -49,6 +49,7 @@ Runbooks in this page:
 - [An etcd member lost its data](#an-etcd-member-lost-its-data)
 - [A replica cannot catch up](#a-replica-cannot-catch-up)
 - [etcd is out of space](#etcd-is-out-of-space)
+- [Disk full on the leader](#disk-full-on-the-leader)
 - [Back up and restore the CA key](#back-up-and-restore-the-ca-key)
 - [Restore after losing etcd entirely](#restore-after-losing-etcd-entirely)
 - [A node frozen longer than the lock](#a-node-frozen-longer-than-the-lock)
@@ -624,6 +625,83 @@ reduce the file because the file is not defragmented.
 - **`compact` says the revision was already compacted.** Read the current
   revision again with `compose exec -T etcd etcdctl $E endpoint status -w
   json` and use that.
+
+## Disk full on the leader
+
+### When to use it
+
+Use this when a data node's Postgres data volume is full or almost full
+(design D37). Symptoms:
+
+- `status` exits with 1 and says `the Postgres data volume is full: a test
+  write of one block failed (... No space left on device)`, or `... is
+  almost full: ... free`. Its `Data volume` line shows the free space, and
+  on a primary the `Postgres` line says `WRITES FAIL`.
+- `auto check` FAILs the `postgres disk` row.
+- The homeserver refuses messages; Synapse logs database errors, and the
+  Postgres log (`compose logs postgres`) says `could not extend file ...: No
+  space left on device`.
+- In automatic mode, about 30 seconds after the leader's volume filled, its
+  agent logs `handing leadership to the other data node: the Postgres data
+  volume is full` and the other node leads. If it did not, the warning
+  `auto.disk_handover` says why: the other node is not a streaming replica,
+  does not answer, or its own volume is full too.
+- If Postgres crashed instead (its log says `PANIC: could not write to file
+  "pg_wal/xlogtemp...`), Patroni failed over by itself.
+
+A warning `postgres.disk_low` (below 10 % free) is the time to act, before
+any of this.
+
+### Before you start
+
+Run the commands on the node with the full volume, in `deploy/compose/auto`.
+
+1. Run `../synha status` on both data nodes. Note which node leads, and
+   whether the other node's volume has room.
+2. Find the volume's path and what fills it:
+
+   ```sh
+   engine volume inspect --format '{{.Mountpoint}}' synha_postgres-data
+   df -h <mountpoint>
+   du -sh <mountpoint>/pg_wal <mountpoint>/base <mountpoint>/log 2>/dev/null
+   ```
+
+   A large `pg_wal` usually means a replication slot holds WAL for a standby
+   that is gone: `../synha auto check` lists the slots. Never delete files in
+   `pg_wal` or `base` by hand.
+3. Check the host's other volumes: etcd, the agent's state and Synapse's
+   media usually share the file system, and fail too when it is full.
+
+### Steps
+
+1. Free space or grow the volume. Remove what does not belong to Postgres
+   (old dumps, logs), drop a slot that holds WAL for a standby that is gone,
+   or move the volume to a larger disk.
+2. If the node still leads and the other node can take over (it streams and
+   its volume has room), you can move leadership first:
+   `../synha switchover`. In manual mode this is the only way; nothing hands
+   over by itself.
+3. Wait a minute. The agent looks at the volume every 10 seconds. A node
+   that handed over or failed over starts its Postgres as a replica again
+   once there is room.
+4. If that node stays a replica that does not stream, run `../synha rejoin`
+   on it ([A replica cannot catch up](#a-replica-cannot-catch-up)).
+
+### Verify
+
+- `../synha status` exits with 0 on both data nodes, and the `Data volume`
+  line shows free space without a failed write.
+- `../synha auto check` shows `postgres disk` as ok.
+
+### What can go wrong
+
+- **The other node's volume is full too.** Nothing hands over. Free space on
+  the leader first: it serves again as soon as its writes work.
+- **The leader did not hand over within a minute.** Read the warning
+  `auto.disk_handover`. After one handover attempt, the next comes after 30
+  minutes; use `../synha switchover` meanwhile.
+- **etcd on the full node stopped.** The other two members keep the quorum.
+  It starts again with `compose up -d etcd` once there is room.
 
 ## Back up and restore the CA key
 

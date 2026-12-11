@@ -997,6 +997,8 @@ procedures, each with what to check before and after:
   `synha auto member rejoin`);
 - a replica cannot catch up (`synha rejoin`);
 - etcd is out of space (alarms, compaction, defragmentation);
+- disk full on the leader (the Postgres data volume; in automatic mode the
+  leader hands over by itself when the other node has room);
 - restore after losing etcd entirely;
 - back up and restore the CA key;
 - renew certificates (`synha auto renew`, `synha auto allow-enroll`);

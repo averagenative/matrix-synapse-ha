@@ -94,6 +94,9 @@ func renderStatus(w io.Writer, r agent.StatusReport) error {
 	}
 	line("Synapse", "%s", synapseLine(n.Synapse))
 	line("Postgres", "%s", postgresLine(n.Postgres))
+	if d := n.Postgres.Disk; d != nil {
+		line("Data volume", "%s", diskLine(d))
+	}
 	for _, rep := range n.Postgres.Replicas {
 		line("", "replica %s: %s, %s, %d bytes behind", rep.Name, rep.State, rep.SyncState, rep.LagBytes)
 	}
@@ -174,7 +177,24 @@ func postgresLine(p agent.PostgresStatus) string {
 		}
 		return fmt.Sprintf("replica, %s, replayed %s%s", st, p.ReplayLSN, prefixed(", last transaction ", p.ReplayAge)+agoSuffix(p.ReplayAge))
 	}
+	if d := p.Disk; d != nil && d.WriteError != "" {
+		// Postgres still runs as a primary, but cannot grow a table: do not
+		// call it writable (D37).
+		return fmt.Sprintf("primary, WRITES FAIL (the data volume refuses new blocks), %s, WAL %s", p.Mode, p.CurrentLSN)
+	}
 	return fmt.Sprintf("primary, writable, %s, WAL %s", p.Mode, p.CurrentLSN)
+}
+
+// diskLine is the Postgres data volume as the agent last saw it.
+func diskLine(d *api.DataVolume) string {
+	s := fmt.Sprintf("%s of %s free", agent.ByteSize(d.AvailBytes), agent.ByteSize(d.SizeBytes))
+	if d.WriteError != "" {
+		s += ", TEST WRITE FAILED: " + d.WriteError
+	}
+	if d.AgeSeconds > 60 {
+		s += fmt.Sprintf(" (seen %.0fs ago)", d.AgeSeconds)
+	}
+	return s
 }
 
 func agoSuffix(s string) string {
@@ -277,6 +297,9 @@ func renderAutoStatus(w io.Writer, r agent.StatusReport) error {
 	if !witness {
 		line("Synapse", "%s", synapseLine(n.Synapse))
 		line("Postgres", "%s", postgresLine(n.Postgres))
+		if d := n.Postgres.Disk; d != nil {
+			line("Data volume", "%s", diskLine(d))
+		}
 		if p := as.Patroni; p != nil {
 			line("Patroni", "%s", patroniLine(p))
 			for _, m := range p.Members {

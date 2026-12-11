@@ -58,6 +58,30 @@ type autoWorld struct {
 	// changes the agents wrote.
 	dcs     patroni.DynamicConfig
 	patches []string
+	// peers, by node, answer that node's agent for its peer; otherwise the
+	// peer is unreachable.
+	peers map[string]PeerClient
+}
+
+func (aw *autoWorld) newPeer(id string) func(string, string) PeerClient {
+	return func(string, string) PeerClient {
+		aw.mu.Lock()
+		defer aw.mu.Unlock()
+		if p := aw.peers[id]; p != nil {
+			return p
+		}
+		return &scriptPeer{err: unreachable}
+	}
+}
+
+// setPeer makes id's peer client p; it takes effect when id's agent starts.
+func (aw *autoWorld) setPeer(id string, p PeerClient) {
+	aw.mu.Lock()
+	defer aw.mu.Unlock()
+	if aw.peers == nil {
+		aw.peers = map[string]PeerClient{}
+	}
+	aw.peers[id] = p
 }
 
 func newAutoWorld(t *testing.T) *autoWorld {
@@ -273,7 +297,7 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 		Gate:        n.gate,
 		Postgres:    &strictPG{fakePG: n.pg, t: aw.t},
 		Traffic:     n.traffic,
-		NewPeer:     func(string, string) PeerClient { return &scriptPeer{err: unreachable} },
+		NewPeer:     aw.newPeer(n.id),
 		NewSyncer:   func(PeerInfo) (Syncer, error) { return n.sync, nil },
 		Credentials: n.cred,
 	}

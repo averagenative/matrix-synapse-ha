@@ -774,9 +774,27 @@ type fakePG struct {
 	// held is the reason queries are held (auto mode's Hold), "" when not.
 	held  string
 	holds []string
+	// disk, when set, is what a look at the data volume finds (D37);
+	// otherwise a half-empty 100 GiB volume.
+	disk    *postgres.Disk
+	diskErr error
 }
 
 var _ Postgres = (*fakePG)(nil)
+
+var _ DiskProber = (*fakePG)(nil)
+
+func (p *fakePG) Disk(context.Context) (postgres.Disk, error) {
+	p.w.mu.Lock()
+	defer p.w.mu.Unlock()
+	if p.diskErr != nil {
+		return postgres.Disk{}, p.diskErr
+	}
+	if p.disk != nil {
+		return *p.disk, nil
+	}
+	return postgres.Disk{SizeBytes: 100 << 30, AvailBytes: 50 << 30, Probed: true}, nil
+}
 
 func (p *fakePG) enter(op string) error {
 	p.w.mu.Lock()

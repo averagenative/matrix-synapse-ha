@@ -155,6 +155,36 @@ func InspectLocalPostgres(ctx context.Context, cfg config.Config, s auto.Secrets
 	return in, state, nil
 }
 
+// LocalPostgresDisk looks at the local Postgres container's data volume
+// (D37), which works while the database itself is down.
+func LocalPostgresDisk(ctx context.Context, cfg config.Config, s auto.Secrets) (postgres.Disk, string, error) {
+	pg, state, err := OpenLocalPostgres(ctx, cfg, s)
+	if err != nil || state != LocalPostgresRunning {
+		return postgres.Disk{}, state, err
+	}
+	defer closePostgres(pg)
+	d, err := pg.Disk(ctx)
+	return d, state, err
+}
+
+// DiskRow grades a look at the data volume for `auto check`: "ok", "warn"
+// or "fail", and why.
+func DiskRow(d postgres.Disk) (string, string) {
+	lvl, msg := diskVerdict(d)
+	free := fmt.Sprintf("%s of %s free", byteSize(d.AvailBytes), byteSize(d.SizeBytes))
+	switch {
+	case lvl >= diskAlmostFull:
+		return "fail", msg
+	case lvl == diskLow:
+		return "warn", msg
+	case lvl == diskUnknown:
+		return "warn", "df reported no size for the data directory"
+	case !d.Probed:
+		return "ok", free + "; no test write (the data directory holds no database yet)"
+	}
+	return "ok", free + ", a test write of one block worked"
+}
+
 // DropLegacySlots drops manual mode's inactive replication slots (one per
 // data member, synha_<node>) in this node's running Postgres. Patroni
 // ignores them (ignore_slots), so they would hold WAL until

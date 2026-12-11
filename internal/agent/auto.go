@@ -137,6 +137,8 @@ func (a *Agent) runAuto(ctx context.Context) error {
 		// whatever the tick is doing.
 		wg.Add(1)
 		go func() { defer wg.Done(); a.autoGuard(ctx) }()
+		wg.Add(1)
+		go func() { defer wg.Done(); a.diskLoop(ctx) }()
 	}
 
 	wg.Add(1)
@@ -469,6 +471,9 @@ func (a *Agent) autoTick(ctx context.Context) error {
 	}
 	if st.Serving {
 		a.autoHandover(ctx, pc, gst)
+		if a.serveStatus().Serving {
+			a.autoDiskStepDown(ctx, pc)
+		}
 		tr.step("handover")
 	}
 	a.syncWarnings()

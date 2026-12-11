@@ -60,6 +60,10 @@ const (
 	wAutoLapse     = "auto.lapse"
 	// wAutoFenceOff: auto.fence_postgres is false (D21, D36).
 	wAutoFenceOff = "auto.fence_off"
+	// The Postgres data volume (D37).
+	wDiskFull         = "postgres.disk_full"
+	wDiskLow          = "postgres.disk_low"
+	wAutoDiskHandover = "auto.disk_handover"
 	// wAutoStoreOther: a member answers for another etcd cluster.
 	wAutoStoreOther = "auto.store_other"
 	// wAutoStoreSlow: reads of the store take half their budget or more.

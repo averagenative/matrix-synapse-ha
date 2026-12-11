@@ -83,7 +83,8 @@ func TestE2EAutoDegraded(t *testing.T) {
 		{"SlowLink", c.slowLink},
 		{"CertExpiry", c.certExpiry},
 		{"WholeEtcdLost", c.wholeEtcdLost},
-		{"LeaderDiskFull", c.leaderDiskFull},
+		{"LeaderDiskFullStaysUp", c.leaderDiskFullStaysUp},
+		{"LeaderDiskFullCrashes", c.leaderDiskFullCrashes},
 	}
 	selected := scenarioSelector()
 	for _, s := range scenarios {
@@ -2177,198 +2178,411 @@ func (c *autoCluster) certExpiry() {
 // --- the leader's disk fills (D11.4) ---------------------------------------------------
 
 // diskFullSize is the size of the tmpfs that holds the leader's Postgres data
-// in LeaderDiskFull.
+// in LeaderDiskFullStaysUp and LeaderDiskFullCrashes.
 const diskFullSize = "1g"
 
-// leaderDiskFull moves the standby's Postgres data onto a size-limited
-// volume (a tmpfs of 1 GB: rootless Podman cannot make a loop device), makes
-// it the leader with a switchover, fills the volume until Postgres fails
-// with "No space left on device", and records what Patroni and the agents
-// do. The repair frees the space; the node rejoins as a replica. It runs
-// last: a tmpfs volume loses its content when its container stops.
-func (c *autoCluster) leaderDiskFull() {
-	// The standby's Postgres is down inside its running container while
-	// Patroni clones it onto the tmpfs volume (about a minute), and again
-	// after the disk fills while Patroni restarts it: at the monitor's
-	// documented 0.4 helpers a second that is about 50 more than the usual
-	// allowance (first run: +81, rising at 0.47 a second from the start of
-	// the clone, before the fault).
-	stopConmon := c.watchConmonLimit("LeaderDiskFull", conmonGrowthLimit+50)
-	defer stopConmon()
-	small, other := c.leader.peer, c.leader
-	small.waitAutoStandby(time.Minute, c.epoch)
+// diskFullData is where the Postgres container keeps its data.
+const diskFullData = "/var/lib/postgresql/data"
 
-	// The standby's data on a tmpfs volume of the same name; Patroni clones
-	// it from the leader.
-	vol := small.volumeOf(svcPostgres, "/var/lib/postgresql/data")
-	// The tmpfs is mounted when the container starts, after compose's :z
-	// relabelled the empty directory below it, so on an SELinux host it needs
-	// the shared container label itself, or the entrypoint's chown of the data
-	// directory is denied. Its root is the postgres user's, mode 0700, as the
-	// entrypoint makes it.
-	uid := strings.TrimSpace(small.cliExecMust(svcPostgres, "id", "-u", "postgres"))
-	gid := strings.TrimSpace(small.cliExecMust(svcPostgres, "id", "-g", "postgres"))
-	opts := fmt.Sprintf("o=size=%s,uid=%s,gid=%s,mode=0700", diskFullSize, uid, gid)
-	if _, err := os.Stat("/sys/fs/selinux/enforce"); err == nil {
-		opts += `,context="system_u:object_r:container_file_t:s0"`
+// onDiskFullVolume reports whether n's Postgres runs on the size-limited
+// tmpfs volume of diskFullSize, and what `df` says about it.
+func (c *autoCluster) onDiskFullVolume(n *node) (bool, string) {
+	if !n.running(svcPostgres) {
+		return false, ""
 	}
-	c.e.mon.note("LeaderDiskFull: %s's Postgres data moves to a %s tmpfs volume", small, diskFullSize)
-	small.composeMust("stop", svcPostgres)
-	small.engineRm(svcPostgres)
-	small.cliMust(context.Background(), "volume", "rm", vol)
-	small.cliMust(context.Background(), "volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", opts, vol)
-	small.upLinked(svcPostgres)
-	small.waitAutoStandby(5*time.Minute, c.epoch)
-	df := strings.TrimSpace(small.cliExecMust(svcPostgres, "df", "-k", "/var/lib/postgresql/data"))
-	c.reportf("LeaderDiskFull: %s streams again from a %s tmpfs volume: %s", small, diskFullSize, strings.ReplaceAll(df, "\n", " | "))
-	// The small volume is in effect: the data directory's file system is the
-	// tmpfs of diskFullSize, not the host's disk.
-	if f := strings.Fields(lastLines(df, 1)); len(f) < 4 || f[0] != "tmpfs" {
-		c.t().Fatalf("LeaderDiskFull: %s's Postgres data is not on the tmpfs volume:\n%s", small, df)
-	} else if kb, err := strconv.Atoi(f[1]); err != nil || kb > 1<<20 {
-		c.t().Fatalf("LeaderDiskFull: %s's data volume has %s KB, want at most %s (1 GiB):\n%s", small, f[1], diskFullSize, df)
+	r, err := n.cliExec(30*time.Second, svcPostgres, "df", "-k", diskFullData)
+	if err != nil || r.code != 0 {
+		return false, ""
 	}
+	df := strings.TrimSpace(r.stdout)
+	f := strings.Fields(lastLines(df, 1))
+	if len(f) < 4 || f[0] != "tmpfs" {
+		return false, df
+	}
+	kb, err := strconv.Atoi(f[1])
+	return err == nil && kb <= 1<<20, df
+}
 
-	c.e.mon.note("LeaderDiskFull: switchover to %s", small)
-	other.synhaOK("switchover")
-	c.epoch++
-	c.leader = small
-	small.waitAutoLeader(2*time.Minute, c.epoch)
-	other.waitAutoStandby(5*time.Minute, c.epoch)
-	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs through "+small.id)
-	lastSeq, _ := c.lastReplicated(other)
-
-	// Fill: a file that leaves 64 MB, then WAL until Postgres cannot
-	// write it. Logical messages write WAL and nothing else, so the WAL is
-	// what runs out of space, not a table.
-	fields := strings.Fields(lastLines(df, 1))
-	availKB, _ := strconv.Atoi(fields[3])
-	fill := availKB/1024 - 64
-	lease := small.autoConfig().Auto.ServeLease
-	t0 := time.Now()
-	c.e.mon.note("LeaderDiskFull: fill %s's data volume", small)
-	small.cliExecMust(svcPostgres, "dd", "if=/dev/zero", "of=/var/lib/postgresql/data/e2e-filler", "bs=1M", fmt.Sprintf("count=%d", fill))
-	var fullErr string
-	for i := 0; i < 20 && fullErr == ""; i++ {
-		r, err := small.psqlOn(2*time.Minute, "postgres",
-			"SELECT count(pg_logical_emit_message(false, 'e2e', repeat('x', 1048576))) FROM generate_series(1, 64)")
-		if err != nil || r.code != 0 {
-			fullErr = r.output()
-			if err != nil {
-				fullErr = strings.TrimSpace(fullErr + " " + err.Error())
-			}
-		}
-	}
-	full := time.Now()
-	if fullErr == "" {
-		c.t().Fatalf("LeaderDiskFull: %s's volume did not fill: after a %d MB file, 20 writes of 64 MB of WAL all succeeded", small, fill)
-	}
-	c.reportf("LeaderDiskFull: %s's volume is full %v after the fill began; the writer got: %s", small, full.Sub(t0).Round(time.Millisecond),
-		truncate(strings.ReplaceAll(fullErr, "\n", " "), 300))
-
-	// What follows, for up to Patroni's primary_start_timeout (300 s by
-	// default) plus the lock's ttl, the serving lease and a minute.
-	var samples []string
-	failover := false
-	sample := func() {
-		r, _, err := small.status()
-		if err != nil {
-			samples = append(samples, since(full, time.Now())+" "+err.Error())
-			return
-		}
-		pr := ""
-		if r.Auto != nil && r.Auto.Patroni != nil {
-			pr = r.Auto.Patroni.Role + "/" + r.Auto.Patroni.State
-		}
-		samples = append(samples, fmt.Sprintf("%s %s Patroni %s Synapse %v problems [%s]", since(full, time.Now()), r.Node.Role, pr,
-			r.Node.Synapse.Running, truncate(strings.Join(r.Problems, "; "), 200)))
-	}
-	time.Sleep(20 * time.Second)
-	// The full node reports itself: a replica that does not stream once the
-	// other node took over, or a primary whose Postgres is down.
-	if st, _, rep := c.degradedReport("LeaderDiskFull", small); st.code != 1 ||
-		!hasProblem(rep, "does not stream from it") && !hasProblem(rep, "Postgres") {
-		c.t().Errorf("LeaderDiskFull: `synha status` on %s with its disk full must exit 1 and name the problem:\n%s", small, st)
-	}
-	reported := false
-	for deadline := full.Add(300*time.Second + c.ttl + lease + time.Minute); time.Now().Before(deadline); time.Sleep(5 * time.Second) {
-		if len(samples) == 0 || time.Since(full) > time.Duration(len(samples))*30*time.Second {
-			sample()
-		}
-		if r, _, err := other.status(); err == nil && r.Node.Role == "leader" && r.Healthy && r.Node.Synapse.Healthy {
-			failover = true
+// diskFullLeader makes the leader's Postgres data sit on a size-limited
+// volume (a tmpfs of 1 GB: rootless Podman cannot make a loop device) and
+// returns that node, its peer and the last message the peer has replicated.
+// A node that is already on the volume is used as it is. Otherwise the
+// standby's data moves onto a new volume (Patroni clones it from the leader)
+// and a switchover makes it the leader. The scenario does not depend on where
+// the previous one left the cluster. A tmpfs volume loses its content when its
+// container stops, so these scenarios run last.
+func (c *autoCluster) diskFullLeader(scenario string) (small, other *node, lastSeq int) {
+	var df string
+	for _, n := range []*node{c.leader, c.leader.peer} {
+		if on, d := c.onDiskFullVolume(n); on {
+			small, df = n, d
 			break
 		}
-		if !reported && time.Since(full) > 2*time.Minute {
-			c.degradedReport("LeaderDiskFull", small)
-			reported = true
+	}
+	if small == nil {
+		small = c.leader.peer
+		small.waitAutoStandby(time.Minute, c.epoch)
+		// The standby's data on a tmpfs volume of the same name.
+		vol := small.volumeOf(svcPostgres, diskFullData)
+		// The tmpfs is mounted when the container starts, after compose's :z
+		// relabelled the empty directory below it, so on an SELinux host it needs
+		// the shared container label itself, or the entrypoint's chown of the data
+		// directory is denied. Its root is the postgres user's, mode 0700, as the
+		// entrypoint makes it.
+		uid := strings.TrimSpace(small.cliExecMust(svcPostgres, "id", "-u", "postgres"))
+		gid := strings.TrimSpace(small.cliExecMust(svcPostgres, "id", "-g", "postgres"))
+		opts := fmt.Sprintf("o=size=%s,uid=%s,gid=%s,mode=0700", diskFullSize, uid, gid)
+		if _, err := os.Stat("/sys/fs/selinux/enforce"); err == nil {
+			opts += `,context="system_u:object_r:container_file_t:s0"`
+		}
+		c.e.mon.note("%s: %s's Postgres data moves to a %s tmpfs volume", scenario, small, diskFullSize)
+		small.composeMust("stop", svcPostgres)
+		small.engineRm(svcPostgres)
+		small.cliMust(context.Background(), "volume", "rm", vol)
+		small.cliMust(context.Background(), "volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", opts, vol)
+		small.upLinked(svcPostgres)
+		small.waitAutoStandby(5*time.Minute, c.epoch)
+		on, d := c.onDiskFullVolume(small)
+		df = d
+		if !on {
+			c.t().Fatalf("%s: %s's Postgres data is not on a tmpfs volume of at most %s:\n%s", scenario, small, diskFullSize, df)
 		}
 	}
+	c.reportf("%s: %s's Postgres data is on a %s tmpfs volume: %s", scenario, small, diskFullSize, strings.ReplaceAll(df, "\n", " | "))
+	other = small.peer
+	small.waitAutoStandby(time.Minute, c.epoch)
+	if c.leader != small {
+		c.e.mon.note("%s: switchover to %s", scenario, small)
+		c.leader.synhaOK("switchover")
+		c.epoch++
+		c.leader = small
+		small.waitAutoLeader(2*time.Minute, c.epoch)
+		other.waitAutoStandby(5*time.Minute, c.epoch)
+	}
+	c.wl.waitAcked(time.Minute, time.Now(), 10, scenario+": the workload runs through "+small.id)
+	lastSeq, _ = c.lastReplicated(other)
+	return small, other, lastSeq
+}
+
+// fillDiskFull writes a file of zeros into the data volume until nothing is
+// left, and returns what `df` shows.
+func (c *autoCluster) fillDiskFull(scenario string, n *node) string {
+	c.e.mon.note("%s: fill %s's data volume", scenario, n)
+	// dd ends with "No space left on device" by design.
+	n.cliExecMust(svcPostgres, "sh", "-c", "dd if=/dev/zero of="+diskFullData+"/e2e-filler bs=1M 2>/dev/null; sync; true")
+	df := strings.ReplaceAll(strings.TrimSpace(n.cliExecMust(svcPostgres, "df", "-k", diskFullData)), "\n", " | ")
+	c.reportf("%s: %s's data volume after the fill: %s", scenario, n, df)
+	return df
+}
+
+// preallocateWAL leaves pg_wal with several recycled future segments: it
+// writes WAL, switches to a new segment a few times, then checkpoints, which
+// renames the old segments to the next names. Postgres then needs no new disk
+// space for WAL until it has used them. It returns the listing it checked.
+func (c *autoCluster) preallocateWAL(scenario string, n *node) string {
+	const want = 3
+	var ahead []string
+	for round := 0; round < 5; round++ {
+		for i := 0; i < 4; i++ {
+			n.psqlMust(time.Minute, "postgres", "SELECT count(pg_logical_emit_message(true, 'e2e', repeat('x', 100000))) FROM generate_series(1, 20)")
+			n.psqlMust(time.Minute, "postgres", "SELECT pg_switch_wal()")
+		}
+		n.psqlMust(time.Minute, "postgres", "CHECKPOINT")
+		cur := n.psqlMust(time.Minute, "postgres", "SELECT pg_walfile_name(pg_current_wal_lsn())")
+		ahead = nil
+		for _, f := range strings.Fields(n.cliExecMust(svcPostgres, "ls", "-1", diskFullData+"/pg_wal")) {
+			if len(f) == 24 && regexp.MustCompile(`^[0-9A-F]{24}$`).MatchString(f) && f > cur {
+				ahead = append(ahead, f)
+			}
+		}
+		if len(ahead) >= want {
+			break
+		}
+	}
+	if len(ahead) < want {
+		c.t().Fatalf("%s: %s's pg_wal holds only %d recycled segments beyond the current one, want at least %d: %v", scenario, n, len(ahead), want, ahead)
+	}
+	c.reportf("%s: %s's pg_wal holds %d recycled segments beyond the current one: %s", scenario, n, len(ahead), strings.Join(ahead, " "))
+	return strings.Join(ahead, " ")
+}
+
+// dropFutureWAL removes the recycled segments ahead of the current one from
+// n's pg_wal, so that the next segment needs a new file and new space. Those
+// files hold no WAL yet; Postgres creates them again when it needs them. It
+// returns the names it removed.
+func (c *autoCluster) dropFutureWAL(scenario string, n *node) []string {
+	cur := n.psqlMust(time.Minute, "postgres", "SELECT pg_walfile_name(pg_current_wal_lsn())")
+	var drop []string
+	for _, f := range strings.Fields(n.cliExecMust(svcPostgres, "ls", "-1", diskFullData+"/pg_wal")) {
+		// The same timeline and a later segment: ahead of the insert position.
+		if len(f) == 24 && regexp.MustCompile(`^[0-9A-F]{24}$`).MatchString(f) && f[:8] == cur[:8] && f > cur {
+			drop = append(drop, f)
+		}
+	}
+	for _, f := range drop {
+		n.cliExecMust(svcPostgres, "rm", "-f", diskFullData+"/pg_wal/"+f)
+	}
+	c.reportf("%s: removed %d recycled WAL segments ahead of %s on %s: %s", scenario, len(drop), cur, n, strings.Join(drop, " "))
+	return drop
+}
+
+// containerLogs returns n's log of svc since t.
+func (c *autoCluster) containerLogs(n *node, svc string, t time.Time) string {
 	ctx, cancel := ctxFor(30 * time.Second)
-	logs, _ := small.cli(ctx, "logs", "--since", t0.Format(time.RFC3339), small.container(svcPostgres))
-	cancel()
-	var noSpace []string
-	for _, l := range strings.Split(logs.output(), "\n") {
-		if strings.Contains(l, "No space left on device") || strings.Contains(l, "PANIC") {
-			noSpace = append(noSpace, strings.TrimSpace(l))
+	defer cancel()
+	r, _ := n.cli(ctx, "logs", "--since", t.Format(time.RFC3339), n.container(svc))
+	return r.output()
+}
+
+// waitOtherServes waits until other leads with its Synapse healthy, up to
+// timeout, and reports whether it did.
+func waitOtherServes(other *node, timeout time.Duration, each func()) bool {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(3 * time.Second) {
+		if each != nil {
+			each()
+		}
+		if r, _, err := other.status(); err == nil && r.Node.Role == "leader" && r.Healthy && r.Node.Synapse.Healthy {
+			return true
 		}
 	}
-	first := ""
-	if len(noSpace) > 0 {
-		first = noSpace[0]
-	}
-	c.reportf("LeaderDiskFull: %s's Postgres logged %d lines with PANIC or \"No space left on device\", the first: %s",
-		small, len(noSpace), truncate(first, 300))
-	c.reportf("LeaderDiskFull: %s's status after the disk filled: %s", small, strings.Join(samples, "; "))
-	synStops := c.e.mon.synapseStopsSince(small, full)
-	if failover {
-		wb, syn := c.newLeaderTimes(other, t0)
-		st := other.waitAutoLeader(time.Minute, 0)
-		c.epoch, c.leader = st.Node.Epoch, other
-		stop := "did not stop"
-		if len(synStops) > 0 {
-			stop = "stopped " + since(full, synStops[0])
+	return false
+}
+
+// diskFullRepair frees the space and waits for small to stream again: by
+// itself, or after `synha rejoin --yes` if pg_rewind cannot run. It reports
+// which.
+func (c *autoCluster) diskFullRepair(scenario string, small *node) {
+	c.e.mon.note("%s: free the space on %s", scenario, small)
+	freed := time.Now()
+	small.cliExecMust(svcPostgres, "sh", "-c", "rm -f "+diskFullData+"/e2e-filler*")
+	how := "by itself"
+	deadline := time.Now().Add(3 * time.Minute)
+	for {
+		r, _, err := small.status()
+		if err == nil && r.Node.Role == "standby" && r.Node.Postgres.InRecovery && r.Node.Postgres.Streaming {
+			break
 		}
-		c.reportf("LeaderDiskFull: failover: %s's Synapse %s; %s writable %s and its Synapse started %s after the disk filled (epoch %d)",
-			small, stop, other, since(full, wb.from), since(full, syn), c.epoch)
-		lost := c.verifyServes(other, "LeaderDiskFull", func(s wlSend) bool { return s.via == small.id && s.seq > lastSeq })
-		_, failed := c.wl.window(t0, time.Now())
-		c.reportf("LeaderDiskFull: %d acknowledged messages lost; workload: %s", len(lost), outage(failed))
-	} else {
-		_, failed := c.wl.window(full, time.Now())
-		c.reportf("LeaderDiskFull: no failover in %v: %s's Synapse stopped %d time(s); workload since the disk filled: %s",
-			time.Since(full).Round(time.Second), small, len(synStops), outage(failed))
-		c.t().Errorf("LeaderDiskFull: %s did not take over within primary_start_timeout (300s), the ttl, the serving lease and a minute "+
-			"after %s's disk filled", other, small)
+		if time.Now().After(deadline) {
+			how = "after `synha rejoin --yes`"
+			small.synhaOK("rejoin", "--yes")
+			break
+		}
+		time.Sleep(3 * time.Second)
 	}
-	if len(synStops) == 0 {
-		c.t().Errorf("LeaderDiskFull: %s's Synapse did not stop after its disk filled", small)
+	small.waitAutoStandby(5*time.Minute, c.epoch)
+	c.reportf("%s: with the space freed %s streams again %s, %v later", scenario, small, how, time.Since(freed).Round(time.Second))
+}
+
+// diskFullStaysUpBound is the longest the workload may fail from the fill to
+// the other node serving: three probes of 10 s, the planned switchover and
+// Synapse's start.
+const diskFullStaysUpBound = 150 * time.Second
+
+// leaderDiskFullStaysUp fills the leader's data volume while pg_wal holds
+// recycled future segments. Postgres needs no new space for WAL, so it stays
+// up and only the heap fails ("could not extend file"). The agent's write
+// probe sees it and hands leadership to the other node.
+func (c *autoCluster) leaderDiskFullStaysUp() {
+	const scenario = "LeaderDiskFullStaysUp"
+	t := c.t()
+	// The standby's Postgres is down inside its running container while
+	// Patroni clones it onto the tmpfs volume (about a minute), and again
+	// after the step-down while Patroni restarts it: at the monitor's
+	// documented 0.4 helpers a second that is about 50 more than the usual
+	// allowance.
+	stopConmon := c.watchConmonLimit(scenario, conmonGrowthLimit+50)
+	defer stopConmon()
+	small, other, lastSeq := c.diskFullLeader(scenario)
+	c.preallocateWAL(scenario, small)
+	epoch := c.epoch
+
+	t0 := time.Now()
+	c.fillDiskFull(scenario, small)
+	full := time.Now()
+	c.reportf("%s: the fill took %v", scenario, full.Sub(t0).Round(time.Millisecond))
+
+	// While the volume is full `synha status` on it must say so. Space that
+	// Postgres frees (a checkpoint removing a WAL segment) is filled again at
+	// once, as whatever filled the volume would.
+	reported := false
+	topUps := 0
+	handed := waitOtherServes(other, diskFullStaysUpBound+time.Minute, func() {
+		topUps++
+		_, _ = small.cliExec(30*time.Second, svcPostgres, "sh", "-c",
+			fmt.Sprintf("dd if=/dev/zero of=%s/e2e-filler-%d bs=64k 2>/dev/null; true", diskFullData, topUps))
+		if reported {
+			return
+		}
+		if r, _, err := small.status(); err == nil && hasProblem(r, "Postgres data volume") {
+			reported = true
+			if st, _, rep := c.degradedReport(scenario, small); st.code != 1 || !hasProblem(rep, "Postgres data volume") {
+				t.Errorf("%s: `synha status` on %s with its disk full must exit 1 and name the Postgres data volume:\n%s", scenario, small, st)
+			}
+		}
+	})
+	if !reported {
+		st, _, rep := c.degradedReport(scenario, small)
+		t.Errorf("%s: `synha status` on %s never named the Postgres data volume while it was full (exit %d, problems %v)", scenario, small, st.code, rep.Problems)
+	}
+	if !handed {
+		c.degradedReport(scenario, small)
+		t.Fatalf("%s: %s did not take over within %v of %s's disk filling", scenario, other, diskFullStaysUpBound+time.Minute, small)
+	}
+	wb, syn := c.newLeaderTimes(other, t0)
+	st := other.waitAutoLeader(time.Minute, 0)
+	if st.Node.Epoch <= epoch {
+		t.Errorf("%s: %s leads at epoch %d, want one after %d", scenario, other, st.Node.Epoch, epoch)
+	}
+	c.epoch, c.leader = st.Node.Epoch, other
+	_, failed := c.wl.window(full, time.Now())
+	span := time.Duration(0)
+	if len(failed) > 0 {
+		span = failed[len(failed)-1].end.Sub(failed[0].start)
+	}
+	c.reportf("%s: %s writable %s and its Synapse started %s after the fill (epoch %d); workload: %s", scenario, other,
+		since(full, wb.from), since(full, syn), c.epoch, outage(failed))
+	if span > diskFullStaysUpBound {
+		t.Errorf("%s: the workload failed for %v from the fill to %s serving, want at most %v (3 probes of 10 s, the switchover, Synapse's start)",
+			scenario, span.Round(time.Second), other, diskFullStaysUpBound)
+	}
+	lost := c.verifyServes(other, scenario, func(s wlSend) bool { return s.via == small.id && s.seq > lastSeq })
+	c.reportf("%s: %d acknowledged messages lost", scenario, len(lost))
+
+	// Postgres stayed up: no PANIC since the fill; "could not extend file"
+	// is what the heap got.
+	pg := c.containerLogs(small, svcPostgres, t0)
+	panics, extend := 0, 0
+	for _, l := range strings.Split(pg, "\n") {
+		if strings.Contains(l, "PANIC") {
+			panics++
+		}
+		if strings.Contains(l, "could not extend file") {
+			extend++
+		}
+	}
+	c.reportf("%s: %s's Postgres logged %d PANIC lines and %d \"could not extend file\" lines since the fill", scenario, small, panics, extend)
+	if panics > 0 {
+		t.Errorf("%s: %s's Postgres PANICked after the fill, but pg_wal held recycled segments:\n%s", scenario, small, lastLines(pg, 20))
+	}
+	// The agent's own account of it.
+	if ag := c.containerLogs(small, svcAgent, t0); !strings.Contains(ag, "the Postgres data volume is full") {
+		t.Errorf("%s: %s's agent did not log that the Postgres data volume is full:\n%s", scenario, small, lastLines(ag, 30))
 	}
 
-	// The repair: free the space.
-	c.e.mon.note("LeaderDiskFull: free the space on %s", small)
-	freed := time.Now()
-	small.cliExecMust(svcPostgres, "rm", "-f", "/var/lib/postgresql/data/e2e-filler")
-	if failover {
-		how := "by itself"
-		deadline := time.Now().Add(3 * time.Minute)
-		for {
-			r, _, err := small.status()
-			if err == nil && r.Node.Role == "standby" && r.Node.Postgres.InRecovery && r.Node.Postgres.Streaming {
-				break
+	c.diskFullRepair(scenario, small)
+	c.assertFullHealth(scenario)
+}
+
+// diskFullCrashBound is the longest the workload may fail from Postgres
+// dying on a full disk to the other node serving: Patroni failed over in
+// 7.7 s in the run that showed it, so this leaves room for the lock's ttl,
+// the serving lease and Synapse's start.
+const diskFullCrashBound = 120 * time.Second
+
+// leaderDiskFullCrashes removes the leader's recycled WAL segments, fills its
+// data volume, then forces WAL to need a new segment: Postgres cannot create
+// "pg_wal/xlogtemp.N", PANICs, and Patroni fails over (the deg10 outcome).
+// Without the removal a checkpoint can keep recycling segments as fast as
+// they are used, and Postgres stays up (the deg12 outcome, which
+// LeaderDiskFullStaysUp covers).
+func (c *autoCluster) leaderDiskFullCrashes() {
+	const scenario = "LeaderDiskFullCrashes"
+	t := c.t()
+	stopConmon := c.watchConmonLimit(scenario, conmonGrowthLimit+50)
+	defer stopConmon()
+	small, other, lastSeq := c.diskFullLeader(scenario)
+	epoch := c.epoch
+
+	t0 := time.Now()
+	c.dropFutureWAL(scenario, small)
+	c.fillDiskFull(scenario, small)
+	full := time.Now()
+
+	// Each round writes a little WAL and ends the segment; with no recycled
+	// segment left, the next one needs a new file.
+	crashed := time.Time{}
+	var got string
+	for i := 0; i < 300 && time.Since(full) < 2*time.Minute; i++ {
+		r, err := small.psqlOn(30*time.Second, "postgres",
+			"SELECT pg_logical_emit_message(true, 'e2e', repeat('x', 1000)); SELECT pg_switch_wal()")
+		out := r.output()
+		if err != nil || r.code != 0 || strings.Contains(out, "PANIC") || strings.Contains(out, "terminat") {
+			crashed = time.Now()
+			got = strings.TrimSpace(out)
+			if err != nil {
+				got = strings.TrimSpace(got + " " + err.Error())
 			}
-			if time.Now().After(deadline) {
-				how = "after `synha rejoin --yes`"
-				small.synhaOK("rejoin", "--yes")
-				break
-			}
-			time.Sleep(3 * time.Second)
+			break
 		}
-		small.waitAutoStandby(5*time.Minute, c.epoch)
-		c.reportf("LeaderDiskFull: with the space freed %s streams again %s, %v later", small, how, time.Since(freed).Round(time.Second))
-	} else {
-		l := c.waitAnyLeader(5 * time.Minute)
-		c.reportf("LeaderDiskFull: with the space freed %s serves at epoch %d, %v later", l, c.epoch, time.Since(freed).Round(time.Second))
 	}
-	c.assertFullHealth("LeaderDiskFull")
+	if crashed.IsZero() {
+		t.Errorf("%s: %s's Postgres took every WAL switch for %v after the volume filled; it did not crash", scenario, small, time.Since(full).Round(time.Second))
+		crashed = time.Now()
+	}
+	c.reportf("%s: %s's Postgres failed %v after the fill; the writer got: %s", scenario, small, crashed.Sub(full).Round(time.Millisecond),
+		truncate(strings.ReplaceAll(got, "\n", " "), 300))
+
+	served := waitOtherServes(other, 300*time.Second+c.ttl+small.autoConfig().Auto.ServeLease+time.Minute, nil)
+	if !served {
+		c.degradedReport(scenario, small)
+		t.Fatalf("%s: %s did not take over after %s's Postgres died on a full disk", scenario, other, small)
+	}
+	wb, syn := c.newLeaderTimes(other, t0)
+	st := other.waitAutoLeader(time.Minute, 0)
+	if st.Node.Epoch <= epoch {
+		t.Errorf("%s: %s leads at epoch %d, want one after %d", scenario, other, st.Node.Epoch, epoch)
+	}
+	c.epoch, c.leader = st.Node.Epoch, other
+	_, failed := c.wl.window(crashed, time.Now())
+	span := time.Duration(0)
+	if len(failed) > 0 {
+		span = failed[len(failed)-1].end.Sub(failed[0].start)
+	}
+	c.reportf("%s: failover: %s writable %s and its Synapse started %s after the crash (epoch %d); workload: %s", scenario, other,
+		since(crashed, wb.from), since(crashed, syn), c.epoch, outage(failed))
+	if span > diskFullCrashBound {
+		t.Errorf("%s: the workload failed for %v from the crash to %s serving, want at most %v", scenario, span.Round(time.Second), other, diskFullCrashBound)
+	}
+	lost := c.verifyServes(other, scenario, func(s wlSend) bool { return s.via == small.id && s.seq > lastSeq })
+	c.reportf("%s: %d acknowledged messages lost", scenario, len(lost))
+	pg := c.containerLogs(small, svcPostgres, t0)
+	var lines []string
+	for _, l := range strings.Split(pg, "\n") {
+		if strings.Contains(l, "PANIC") || strings.Contains(l, "No space left on device") {
+			lines = append(lines, strings.TrimSpace(l))
+		}
+	}
+	if len(lines) == 0 {
+		t.Errorf("%s: %s's Postgres log has no PANIC or \"No space left on device\" line since the fill", scenario, small)
+	} else {
+		c.reportf("%s: %s's Postgres logged %d such lines, the first: %s", scenario, small, len(lines), truncate(lines[0], 300))
+	}
+
+	// The full node reports itself. Its Postgres may be down, and then the
+	// agent may not see the disk: exit 1 is the least that must hold.
+	var st1 cmdResult
+	var rep agent.StatusReport
+	named := false
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(5 * time.Second) {
+		if r, _, err := small.status(); err == nil && hasProblem(r, "Postgres data volume") {
+			named = true
+		}
+		if named || time.Now().After(deadline) {
+			break
+		}
+	}
+	st1, _, rep = c.degradedReport(scenario, small)
+	if st1.code != 1 {
+		t.Errorf("%s: `synha status` on %s with its disk full must exit 1, got %d:\n%s", scenario, small, st1.code, st1)
+	}
+	if !hasProblem(rep, "Postgres data volume") {
+		c.reportf("%s: %s's status does not name the Postgres data volume (Postgres running: %v); problems: %v",
+			scenario, small, small.running(svcPostgres), rep.Problems)
+		if small.running(svcPostgres) {
+			t.Errorf("%s: %s's Postgres container runs but `synha status` does not name the Postgres data volume; problems: %v", scenario, small, rep.Problems)
+		}
+	}
+
+	c.diskFullRepair(scenario, small)
+	c.assertFullHealth(scenario)
 }

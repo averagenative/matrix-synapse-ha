@@ -87,6 +87,10 @@ type PostgresStatus struct {
 	ReplayLSN  string `json:"replay_lsn,omitempty"`
 	Streaming  bool   `json:"streaming,omitempty"`
 	ReplayAge  string `json:"replay_age,omitempty"`
+	// Disk is the data volume as the agent last saw it (D37). Writable
+	// keeps its meaning, a primary that is not read-only: a primary on a
+	// full volume still accepts some writes, and fencing relies on that.
+	Disk *api.DataVolume `json:"disk,omitempty"`
 }
 
 // ReplicaInfo is a standby connected to this primary.
@@ -189,6 +193,7 @@ func (a *Agent) Status(ctx context.Context) StatusReport {
 		Restarts: gs.Restarts, LastStart: gs.LastStart,
 	}
 	n.Postgres = postgresStatus(snap)
+	n.Postgres.Disk = a.diskReport()
 	n.Sync = SyncStatus{Active: why == "" && syncer != nil, Inactive: why}
 	if info != nil {
 		n.Sync.Target = orDefault(a.cfg.Sync.Target, info.SyncTarget)
@@ -289,6 +294,9 @@ func (a *Agent) problems(st leadership.State, synRunning, synHealthy bool, ps po
 		if synRunning {
 			add("Synapse is running on a demoting node")
 		}
+	}
+	if p := a.diskProblem(); p != "" {
+		add(p)
 	}
 	return out
 }

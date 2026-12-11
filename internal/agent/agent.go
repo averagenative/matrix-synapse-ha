@@ -159,6 +159,9 @@ type Agent struct {
 	pgHold string
 	// lastSyncTarget is the target the current syncer was built for.
 	lastSyncTarget string
+
+	// disk is the Postgres data volume (D37); it has its own lock.
+	disk diskWatch
 }
 
 // fenceState is the cached result of looking for a higher epoch.
@@ -555,9 +558,10 @@ func (a *Agent) Run(ctx context.Context) error {
 		serve("traffic endpoint", func() error { return s.Serve(ctx, a.cfg.Traffic.Proxy.Listen) })
 	}
 
-	wg.Add(2)
+	wg.Add(3)
 	go func() { defer wg.Done(); a.reconcileLoop(ctx) }()
 	go func() { defer wg.Done(); a.syncLoop(ctx) }()
+	go func() { defer wg.Done(); a.diskLoop(ctx) }()
 
 	var err error
 	select {

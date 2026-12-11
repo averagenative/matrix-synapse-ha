@@ -589,22 +589,46 @@ func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needP
 	return rows
 }
 
+// postgresDiskRow looks at the local Postgres data volume (D37): free space,
+// and whether the database's user can write a new block there.
+func postgresDiskRow(ctx context.Context, cfg config.Config, s auto.Secrets) checkRow {
+	const name = "postgres disk"
+	d, state, err := agent.LocalPostgresDisk(ctx, cfg, s)
+	switch {
+	case state == agent.LocalPostgresNoEngine:
+		return checkRow{name, resSkip, "no container engine reachable from here"}
+	case err != nil:
+		return checkRow{name, resWarn, "could not look at the data volume: " + err.Error()}
+	case state != agent.LocalPostgresRunning:
+		return checkRow{name, resSkip, "the local Postgres container is " + state}
+	}
+	res, why := agent.DiskRow(d)
+	switch res {
+	case "fail":
+		return checkRow{name, resFail, why + "; free space before anything else (runbook \"Disk full on the leader\")"}
+	case "warn":
+		return checkRow{name, resWarn, why}
+	}
+	return checkRow{name, resOK, why}
+}
+
 // postgresChecks inspects the local Postgres: the roles Patroni uses, md5
 // passwords and replication slots; on a node still in manual mode also what
 // adoption would carry over.
 func postgresChecks(ctx context.Context, cfg config.Config, s auto.Secrets, manual bool) []checkRow {
 	pctx, cancel := context.WithTimeout(ctx, postgresCheckTimeout)
 	defer cancel()
+	disk := postgresDiskRow(pctx, cfg, s)
 	in, state, err := agent.InspectLocalPostgres(pctx, cfg, s)
 	switch {
 	case state == agent.LocalPostgresNoEngine:
 		return []checkRow{{"postgres roles", resSkip, "no container engine reachable from here, so the local Postgres was not inspected"}}
 	case err != nil:
-		return []checkRow{{"postgres roles", resWarn, "could not inspect the local Postgres: " + err.Error()}}
+		return []checkRow{disk, {"postgres roles", resWarn, "could not inspect the local Postgres: " + err.Error()}}
 	case state != agent.LocalPostgresRunning:
 		return []checkRow{{"postgres roles", resSkip, "the local Postgres container is " + state}}
 	}
-	var rows []checkRow
+	rows := []checkRow{disk}
 	roleRow := func(name, role string, rc postgres.RoleCheck, repl bool) {
 		if p := rc.Problems(role, repl); len(p) > 0 {
 			rows = append(rows, checkRow{name, resFail, strings.Join(p, "; ") + "; fix it on the primary (the README says how)"})

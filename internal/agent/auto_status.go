@@ -170,6 +170,8 @@ type autoFacts struct {
 	// replica says how this data node, a replica, falls short of streaming
 	// from the leader; "" when it streams or is not a replica.
 	replica string
+	// disk is the data volume as a problem (D37), or "".
+	disk string
 	// lapse is an unresolved lapse (D36) as a problem, or ""; lapseHeld: it
 	// keeps the Postgres container, and with it Patroni, stopped.
 	lapse     string
@@ -221,6 +223,9 @@ func autoProblems(f autoFacts) []string {
 	if f.replica != "" && !f.witness {
 		add("%s", f.replica)
 	}
+	if f.disk != "" && !f.witness {
+		add("%s", f.disk)
+	}
 	if f.lapse != "" && !f.witness {
 		add("%s", f.lapse)
 	}
@@ -240,7 +245,7 @@ func (a *Agent) autoCachedFacts() autoFacts {
 	st := am.sm.Status(now)
 	return autoFacts{witness: am.witness, materialErr: am.loadErr, view: am.view,
 		confirmed: st.Standing == "active", epochWhy: st.Why, waitLeft: st.WaitLeft,
-		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, announced: announced,
+		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, announced: announced, disk: a.diskProblem(),
 		lapseHeld: am.lapse != nil && am.lapse.hold, lapse: lapseText(am.lapse)}
 }
 
@@ -312,7 +317,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		as.MaterialError = lerr.Error()
 	}
 
-	f := autoFacts{witness: witness, materialErr: lerr, announced: announced, lapseHeld: a.lapseHolds(),
+	f := autoFacts{witness: witness, materialErr: lerr, announced: announced, disk: a.diskProblem(), lapseHeld: a.lapseHolds(),
 		lapse: a.lapseMessage()}
 	if ec != nil {
 		q := etcdgw.Summarise(eps)
@@ -356,6 +361,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		}
 		f.synRunning, f.synHealthy = gs.Running, gs.Running && gs.Healthy
 		n.Postgres = postgresStatus(snap)
+		n.Postgres.Disk = a.diskReport()
 		n.Sync = SyncStatus{Active: why == "" && syncer != nil, Inactive: why}
 		if info != nil {
 			n.Sync.Target = orDefault(a.cfg.Sync.Target, info.SyncTarget)

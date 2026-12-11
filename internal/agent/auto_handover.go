@@ -99,10 +99,35 @@ func (a *Agent) autoHandover(ctx context.Context, pc PatroniClient, gst synapse.
 	am.mu.Unlock()
 	a.log.Warn("handing leadership to the other data node: Synapse stays unhealthy here",
 		"to", other.NodeID, "restarts", failed, "last_error", gst.LastError)
-	// Give the record up, with no claim while Patroni moves the lock; the
-	// machine releases it once Synapse is confirmed stopped (rule 4), so the
-	// other node needs no wait (C7).
-	why := fmt.Sprintf("Synapse stays unhealthy after %d restarts; handing leadership to %s", failed, other.NodeID)
+	res := a.handOver(ctx, pc, other.NodeID, fmt.Sprintf("Synapse stays unhealthy after %d restarts; handing leadership to %s", failed, other.NodeID))
+	switch {
+	case res.err == nil:
+		a.warn.set(wAutoHandover, fmt.Sprintf("Synapse stayed unhealthy after %d restarts, so a handover to %s was requested at %s", failed, other.NodeID, res.at))
+	case res.refused:
+		a.warn.set(wAutoHandover, fmt.Sprintf("Synapse stays unhealthy after %d restarts; Patroni refused the handover to %s at %s (%v), "+
+			"so Synapse is restarted here", failed, other.NodeID, res.at, res.err))
+	default:
+		// The request may have reached Patroni: the hold keeps Synapse down
+		// for a while.
+		a.warn.set(wAutoHandover, fmt.Sprintf("Synapse stayed unhealthy after %d restarts, so a handover to %s was requested at %s; "+
+			"Patroni's answer was lost (%v)", failed, other.NodeID, res.at, res.err))
+	}
+}
+
+// handOverResult is how a handover request went.
+type handOverResult struct {
+	at      string
+	err     error
+	refused bool
+}
+
+// handOver is the planned handover (D6): it gives the record up, with no
+// claim while Patroni moves the lock, stops Synapse (the machine releases
+// the record once Synapse is confirmed stopped, rule 4, so the other node
+// needs no wait, C7), and asks Patroni to switch over to other. When Patroni
+// refuses, this node serves again; when the answer is lost, the hold keeps
+// Synapse down for autoHandoverWait.
+func (a *Agent) handOver(ctx context.Context, pc PatroniClient, other, why string) handOverResult {
 	a.serveStep(ctx, serve.GiveUp{Why: why, HoldUntil: a.serveClock().Mono + autoHandoverWait})
 	a.cancelSync()
 	if gst, err := a.autoStopAndWithdraw(ctx, why); err != nil {
@@ -114,23 +139,15 @@ func (a *Agent) autoHandover(ctx context.Context, pc PatroniClient, gst synapse.
 			"standing", st.Standing)
 	}
 	sctx, cancel := context.WithTimeout(ctx, a.switchoverTimeout())
-	err = pc.Switchover(sctx, a.cfg.NodeID, other.NodeID)
+	err := pc.Switchover(sctx, a.cfg.NodeID, other)
 	cancel()
-	at := a.now().UTC().Format(time.RFC3339)
+	res := handOverResult{at: a.now().UTC().Format(time.RFC3339), err: err}
 	var refused *patroni.APIError
-	switch {
-	case err == nil:
-		a.warn.set(wAutoHandover, fmt.Sprintf("Synapse stayed unhealthy after %d restarts, so a handover to %s was requested at %s", failed, other.NodeID, at))
-	case errors.As(err, &refused) && switchoverRefused(refused):
+	if err != nil && errors.As(err, &refused) && switchoverRefused(refused) {
+		res.refused = true
 		a.autoResume(ctx, "Patroni refused the handover; Synapse is restarted here")
-		a.warn.set(wAutoHandover, fmt.Sprintf("Synapse stays unhealthy after %d restarts; Patroni refused the handover to %s at %s (%v), "+
-			"so Synapse is restarted here", failed, other.NodeID, at, err))
-	default:
-		// The request may have reached Patroni: the hold keeps Synapse down
-		// for a while.
-		a.warn.set(wAutoHandover, fmt.Sprintf("Synapse stayed unhealthy after %d restarts, so a handover to %s was requested at %s; "+
-			"Patroni's answer was lost (%v)", failed, other.NodeID, at, err))
 	}
+	return res
 }
 
 // switchoverRefused tells a refusal (nothing happens) from Patroni's "status

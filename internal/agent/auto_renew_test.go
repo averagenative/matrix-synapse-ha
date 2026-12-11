@@ -441,7 +441,7 @@ func TestAutoLeaseOverASlowLossyLink(t *testing.T) {
 	if limit := lease - a.agent().stopBudget(); longest >= limit {
 		t.Fatalf("the lease was confirmed %s ago at worst; the stop begins after %s", longest, limit)
 	}
-	rs := a.agent().am.reads.summary(time.Now(), budget)
+	rs := a.agent().am.reads.summary(time.Now(), budget, a.agent().stopAfter())
 	if !rs.Slow {
 		t.Errorf("reads of up to %s against a budget of %s are not reported slow: %+v", rs.Max, budget, rs)
 	}

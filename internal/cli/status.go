@@ -479,6 +479,9 @@ func storeReadsLine(r *agent.StoreReadStatus) string {
 		out += fmt.Sprintf(", %d FAILED", r.Failed)
 	}
 	out += fmt.Sprintf(" (a read may take %s)", r.Budget)
+	if r.LongestGap != "" && r.StopAfter != "" {
+		out += fmt.Sprintf("; the lease went up to %s without a renewal (Synapse stops at %s)", r.LongestGap, r.StopAfter)
+	}
 	if r.Slow {
 		out += "; SLOW (see warnings)"
 	}

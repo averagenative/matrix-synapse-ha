@@ -368,7 +368,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		}
 		f.confirmed, f.epochWhy = confirmed, ss.Why
 		as.Lease, f.waitLeft = a.leaseStatus(ss), ss.WaitLeft
-		as.StoreReads = a.am.reads.summary(time.Now(), a.storeBudget())
+		as.StoreReads = a.am.reads.summary(time.Now(), a.storeBudget(), a.stopAfter())
 		as.Fence = a.fenceStatus(view)
 		as.PatroniConfig, f.extra = a.patroniConfigStatus()
 		if pc != nil {

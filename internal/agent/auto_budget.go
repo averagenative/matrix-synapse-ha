@@ -45,14 +45,28 @@ type readSample struct {
 	d   time.Duration
 	ok  bool
 	err string
+	// serving: this node held its record active when the read ended.
+	serving bool
 }
 
 // storeLatency keeps the reads of the last storeLatencyWindow.
 type storeLatency struct {
 	mu      sync.Mutex
 	samples []readSample
+	// lastOK is the latest start of an answered read while this node served
+	// (zero otherwise); gaps are, for each answered read that began after
+	// it, how old lastOK was when this one answered: how close the serving
+	// lease came to its stop (the lease counts from a read's start). A
+	// standby records none.
+	lastOK time.Time
+	gaps   []gapSample
 	// slow: the last summary found the reads slow (logged on a change).
 	slow bool
+}
+
+type gapSample struct {
+	at  time.Time
+	gap time.Duration
 }
 
 // noteSlow records whether the reads are slow now and reports whether that
@@ -73,6 +87,20 @@ func (l *storeLatency) add(s readSample) {
 		cut++
 	}
 	l.samples = append(l.samples[cut:], s)
+	if !s.ok || !s.at.After(l.lastOK) {
+		return
+	}
+	if !l.lastOK.IsZero() {
+		cut = 0
+		for cut < len(l.gaps) && s.at.Sub(l.gaps[cut].at) > storeLatencyWindow {
+			cut++
+		}
+		l.gaps = append(l.gaps[cut:], gapSample{at: s.at, gap: s.at.Add(s.d).Sub(l.lastOK)})
+	}
+	l.lastOK = time.Time{}
+	if s.serving {
+		l.lastOK = s.at
+	}
 }
 
 // StoreReadStatus is how long the agent's reads of the store took lately.
@@ -89,19 +117,39 @@ type StoreReadStatus struct {
 	Slow   bool   `json:"slow,omitempty"`
 	// LastError is the last failed read's error.
 	LastError string `json:"last_error,omitempty"`
+	// LongestGap is the longest time in the last minute from the start of
+	// an answered read to the answer of the next one: how close the serving
+	// lease came to StopAfter, when the stop of Synapse begins without an
+	// answered read (auto.serve_lease minus the stop budget).
+	LongestGap string `json:"longest_gap,omitempty"`
+	StopAfter  string `json:"stop_after,omitempty"`
 }
 
-// summary describes the last minute's reads at now against budget.
-func (l *storeLatency) summary(now time.Time, budget time.Duration) *StoreReadStatus {
+// summary describes the last minute's reads at now against budget, and the
+// longest gap between confirmations against stopAfter.
+func (l *storeLatency) summary(now time.Time, budget, stopAfter time.Duration) *StoreReadStatus {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	st := &StoreReadStatus{Budget: budget.String()}
-	var longest time.Duration
+	st := &StoreReadStatus{Budget: budget.String(), StopAfter: stopAfter.String()}
+	var gap time.Duration
+	for _, g := range l.gaps {
+		if now.Sub(g.at) <= storeLatencyWindow {
+			gap = max(gap, g.gap)
+		}
+	}
+	if gap > 0 {
+		st.LongestGap = gap.Round(time.Millisecond).String()
+	}
+	// slowest includes the failed reads: one that ran into the budget is
+	// as slow as a read gets, while one refused at once says nothing about
+	// the link.
+	var longest, slowest time.Duration
 	for _, s := range l.samples {
 		if now.Sub(s.at) > storeLatencyWindow {
 			continue
 		}
 		st.Reads++
+		slowest = max(slowest, s.d)
 		if !s.ok {
 			st.Failed++
 			st.LastError = s.err
@@ -115,7 +163,7 @@ func (l *storeLatency) summary(now time.Time, budget time.Duration) *StoreReadSt
 	if longest > 0 {
 		st.Max = longest.Round(time.Millisecond).String()
 	}
-	st.Slow = float64(longest) >= storeSlowShare*float64(budget)
+	st.Slow = float64(slowest) >= storeSlowShare*float64(budget)
 	return st
 }
 
@@ -127,13 +175,13 @@ func (a *Agent) recordRead(start time.Time, err error) {
 		// stopping): it says nothing about the store.
 		return
 	}
-	s := readSample{at: start, d: time.Since(start), ok: err == nil}
+	s := readSample{at: start, d: time.Since(start), ok: err == nil, serving: a.serveStatus().Standing == "active"}
 	if err != nil {
 		s.err = err.Error()
 	}
 	a.am.reads.add(s)
 	budget := a.storeBudget()
-	st := a.am.reads.summary(time.Now(), budget)
+	st := a.am.reads.summary(time.Now(), budget, a.stopAfter())
 	if a.am.reads.noteSlow(st.Slow) {
 		if st.Slow {
 			a.log.Warn("reads of the coordination store are slow", "longest", st.Max, "budget", budget.String(),
@@ -143,21 +191,30 @@ func (a *Agent) recordRead(start time.Time, err error) {
 		}
 	}
 	if st.Slow {
-		a.warn.set(wAutoStoreSlow, fmt.Sprintf("reads of the coordination store took up to %s in the last minute (%d of %d failed); "+
-			"a read that takes %s counts as failed, and Synapse stops after about %s without an answered read "+
+		gap := ""
+		if st.LongestGap != "" {
+			gap = fmt.Sprintf(", and the serving lease went up to %s without a renewal", st.LongestGap)
+		}
+		a.warn.set(wAutoStoreSlow, fmt.Sprintf("reads of the coordination store took up to %s in the last minute (%d of %d failed)%s; "+
+			"a read that takes %s counts as failed, and Synapse stops after %s without an answered read "+
 			"(auto.serve_lease %s): check the link between the sites and etcd's health (`synha auto check`)",
-			st.Max, st.Failed, st.Reads, budget, a.cfg.Auto.ServeLease-a.stopBudget(), a.cfg.Auto.ServeLease))
+			st.Max, st.Failed, st.Reads, gap, budget, a.stopAfter(), a.cfg.Auto.ServeLease))
 	} else {
 		a.warn.clear(wAutoStoreSlow)
 	}
 }
 
+// stopAfter is how long one confirmation lets Synapse run: the serving
+// lease minus the stop budget.
+func (a *Agent) stopAfter() time.Duration { return a.cfg.Auto.ServeLease - a.stopBudget() }
+
 // renewAfter is how old the lease's last confirmation must be before the
-// tick's watcher reads the store itself: max(2 x interval, the read budget,
-// watchRenewAfter), so that it does not read beside a tick that reads on
-// time, but at most budget + interval, so that the watcher's reads meet the
-// same inequality as the tick's (autoTickWatched).
+// tick's watcher reads the store itself: max(2 x interval, watchRenewAfter),
+// so that it does not read beside a tick that reads on time, but at most
+// budget + interval, so that the watcher's reads meet the same inequality as
+// the tick's (autoTickWatched). On a slow link the tick's read is often
+// still out by then, and the watcher's read is a second chance beside it: a
+// lost packet that holds up one read seldom holds up both.
 func (a *Agent) renewAfter(interval time.Duration) time.Duration {
-	b := a.storeBudget()
-	return min(max(2*interval, watchRenewAfter, b), b+interval)
+	return min(max(2*interval, watchRenewAfter), a.storeBudget()+interval)
 }

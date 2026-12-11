@@ -876,11 +876,14 @@ waiting for the slow one meanwhile. One read may fail between two that
 answer; Synapse stops about 13s after the start of the last read that
 answered.
 
-With the defaults that holds up to about 500ms of latency each way (a 1s
-round trip) with a few percent packet loss. The test suite checks 300ms
-+/- 100ms each way with 5% loss. `../synha status` shows the agent's reads of
-the last minute on the `Store reads` line (the longest, how many failed, and
-the budget), and warns once a read took half the budget or more.
+With the defaults that holds for 300ms +/- 100ms of latency each way with 5%
+packet loss, which the test suite checks: reads then take up to about 3.5s,
+and the lease is renewed at least every 4s of its 13s. Without loss it holds
+up to about 500ms each way (a 1s round trip); loss lowers that, since each
+lost packet costs a retransmission of a round trip or more. `../synha status` shows the agent's reads of
+the last minute on the `Store reads` line (the longest, how many failed, the
+budget, and the longest the lease went without a renewal against the 13s),
+and warns once a read took half the budget or more.
 `../synha auto check` times a read through each member (`etcd read time`)
 and warns on the same threshold. A longer `auto.serve_lease` gives reads more
 time (up to 5s from a 25s lease), at the cost of a longer unplanned failover.
@@ -957,10 +960,10 @@ Commands that help on a running cluster:
 
 ## Known limits
 
-- A link between the sites with more than about 500ms of latency each way,
-  or heavy loss, makes reads of etcd fail, and the leader stops Synapse
-  although nothing else failed (see "Slow links"). Patroni's own requests
-  fail on such a link too.
+- A link between the sites with more latency or loss than about 300ms each
+  way with 5% loss (the tested case; up to about 500ms without loss) makes
+  reads of etcd fail, and the leader stops Synapse although nothing else
+  failed (see "Slow links"). Patroni's own requests fail on such a link too.
 
 - Synapse's start gate (design D33) needs the host's `/proc/uptime` and boot
   ID inside the Synapse container. Docker and Podman give a container the

@@ -1039,6 +1039,19 @@ func (c *autoCluster) frozenWholeNode() {
 		t.Errorf("FrozenWholeNode: %s's Postgres accepted commits for %v after the thaw, more than %v", old, pgWindow.Round(time.Millisecond), pgBound)
 	}
 
+	// When the frozen node's etcd member led the raft group, the thaw can
+	// cost the new leader's Patroni its lock for a moment (deg8: Patroni on
+	// node-a "acquired session lock as a leader" again 0.3 s after node-b's
+	// etcd logged a heartbeat 2m8s late); its agent then gives the record
+	// up, releases it and claims again at the next epoch. That is the
+	// agent following Patroni, not a failover: the same node must lead.
+	takeover := c.epoch
+	if l := c.waitAnyLeader(3 * time.Minute); l != nw {
+		t.Errorf("FrozenWholeNode: after the thaw %s leads at epoch %d, not %s", l, c.epoch, nw)
+	} else if c.epoch != takeover {
+		c.reportf("FrozenWholeNode: %s claimed again at epoch %d (taken over at %d): its Patroni lost the lock and took it again at the thaw",
+			nw, c.epoch, takeover)
+	}
 	old.waitAutoStandby(5*time.Minute, c.epoch)
 	lost := c.verifyServes(nw, "FrozenWholeNode", func(s wlSend) bool {
 		return s.via == old.id && (s.seq > lastSeq || !s.start.Before(paused))
@@ -1195,7 +1208,8 @@ func (c *autoCluster) slowLink() {
 		reads := "store reads not reported"
 		if r.Auto != nil && r.Auto.StoreReads != nil {
 			sr := r.Auto.StoreReads
-			reads = fmt.Sprintf("store reads %d in a minute, longest %s, %d failed, budget %s, slow %v", sr.Reads, sr.Max, sr.Failed, sr.Budget, sr.Slow)
+			reads = fmt.Sprintf("store reads %d in a minute, longest %s, %d failed, budget %s, slow %v, lease unrenewed up to %s of %s",
+				sr.Reads, sr.Max, sr.Failed, sr.Budget, sr.Slow, sr.LongestGap, sr.StopAfter)
 			slowShown = slowShown || sr.Slow
 		}
 		sampled = append(sampled, fmt.Sprintf("%s %s healthy=%v quorum %d/%d, lag %d, %s", time.Now().Format("15:04:05"), r.Node.Role,
@@ -1210,6 +1224,31 @@ func (c *autoCluster) slowLink() {
 	c.noServingChange("SlowLink", t0, epoch)
 	if len(failed) > 0 {
 		t.Errorf("SlowLink: the workload failed with 300ms latency and 5%% loss on the link (%d succeeded):\n%s", ok, describeSends(failed, 20))
+		// Who stopped first: Patroni (a demotion; Postgres read-only before
+		// Synapse stops) or the agent (its lease; Synapse first).
+		// The first burst, not a lone send lost to the link.
+		at := failed[0].start
+		for i := 0; i+1 < len(failed); i++ {
+			if failed[i+1].start.Sub(failed[i].start) < time.Second {
+				at = failed[i].start
+				break
+			}
+		}
+		from := at.Add(-40 * time.Second)
+		for _, svc := range []string{svcPostgres, svcAgent} {
+			ctx, cancel := ctxFor(30 * time.Second)
+			r, _ := ld.cli(ctx, "logs", "--since", from.Format(time.RFC3339), "--until",
+				at.Add(20*time.Second).Format(time.RFC3339), ld.container(svc))
+			cancel()
+			var keep []string
+			for _, l := range strings.Split(r.output(), "\n") {
+				if strings.Contains(l, "WARN") || strings.Contains(l, "ERROR") || strings.Contains(l, "demot") ||
+					strings.Contains(l, "lock") || strings.Contains(l, "promot") || strings.Contains(l, "DCS") {
+					keep = append(keep, l)
+				}
+			}
+			t.Logf("SlowLink: %s's %s log from 40s before the failed sends at %s:\n%s", ld, svc, at.Format("15:04:05.000"), lastLines(strings.Join(keep, "\n"), 60))
+		}
 	}
 	c.reportf("SlowLink: %v of 300ms ± 100ms one-way latency and 5%% loss between every pair of sites: %s kept serving at epoch %d, "+
 		"no Synapse restart, no failover; etcd raft term %d -> %d; %d sends, %d failed; status showed the reads slow: %v; leader samples: %s",
@@ -1228,8 +1267,17 @@ func (c *autoCluster) slowLink() {
 				parts = append(parts, n.id+": "+err.Error())
 				continue
 			}
-			parts = append(parts, fmt.Sprintf("%s %s epoch %d Synapse %v problems [%s]", n.id, r.Node.Role, r.Node.Epoch,
-				r.Node.Synapse.Running, truncate(strings.Join(r.Problems, "; "), 200)))
+			lease := ""
+			if r.Auto != nil && r.Auto.Lease != nil {
+				l := r.Auto.Lease
+				lease = fmt.Sprintf(" lease epoch %d valid %v confirmed %s ago stop in %s", l.Epoch, l.Valid, l.ConfirmedAgo, l.StopIn)
+			}
+			if r.Auto != nil && r.Auto.StoreReads != nil {
+				sr := r.Auto.StoreReads
+				lease += fmt.Sprintf(" reads %d failed %d longest %s gap %s", sr.Reads, sr.Failed, sr.Max, sr.LongestGap)
+			}
+			parts = append(parts, fmt.Sprintf("%s %s epoch %d Synapse %v%s problems [%s]", n.id, r.Node.Role, r.Node.Epoch,
+				r.Node.Synapse.Running, lease, truncate(strings.Join(r.Problems, "; "), 200)))
 		}
 		sampled = append(sampled, time.Now().Format("15:04:05")+" "+strings.Join(parts, " | "))
 	}
@@ -1512,11 +1560,21 @@ func (c *autoCluster) wholeEtcdLost() {
 	why := ""
 	ga, gb := guards[ld], guards[sb]
 	ra, rb := statuses[ld].Node, statuses[sb].Node
+	// pg_controldata's states of a server that was the primary when it
+	// stopped; a standby's say "in recovery".
+	primary := func(g guardSummary) bool {
+		return !strings.Contains(g.state, "recovery") || g.state == "in crash recovery"
+	}
 	switch {
 	case ga.timeline != gb.timeline:
 		chosen, why = ld, "the higher timeline"
 		if gb.timeline > ga.timeline {
 			chosen = sb
+		}
+	case primary(ga) != primary(gb):
+		chosen, why = ld, fmt.Sprintf("the node that was the primary when it stopped (state %q; the other %q)", ga.state, gb.state)
+		if primary(gb) {
+			chosen, why = sb, fmt.Sprintf("the node that was the primary when it stopped (state %q; the other %q)", gb.state, ga.state)
 		}
 	case ra.Role == "leader" && (rb.Role != "leader" || ra.Epoch > rb.Epoch):
 		chosen, why = ld, "the node that led last (leader at the higher epoch)"

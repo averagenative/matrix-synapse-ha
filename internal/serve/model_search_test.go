@@ -292,6 +292,12 @@ func search(cfg *config) *report {
 	if os.Getenv("SYNHA_MODEL_PROGRESS") != "" {
 		go s.progress()
 	}
+	growthStop, growthDone := make(chan struct{}), make(chan struct{})
+	if cfg.growth != "" {
+		go s.growthLog(cfg.growth, growthStop, growthDone)
+	} else {
+		close(growthDone)
+	}
 	var wg sync.WaitGroup
 	for k := range s.workers {
 		c := &counts{excuses: map[string]int64{}, viol: map[string]*violation{}}
@@ -328,6 +334,8 @@ func search(cfg *config) *report {
 		}()
 	}
 	wg.Wait()
+	close(growthStop)
+	<-growthDone
 	heap()
 	s.vis.release()
 	rep.states = int64(len(cfg.roots))
@@ -359,6 +367,40 @@ func search(cfg *config) *report {
 	rep.complete = s.why == "" && rep.truncated == 0
 	rep.elapsed = time.Since(s.start)
 	return rep
+}
+
+// growthLog writes the search's growth to path, a line a minute and one at
+// the end: the minutes, the states so far, the new states since the line
+// before, the depth and the shared queue. The sweep keeps one a job, to judge
+// whether a larger table would let a job that filled its table finish.
+func (s *searcher) growthLog(path string, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	f, err := os.Create(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "# %s: minutes\tstates\tnew states\tdepth\tqueue\n", s.cfg.name)
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	var last int64
+	sample := func() {
+		n := s.vis.used.Load()
+		s.mu.Lock()
+		q := len(s.queue)
+		s.mu.Unlock()
+		fmt.Fprintf(f, "%.1f\t%d\t%d\t%d\t%d\n", time.Since(s.start).Minutes(), n, n-last, s.maxDepth.Load(), q)
+		last = n
+	}
+	for {
+		select {
+		case <-t.C:
+			sample()
+		case <-stop:
+			sample()
+			return
+		}
+	}
 }
 
 // progress prints the search's progress every ten seconds (SYNHA_MODEL_PROGRESS).

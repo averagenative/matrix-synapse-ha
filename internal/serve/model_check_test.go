@@ -84,6 +84,8 @@ type config struct {
 	tableBits int
 	workers   int
 	timeout   time.Duration
+	// growth: a file for the search's growth, a line a minute (the sweep's).
+	growth string
 }
 
 type succ struct {

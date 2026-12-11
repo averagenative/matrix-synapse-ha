@@ -840,14 +840,21 @@ back.
 6. Choose the node with newer data:
    - The higher timeline wins: a failover raises the timeline on the node
      that took over.
-   - On the same timeline, the node that led last wins: its WAL is ahead of
-     the standby's. `../synha status` on each data node shows `Node <id>
+   - On the same timeline, a node whose guard line says `state in
+     production`, `state in crash recovery` or `state shut down` wins over
+     one that says `in recovery` (`shut down in recovery`, `in archive
+     recovery`): the first was the primary when it stopped, and a standby
+     only replays what the primary wrote. That happens when the database
+     watchdog killed the leader's Postgres before Patroni demoted it.
+   - Otherwise, on the same timeline, the node that led last wins: its WAL is
+     ahead of the standby's. `../synha status` on each data node shows `Node <id>
      <role> epoch <n>` from the agent's own state; the leader with the higher
      epoch led last.
    - Only when that does not decide it, compare `minimum recovery end` and
      `latest checkpoint`: the later location wins. Compare a location `X/Y` as
      hexadecimal numbers, first `X`, then `Y`. A standby's checkpoint can lag
-     behind what it replayed, so do not use it to overrule the two rules above.
+     behind what it replayed, and a primary's WAL runs past its last
+     checkpoint, so do not use the locations to overrule the rules above.
 
    The two system identifiers must be the same. If they differ, the nodes hold
    unrelated databases. Stop and decide which one is the cluster.

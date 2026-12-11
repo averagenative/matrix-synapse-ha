@@ -212,12 +212,14 @@ func (a *Agent) autoLoop(ctx context.Context) {
 //     client asks the member that answered last first and one that failed in
 //     the last 10 s last.
 //   - The renewal does not wait for a slow tick. Once the last confirmation
-//     is renewAfter (max(2I, B) = 3.5 s) old the watcher reads the store
+//     is renewAfter (max(2I, 2 s) = 2 s) old the watcher reads the store
 //     itself, at the same time as it asks Patroni, and a read that shows this
 //     node's record confirms the lease as the tick's own would (the machine
-//     takes reads out of order). A watcher round is at most max(Patroni's
-//     answer (autoQueryTimeout, 2 s), B), started at least every I, so the
-//     inequality above holds for its reads too (renewAfter <= B + I).
+//     takes reads out of order). On a slow link that is often beside the
+//     tick's own read, a second chance against a lost packet. A watcher
+//     round is at most max(Patroni's answer (autoQueryTimeout, 2 s), B),
+//     started at least every I, so the inequality above holds for its reads
+//     too (renewAfter <= B + I).
 //     What is left beyond one failed read is for an unreadable store: an
 //     etcd leader election (linearizable reads fail until it ends, up to
 //     2 x the 5 s election timeout) is ridden out with the reads' answers.

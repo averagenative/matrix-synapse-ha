@@ -39,9 +39,10 @@ package serve_test
 //	SYNHA_MODEL_SWEEP_SET             "dangerous": only the pairs of the dangerous kinds; "with:k1,k2": only
 //	                                  the pairs with one of those kinds (give it a directory of its own)
 //	SYNHA_MODEL_SWEEP_MINUTES         a job's time limit (default 15)
-//	SYNHA_MODEL_SWEEP_BITS            its visited table, 2^bits slots (default 27, at most 27)
+//	SYNHA_MODEL_SWEEP_BITS            its visited table, 2^bits slots (default 27, at most 28: 2 GB,
+//	                                  with SYNHA_MODEL_MAX_HEAP_GB=5); each result row records it
 //	SYNHA_MODEL_SWEEP_WORKERS         workers (default 8)
-//	SYNHA_MODEL_SWEEP_SCHEDULE        1: workers by the local clock and the load average instead (sweepWorkers)
+//	SYNHA_MODEL_SWEEP_SCHEDULE        1: workers by the local clock instead (sweepWorkers)
 //	SYNHA_MODEL_SWEEP_MAX             stop after this many jobs (default all)
 //	SYNHA_MODEL_SWEEP_STOP            1: stop after a job that found a violation, and at the milestone
 //	SYNHA_MODEL_SWEEP_FIRST           fault kinds whose pairs run first (comma separated)
@@ -167,7 +168,7 @@ func TestModelSweep(t *testing.T) {
 	hash := serveHash(t)
 	moves, ops := envInt("SYNHA_MODEL_SWEEP_MOVES", 1), envInt("SYNHA_MODEL_SWEEP_OPS", 0)
 	limit := time.Duration(envInt("SYNHA_MODEL_SWEEP_MINUTES", 15)) * time.Minute
-	bits := min(max(envInt("SYNHA_MODEL_SWEEP_BITS", 27), 16), 27)
+	bits := min(max(envInt("SYNHA_MODEL_SWEEP_BITS", 27), 16), 28)
 	workers := envInt("SYNHA_MODEL_SWEEP_WORKERS", 8)
 	key := func(p [2]fault) string { return fmt.Sprintf("%s/K%d/G%d", pairName(p), moves, ops) }
 
@@ -178,7 +179,7 @@ func TestModelSweep(t *testing.T) {
 	}
 	defer f.Close()
 	if len(recs) == 0 {
-		fmt.Fprintf(f, "# time\tserve.go\tpair/moves/ops[/refinements]\tstates\tresult\twhy\tviolations\tseconds\theap MB\tdepth\tmax T\tmasks\treductions\tworkers\n")
+		fmt.Fprintf(f, "# time\tserve.go\tpair/moves/ops[/refinements]\tstates\tresult\twhy\tviolations\tseconds\theap MB\tdepth\tmax T\tmasks\treductions\tworkers\ttable\n")
 	}
 	maxJobs := envInt("SYNHA_MODEL_SWEEP_MAX", 0)
 	ran := 0
@@ -210,7 +211,7 @@ func TestModelSweep(t *testing.T) {
 			ran++
 			n, stopAt := workers, time.Time{}
 			if envInt("SYNHA_MODEL_SWEEP_SCHEDULE", 0) != 0 {
-				n, stopAt = sweepWorkers(time.Now(), limit, loadAverage())
+				n, stopAt = sweepWorkers(time.Now(), limit)
 				t.Logf("%s: %d workers (load average %.1f)", j.key, n, loadAverage())
 			}
 			line, again := runSweepJob(t, dir, hash, j, moves, ops, bits, n, limit, stopAt)
@@ -509,26 +510,21 @@ func (j sweepJob) reductions() string {
 	return fmt.Sprintf("H=%d,%s,ample-sets,reasons-by-emptiness", h, sym)
 }
 
-// sweepWorkers is the sweep's worker count by the local clock and the load
-// average when a job begins (the user's workstation, where other work runs:
-// 8 from midnight to 08:00, but no more than 4 while the load average is
-// above 8; 2 otherwise), and when a job begun now must stop to make way for
-// the day: at 08:00, unless it would have less than 10 minutes left by its
-// limit then (zero: no stop).
-func sweepWorkers(now time.Time, limit time.Duration, load float64) (int, time.Time) {
+// sweepWorkers is the sweep's worker count by the local clock when a job
+// begins (the user's workstation, where other work runs: 12 from midnight to
+// 09:00, the start of the user's workday, and 4 otherwise), and when a job
+// begun now must stop to make way for the day: at 09:00, unless it would
+// have less than 10 minutes left by its limit then (zero: no stop).
+func sweepWorkers(now time.Time, limit time.Duration) (int, time.Time) {
 	now = now.Local()
-	if now.Hour() >= 8 {
-		return 2, time.Time{}
+	if now.Hour() >= 9 {
+		return 4, time.Time{}
 	}
-	n := 8
-	if load > 8 {
-		n = 4
-	}
-	morning := time.Date(now.Year(), now.Month(), now.Day(), 8, 0, 0, 0, now.Location())
+	morning := time.Date(now.Year(), now.Month(), now.Day(), 9, 0, 0, 0, now.Location())
 	if now.Add(limit).Sub(morning) < 10*time.Minute {
-		return n, time.Time{}
+		return 12, time.Time{}
 	}
-	return n, morning
+	return 12, morning
 }
 
 // loadAverage is the one-minute load average (/proc/loadavg); unreadable
@@ -565,6 +561,10 @@ func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, w
 	cfg := &config{name: j.key, b: b, faults: menu(p[0], p[1]), F: 2, K: moves, G: ops, caps: caps, nodeCaps: j.nodeCaps,
 		after: j.after, moveAt: j.moveAt, mk: newPlain, liveness: true, tableBits: bits, workers: workers, timeout: limit,
 		masks: masks(), stopAt: stopAt}
+	name := strings.NewReplacer("/", "-", "=", "-").Replace(j.key)
+	if err := os.MkdirAll(filepath.Join(dir, "growth"), 0o755); err == nil {
+		cfg.growth = filepath.Join(dir, "growth", fmt.Sprintf("%s-%s.tsv", name, hash))
+	}
 	md := &model{b: cfg.b, cfg: cfg}
 	cfg.roots = []*world{md.fresh(0)}
 	runtime.GC()
@@ -588,7 +588,7 @@ func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, w
 	viol := "none"
 	if len(vs) > 0 {
 		viol = strings.Join(vs, ",")
-		tr := filepath.Join(dir, fmt.Sprintf("trace-%s-%s.txt", strings.NewReplacer("/", "-", "=", "-").Replace(j.key), hash))
+		tr := filepath.Join(dir, fmt.Sprintf("trace-%s-%s.txt", name, hash))
 		if err := os.WriteFile(tr, []byte(rep.String()+"\n"+rep.traces()), 0o644); err != nil {
 			t.Errorf("writing %s: %v", tr, err)
 		}
@@ -603,7 +603,7 @@ func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, w
 	sort.Strings(ms)
 	return strings.Join([]string{time.Now().UTC().Format(time.RFC3339), hash, j.key, strconv.FormatInt(rep.states, 10),
 		status, why, viol, strconv.Itoa(int(rep.elapsed.Seconds())), strconv.FormatUint(rep.heapMax>>20, 10),
-		strconv.Itoa(rep.depth), strconv.Itoa(rep.maxT), strings.Join(ms, ","), j.reductions(), strconv.Itoa(workers)}, "\t"), false
+		strconv.Itoa(rep.depth), strconv.Itoa(rep.maxT), strings.Join(ms, ","), j.reductions(), strconv.Itoa(workers), fmt.Sprintf("2^%d", bits)}, "\t"), false
 }
 
 // TestModelHorizonCrossCheck checks the shorter horizon (bounds.shortHorizon)
@@ -707,26 +707,50 @@ func TestModelHorizonCrossCheck(t *testing.T) {
 
 func TestSweepWorkers(t *testing.T) {
 	day := func(h, m int) time.Time { return time.Date(2026, 11, 18, h, m, 0, 0, time.Local) }
-	morning := day(8, 0)
+	morning := day(9, 0)
 	for _, c := range []struct {
 		at   time.Time
-		load float64
 		n    int
 		stop time.Time
 	}{
-		{day(13, 0), 1, 2, time.Time{}},
-		{day(13, 0), 12, 2, time.Time{}},
-		{day(0, 30), 1, 8, time.Time{}},   // done by its limit long before 08:00
-		{day(0, 30), 8, 8, time.Time{}},   // at 8, not above
-		{day(0, 30), 8.5, 4, time.Time{}}, // other work: no more than 4
-		{day(7, 50), 1, 8, time.Time{}},   // 5 minutes left at 08:00: it may finish
-		{day(7, 55), 1, 8, morning},       // 10 minutes left: it stops at 08:00
-		{day(7, 59), 9, 4, morning},
-		{day(8, 0), 1, 2, time.Time{}},
+		{day(13, 0), 4, time.Time{}},
+		{day(23, 59), 4, time.Time{}},
+		{day(0, 30), 12, time.Time{}}, // done by its limit long before 09:00
+		{day(8, 50), 12, time.Time{}}, // 5 minutes left at 09:00: it may finish
+		{day(8, 55), 12, morning},     // 10 minutes left: it stops at 09:00
+		{day(8, 0), 12, time.Time{}},
+		{day(9, 0), 4, time.Time{}},
 	} {
-		n, stop := sweepWorkers(c.at, 15*time.Minute, c.load)
+		n, stop := sweepWorkers(c.at, 15*time.Minute)
 		if n != c.n || !stop.Equal(c.stop) {
-			t.Errorf("at %s, load %.1f: %d workers, stop %v; want %d, %v", c.at.Format("15:04"), c.load, n, stop, c.n, c.stop)
+			t.Errorf("at %s: %d workers, stop %v; want %d, %v", c.at.Format("15:04"), n, stop, c.n, c.stop)
 		}
 	}
+}
+
+// TestModelGrowthLog: a search given a growth file writes its header and a
+// last line whose states are the search's.
+func TestModelGrowthLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "growth.tsv")
+	cfg := &config{name: "growth", b: scaled, faults: menu(fCrash, fCrash), F: 1, mk: newPlain, tableBits: 20,
+		workers: 2, timeout: 30 * time.Second, masks: masks(), growth: path}
+	md := &model{b: cfg.b, cfg: cfg}
+	cfg.roots = []*world{md.fresh(0)}
+	rep := search(cfg)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) < 2 || !strings.HasPrefix(lines[0], "# growth: minutes") {
+		t.Fatalf("growth file:\n%s", b)
+	}
+	fs := strings.Split(lines[len(lines)-1], "\t")
+	if len(fs) != 5 {
+		t.Fatalf("last line %q: want 5 fields", lines[len(lines)-1])
+	}
+	if n, _ := strconv.ParseInt(fs[1], 10, 64); rep.complete && n != rep.states || n <= 0 {
+		t.Errorf("last line %q: states %d, the search's %d (complete %v)", lines[len(lines)-1], n, rep.states, rep.complete)
+	}
+	t.Logf("%d states, complete %v; growth file:\n%s", rep.states, rep.complete, b)
 }

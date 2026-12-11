@@ -200,6 +200,41 @@ func (c Config) SynapseStopBudget() time.Duration {
 	return CeilSecond(c.Synapse.StopTimeout) + ServeLeaseSlack
 }
 
+// StoreReadBudgetMin and StoreReadBudgetMax bound StoreReadBudget. The
+// maximum is etcd's election timeout: a read that takes longer is answered
+// by a cluster that is electing a leader, not by a slow link.
+// StoreReadSlack is what the budget leaves for scheduling.
+const (
+	StoreReadBudgetMin = time.Second
+	StoreReadBudgetMax = 5 * time.Second
+	StoreReadSlack     = 500 * time.Millisecond
+)
+
+// StoreReadBudget is how long the agent lets one read of the store (etcd)
+// take before it counts it as failed, and so how long each attempt on one
+// member may wait (design "Timing budget"). One confirmation of the leader
+// record lets Synapse run auto.serve_lease minus SynapseStopBudget; the tick
+// reads every auto.patroni.poll_interval. The budget is a third of that run
+// after two poll intervals and StoreReadSlack, so that a read that fails
+// after its whole budget, between two that take theirs, still renews the
+// serving lease before the stop begins:
+//
+//	budget + interval + budget + interval + budget + slack <= lease - stop budget
+//
+// With the defaults (20 s, 5 s stop timeout so a 7 s stop budget, 1 s):
+// (13 s - 2 s - 0.5 s) / 3 = 3.5 s. A slow read never lengthens the lease,
+// which counts from the read's start (D20). Below 5.5 s of lease after the
+// stop budget, the minimum (1 s) applies and one failed read can stop
+// Synapse.
+func (c Config) StoreReadBudget() time.Duration {
+	poll := c.Auto.Patroni.PollInterval
+	if poll <= 0 {
+		poll = time.Second
+	}
+	b := (c.Auto.ServeLease - c.SynapseStopBudget() - 2*poll - StoreReadSlack) / 3
+	return min(max(b, StoreReadBudgetMin), StoreReadBudgetMax).Truncate(10 * time.Millisecond)
+}
+
 // CeilSecond rounds d up to a whole second, with a minimum of one second, as
 // the engines apply a stop timeout.
 func CeilSecond(d time.Duration) time.Duration {

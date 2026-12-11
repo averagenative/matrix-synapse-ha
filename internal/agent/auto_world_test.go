@@ -671,6 +671,10 @@ type fakeEtcd struct {
 	// compare fails), "unknown-applied" (written, but the answer is lost),
 	// "unknown-lost" (not written, answer lost), "down" (not sent).
 	putFaults map[string][]string
+	// noSpace: etcd's NOSPACE alarm is on, and every write is refused (not
+	// applied); writesTried counts the writes asked for, refused or not.
+	noSpace     bool
+	writesTried int
 	// memberDown: that member's etcd does not answer status.
 	memberDown map[string]bool
 	// beforePut runs before every write, and beforeGet before every read,
@@ -775,6 +779,19 @@ func (e *fakeEtcd) setMemberDown(node string, down bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.memberDown[node] = down
+}
+
+// setNoSpace turns etcd's NOSPACE alarm on or off.
+func (e *fakeEtcd) setNoSpace(on bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.noSpace = on
+}
+
+func (e *fakeEtcd) triedWrites() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.writesTried
 }
 
 func (e *fakeEtcd) fault(node string, faults ...string) {
@@ -933,6 +950,10 @@ func (c etcdFor) putIf(key string, value []byte, compares ...etcdgw.Compare) (bo
 	}
 	if _, err := c.e.mismatchLocked(c.node); err != nil {
 		return false, fmt.Errorf("etcd /v3/kv/txn: %w; the write may have been applied in that cluster", err)
+	}
+	c.e.writesTried++
+	if c.e.noSpace {
+		return false, etcdgw.MarkNotApplied(errors.New("etcd /v3/kv/txn via https://10.0.0.1:2379: etcd returned HTTP 429: etcdserver: mvcc: database space exceeded"))
 	}
 	var fault string
 	if q := c.e.putFaults[c.node]; len(q) > 0 {

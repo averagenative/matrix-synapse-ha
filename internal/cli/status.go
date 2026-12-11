@@ -308,6 +308,9 @@ func renderAutoStatus(w io.Writer, r agent.StatusReport) error {
 	if l := as.Lease; l != nil && !witness {
 		line("Lease", "%s", leaseLine(l))
 	}
+	if r := as.StoreReads; r != nil && !witness && r.Reads > 0 {
+		line("Store reads", "%s", storeReadsLine(r))
+	}
 	if f := as.Fence; f != nil && !witness {
 		line("Fencing", "%s", fenceLine(f))
 	}
@@ -464,4 +467,20 @@ func orUnknown(s string) string {
 		return "unknown"
 	}
 	return s
+}
+
+// storeReadsLine is the agent's reads of the store in the last minute.
+func storeReadsLine(r *agent.StoreReadStatus) string {
+	out := fmt.Sprintf("%d in the last minute", r.Reads)
+	if r.Max != "" {
+		out += fmt.Sprintf(", the longest %s, the last %s", r.Max, r.Last)
+	}
+	if r.Failed > 0 {
+		out += fmt.Sprintf(", %d FAILED", r.Failed)
+	}
+	out += fmt.Sprintf(" (a read may take %s)", r.Budget)
+	if r.Slow {
+		out += "; SLOW (see warnings)"
+	}
+	return out
 }

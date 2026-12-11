@@ -92,13 +92,15 @@ func (b bounds) W() int { return b.L + b.S }
 // keeping the sign. That merges states whose behaviour can differ only if
 // something compares a stored time against now with a threshold past H, or
 // compares two stored times both past H. Every such comparison (serve.go,
-// and the world's own; checked against serve.go 837a9de1):
-//   - against now, with a threshold: the lease's stop (L - SB = 5), the
-//     start margin (1), Fresh (1), the wait's end and the hold's end (they
-//     are set at most W = 8 and Hold = 10 ahead of the now they are set at),
-//     a token's boot deadline plus TokenMargin (at most L - SB + 1 = 6
-//     ahead), the delete retry (1), rule 5's age (L - SB - M = 4), and the
-//     world's danger (W ahead), late starts (D = 9 ahead), strays (Dc = 3);
+// and the world's own; checked against serve.go 837a9de1, and again when
+// the lease came to end on the boot clock too):
+//   - against now, with a threshold: the lease's stop on the monotonic, the
+//     wall and the boot clock (L - SB = 5), the start margin (1), Fresh (1),
+//     the wait's end and the hold's end (they are set at most W = 8 and
+//     Hold = 10 ahead of the now they are set at), a token's boot deadline
+//     plus TokenMargin (at most L - SB + 1 = 6 ahead), the delete retry (1),
+//     rule 5's age (L - SB - M = 4), and the world's danger and a restore's
+//     excuse (at most W ahead), late starts (D = 9 ahead), strays (Dc = 3);
 //   - against now by sign only: a persisted wait's end, a token's write
 //     time;
 //   - between two stored times: a read's start against the last read's,
@@ -162,34 +164,35 @@ var realBounds = bounds{L: 20, S: 2, SB: 7, M: 1, Fresh: 3, D: 30, Pe: 5,
 type fault uint8
 
 const (
-	fReadFail    fault = iota // a read fails (no answer)
-	fWriteLost                // a write's answer is lost after it was evaluated
-	fWriteStray               // a write's answer is lost before it was evaluated: it may commit later, or never
-	fWriteRejOK               // a committed write is answered "rejected" (a retry; etcdgw does not retry writes)
-	fPatUnknown               // Patroni does not answer
-	fPatNo                    // Patroni answers no while it leads (a Postgres restart, a misread state)
-	fPatHung                  // Patroni keeps answering yes after the lock moved
-	fCrash                    // the agent process dies
-	fReboot                   // the node reboots: agent and Synapse die, new boot ID
-	fFreeze                   // the agent process is frozen (Synapse keeps running)
-	fPersistFail              // a state-file write fails
-	fWallStep                 // the wall clock steps
-	fSuspend                  // the whole node is suspended (monotonic clock stands still)
-	fStartFail                // an engine start fails
-	fStartSlow                // an engine start whose client got an error is carried out late (within D)
-	fStopFail                 // an engine stop fails
-	fOpStart                  // an operator starts Synapse behind the agent's back
-	fRestore                  // the store is restored to its previous record (a backup)
-	fSlowRead                 // a read is answered only at the store's timeout (Dr), not in the unit it was sent
-	fSlowWrite                // a write is evaluated (and answered) only up to the store's timeout (Dw) later
-	fTokenFail                // a start token's write fails (written or not), or its delete fails (D33)
+	fReadFail     fault = iota // a read fails (no answer)
+	fWriteLost                 // a write's answer is lost after it was evaluated
+	fWriteStray                // a write's answer is lost before it was evaluated: it may commit later, or never
+	fWriteRejOK                // a committed write is answered "rejected" (a retry; etcdgw does not retry writes)
+	fPatUnknown                // Patroni does not answer
+	fPatNo                     // Patroni answers no while it leads (a Postgres restart, a misread state)
+	fPatHung                   // Patroni keeps answering yes after the lock moved
+	fCrash                     // the agent process dies
+	fReboot                    // the node reboots: agent and Synapse die, new boot ID
+	fFreeze                    // the agent process is frozen (Synapse keeps running)
+	fPersistFail               // a state-file write fails
+	fWallStep                  // the wall clock steps
+	fSuspend                   // the whole node is suspended (monotonic clock stands still)
+	fStartFail                 // an engine start fails
+	fStartSlow                 // an engine start whose client got an error is carried out late (within D)
+	fStopFail                  // an engine stop fails
+	fOpStart                   // an operator starts Synapse behind the agent's back
+	fRestore                   // the store is restored to its previous record (a backup)
+	fSlowRead                  // a read is answered only at the store's timeout (Dr), not in the unit it was sent
+	fSlowWrite                 // a write is evaluated (and answered) only up to the store's timeout (Dw) later
+	fTokenFail                 // a start token's write fails (written or not), or its delete fails (D33)
+	fWriteRefused              // the store refuses a write, certainly not applied (etcd's NOSPACE alarm, HTTP 429): NotSent
 	nFaults
 )
 
 var faultNames = [nFaults]string{"read-fail", "write-lost", "write-stray", "write-rejected-committed",
 	"patroni-unknown", "patroni-no", "patroni-hung", "crash", "reboot", "freeze", "persist-fail",
 	"wall-step", "suspend", "start-fail", "start-slow", "stop-fail", "operator-start", "store-restore",
-	"slow-read", "slow-write", "token-fail"}
+	"slow-read", "slow-write", "token-fail", "write-refused"}
 
 func menu(fs ...fault) uint32 {
 	var m uint32
@@ -347,11 +350,16 @@ type wnode struct {
 	conf    int
 	missed  bool
 	deadEnd int
-	// erased: a restore of the store erased this node's unreleased record.
-	// A node that never saw that record cannot tell (D24), so the holder's
-	// Synapse may overlap until it is down with no start pending (checked at
-	// a unit's start).
-	erased bool
+	// erasedTo: a restore of the store erased this node's unreleased record
+	// R; until then (W after the restore, the bound D20 gives the holder of
+	// a record that a claim replaced, see danger) its Synapse may run under
+	// R's lease, which a read or claim that began before the restore
+	// confirmed: the agent cannot know of the restore before it reads again,
+	// and starts and serves under that lease as it would without one, while
+	// a node that never saw R cannot tell it existed (D24) and may claim
+	// without a wait. 0: none. It changes only at a restore, at a failed
+	// stop and with time.
+	erasedTo int
 }
 
 type wstore struct {
@@ -366,6 +374,15 @@ type wstore struct {
 	// restored: the store was restored from a backup; sinceRestore: a record
 	// was written since.
 	restored, sinceRestore bool
+	// undone: rec is unreleased only because a restore undid its holder's
+	// release, which had committed (prevUndone: the same for prevRec). The
+	// holder's Synapse was down then, with no start of it in doubt (S3
+	// checks that), and it never serves under that record again, so a claim
+	// over it leaves no danger (found by the pair sweep, write-stray +
+	// store-restore: b claimed over a's record, which a restore had brought
+	// back unreleased after a had released it, and the world held a's long
+	// ended lease against b).
+	undone, prevUndone bool
 }
 
 type world struct {
@@ -490,9 +507,6 @@ func (md *model) unitStart(w *world, i int) {
 		if n.missed {
 			n.deadEnd = w.T + 1 + md.b.St
 		}
-	}
-	if !n.up && n.start == nil && len(n.late) == 0 {
-		n.erased = false
 	}
 }
 
@@ -870,9 +884,11 @@ func (md *model) encode(e *enc, w *world) {
 		e.bit(st.prevFound)
 		e.rec(st.prevRec)
 		e.i(st.prevRev)
+		e.bit(st.prevUndone)
 	}
 	e.bit(st.restored)
 	e.bit(st.sinceRestore)
+	e.bit(st.undone)
 	e.node(w.lock)
 	e.i(int64(w.faults))
 	if md.cfg.caps != nil {
@@ -1009,7 +1025,7 @@ func (md *model) encode(e *enc, w *world) {
 		e.i(stop(n.conf))
 		e.bit(n.missed)
 		e.i(int64(min(max(n.deadEnd-w.T, -1), b.St+1)))
-		e.bit(n.erased)
+		e.realT(n.erasedTo, w.T)
 		d := n.disk
 		e.run(diskPlan, unsafe.Pointer(&d))
 		if n.alive {
@@ -1143,6 +1159,9 @@ func (md *model) summary(w *world) string {
 	for i := range w.danger {
 		if w.danger[i] > w.T {
 			fmt.Fprintf(&b, ", %s may still serve until T=%d", names[i], w.danger[i])
+		}
+		if w.n[i].erasedTo > w.T {
+			fmt.Fprintf(&b, ", %s may still serve under its erased record until T=%d", names[i], w.n[i].erasedTo)
 		}
 	}
 	for i := range w.n {
@@ -1439,13 +1458,14 @@ func (md *model) commit(w *world, node int, release bool, rec serve.Record, rev 
 			}
 		}
 		st.maxEpoch = max(st.maxEpoch, rec.Epoch)
-		if st.found && st.rec.Node != names[node] && !st.rec.Released {
+		if st.found && st.rec.Node != names[node] && !st.rec.Released && !st.undone {
 			o := nodeIndex(st.rec.Node)
 			w.danger[o] = max(w.danger[o], w.T+md.W())
 		}
 	}
 	st.sinceRestore = true
-	st.hasPrev, st.prevFound, st.prevRec, st.prevRev = true, st.found, st.rec, st.rev
+	st.hasPrev, st.prevFound, st.prevRec, st.prevRev, st.prevUndone = true, st.found, st.rec, st.rev, st.undone
+	st.undone = false
 	st.found, st.rec, st.rev = true, rec, st.next
 	st.next++
 	w.tags = append(w.tags, names[node]+":commit")
@@ -1572,6 +1592,9 @@ func (md *model) advance(w *world) {
 		}
 		if w.danger[i] <= w.T {
 			w.danger[i] = 0
+		}
+		if n.erasedTo <= w.T {
+			n.erasedTo = 0
 		}
 	}
 }

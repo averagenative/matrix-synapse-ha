@@ -5,7 +5,8 @@ package agent
 // Whether Synapse may run is the serving machine's to say (internal/serve):
 // MayRun is true only under a record this node wrote in this process (or
 // kept at the agent's start under rule 5), with its wait over and its lease
-// running on both the monotonic and the wall clock. The lease ends at
+// running on the monotonic, the wall and the boot clock (which counts
+// suspend and is never stepped). The lease ends at
 //
 //	confirmed + L - (ceil(stop_timeout) + 2 s)
 //

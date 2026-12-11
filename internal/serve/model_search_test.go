@@ -45,9 +45,36 @@ type vtable struct {
 	limit int64
 }
 
+// spare is the table of the last search that ended, kept for the next one
+// of its size. The sweep runs its jobs one after another in one process
+// under ulimit -v, and a fresh table each time did not always reuse the old
+// one's address space: a sweep process died allocating its second 2^27
+// table (1 GB) with 2.8 GB of heap mapped.
+var spare struct {
+	sync.Mutex
+	t *vtable
+}
+
 func newTable(bits int) *vtable {
 	n := 1 << bits
+	spare.Lock()
+	t := spare.t
+	spare.t = nil
+	spare.Unlock()
+	if t != nil && len(t.slots) == n {
+		clear(t.slots)
+		t.used.Store(0)
+		return t
+	}
+	runtime.GC()
 	return &vtable{slots: make([]atomic.Uint64, n), mask: uint64(n - 1), limit: int64(n) / 10 * 8}
+}
+
+// release keeps t for the next search; no one may use it any more.
+func (t *vtable) release() {
+	spare.Lock()
+	spare.t = t
+	spare.Unlock()
 }
 
 func mix(h uint64) uint64 {
@@ -302,6 +329,7 @@ func search(cfg *config) *report {
 	}
 	wg.Wait()
 	heap()
+	s.vis.release()
 	rep.states = int64(len(cfg.roots))
 	for _, c := range all {
 		rep.states += c.states

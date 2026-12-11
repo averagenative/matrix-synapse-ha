@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -153,6 +154,9 @@ func (a *app) runChecks(ctx context.Context, needPatroni bool) []checkRow {
 
 	cl := etcdgw.New(cfg.EtcdEndpoints(), rt.TLS, etcdCheckTimeout)
 	rows = append(rows, etcdChecks(ctx, cfg, cl)...)
+	rows = append(rows, etcdReadRow(ctx, cfg, func(ep string, timeout time.Duration) *etcdgw.Client {
+		return etcdgw.New([]string{ep}, rt.TLS, timeout)
+	}))
 	if self.Role != config.RoleData {
 		return rows
 	}
@@ -680,4 +684,71 @@ func bytesText(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+// etcdReadRow times a linearizable read through each member, as the agent
+// reads the leader record and Patroni's lock, on a connection already made,
+// against the agent's read budget (config.StoreReadBudget; design.md, D35).
+// The agent asks the members in turn and takes the first answer, so the
+// fastest member counts: no member within the budget fails the check, and
+// the fastest at half the budget or more warns, since the lease then rides
+// on a link that a little more latency or loss stops.
+func etcdReadRow(ctx context.Context, cfg config.Config, client func(ep string, timeout time.Duration) *etcdgw.Client) checkRow {
+	budget := cfg.StoreReadBudget()
+	eps := cfg.EtcdEndpoints()
+	took := make([]time.Duration, len(eps))
+	errs := make([]error, len(eps))
+	var wg sync.WaitGroup
+	for i, ep := range eps {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cl := client(ep, 2*budget)
+			key := auto.PatroniLeaderKey(cfg.Auto.Cluster)
+			read := func() (time.Duration, error) {
+				rctx, cancel := context.WithTimeout(ctx, 2*budget)
+				defer cancel()
+				start := time.Now()
+				_, err := cl.GetKeys(rctx, key)
+				return time.Since(start), err
+			}
+			// The first read makes the connection, as the agent's did long ago.
+			if _, err := read(); err != nil {
+				errs[i] = err
+				return
+			}
+			for range 2 {
+				d, err := read()
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				took[i] = max(took[i], d)
+			}
+		}()
+	}
+	wg.Wait()
+	var parts []string
+	best := time.Duration(-1)
+	for i, ep := range eps {
+		name := strings.TrimPrefix(ep, "https://")
+		if errs[i] != nil {
+			parts = append(parts, fmt.Sprintf("%s failed (%v)", name, errs[i]))
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s %s", name, took[i].Round(time.Millisecond)))
+		if best < 0 || took[i] < best {
+			best = took[i]
+		}
+	}
+	detail := fmt.Sprintf("%s; the agent counts a read that takes %s as failed", strings.Join(parts, ", "), budget)
+	switch {
+	case best < 0 || best >= budget:
+		return checkRow{"etcd read time", resFail, detail + ": no member answers within it, so the leader cannot renew its serving " +
+			"lease. Check the links between the sites and etcd's health"}
+	case 2*best >= budget:
+		return checkRow{"etcd read time", resWarn, detail + ": the fastest member takes half of that or more. A little more latency " +
+			"or loss on the link and Synapse stops (see \"Slow links\" in the README)"}
+	}
+	return checkRow{"etcd read time", resOK, detail}
 }

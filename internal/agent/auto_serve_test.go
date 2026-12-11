@@ -232,3 +232,29 @@ func TestAutoRefusesAnUngatedSynapse(t *testing.T) {
 		t.Fatalf("running %v, warning %q", a.synapseRunning(), warningText(a, wStartGate))
 	}
 }
+
+// The lease ends on the boot clock too (D20, D32), for the guard and for the
+// queries alike: after a suspend that the monotonic clock did not see, with
+// the wall clock stepped back as far, the boot clock alone says the lease
+// has ended. The status (the query clock) must not call serving what the
+// guard stops.
+func TestAutoLeaseEndsOnTheBootClock(t *testing.T) {
+	aw := newAutoWorld(t)
+	a := aw.addData("a", autoOpts{leader: true})
+	serving(t, aw, a)
+	if st := a.agent().serveStatus(); !st.Serving {
+		t.Fatalf("not serving: %+v", st)
+	}
+	// A minute of suspend: the boot clock moves, the monotonic and the wall
+	// clock (stepped back by as much) do not.
+	aw.mu.Lock()
+	aw.bootAt = aw.bootAt.Add(-time.Minute)
+	aw.mu.Unlock()
+	if st := a.agent().serveStatus(); st.Serving || !strings.Contains(st.Why, "boot clock") {
+		t.Fatalf("the status calls serving a lease the boot clock has ended: %+v", st)
+	}
+	a.agent().guardOnce(ctx)
+	if a.synapseRunning() {
+		t.Fatal("the guard did not stop Synapse when the boot clock ended the lease")
+	}
+}

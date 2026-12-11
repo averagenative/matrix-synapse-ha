@@ -23,9 +23,18 @@ Everything works with Docker and with Podman, rootless or not. Write
 written:
 
 ```sh
-alias compose='docker compose' engine=docker        # Docker
-alias compose=podman-compose engine=podman          # Podman
+alias compose='docker compose' engine=docker              # Docker
+alias compose=podman-compose engine=podman                # Podman, rootless
+alias compose='sudo podman-compose' engine='sudo podman'  # Podman, rootful
 ```
+
+With rootful Podman the containers belong to root: every `compose` and
+`engine` command runs as root, and so does `../synha` (it finds the agent
+container through `sudo -n podman` when your own Podman and Docker do not have
+it; `SYNHA_ENGINE='sudo podman' ../synha ...` names the engine). Where
+`docker` is the podman-docker wrapper around rootful Podman, the Docker
+aliases work as they are. Rootful and rootless Podman keep separate
+containers and volumes: use the same one for every command on a node.
 
 Run the commands of a data node in `deploy/compose/auto` and those of the
 witness in `deploy/compose/auto/witness`. `../synha` (on the witness
@@ -65,6 +74,19 @@ nothing about location, so you must check the placement yourself.
   sudo loginctl enable-linger "$USER"
   systemctl --user enable --now podman-restart.service
   ```
+- On a rootful Podman host: Podman's restart service as a system unit, for
+  the same reason, and the API socket the agent uses (`ENGINE_SOCKET` is
+  `/run/podman/podman.sock`):
+
+  ```sh
+  sudo systemctl enable --now podman-restart.service podman.socket
+  ```
+
+  Podman restarts a container that exits at once, with no growing pause as
+  Docker has. A container that cannot start (an etcd member without its data,
+  say) then restarts several times a second until you repair it, which loads
+  the engine and the host; `compose stop <service>` ends the loop while you
+  work on it.
 - Images. From the repository root:
 
   ```sh
@@ -587,11 +609,13 @@ compose up -d --force-recreate postgres synha
 Watch it:
 
 ```sh
-compose logs --tail 20 postgres
+compose logs postgres | grep -E 'starting Patroni|Patroni not started'
 ../synha status
 ```
 
 The guard logs `starting Patroni: ... designated to adopt its primary data`.
+(Look in the whole log, as above: once Patroni runs, its own lines soon push
+the guard's out of the last few.)
 Patroni adopts L's data directory, writes the cluster's identity into etcd,
 and takes the leader lock. The agent then starts Synapse. Users are back when
 Synapse is healthy.
@@ -620,7 +644,7 @@ automatic mode.
 ```sh
 compose stop postgres
 compose up -d --force-recreate postgres
-compose logs --tail 20 postgres
+compose logs postgres | grep -E 'starting Patroni|Patroni not started'
 ../synha auto check --patroni
 ../synha status
 ```
@@ -714,10 +738,12 @@ data nodes if you use it. Then, in this order:
    compose -f ../compose.yaml run --rm --no-deps --entrypoint sh postgres \
      -c 'cd /var/lib/postgresql/data && mv postgresql.base.conf postgresql.conf && rm -f patroni.dynamic.json'
    compose -f ../compose.yaml up -d --force-recreate postgres
+   until compose -f ../compose.yaml exec -T postgres pg_isready -h 127.0.0.1 -q; do sleep 1; done
    ```
 
-   The image removed `max_slot_wal_keep_size` from `postgresql.auto.conf`, so
-   set it again, with your `replication.max_slot_wal_keep_size` (8GB in the
+   (`up -d` returns once the container has started; the `until` line waits
+   for Postgres to accept connections.) The image removed
+   `max_slot_wal_keep_size` from `postgresql.auto.conf`, so set it again, with your `replication.max_slot_wal_keep_size` (8GB in the
    example), and with the role in `postgres.superuser` if it is not `synapse`:
 
    ```sh
@@ -734,9 +760,17 @@ data nodes if you use it. Then, in this order:
    ```
 
    `status` shows L as the leader at its epoch; if it shows L as a standby,
-   run `../synha promote` on L. The agent starts Synapse. Patroni's
-   `pg_hba.conf` stays; it has the replication and client lines manual mode
-   needs.
+   run `../synha promote` on L. It shows the replication lag and asks you to
+   confirm, and, because S's agent is stopped and cannot answer, asks you to
+   confirm that the old leader is down: it is, S's Postgres stopped in step 1.
+   Answer yes to both (non-interactively: `../synha promote --yes
+   --confirm-old-leader-down`). The agent starts Synapse. If `status` then
+   shows L as the leader with Synapse kept down because leadership could not
+   be confirmed (the fence check `start`, with
+   `fencing.on_unconfirmed_start: stay-down`), that is S's agent being
+   stopped: run `../synha start --force` on L. S is certainly stopped.
+   Patroni's `pg_hba.conf` stays; it has the replication and client lines
+   manual mode needs.
 
 5. On S, set `mode: manual` in `config.yaml`, start the agent with the manual
    file, create the manual Postgres container without starting it, and
@@ -745,8 +779,14 @@ data nodes if you use it. Then, in this order:
    ```sh
    compose -f ../compose.yaml up -d --force-recreate synha
    compose -f ../compose.yaml up --no-start --force-recreate postgres
+   while ../synha status >/dev/null 2>&1; [ $? -eq 2 ]; do sleep 2; done
    ../synha rejoin
    ```
+
+   (The agent answers a few seconds after its container starts. Until then
+   `status` exits with 2; once it answers it exits with 1, because S has no
+   running database yet. If the loop does not end within a minute, read
+   `compose -f ../compose.yaml logs synha`.)
 
 6. On the witness, stop the agent: `compose stop synha`.
 
@@ -824,6 +864,27 @@ the primary.
 `auto.patroni.watchdog` (`off`, `automatic` or `required`) turns on Patroni's
 own watchdog for hosts that pass `/dev/watchdog` into the postgres container.
 
+### Slow links
+
+A read of etcd crosses the link between the sites about twice (etcd's
+leader confirms every read with the other members), so its time follows the
+link's latency. A slow read is safe: the lease counts from when the read
+began. A read that does not answer is not. The agent gives each read 3.5s
+(with the default 20s lease and 5s stop timeout; design D35), asks the next
+etcd member when one has not answered within a quarter of that, and keeps
+waiting for the slow one meanwhile. One read may fail between two that
+answer; Synapse stops about 13s after the start of the last read that
+answered.
+
+With the defaults that holds up to about 500ms of latency each way (a 1s
+round trip) with a few percent packet loss. The test suite checks 300ms
++/- 100ms each way with 5% loss. `../synha status` shows the agent's reads of
+the last minute on the `Store reads` line (the longest, how many failed, and
+the budget), and warns once a read took half the budget or more.
+`../synha auto check` times a read through each member (`etcd read time`)
+and warns on the same threshold. A longer `auto.serve_lease` gives reads more
+time (up to 5s from a 25s lease), at the cost of a longer unplanned failover.
+
 Not covered:
 
 - An agent that is itself frozen or stopped cannot stop Synapse. Patroni still
@@ -895,6 +956,11 @@ Commands that help on a running cluster:
 | `synha auto bootstrap show` | any node | whether the cluster exists in etcd, and who is designated |
 
 ## Known limits
+
+- A link between the sites with more than about 500ms of latency each way,
+  or heavy loss, makes reads of etcd fail, and the leader stops Synapse
+  although nothing else failed (see "Slow links"). Patroni's own requests
+  fail on such a link too.
 
 - Synapse's start gate (design D33) needs the host's `/proc/uptime` and boot
   ID inside the Synapse container. Docker and Podman give a container the

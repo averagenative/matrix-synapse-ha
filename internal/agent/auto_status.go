@@ -46,6 +46,9 @@ type AutoStatus struct {
 	PromotionWithheld string `json:"promotion_withheld,omitempty"`
 	// Lease is this data node's serving lease (D20).
 	Lease *LeaseStatus `json:"lease,omitempty"`
+	// StoreReads is how long this node's reads of the store took in the
+	// last minute, against their budget (design.md, D35).
+	StoreReads *StoreReadStatus `json:"store_reads,omitempty"`
 	// Fence is the database watchdog (D21).
 	Fence *PostgresFenceStatus `json:"fence,omitempty"`
 	// PatroniConfig is the check of Patroni's dynamic configuration (D22).
@@ -365,6 +368,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		}
 		f.confirmed, f.epochWhy = confirmed, ss.Why
 		as.Lease, f.waitLeft = a.leaseStatus(ss), ss.WaitLeft
+		as.StoreReads = a.am.reads.summary(time.Now(), a.storeBudget())
 		as.Fence = a.fenceStatus(view)
 		as.PatroniConfig, f.extra = a.patroniConfigStatus()
 		if pc != nil {

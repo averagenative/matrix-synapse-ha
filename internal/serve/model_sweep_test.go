@@ -36,11 +36,12 @@ package serve_test
 // pair has, <dir>/done-K<m>G<o>.
 //
 //	SYNHA_MODEL_SWEEP_MOVES, _OPS     lock moves and operator commands per pair (default 1, 0)
-//	SYNHA_MODEL_SWEEP_SET             "dangerous": only the pairs of the dangerous kinds
+//	SYNHA_MODEL_SWEEP_SET             "dangerous": only the pairs of the dangerous kinds; "with:k1,k2": only
+//	                                  the pairs with one of those kinds (give it a directory of its own)
 //	SYNHA_MODEL_SWEEP_MINUTES         a job's time limit (default 15)
 //	SYNHA_MODEL_SWEEP_BITS            its visited table, 2^bits slots (default 27, at most 27)
 //	SYNHA_MODEL_SWEEP_WORKERS         workers (default 8)
-//	SYNHA_MODEL_SWEEP_SCHEDULE        1: workers by the local clock instead (sweepWorkers)
+//	SYNHA_MODEL_SWEEP_SCHEDULE        1: workers by the local clock and the load average instead (sweepWorkers)
 //	SYNHA_MODEL_SWEEP_MAX             stop after this many jobs (default all)
 //	SYNHA_MODEL_SWEEP_STOP            1: stop after a job that found a violation, and at the milestone
 //	SYNHA_MODEL_SWEEP_FIRST           fault kinds whose pairs run first (comma separated)
@@ -209,7 +210,8 @@ func TestModelSweep(t *testing.T) {
 			ran++
 			n, stopAt := workers, time.Time{}
 			if envInt("SYNHA_MODEL_SWEEP_SCHEDULE", 0) != 0 {
-				n, stopAt = sweepWorkers(time.Now(), limit)
+				n, stopAt = sweepWorkers(time.Now(), limit, loadAverage())
+				t.Logf("%s: %d workers (load average %.1f)", j.key, n, loadAverage())
 			}
 			line, again := runSweepJob(t, dir, hash, j, moves, ops, bits, n, limit, stopAt)
 			if again {
@@ -240,9 +242,14 @@ func TestModelSweep(t *testing.T) {
 	deferKinds := faultMenu(os.Getenv("SYNHA_MODEL_SWEEP_DEFER"))
 	has := func(m uint32, p [2]fault) bool { return m&(1<<p[0]|1<<p[1]) != 0 }
 	danger := func(p [2]fault) bool { return slices.Contains(sweepDanger, p[0]) && slices.Contains(sweepDanger, p[1]) }
+	set := os.Getenv("SYNHA_MODEL_SWEEP_SET")
+	with, only := strings.CutPrefix(set, "with:")
 	var all [][2]fault
 	for _, p := range sweepPairs() {
-		if os.Getenv("SYNHA_MODEL_SWEEP_SET") != "dangerous" || danger(p) {
+		switch {
+		case set == "dangerous" && !danger(p):
+		case only && !has(faultMenu(with), p):
+		default:
 			all = append(all, p)
 		}
 	}
@@ -502,20 +509,44 @@ func (j sweepJob) reductions() string {
 	return fmt.Sprintf("H=%d,%s,ample-sets,reasons-by-emptiness", h, sym)
 }
 
-// sweepWorkers is the sweep's worker count by the local clock (the user's
-// workstation: 8 from midnight to 08:00, 2 otherwise), and when a job begun
-// now must stop to make way for the day: at 08:00, unless it would have less
-// than 10 minutes left by its limit then (zero: no stop).
-func sweepWorkers(now time.Time, limit time.Duration) (int, time.Time) {
+// sweepWorkers is the sweep's worker count by the local clock and the load
+// average when a job begins (the user's workstation, where other work runs:
+// 8 from midnight to 08:00, but no more than 4 while the load average is
+// above 8; 2 otherwise), and when a job begun now must stop to make way for
+// the day: at 08:00, unless it would have less than 10 minutes left by its
+// limit then (zero: no stop).
+func sweepWorkers(now time.Time, limit time.Duration, load float64) (int, time.Time) {
 	now = now.Local()
 	if now.Hour() >= 8 {
 		return 2, time.Time{}
 	}
+	n := 8
+	if load > 8 {
+		n = 4
+	}
 	morning := time.Date(now.Year(), now.Month(), now.Day(), 8, 0, 0, 0, now.Location())
 	if now.Add(limit).Sub(morning) < 10*time.Minute {
-		return 8, time.Time{}
+		return n, time.Time{}
 	}
-	return 8, morning
+	return n, morning
+}
+
+// loadAverage is the one-minute load average (/proc/loadavg); unreadable
+// counts as high.
+func loadAverage() float64 {
+	b, err := os.ReadFile("/proc/loadavg")
+	if err != nil {
+		return 99
+	}
+	f := strings.Fields(string(b))
+	if len(f) == 0 {
+		return 99
+	}
+	v, err := strconv.ParseFloat(f[0], 64)
+	if err != nil {
+		return 99
+	}
+	return v
 }
 
 // runSweepJob runs one job and returns its result line; again when the
@@ -679,19 +710,23 @@ func TestSweepWorkers(t *testing.T) {
 	morning := day(8, 0)
 	for _, c := range []struct {
 		at   time.Time
+		load float64
 		n    int
 		stop time.Time
 	}{
-		{day(13, 0), 2, time.Time{}},
-		{day(0, 30), 8, time.Time{}}, // done by its limit long before 08:00
-		{day(7, 50), 8, time.Time{}}, // 5 minutes left at 08:00: it may finish
-		{day(7, 55), 8, morning},     // 10 minutes left: it stops at 08:00
-		{day(7, 59), 8, morning},
-		{day(8, 0), 2, time.Time{}},
+		{day(13, 0), 1, 2, time.Time{}},
+		{day(13, 0), 12, 2, time.Time{}},
+		{day(0, 30), 1, 8, time.Time{}},   // done by its limit long before 08:00
+		{day(0, 30), 8, 8, time.Time{}},   // at 8, not above
+		{day(0, 30), 8.5, 4, time.Time{}}, // other work: no more than 4
+		{day(7, 50), 1, 8, time.Time{}},   // 5 minutes left at 08:00: it may finish
+		{day(7, 55), 1, 8, morning},       // 10 minutes left: it stops at 08:00
+		{day(7, 59), 9, 4, morning},
+		{day(8, 0), 1, 2, time.Time{}},
 	} {
-		n, stop := sweepWorkers(c.at, 15*time.Minute)
+		n, stop := sweepWorkers(c.at, 15*time.Minute, c.load)
 		if n != c.n || !stop.Equal(c.stop) {
-			t.Errorf("at %s: %d workers, stop %v; want %d, %v", c.at.Format("15:04"), n, stop, c.n, c.stop)
+			t.Errorf("at %s, load %.1f: %d workers, stop %v; want %d, %v", c.at.Format("15:04"), c.load, n, stop, c.n, c.stop)
 		}
 	}
 }

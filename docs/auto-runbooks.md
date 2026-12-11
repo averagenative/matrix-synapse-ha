@@ -442,6 +442,11 @@ The old data stays in the volume, under `/etcd-data` or under the previous
   (etcd logs `slow fdatasync`). Run `../synha auto member replace <id>`
   again: it lists the members first, and if the removal went through it only
   adds the member back.
+- **The broken node is slow while etcd loops.** Podman restarts a failing
+  container at once, with no backoff, so the loop keeps the container engine
+  busy, and the agent, Patroni and Synapse on that node wait for it. If you
+  cannot repair the member soon, stop the loop with `compose stop etcd` on the
+  broken node; step 3 starts etcd again.
 - **etcd still loops after the recreate.** Check `compose logs etcd`. A
   certificate that is expired or names another address needs
   [Renew certificates](#renew-certificates).
@@ -723,6 +728,16 @@ its Patroni creates the cluster again from its data.
 If only one etcd member lost its data and the other two run, use
 [An etcd member lost its data](#an-etcd-member-lost-its-data).
 
+This runbook sets etcd up empty. Do not restore etcd from a snapshot
+instead. If you ever restore a snapshot anyway, run `etcdutl snapshot
+restore` with `--bump-revision` set above the number of writes since the
+snapshot (for example `--bump-revision 1000000`) and with `--mark-compacted`.
+Without it, etcd reuses revisions, and a compare-and-swap that an agent sent
+before the restore can land over a record it was not meant for. The agents
+hold a store whose leader record went back, to an older epoch or an older
+revision, as lost. Run `../synha auto accept-store` on both data nodes before
+Postgres starts, as in step 4.
+
 Warning: writes that reached only the other data node are lost. You pick the
 node with the newest data. The other node then rewinds or copies from it.
 
@@ -881,6 +896,11 @@ back.
 
 - **`restore` refuses because the agent holds the store as lost.** Run
   `../synha auto accept-store` on both data nodes first (step 4).
+- **An agent holds the store as lost, and the cluster ID did not change.**
+  Its reason says that the leader record is at an older epoch or revision
+  than the agent read before: etcd was restored from a snapshot, or lost
+  writes it had acknowledged. Check how that happened before you acknowledge
+  the store with `../synha auto accept-store` on both data nodes.
 - **`restore` refuses because etcd holds a cluster.** A Patroni registered
   itself already. Run `../synha auto bootstrap show` and `../synha status`.
   The cluster may be fine. Check before you do anything else.

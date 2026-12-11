@@ -746,12 +746,9 @@ func (m *migrationRun) step4() {
 	// agent with one in automatic mode."
 	l.migUp(autoComposeData, true, svcPostgres, svcAgent)
 
-	// "Watch it".
-	l.composeMust("logs", "--tail", "20", svcPostgres)
-	// README: with `--tail 20` the line the README says to look for
-	// ("starting Patroni: ... designated to adopt its primary data") has
-	// usually scrolled out once Patroni has started and logs; the test looks
-	// in the whole log instead.
+	// "Watch it": `compose logs postgres | grep -E 'starting Patroni|Patroni
+	// not started'`, in the whole log; the test waits for the line.
+	l.composeMust("logs", svcPostgres)
 	guard := l.waitComposeLog(3*time.Minute, svcPostgres, "designated to adopt its primary data")
 	if !strings.Contains(guard, "starting Patroni: ") {
 		t.Fatalf("%s: the guard did not log `starting Patroni: ... designated to adopt its primary data`:\n%s", l, lastLines(guard, 30))
@@ -802,8 +799,8 @@ func (m *migrationRun) step5() {
 	began := time.Now()
 	s.composeMust("stop", svcPostgres)
 	s.migUp(autoComposeData, true, svcPostgres)
-	s.composeMust("logs", "--tail", "20", svcPostgres)
-	// README: as in step 4, `--tail 20` may no longer show the guard's line.
+	// As in step 4, the guard's line in the whole log.
+	s.composeMust("logs", svcPostgres)
 	guard := s.waitComposeLog(3*time.Minute, svcPostgres, "starting Patroni: ")
 	if !strings.Contains(guard, "which this data directory belongs to") {
 		t.Fatalf("%s: the guard did not find %s's cluster in etcd with the system identifier of its data:\n%s", s, l, lastLines(guard, 30))
@@ -965,10 +962,8 @@ func (m *migrationRun) goingBack() {
 	ln.composeIn(manualCompose, "run", "--rm", "--no-deps", "--entrypoint", "sh", svcPostgres,
 		"-c", "cd /var/lib/postgresql/data && mv postgresql.base.conf postgresql.conf && rm -f patroni.dynamic.json")
 	ln.migUp(manualCompose, true, svcPostgres)
-	// README: the next command needs a Postgres that accepts connections,
-	// and `up -d` returns as soon as the container has started. The README
-	// does not say to wait; a person typing the command takes long enough,
-	// a script does not.
+	// The README's `until ... pg_isready -h 127.0.0.1 -q` line: `up -d`
+	// returns as soon as the container has started.
 	ln.waitPostgresReady()
 	keep := ln.autoConfig().Replication.MaxSlotWALKeepSize
 	// harness: -T, because the harness has no terminal; the role is the
@@ -1000,9 +995,9 @@ func (m *migrationRun) goingBack() {
 	sn.composeIn(manualCompose, "up", "--no-start", "--force-recreate", svcPostgres)
 	// harness: the container is attached to the link before `rejoin` starts it.
 	sn.attachSite(svcPostgres)
-	// README: `../synha rejoin` follows the agent's start at once. The agent
-	// needs a few seconds before it answers; the test waits for it (and
-	// `synhaReachOK` tolerates L not being reachable for a moment).
+	// The README waits until `status` no longer exits with 2 (the agent
+	// answers); `synhaReachOK` also tolerates L not being reachable for a
+	// moment.
 	sn.waitAgent()
 	rr := sn.synhaReachOK("rejoin", "--yes")
 	if !strings.Contains(rr.stdout, "Rejoined as a streaming standby of "+ln.id) {
@@ -1085,11 +1080,9 @@ func (m *migrationRun) manualLeaderUp(ln *node) agent.StatusReport {
 			return true, ""
 		case rep.Node.Role == "standby" && !promoted:
 			promoted = true
-			// README: `../synha promote` is not a bare command here. It asks
-			// to confirm the lag check (--yes, the harness has no terminal)
-			// and, because S's agent is stopped until step 5, to confirm
-			// that the old leader is down (--confirm-old-leader-down). The
-			// README mentions neither question.
+			// The README's non-interactive form: promote asks to confirm the
+			// lag check and, because S's agent is stopped until step 5, that
+			// the old leader is down.
 			pr := ln.synha("promote", "--yes", "--confirm-old-leader-down")
 			if pr.code != 0 {
 				t.Fatalf("%s: `synha promote` failed:\n%s", ln, pr)
@@ -1098,13 +1091,11 @@ func (m *migrationRun) manualLeaderUp(ln *node) agent.StatusReport {
 		case rep.Node.Role == "leader" && !rep.Node.Synapse.Running && !forced && time.Since(started) > 30*time.Second &&
 			rep.Node.Fence.Check == "start" && !rep.Node.Fence.Passed:
 			forced = true
-			// README: step 4 says "The agent starts Synapse", but a manual
-			// leader that restarts while its peer is unreachable keeps
-			// Synapse down until it can confirm that no other node was
-			// promoted (fencing.on_unconfirmed_start: stay-down), and S's
-			// agent is stopped until step 5. If that is what holds L here,
-			// `synha start --force` is the closest correct command: S is
-			// stopped for certain.
+			// The README: a manual leader that restarts while its peer is
+			// unreachable keeps Synapse down until it can confirm that no
+			// other node was promoted (fencing.on_unconfirmed_start:
+			// stay-down), and S's agent is stopped until step 5; then
+			// `synha start --force`, since S is stopped for certain.
 			fr := ln.synha("start", "--force")
 			if fr.code != 0 {
 				t.Fatalf("%s: `synha start --force` failed:\n%s", ln, fr)
@@ -1113,6 +1104,6 @@ func (m *migrationRun) manualLeaderUp(ln *node) agent.StatusReport {
 		}
 		return false, fmt.Sprintf("role %s, Synapse running %v, fence %s %s", rep.Node.Role, rep.Node.Synapse.Running, rep.Node.Fence.Decision, rep.Node.Fence.Reason)
 	})
-	m.reportf("GoingBack: step 4 on %s: `synha promote` needed %v, `synha start --force` needed %v (README says neither)", ln, promoted, forced)
+	m.reportf("GoingBack: step 4 on %s: `synha promote` needed %v, `synha start --force` needed %v", ln, promoted, forced)
 	return last
 }

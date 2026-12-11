@@ -31,7 +31,14 @@
 //     stop made while a token exists does not show that no start comes up
 //     after it), no start is in flight or in doubt, and the record's wait is
 //     over. A record that was given up is never
-//     served under again; serving again takes a new claim.
+//     served under again; serving again takes a new claim. The one
+//     exception: a record that only an operation gave up (GiveUp, and no
+//     explicit no since: Patroni's, the store's lock, a store held as lost)
+//     is served under again when the operation resumes (Resume) and no
+//     release of it is in flight or in doubt, once a read begun after that
+//     shows it. No release of it ever landed, so the store holds it
+//     unreleased: another node's claim over it owes the full wait, as over
+//     any record this node holds.
 //  5. A Synapse found running at process start is kept only if the state
 //     file shows this node's record, confirmed recently enough on the boot
 //     clock (same boot) and on the wall clock that at least StartMargin of
@@ -45,8 +52,15 @@
 //  6. MayRun(now) is the only answer to "may Synapse run".
 //
 // The lease (D20): a record this node holds may be served until
-// confirmed + L - stop budget, on the monotonic and on the wall clock, where
-// confirmed is the start of the last read or write that showed it.
+// confirmed + L - stop budget, on the monotonic, the wall and the boot clock,
+// whichever ends it first, where confirmed is the start of the last read or
+// write that showed it. The monotonic clock stands still while the machine is
+// suspended and the wall clock can step either way; the boot clock counts
+// suspend and is never stepped, so a suspend followed by a backward wall step
+// does not lengthen the lease. Whatever the clocks do, the guard (NeedStop),
+// MayRun, MayStart and a grant's start token (AllowStart) judge one lease the
+// same way: nothing is started, and no token allows a start, after any clock
+// says that lease has ended.
 //
 // The start token (D33): a granted start comes with a token, which the caller
 // writes right before it asks the engine to start Synapse. It allows a start
@@ -218,7 +232,9 @@ const (
 	Rejected
 	// InDoubt: the answer was lost; it may have been written, or be later.
 	InDoubt
-	// NotSent: the write was not sent (the persist before it failed).
+	// NotSent: the write was certainly not applied: it was not sent (the
+	// persist before it failed), or the store refused it before applying it
+	// (etcd's NOSPACE alarm, too many requests: etcdgw.NotApplied).
 	NotSent
 )
 
@@ -419,6 +435,12 @@ type own struct {
 	kept   bool
 	status status
 	why    string
+	// resumable: only an operation gave it up (rule 4's exception); resume:
+	// the operation resumed, and it is served under again once no release
+	// of it is in flight or in doubt; reconfirm: since then it is not served
+	// under before a read begun at or after resumedAt (mono) shows it.
+	resumable, resume, reconfirm bool
+	resumedAt                    time.Duration
 }
 
 // write is a claim or release in flight or in doubt.
@@ -546,6 +568,8 @@ func (s State) WhyNot(now Clock) string {
 		return "this node gave up its leader record: " + m.why
 	case m.status != active:
 		return "this node released its leader record"
+	case m.reconfirm && m.confirmed.Mono < m.resumedAt:
+		return "this node serves again under its leader record once a read shows the record still its own"
 	case s.pgNo:
 		return "Postgres answers that it does not accept writes"
 	case now.Mono < m.wait:
@@ -557,32 +581,67 @@ func (s State) WhyNot(now Clock) string {
 	return ""
 }
 
-func (s State) stopAt(m *own) (time.Duration, time.Time) {
-	life := s.p.Lease - s.p.StopBudget
-	var wall time.Time
-	if !m.confirmed.Wall.IsZero() {
-		wall = m.confirmed.Wall.Round(0).Add(life)
-	}
-	return m.confirmed.Mono + life, wall
+// leaseStop is where a lease stops, on each clock: wall zero, or boot ID "", when
+// the confirmation was not read on that clock.
+type leaseStop struct {
+	mono time.Duration
+	wall time.Time
+	boot Boot
 }
 
-// leaseOver: the lease ends on the monotonic or the wall clock, whichever is
-// first (a suspended machine's monotonic clock stands still).
+func (s State) stopAt(m *own) leaseStop {
+	life := s.p.Lease - s.p.StopBudget
+	st := leaseStop{mono: m.confirmed.Mono + life}
+	if !m.confirmed.Wall.IsZero() {
+		st.wall = m.confirmed.Wall.Round(0).Add(life)
+	}
+	if m.confirmed.Boot.ID != "" {
+		st.boot = Boot{ID: m.confirmed.Boot.ID, Up: m.confirmed.Boot.Up + life}
+	}
+	return st
+}
+
+// left is how much of the lease is left at now: the least on any clock it
+// was confirmed on and now reads (negative once it has ended). A boot clock
+// in another boot than the confirmation's leaves nothing.
+func (st leaseStop) left(now Clock) time.Duration {
+	left := st.mono - now.Mono
+	if !st.wall.IsZero() {
+		left = min(left, st.wall.Sub(now.Wall.Round(0)))
+	}
+	if st.boot.ID != "" && now.Boot.ID != "" {
+		if st.boot.ID != now.Boot.ID {
+			return min(left, 0)
+		}
+		left = min(left, st.boot.Up-now.Boot.Up)
+	}
+	return left
+}
+
+// leaseOver: the lease ends on the monotonic, the wall or the boot clock,
+// whichever is first (a suspended machine's monotonic clock stands still; a
+// wall clock that steps back after that would hide it).
 func (s State) leaseOver(m *own, now Clock) (bool, string) {
-	mono, wall := s.stopAt(m)
+	st := s.stopAt(m)
+	c := m.confirmed
 	switch {
-	case now.Mono >= mono:
+	case now.Mono >= st.mono:
 		return true, fmt.Sprintf("the leader record was last confirmed %s ago, and the serving lease is %s",
-			(now.Mono - m.confirmed.Mono).Round(100*time.Millisecond), s.p.Lease)
-	case !wall.IsZero() && !now.Wall.Round(0).Before(wall):
+			(now.Mono - c.Mono).Round(100*time.Millisecond), s.p.Lease)
+	case !st.wall.IsZero() && !now.Wall.Round(0).Before(st.wall):
 		return true, fmt.Sprintf("the wall clock is %s past the last confirmation of the leader record, and the serving lease is %s",
-			now.Wall.Round(0).Sub(m.confirmed.Wall.Round(0)).Round(100*time.Millisecond), s.p.Lease)
+			now.Wall.Round(0).Sub(c.Wall.Round(0)).Round(100*time.Millisecond), s.p.Lease)
+	case st.boot.ID != "" && now.Boot.ID != "" && st.boot.ID != now.Boot.ID:
+		return true, "the boot clock reads another boot than the last confirmation of the leader record"
+	case st.boot.ID != "" && now.Boot.ID != "" && now.Boot.Up >= st.boot.Up:
+		return true, fmt.Sprintf("the boot clock (which counts suspend) is %s past the last confirmation of the leader record, and the serving lease is %s",
+			(now.Boot.Up - c.Boot.Up).Round(100*time.Millisecond), s.p.Lease)
 	}
 	return false, ""
 }
 
-// MayStart reports whether Synapse may be started at now; StartRequest is
-// what grants a start.
+// MayStart reports whether Synapse may be started at now: whether a
+// StartRequest now would be granted (it is what grants a start).
 func (s State) MayStart(now Clock) bool { return s.startBlocker(now) == "" }
 
 func (s State) startBlocker(now Clock) string {
@@ -590,18 +649,23 @@ func (s State) startBlocker(now Clock) string {
 		return w
 	}
 	m := s.mine
-	mono, wall := s.stopAt(m)
 	switch {
 	case m.kept:
 		return "Synapse was found running at the agent's start; its record is claimed again first"
 	case s.starting:
 		return "a start of Synapse is in flight"
-	case mono-now.Mono < s.p.StartMargin || !wall.IsZero() && wall.Sub(now.Wall.Round(0)) < s.p.StartMargin:
+	case s.stopAt(m).left(now) < s.p.StartMargin:
 		return "the serving lease would end within " + s.p.StartMargin.String()
 	case s.lastAnswer != Yes || now.Mono-s.yesAt > s.p.Fresh:
 		return "the last yes from Patroni is not fresh"
 	case !s.pgYes || now.Mono-s.pgYesAt > s.p.Fresh:
 		return "Postgres's last answer that it accepts writes is not fresh"
+	case s.tok.asked:
+		return "the start token of an earlier start is being deleted"
+	case now.Boot.ID == "":
+		// The token's boot deadline needs it, and the gate refuses a token
+		// without one.
+		return "the boot clock cannot be read"
 	}
 	return ""
 }
@@ -630,11 +694,7 @@ func (s State) Next(now Clock) time.Duration {
 		}
 	}
 	if m := s.mine; m != nil && m.status == active {
-		mono, wall := s.stopAt(m)
-		due(mono)
-		if !wall.IsZero() {
-			due(now.Mono + wall.Sub(now.Wall.Round(0)))
-		}
+		due(now.Mono + s.stopAt(m).left(now))
 		due(m.wait)
 	}
 	if s.tok.valid && s.tok.boot.ID != "" && s.tok.boot.ID == now.Boot.ID {
@@ -708,8 +768,7 @@ func (s State) Status(now Clock) Status {
 		if m.wait > now.Mono {
 			st.WaitLeft = m.wait - now.Mono
 		}
-		mono, _ := s.stopAt(m)
-		st.StopIn, st.ConfirmedAgo = max(mono-now.Mono, 0), now.Mono-m.confirmed.Mono
+		st.StopIn, st.ConfirmedAgo = max(s.stopAt(m).left(now), 0), now.Mono-m.confirmed.Mono
 	}
 	return st
 }
@@ -772,9 +831,12 @@ func Step(s State, now Clock, e Event) (State, []Action) {
 		acts = s.onStartResult(now, e)
 	case GiveUp:
 		s.hold = max(s.hold, e.HoldUntil)
-		acts = s.giveUp(now, e.Why)
+		acts = s.giveUpFor(now, e.Why, true)
 	case Resume:
 		s.hold = 0
+		if m := s.mine; m != nil && m.status == givenUp && m.resumable {
+			m.resume = true
+		}
 	case StoreLost:
 		if s.disk.Lost == "" {
 			s.disk.Lost, s.disk.LostAt = e.Why, now.Wall.Round(0)
@@ -955,14 +1017,29 @@ func (s *State) onRead(now Clock, r Read) []Action {
 	if m := s.mine; m != nil && m.status != gone {
 		switch {
 		case r.Found && r.Valid && r.Rec.Nonce == m.rec.Nonce:
+			known := m.rev
 			m.rev, m.seenAt = max(m.rev, r.Rev), now.Mono
-			if r.Rec.Released {
+			resuming := m.reconfirm && m.confirmed.Mono < m.resumedAt
+			switch {
+			case r.Rec.Released:
 				m.status = released
-			} else if m.status == active && !m.kept && r.At.Mono > m.confirmed.Mono {
+			case m.status != active || m.kept || r.At.Mono <= m.confirmed.Mono:
+				// Not a renewal. A kept record is not renewed (rule 5).
+			case resuming && r.At.Mono < m.resumedAt:
+				// Begun before the resume: it does not serve again under it.
+			case resuming && r.Rev != known:
+				// Rule 4's exception takes the record exactly as this node
+				// knew it: at another revision it was written again.
+				acts = append(acts, s.giveUp(now, fmt.Sprintf("the leader record is at revision %d, not %d as this node knew it", r.Rev, known))...)
+			case resuming && r.Lock != s.p.Node:
+				// Nor without Patroni's lock here (the lock check below gives
+				// it up when the read is the newest).
+			default:
 				// A renewal (D20): the read began before any CAS that could
-				// replace the record. A kept record is not renewed (rule 5).
+				// replace the record. After a resume, the first one began at
+				// or after it, and the lease counts from its start.
 				m.confirmed = r.At
-				if m.confirmed.Mono-s.persistedAt >= s.p.PersistEvery {
+				if m.confirmed.Mono-s.persistedAt >= s.p.PersistEvery || s.disk.Nonce != m.rec.Nonce {
 					acts = append(acts, s.holdDisk(now))
 				}
 			}
@@ -1026,6 +1103,19 @@ func (s State) mayLand(nonce string) bool {
 	return false
 }
 
+// releasing reports whether a release of m is in flight or in doubt.
+func (s State) releasing(m *own) bool {
+	if w := s.inflight; w != nil && w.release && w.rec.Nonce == m.rec.Nonce {
+		return true
+	}
+	for _, w := range s.doubt {
+		if w.release && w.rec.Nonce == m.rec.Nonce {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *State) onWrote(now Clock, e Wrote) []Action {
 	w := s.inflight
 	if w == nil || w.op != e.Op {
@@ -1074,15 +1164,29 @@ func (s *State) onWrote(now Clock, e Wrote) []Action {
 }
 
 // giveUp ends serving under this node's record: it, and any claim of it in
-// flight or in doubt, is never served under again (rule 4).
-func (s *State) giveUp(now Clock, why string) []Action {
+// flight or in doubt, is never served under again (rule 4), unless only an
+// operation gave it up and it resumes (giveUpFor).
+func (s *State) giveUp(now Clock, why string) []Action { return s.giveUpFor(now, why, false) }
+
+// giveUpFor is giveUp; op says that an operation gives it up (GiveUp), which
+// its Resume may undo. Any other give-up is final, also after an
+// operation's.
+func (s *State) giveUpFor(now Clock, why string, op bool) []Action {
 	var acts []Action
-	if m := s.mine; m != nil && m.status == active {
-		m.status, m.why = givenUp, why
-		if s.disk.Epoch != 0 {
-			// On disk first: a restart must not keep a Synapse under it.
-			s.clearHeld()
-			acts = append(acts, Persist{s.disk})
+	if m := s.mine; m != nil {
+		switch m.status {
+		case active:
+			m.status, m.why = givenUp, why
+			m.resumable, m.resume = op && !m.kept, false
+			if s.disk.Epoch != 0 {
+				// On disk first: a restart must not keep a Synapse under it.
+				s.clearHeld()
+				acts = append(acts, Persist{s.disk})
+			}
+		case givenUp:
+			if !op {
+				m.resumable, m.resume = false, false
+			}
 		}
 	}
 	if w := s.inflight; w != nil && !w.release && w.givenUp == "" {
@@ -1109,17 +1213,7 @@ func (s *State) giveUp(now Clock, why string) []Action {
 }
 
 func (s *State) onStartRequest(now Clock) (State, []Action) {
-	why := s.startBlocker(now)
-	switch {
-	case why != "":
-	case s.tok.asked:
-		why = "the start token of an earlier start is being deleted"
-	case now.Boot.ID == "":
-		// The token's boot deadline needs it, and the gate refuses a token
-		// without one.
-		why = "the boot clock cannot be read"
-	}
-	if why != "" {
+	if why := s.startBlocker(now); why != "" {
 		return *s, []Action{RefuseStart{why}}
 	}
 	// Rule 4's "no start in doubt" needs the start on disk before it is
@@ -1128,13 +1222,10 @@ func (s *State) onStartRequest(now Clock) (State, []Action) {
 	s.startOp, s.starting, s.down = s.n, true, false
 	s.startSeq++
 	s.disk.StartInDoubt = true
-	mono, wall := s.stopAt(s.mine)
-	until := mono
-	if !wall.IsZero() {
-		until = min(until, now.Mono+wall.Sub(now.Wall.Round(0)))
-	}
 	// The token allows a start until the lease's stop, whichever clock ends
-	// it first, as wall time: the container has only the wall clock.
+	// it first, as a wall time and as a boot-clock deadline (the container
+	// checks both).
+	until := now.Mono + s.stopAt(s.mine).left(now)
 	notAfter := now.Wall.Round(0).Add(until - now.Mono)
 	bootUntil := Boot{ID: now.Boot.ID, Up: now.Boot.Up + (until - now.Mono)}
 	s.tok = token{live: true, valid: true, gen: s.tok.gen + 1, boot: bootUntil}
@@ -1193,6 +1284,12 @@ func (s *State) decide(now Clock) []Action {
 		// flight is cancelled instead, and its failure leads here.
 		t.asked = true
 		acts = append(acts, DeleteToken{Gen: t.gen})
+	}
+	if m := s.mine; m != nil && m.status == givenUp && m.resume && m.resumable && !s.releasing(m) && s.disk.Lost == "" {
+		// Rule 4's exception: no release of it was ever made that may land.
+		m.status, m.why, m.resume, m.resumable = active, "", false, false
+		m.reconfirm, m.resumedAt = true, now.Mono
+		acts = append(acts, ReadStore{})
 	}
 	if s.disk.StartInDoubt && !s.starting && (!s.tok.valid || !s.tok.dead) {
 		// The start's outcome is known: it succeeded, or its token is gone.

@@ -1185,14 +1185,21 @@ func (c *autoCluster) slowLink() {
 	c.e.logf("etcd endpoint health through the slow link:\n%s", out)
 	hold := 3 * time.Minute
 	var sampled []string
+	slowShown := false
 	for end := t0.Add(hold); time.Now().Before(end); time.Sleep(30 * time.Second) {
 		r, _, err := ld.status()
 		if err != nil {
 			sampled = append(sampled, "status: "+err.Error())
 			continue
 		}
-		sampled = append(sampled, fmt.Sprintf("%s %s healthy=%v quorum %d/%d, lag %d", time.Now().Format("15:04:05"), r.Node.Role,
-			r.Healthy, quorumOf(r).Healthy, quorumOf(r).Total, lagOf(r, sb.id)))
+		reads := "store reads not reported"
+		if r.Auto != nil && r.Auto.StoreReads != nil {
+			sr := r.Auto.StoreReads
+			reads = fmt.Sprintf("store reads %d in a minute, longest %s, %d failed, budget %s, slow %v", sr.Reads, sr.Max, sr.Failed, sr.Budget, sr.Slow)
+			slowShown = slowShown || sr.Slow
+		}
+		sampled = append(sampled, fmt.Sprintf("%s %s healthy=%v quorum %d/%d, lag %d, %s", time.Now().Format("15:04:05"), r.Node.Role,
+			r.Healthy, quorumOf(r).Healthy, quorumOf(r).Total, lagOf(r, sb.id), reads))
 	}
 	term1 := c.raftTerm()
 	ok, failed := c.wl.window(t0, time.Time{})
@@ -1205,8 +1212,8 @@ func (c *autoCluster) slowLink() {
 		t.Errorf("SlowLink: the workload failed with 300ms latency and 5%% loss on the link (%d succeeded):\n%s", ok, describeSends(failed, 20))
 	}
 	c.reportf("SlowLink: %v of 300ms ± 100ms one-way latency and 5%% loss between every pair of sites: %s kept serving at epoch %d, "+
-		"no Synapse restart, no failover; etcd raft term %d -> %d; %d sends, %d failed; leader samples: %s",
-		hold, ld, epoch, term0, term1, ok, len(failed), strings.Join(sampled, "; "))
+		"no Synapse restart, no failover; etcd raft term %d -> %d; %d sends, %d failed; status showed the reads slow: %v; leader samples: %s",
+		hold, ld, epoch, term0, term1, ok, len(failed), slowShown, strings.Join(sampled, "; "))
 
 	// 2 s of latency: recorded, not required to keep serving.
 	c.e.mon.note("SlowLink: 2s latency between the sites")
@@ -1347,8 +1354,15 @@ func (c *autoCluster) wholeEtcdLost() {
 	// that the runbook's first step runs as written.
 	c.e.mon.note("WholeEtcdLost: every etcd member stops and loses its data")
 	t0 := time.Now()
-	for _, n := range c.e.nodes() {
+	// The lease is measured from the moment the second member is down: until
+	// then the cluster has quorum and the leader's reads are answered. (Each
+	// `compose stop etcd` takes about 10 s.)
+	var quorumGone time.Time
+	for i, n := range c.e.nodes() {
 		n.composeMust("stop", svcEtcd)
+		if i == 1 {
+			quorumGone = time.Now()
+		}
 	}
 	for _, n := range c.e.nodes() {
 		c.wipeVolume(n, n.volumeOf(svcEtcd, auto.EtcdDataDir))
@@ -1362,12 +1376,12 @@ func (c *autoCluster) wholeEtcdLost() {
 		ok1, ok2 = ok1 && !synStop.Before(t0), ok2 && !pgStop.Before(t0)
 		return ok1 && ok2, fmt.Sprintf("Synapse down %v, Postgres not writable %v", ok1, ok2)
 	})
-	c.reportf("WholeEtcdLost: etcd stopped and emptied on all three nodes in %v; %s stopped Synapse %s and its Postgres was not "+
-		"writable %s after etcd began to stop (serving lease %v, ttl %v)", gone.Sub(t0).Round(time.Millisecond), ld,
-		since(t0, synStop), since(t0, pgStop), lease, c.ttl)
-	if synStop.Sub(t0) > lease+5*time.Second {
-		t.Errorf("WholeEtcdLost: %s's Synapse ran %v after etcd began to stop, longer than the serving lease %v and 5s for the stops",
-			ld, synStop.Sub(t0).Round(time.Millisecond), lease)
+	c.reportf("WholeEtcdLost: etcd stopped and emptied on all three nodes in %v (quorum lost %s); %s stopped Synapse %s and its "+
+		"Postgres was not writable %s after etcd began to stop (serving lease %v, ttl %v)", gone.Sub(t0).Round(time.Millisecond),
+		since(t0, quorumGone), ld, since(t0, synStop), since(t0, pgStop), lease, c.ttl)
+	if synStop.Sub(quorumGone) > lease+5*time.Second {
+		t.Errorf("WholeEtcdLost: %s's Synapse ran %v after etcd lost quorum, longer than the serving lease %v and 5s for the stops",
+			ld, synStop.Sub(quorumGone).Round(time.Millisecond), lease)
 	}
 	// "Before you start", 1: quorum is lost on every node.
 	for _, n := range c.e.nodes() {
@@ -1821,7 +1835,13 @@ const diskFullSize = "1g"
 // do. The repair frees the space; the node rejoins as a replica. It runs
 // last: a tmpfs volume loses its content when its container stops.
 func (c *autoCluster) leaderDiskFull() {
-	stopConmon := c.watchConmon("LeaderDiskFull")
+	// The standby's Postgres is down inside its running container while
+	// Patroni clones it onto the tmpfs volume (about a minute), and again
+	// after the disk fills while Patroni restarts it: at the monitor's
+	// documented 0.4 helpers a second that is about 50 more than the usual
+	// allowance (first run: +81, rising at 0.47 a second from the start of
+	// the clone, before the fault).
+	stopConmon := c.watchConmonLimit("LeaderDiskFull", conmonGrowthLimit+50)
 	defer stopConmon()
 	small, other := c.leader.peer, c.leader
 	small.waitAutoStandby(time.Minute, c.epoch)

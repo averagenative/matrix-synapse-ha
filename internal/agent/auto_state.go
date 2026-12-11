@@ -77,6 +77,14 @@ type autoStateDisk struct {
 	// older one, lost its data or was restored from an older backup. An
 	// operator's acknowledgement of a restored store starts it again.
 	Seen uint64 `json:"seen_epoch,omitempty"`
+	// SeenRev is the highest revision of the leader record this node has
+	// read in the store it confirmed (auto_store.go, D34): a read begun
+	// after that read ended that shows a lower one means the store went
+	// back (restored from a backup, or it lost writes it had acknowledged),
+	// and compare-and-swaps on the revisions it reuses could land over
+	// records they were not decided on. An operator's acknowledgement
+	// starts it again.
+	SeenRev int64 `json:"seen_revision,omitempty"`
 	// EtcdCluster is the ID of the etcd cluster this node confirmed: learnt
 	// from its first successful read, or set by an operator's
 	// acknowledgement after a restore.
@@ -131,6 +139,12 @@ type autoMode struct {
 	// floor for the auto-mode epoch (a migrated cluster continues above it).
 	manualEpoch uint64
 
+	// reads: how long the reads of the store took lately (auto_budget.go).
+	reads storeLatency
+	// lockLease is the lease of Patroni's lock as the last read showed it
+	// held by this node, for the next read's time-to-live lookup.
+	lockLease atomic.Int64
+
 	mu      sync.Mutex // never held across I/O; taken after Agent.mu, never before
 	patroni PatroniClient
 	etcd    EtcdClient
@@ -178,6 +192,9 @@ type autoMode struct {
 	diskDirty bool
 	// accepting is set while AcceptStore reads the store it acknowledges.
 	accepting bool
+	// seenRevAt is when the read that showed disk.SeenRev ended; zero after
+	// a restart (every read since began after it).
+	seenRevAt time.Time
 }
 
 type handoverState struct {
@@ -260,7 +277,9 @@ func autoLoader(cfg config.Config) func() (PatroniClient, EtcdClient, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		ec := etcdgw.New(cfg.EtcdEndpoints(), rt.TLS, etcdRequestTimeout)
+		// Each attempt on one member may take the whole read budget; reads
+		// overlap their attempts (etcdgw), so a dead member costs a quarter.
+		ec := etcdgw.New(cfg.EtcdEndpoints(), rt.TLS, cfg.StoreReadBudget())
 		if witness {
 			return nil, ec, nil
 		}

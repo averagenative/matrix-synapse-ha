@@ -38,12 +38,14 @@ package agent
 // right before a kill. The watchdog's guard, a goroutine of its own (the
 // lease guard never waits for it), stands in when the tick has had no fresh
 // read for fenceGuardStale (the store is unreadable, or the tick is held up
-// by an operation or a slow step): from fenceGuardRead before rule (b) would
-// act it reads the store itself, at most once a second, and decides on that
-// read, and again when rule (b)'s time comes (a decision on a read that failed
-// just before that time could not act yet). Every one of these reads tries at least two etcd members within its
-// budget (fenceAttempt per member), so one hung member is not taken for an
-// unreadable store. Only when its own read fails does the guard act on the
+// by an operation or a slow step): from the read budget (storeBudget) before
+// rule (b) would act it reads the store itself, at most once a second, each
+// read ending by rule (b)'s time (at least fenceGuardRead), and decides on
+// that read, and again when rule (b)'s time comes (a decision on a read that
+// failed just before that time could not act yet). The client overlaps each
+// read's attempts (etcdgw), so within any of these reads all three members
+// are asked, a hung member is not taken for an unreadable store, and a slow
+// one is not cut short. Only when its own read fails does the guard act on the
 // deadline it last saw, so a stuck tick is never taken for an unreadable
 // store. It does not wait for a check the tick is running.
 //
@@ -170,7 +172,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
 	"github.com/averagenative/matrix-synapse-ha/internal/serve"
 )
@@ -188,20 +189,20 @@ const (
 	fenceProbeTimeout = time.Second
 	fenceExecTimeout  = 3 * time.Second
 	// fenceRereadTimeout bounds the second read of the store before a kill
-	// under rule (b), where the deadline presses; under rule (a) the second
-	// read may try two endpoints (autoStoreTimeout).
+	// under rule (b), where the deadline presses (it must end within
+	// fenceMargin); fenceRereadOther under rule (a), which has no deadline
+	// but should not wait long either: another node holds the lock.
 	fenceRereadTimeout = time.Second
+	fenceRereadOther   = 2 * time.Second
 	// fenceGuardStale is how old the tick's last fresh read must be before
 	// the guard looks at the deadline itself.
 	fenceGuardStale = 2 * time.Second
-	// fenceGuardRead bounds the guard's own read of the store, which it
-	// begins that long before rule (b) would act, so that a read that fails
-	// still leaves the kill on time.
+	// fenceGuardRead is the least time the guard's own read of the store
+	// gets, and the least time between two of them. Its first read begins
+	// the read budget (storeBudget) before rule (b) would act, and each ends
+	// by that time or after fenceGuardRead, whichever is later, so that a
+	// read that fails still leaves the kill on time.
 	fenceGuardRead = time.Second
-	// fenceAttempt bounds one endpoint attempt of those short reads, so that
-	// each tries at least two members (F4 of the third review): one hung
-	// member is not taken for an unreadable store.
-	fenceAttempt = 450 * time.Millisecond
 	// fenceProbeReuse is how long a one-shot probe that found Postgres
 	// unable to accept writes is used again instead of a new exec.
 	fenceProbeReuse = 10 * time.Second
@@ -544,9 +545,9 @@ func (a *Agent) fenceCheck(ctx context.Context, d fenceDecision, from string) fe
 	if ec != nil && !d.stale {
 		timeout := fenceRereadTimeout
 		if d.otherHolds {
-			timeout = autoStoreTimeout
+			timeout = fenceRereadOther
 		}
-		rctx, cancel := context.WithTimeout(etcdgw.WithAttemptTimeout(fctx, fenceAttempt), timeout)
+		rctx, cancel := context.WithTimeout(fctx, timeout)
 		sv := a.readStore(rctx, ec)
 		cancel()
 		if sv.ok() && sv.lockFound && sv.lockHolder == a.cfg.NodeID && (!sv.ttlKnown || sv.ttl > fenceMargin) {
@@ -764,8 +765,9 @@ func (a *Agent) autoFenceRestartPending(ctx context.Context) {
 
 // fenceGuardOnce is the watchdog's guard, a goroutine of its own: when the
 // tick has not read the store lately and this node's lock deadline nears, it
-// reads the store itself (at most once a second, from fenceGuardRead before
-// rule (b) would act) and decides on that read. Only when its own read fails
+// reads the store itself (at most once a second, from the read budget before
+// rule (b) would act, each read ending by then or after fenceGuardRead) and
+// decides on that read. Only when its own read fails
 // does it act on the stale deadline, so a tick that is merely stuck is never
 // taken for an unreadable store (C5). It returns how long until it needs to
 // look again.
@@ -783,7 +785,7 @@ func (a *Agent) fenceGuardOnce(ctx context.Context) time.Duration {
 		return guardPoll
 	}
 	fireAt := f.deadline.Add(-fenceMargin)
-	readAt := fireAt.Add(-fenceGuardRead)
+	readAt := fireAt.Add(-a.storeBudget())
 	if !reached(now, readAt) {
 		return readAt.Sub(now)
 	}
@@ -793,7 +795,7 @@ func (a *Agent) fenceGuardOnce(ctx context.Context) time.Duration {
 	}
 	sv, read := f.guardRead, false
 	if ec != nil && (f.guardEnd.IsZero() || now.Sub(f.guardEnd) >= fenceGuardRead) {
-		rctx, cancel := context.WithTimeout(etcdgw.WithAttemptTimeout(ctx, fenceAttempt), fenceGuardRead)
+		rctx, cancel := context.WithTimeout(ctx, max(fireAt.Sub(now), fenceGuardRead))
 		sv = a.readStore(rctx, ec)
 		cancel()
 		read = true

@@ -80,12 +80,10 @@ func (a *Agent) serveClockAt(t time.Time) serve.Clock {
 
 func (a *Agent) serveClock() serve.Clock { return a.serveClockAt(a.now()) }
 
-// queryClock is now without the boot clock, for queries: whether Synapse may
-// run does not depend on it.
-func (a *Agent) queryClock() serve.Clock {
-	t := a.now()
-	return serve.Clock{Mono: t.Sub(a.am.procStart), Wall: t.Round(0)}
-}
+// queryClock is now, for queries (status, the peer API, the file push). It
+// reads the boot clock like serveClock: the lease ends on it too, so a query
+// without it could call serving what the lease guard stops.
+func (a *Agent) queryClock() serve.Clock { return a.serveClock() }
 
 // monoTime is the machine's monotonic time m as a time of a.now().
 func (a *Agent) monoTime(m time.Duration) time.Time { return a.am.procStart.Add(m) }
@@ -145,7 +143,21 @@ func (a *Agent) serveStep(ctx context.Context, ev serve.Event) {
 }
 
 // serveRun carries out actions in order, feeding their results back.
+//
+// After a write whose answer was lost, the machine reads and, when the read
+// does not show it, writes again (rule 2), which settles the first. Against a
+// store that answers no write, that was a write per round, each a new epoch
+// in doubt, eight a second. So after a second lost write the run reads no
+// more: the machine writes again after the next tick's read.
 func (a *Agent) serveRun(ctx context.Context, acts []serve.Action) {
+	lost := 0
+	write := func(op uint64, rec serve.Record, rev int64, claim bool) serve.Wrote {
+		w := a.serveWrite(ctx, op, rec, rev, claim)
+		if w.Result == serve.InDoubt {
+			lost++
+		}
+		return w
+	}
 	for round := 0; len(acts) > 0 && round < serveRounds; round++ {
 		var next []serve.Action
 		persisted := true
@@ -154,17 +166,20 @@ func (a *Agent) serveRun(ctx context.Context, acts []serve.Action) {
 			case serve.Persist:
 				persisted = a.servePersist() == nil
 			case serve.Claim:
-				next = append(next, a.serveApply(a.serveWrite(ctx, x.Op, x.Record, x.Rev, true))...)
+				next = append(next, a.serveApply(write(x.Op, x.Record, x.Rev, true))...)
 			case serve.Release:
 				// The give-up is on disk before the release (rule 4): it was
 				// written in an earlier step, and is written again here when
 				// that write failed (a no-op when the file is current).
 				w := serve.Wrote{Op: x.Op, Result: serve.NotSent}
 				if persisted && a.servePersist() == nil {
-					w = a.serveWrite(ctx, x.Op, x.Record, x.Rev, false)
+					w = write(x.Op, x.Record, x.Rev, false)
 				}
 				next = append(next, a.serveApply(w)...)
 			case serve.ReadStore:
+				if lost >= 2 {
+					continue
+				}
 				if ec := a.etcdClient(); ec != nil {
 					next = append(next, a.serveApply(a.readEvent(a.readStore(ctx, ec)))...)
 				}
@@ -253,7 +268,7 @@ func (a *Agent) serveWrite(ctx context.Context, op uint64, rec serve.Record, rev
 	}
 	// The write is not cut short by the tick: an answer is worth more than
 	// a doubt.
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoStoreTimeout)
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.storeBudget())
 	ok, h, err := ec.PutIfAt(wctx, key, val, cmps...)
 	cancel()
 	what := "claim of epoch"
@@ -261,6 +276,11 @@ func (a *Agent) serveWrite(ctx context.Context, op uint64, rec serve.Record, rev
 		what = "release of epoch"
 	}
 	switch {
+	case err != nil && etcdgw.NotApplied(err):
+		// etcd refused it (the NOSPACE alarm, say), or it never had a
+		// connection: certainly not applied, so not in doubt (rule 2). It
+		// is tried again after the next read.
+		a.log.Warn("the leader record's "+what+" was not applied; it is tried again after the next read", "epoch", rec.Epoch, "error", err)
 	case err != nil:
 		w.Result = serve.InDoubt
 		a.log.Warn("the answer to the leader record's "+what+" was lost; the record is read again", "epoch", rec.Epoch, "error", err)

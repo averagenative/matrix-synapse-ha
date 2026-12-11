@@ -141,6 +141,19 @@ func (s *script) tick() {
 	s.checkNow()
 }
 
+// next lets one unit pass without settling first: the transitions left in
+// this unit are not taken (time may advance past them).
+func (s *script) next() {
+	s.t.Helper()
+	if !s.calm.advanceOK(s.w) {
+		s.fail("time cannot advance")
+	}
+	s.w = s.w.clone()
+	s.calm.advance(s.w)
+	s.note(fmt.Sprintf("--- T=%d %s", s.w.T, s.md.summary(s.w)))
+	s.checkNow()
+}
+
 // until takes healthy steps, and lets time pass, until cond holds (checked
 // after every step), for at most units units.
 func (s *script) until(what string, units int, cond func(w *world) bool) {
@@ -453,4 +466,229 @@ func TestModelScenarioStaleTokenAfterAWallStep(t *testing.T) {
 		s.fail("a start carried out after a backward wall step brought Synapse up under the old token")
 	}
 	s.settle()
+}
+
+// The pair sweep's trace wall-step + store-restore (split a, wall step
+// first, lock move after one fault; serve.go 0963a334), replayed step by
+// step. a claims epoch 1 over no record and is granted a start; at T=1 its
+// wall clock steps +7, so the lease of its claim (confirmed at T=0) has
+// ended on the wall clock and the guard stops Synapse; the read a's poll
+// sent after the step shows a's record, which renews the lease from that
+// read's start (D20). Then Patroni's lock moves to b and the store is
+// restored to "no record": b, which has never known a record, claims epoch 1
+// with no wait (rule 3, a new cluster), and at T=2 a, which cannot know of
+// the restore, starts Synapse again under its renewed lease. Both run. The
+// overlap is the documented limit of a live restore (D24): a's record was
+// erased while a's lease on it, confirmed before the restore, still ran. The
+// model's excuse first ended when a's Synapse was down with no start pending
+// (at T=2's start), so it reported a's restart within that lease as S1.
+func TestModelScenarioRestartUnderAnErasedRecord(t *testing.T) {
+	for _, restore := range []bool{true, false} {
+		t.Run(fmt.Sprintf("restore %v", restore), func(t *testing.T) {
+			s := newScript(t, scaled, func(md *model) *world { return md.fresh(0) })
+			s.do("b:poll")
+			s.do("b:lin")
+			s.do("b:deliver-r")
+			s.do("b:deliver-p")
+			s.do("b:deliver-o")
+			s.do("a:poll")
+			s.do("a:lin")
+			s.do("a:deliver-r")
+			s.do("a:deliver-p", "a:claim-sent")
+			s.do("a:deliver-o")
+			s.do("a:eval", "a:commit")
+			s.do("a:deliver-w")
+			s.do("a:start-request")
+			s.next()
+			s.do("a:poll", "a:wall-step", "label:steps +7")
+			s.do("a:lin")
+			s.do("label:a: engine: the engine starts the container (op 2)")
+			s.do("a:guard")
+			s.do("a:deliver-r")
+			if a := s.w.n[0]; !a.m.MayRun(s.w.clock(0)) {
+				s.fail("the read sent after the wall step did not renew a's lease: %s", a.m.WhyNot(s.w.clock(0)))
+			}
+			s.do("a:deliver-p")
+			s.do("a:deliver-o")
+			s.do("a:deliver-s")
+			s.do("lock:b")
+			s.do("b:poll")
+			if restore {
+				s.do("a:store-restore")
+			}
+			s.do("b:lin")
+			s.do("b:deliver-r")
+			s.do("b:deliver-p", "b:claim-sent")
+			s.do("b:deliver-o")
+			s.do("b:eval", "b:commit")
+			s.do("b:deliver-w")
+			if !restore {
+				// b's claim over a's unreleased record owes W: b may not run
+				// before a's lease has ended, and a's restart is safe.
+				if b := s.w.n[1]; b.m.MayRun(s.w.clock(1)) {
+					s.fail("b may run right after its claim over a's unreleased record")
+				}
+				s.next()
+				s.do("a:synapse-down")
+				s.do("a:deliver-x")
+				s.do("a:start-request")
+				s.do("a:synapse-up")
+				s.until("a's lease ends", 8, func(w *world) bool { return !w.n[0].up })
+				return
+			}
+			s.do("b:start-request")
+			s.next()
+			s.do("a:synapse-down")
+			s.do("a:deliver-x")
+			s.do("a:start-request")
+			s.do("a:synapse-up")
+			s.do("b:synapse-up")
+			if v, exc := s.md.check(s.w); v != "" || exc != "store-restored" {
+				s.fail("both run at T=%d: violation %q, excuse %q; want the overlap excused as store-restored", s.w.T, v, exc)
+			}
+			// The excuse ends with a's lease on the erased record: a's
+			// Synapse is stopped well before W after the restore.
+			s.until("a's Synapse stops", s.md.W(), func(w *world) bool { return !w.n[0].up })
+		})
+	}
+}
+
+// The pair sweep's trace write-stray + store-restore (K1, G0; serve.go
+// 8699bd6a), replayed step by step. a claims epoch 1 and is granted a
+// start; Patroni's lock moves to b, a's start is cancelled, its token
+// deleted, and a releases its record. b reads the release and claims epoch
+// 2 over it with no wait. Then the store is restored to a's record before
+// the release, and b's claim, not yet evaluated, is left in flight (its
+// answer lost). b reads a's record unreleased and claims epoch 3 over it,
+// which owes W; that claim commits, then the one in flight commits on the
+// revision the restore reused, and b may run under it at once. The world
+// held a's lease as running until W after b's second claim (S2), but a's
+// own release had landed: its Synapse was down, no start of it was in
+// doubt, and it never serves under that record again. Whether the store
+// was restored or not, b's Synapse may run with no overlap.
+func TestModelScenarioClaimOverAnUndoneRelease(t *testing.T) {
+	s := newScript(t, scaled, func(md *model) *world { return md.fresh(0) })
+	s.do("a:poll")
+	s.do("a:lin")
+	s.do("a:deliver-r")
+	s.do("a:deliver-p", "a:claim-sent")
+	s.do("b:poll")
+	s.do("a:eval", "a:commit")
+	s.do("a:deliver-w")
+	s.do("a:start-request")
+	s.do("b:lin")
+	s.do("b:deliver-r")
+	s.do("b:deliver-p")
+	s.do("b:deliver-o")
+	s.do("a:deliver-o")
+	s.do("lock:b")
+	s.next()
+	s.do("a:poll")
+	s.do("a:lin")
+	s.do("a:deliver-r")
+	s.do("a:deliver-p")
+	s.do("a:deliver-s", "a:token-delete", "end:[DeleteToken(gen 1)]")
+	s.do("a:deliver-k")
+	s.do("label:Release(")
+	s.do("a:eval", "a:commit")
+	s.do("a:deliver-w")
+	s.do("b:poll")
+	s.do("b:lin")
+	s.do("b:deliver-r")
+	s.do("b:deliver-p", "b:claim-sent")
+	s.do("b:deliver-o")
+	s.do("a:store-restore")
+	if !s.w.st.undone {
+		s.fail("the restore undid a's release, and the world does not know it")
+	}
+	s.do("b:write-stray")
+	s.next()
+	s.do("b:deliver-w")
+	s.do("b:poll")
+	s.do("b:lin")
+	s.do("b:deliver-r", "b:claim-sent")
+	s.do("b:eval", "b:commit")
+	if s.w.danger[0] > s.w.T {
+		s.fail("b's claim over a's released record left a danger until T=%d", s.w.danger[0])
+	}
+	s.do("b:stray-commit")
+	s.do("b:lin")
+	s.do("b:deliver-r")
+	if b := s.w.n[1]; !b.m.MayRun(s.w.clock(1)) {
+		s.fail("b may not run under its claim that landed: %s", b.m.WhyNot(s.w.clock(1)))
+	}
+	// a never serves under the record it released: every continuation,
+	// with one more fault of any kind, is safe.
+	s.explore(allFaults(), 1, 0, 0, 60*time.Second)
+}
+
+// EtcdNoSpace (degraded run deg5): a switchover gives a's record up and
+// stops Synapse, the store refuses the release (etcd's NOSPACE alarm: not
+// applied), and the switchover aborts and resumes. a serves again under the
+// same record, at the same epoch, once a read begun after the resume shows
+// it (rule 4's exception), and every continuation, with one more fault of
+// any kind and a lock move, is safe.
+func TestModelScenarioResumeAfterARefusedRelease(t *testing.T) {
+	s := newScript(t, scaled, aServing)
+	epoch := s.w.st.rec.Epoch
+	s.do("a:giveup")
+	s.until("a's Synapse stops and its release is sent", 3, func(w *world) bool {
+		return w.n[0].write != nil && w.n[0].write.release && !w.n[0].write.evald
+	})
+	s.do("a:write-refused")
+	s.do("a:deliver-w")
+	s.do("a:resume")
+	if a := s.w.n[0]; a.m.MayRun(s.w.clock(0)) {
+		s.fail("a may run right at the resume, before a read shows its record")
+	}
+	s.until("a may run again", 3, func(w *world) bool { return w.n[0].m.MayRun(w.clock(0)) })
+	if s.w.st.rec.Epoch != epoch || s.w.st.rec.Node != "a" || s.w.st.rec.Released {
+		s.fail("a serves again under %s, not under its record at epoch %d", recStr(s.w.st.rec), epoch)
+	}
+	if envInt("SYNHA_MODEL_SCRIPT_ONLY", 0) == 0 {
+		s.explore(allFaults(), 1, 1, 0, 90*time.Second)
+	}
+}
+
+// The same switchover, but the release's answer is lost (it may land
+// later): the resume does not serve again under the record, and every
+// continuation, with a lock move, is safe (the mutation
+// release-doubt-as-notsent is this, with the doubt taken as not applied).
+func TestModelScenarioResumeWithTheReleaseInDoubt(t *testing.T) {
+	s := newScript(t, scaled, aServing)
+	s.do("a:giveup")
+	s.until("a's Synapse stops and its release is sent", 3, func(w *world) bool {
+		return w.n[0].write != nil && w.n[0].write.release && !w.n[0].write.evald
+	})
+	s.do("a:write-stray")
+	s.until("the lost answer is delivered", 3, func(w *world) bool { return w.n[0].write == nil })
+	s.do("a:resume")
+	if envInt("SYNHA_MODEL_SCRIPT_ONLY", 0) == 0 {
+		s.explore(menu(fReadFail, fWriteLost, fWriteStray, fWriteRefused, fPatNo), 1, 1, 0, 90*time.Second)
+	}
+}
+
+// A suspend of the whole node a, which its monotonic clock does not see,
+// while Patroni's lock moves to b (a's Patroni hangs, answering yes); at the
+// resume a's wall clock steps back as far, and a's read fails. On the
+// monotonic and the wall clock a's lease still runs, while b, after its
+// wait, serves: before the lease ended on the boot clock too (which counts
+// suspend and is never stepped), a's machine let its Synapse run on, past
+// the excuse for a suspended node, and would have granted starts (the
+// mutation lease-no-boot is that machine). Every continuation with another
+// failed read is explored.
+func TestModelScenarioSuspendThenBackwardWallStep(t *testing.T) {
+	s := newScript(t, scaled, aServing)
+	s.tick()
+	s.do("a:suspend", "label:suspended for 9")
+	s.do("lock:b", "a:patroni-hung")
+	for !s.w.live(0) {
+		s.tick()
+	}
+	s.do("a:poll", "a:wall-step", "label:steps -7")
+	s.do("a:read-fail")
+	if a := s.w.n[0]; a.m.MayRun(s.w.clock(0)) {
+		s.fail("a may run after a suspend past its lease: %s", s.md.summary(s.w))
+	}
+	s.explore(menu(fReadFail), 1, 0, 0, 30*time.Second)
 }

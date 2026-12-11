@@ -125,3 +125,12 @@ func TestAutoStatusRendersLeaseAndFencing(t *testing.T) {
 		t.Errorf("wait or release not shown:\n%s", out)
 	}
 }
+
+// The agent's reads of the store in the last minute, against their budget.
+func TestStoreReadsLine(t *testing.T) {
+	got := storeReadsLine(&agent.StoreReadStatus{Budget: "3.5s", Last: "1.2s", Max: "2.1s", Reads: 40, Failed: 1, Slow: true})
+	want := "40 in the last minute, the longest 2.1s, the last 1.2s, 1 FAILED (a read may take 3.5s); SLOW (see warnings)"
+	if got != want {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+}

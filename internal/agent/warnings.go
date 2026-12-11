@@ -59,6 +59,8 @@ const (
 	wAutoStoreLost = "auto.store_lost"
 	// wAutoStoreOther: a member answers for another etcd cluster.
 	wAutoStoreOther = "auto.store_other"
+	// wAutoStoreSlow: reads of the store take half their budget or more.
+	wAutoStoreSlow = "auto.store_slow"
 )
 
 // warnings is the registry that feeds status.

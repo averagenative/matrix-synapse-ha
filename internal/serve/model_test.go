@@ -179,7 +179,8 @@ type mutant struct {
 	kind    string
 	p       serve.Params
 	keep    bool
-	lastRev int64 // the revision the last claim compared
+	lastRev int64  // the revision the last claim compared
+	relOp   uint64 // the op of the last release
 }
 
 func mutation(kind string) func(serve.Params) machine {
@@ -187,6 +188,8 @@ func mutation(kind string) func(serve.Params) machine {
 }
 
 func noWall(c serve.Clock) serve.Clock { c.Wall = time.Time{}; return c }
+
+func noBoot(c serve.Clock) serve.Clock { c.Boot = serve.Boot{}; return c }
 
 func (m mutant) Step(now serve.Clock, e serve.Event) (machine, []serve.Action) {
 	switch m.kind {
@@ -215,16 +218,24 @@ func (m mutant) Step(now serve.Clock, e serve.Event) (machine, []serve.Action) {
 		}
 	case "lease-mono-only":
 		// The lease is kept on the monotonic clock only: the reads and
-		// answers that confirm it carry no wall time.
+		// answers that confirm it carry no wall or boot time.
 		switch v := e.(type) {
 		case serve.Read:
-			v.At = noWall(v.At)
+			v.At = noBoot(noWall(v.At))
 			e = v
 		case serve.Patroni:
-			v.At = noWall(v.At)
+			v.At = noBoot(noWall(v.At))
 			e = v
 		case serve.Postgres:
-			v.At = noWall(v.At)
+			v.At = noBoot(noWall(v.At))
+			e = v
+		}
+	case "lease-no-boot":
+		// The lease is kept on the monotonic and the wall clock, as before
+		// it ended on the boot clock too: the reads that confirm it carry no
+		// boot time.
+		if v, ok := e.(serve.Read); ok {
+			v.At = noBoot(v.At)
 			e = v
 		}
 	case "indoubt-as-rejected":
@@ -245,6 +256,14 @@ func (m mutant) Step(now serve.Clock, e serve.Event) (machine, []serve.Action) {
 			s.TokenGone = true
 			e = s
 		}
+	case "release-doubt-as-notsent":
+		// A release whose answer was lost is taken as certainly not
+		// applied (as a write the store refused): a resume then serves
+		// again under a record whose release may still land.
+		if w, ok := e.(serve.Wrote); ok && w.Result == serve.InDoubt && w.Op == m.relOp {
+			w.Result = serve.NotSent
+			e = w
+		}
 	case "indoubt-as-acked":
 		// A write whose answer was lost is taken as written.
 		if w, ok := e.(serve.Wrote); ok && w.Result == serve.InDoubt {
@@ -258,6 +277,9 @@ func (m mutant) Step(now serve.Clock, e serve.Event) (machine, []serve.Action) {
 	for _, a := range acts {
 		if c, ok := a.(serve.Claim); ok {
 			m.lastRev = c.Rev
+		}
+		if r, ok := a.(serve.Release); ok {
+			m.relOp = r.Op
 		}
 		if _, ok := a.(serve.StopSynapse); ok && m.keep {
 			// Kept, unconditionally: never stopped.
@@ -282,7 +304,7 @@ func (m mutant) WhyNot(now serve.Clock) string {
 	}
 	return m.in.WhyNot(m.q(now))
 }
-func (m mutant) encode(e *enc) { m.in.encode(e); e.bit(m.keep); e.i(m.lastRev) }
+func (m mutant) encode(e *enc) { m.in.encode(e); e.bit(m.keep); e.i(m.lastRev); e.u(m.relOp) }
 
 // TestModelFindsMutations plants one bug at a time and requires the search to
 // find a violation; it is the model's check on itself. Each starts from a
@@ -309,11 +331,11 @@ func TestModelFindsMutations(t *testing.T) {
 // mutationCase is one planted bug: the mutant, a root and a scripted prefix
 // that reach the shape it needs, and the faults searched from there.
 type mutationCase struct {
-	kind   string
-	root   func(md *model) *world
-	prefix func(s *script)
-	faults uint32
-	F, K   int // more of them than the prefix used
+	kind    string
+	root    func(md *model) *world
+	prefix  func(s *script)
+	faults  uint32
+	F, K, G int // more of them than the prefix used
 	// safe: not a bug in this design; the search must find nothing.
 	safe bool
 }
@@ -367,6 +389,33 @@ func mutationCases() []mutationCase {
 			s.do("a:suspend", "label:suspended for 9")
 			s.do("lock:b", "a:patroni-hung")
 		}, faults: menu(fReadFail), F: 2},
+		// A suspend that the monotonic clock does not see, then a backward
+		// wall step at the resume and a read that fails: the monotonic and
+		// the wall clock both leave a's lease running while b, after its
+		// wait, serves (found while triaging the wall-step + store-restore
+		// trace; the lease ends on the boot clock too since).
+		{kind: "lease-no-boot", root: aServing, prefix: func(s *script) {
+			s.tick() // a renews its lease under the mutant
+			s.do("a:suspend", "label:suspended for 9")
+			s.do("lock:b", "a:patroni-hung")
+			for !s.w.live(0) {
+				s.tick()
+			}
+			s.do("a:poll", "a:wall-step", "label:steps -7")
+			s.do("a:read-fail")
+		}, faults: menu(fReadFail), F: 1},
+		// Rule 4's exception (EtcdNoSpace): a switchover's release whose
+		// answer was lost, taken as not applied, lets the resume serve again
+		// under a record whose release lands later.
+		{kind: "release-doubt-as-notsent", root: aServing, prefix: func(s *script) {
+			s.do("a:giveup")
+			s.until("a's release is sent", 3, func(w *world) bool {
+				return w.n[0].write != nil && w.n[0].write.release && !w.n[0].write.evald
+			})
+			s.do("a:write-stray")
+			s.until("the lost answer is delivered", 3, func(w *world) bool { return w.n[0].write == nil })
+			s.do("a:resume")
+		}},
 		{kind: "indoubt-as-acked", root: fresh, prefix: func(s *script) {
 			s.do("a:poll")
 			s.do("a:lin")
@@ -407,8 +456,8 @@ func runMutation(t *testing.T, tc mutationCase, b bounds, workers int, timeout t
 	root := s.w.clone()
 	root.tags, root.viol, root.steps = nil, "", 0
 	cfg := &config{name: "mutation " + tc.kind, b: b, faults: tc.faults, F: root.faults + tc.F, K: root.moves + tc.K,
-		G: root.ops, mk: mutation(tc.kind), first: !tc.safe, liveness: true, tableBits: 23, workers: workers,
-		timeout: timeout, masks: masks()}
+		G: root.ops + tc.G, mk: mutation(tc.kind), first: !tc.safe, liveness: true, tableBits: 23, workers: workers,
+		timeout: timeout, masks: masks(), noSymmetry: envInt("SYNHA_MODEL_NOSYM", 0) != 0}
 	cfg.roots = []*world{root}
 	rep := search(cfg)
 	logReport(t, rep)
@@ -487,5 +536,61 @@ func TestModelRawObservations(t *testing.T) {
 	logReport(t, rep)
 	if len(rep.viol) > 0 {
 		t.Errorf("observations taken during a start break the machine")
+	}
+}
+
+// TestModelMirrorIsTheSwappedEncoding checks the premise of node symmetry:
+// a world reached by a script and the world its mirror image reaches (a and
+// b exchanged, from the mirrored root) encode as each other's swap, at every
+// step. Symmetry merges a world with its mirror; that is sound only when the
+// swapped encoding is the mirror world's own encoding (every name the
+// machine and the world hold is exchanged, and the per-node parts trade
+// places). Steps are tags separated by "|"; "next" lets a unit pass.
+func TestModelMirrorIsTheSwappedEncoding(t *testing.T) {
+	// The store's transitions (a restore) are a world's, tagged with a.
+	mirror := strings.NewReplacer("a:store-restore", "a:store-restore", "a:", "b:", "b:", "a:", "lock:a", "lock:b", "lock:b", "lock:a")
+	scripts := map[string][]string{
+		// The write-stray + store-restore trace (8699bd6a).
+		"claim over an undone release": {
+			"a:poll", "a:lin", "a:deliver-r", "a:deliver-p|a:claim-sent", "b:poll", "a:eval|a:commit", "a:deliver-w",
+			"a:start-request", "b:lin", "b:deliver-r", "b:deliver-p", "b:deliver-o", "a:deliver-o", "lock:b", "next",
+			"a:poll", "a:lin", "a:deliver-r", "a:deliver-p", "a:deliver-s|a:token-delete|end:[DeleteToken(gen 1)]",
+			"a:deliver-k", "label:Release(", "a:eval|a:commit", "a:deliver-w", "b:poll", "b:lin", "b:deliver-r",
+			"b:deliver-p|b:claim-sent", "b:deliver-o", "a:store-restore", "b:write-stray", "next", "b:deliver-w",
+			"b:poll", "b:lin", "b:deliver-r|b:claim-sent", "b:eval|b:commit", "b:stray-commit", "b:lin", "b:deliver-r",
+		},
+		// The wall-step + store-restore trace (0963a334).
+		"restart under an erased record": {
+			"b:poll", "b:lin", "b:deliver-r", "b:deliver-p", "b:deliver-o", "a:poll", "a:lin", "a:deliver-r",
+			"a:deliver-p|a:claim-sent", "a:deliver-o", "a:eval|a:commit", "a:deliver-w", "a:start-request", "next",
+			"a:poll|a:wall-step|label:steps +7", "a:lin", "label:a: engine: the engine starts the container (op 2)",
+			"a:guard", "a:deliver-r", "a:deliver-p", "a:deliver-o", "a:deliver-s", "lock:b", "b:poll", "a:store-restore",
+			"b:lin", "b:deliver-r", "b:deliver-p|b:claim-sent", "b:deliver-o", "b:eval|b:commit", "b:deliver-w",
+			"b:start-request", "next", "a:synapse-down", "a:deliver-x", "a:start-request", "a:synapse-up", "b:synapse-up",
+		},
+	}
+	for name, steps := range scripts {
+		t.Run(name, func(t *testing.T) {
+			s0 := newScript(t, scaled, func(md *model) *world { return md.fresh(0) })
+			s1 := newScript(t, scaled, func(md *model) *world { return md.fresh(1) })
+			s0.expect, s1.expect = "*", "*" // the overlap at the end is excused
+			check := func(after string) {
+				t.Helper()
+				if s0.md.hash(s0.w, true) != s1.md.hash(s1.w, false) || s0.md.hash(s0.w, false) != s1.md.hash(s1.w, true) {
+					t.Fatalf("after %q the mirror world does not encode as the swap:\n  %s\n  %s", after, s0.md.summary(s0.w), s1.md.summary(s1.w))
+				}
+			}
+			check("the root")
+			for _, st := range steps {
+				if st == "next" {
+					s0.next()
+					s1.next()
+				} else {
+					s0.do(strings.Split(st, "|")...)
+					s1.do(strings.Split(mirror.Replace(st), "|")...)
+				}
+				check(st)
+			}
+		})
 	}
 }

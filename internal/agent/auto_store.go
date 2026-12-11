@@ -19,7 +19,14 @@ package agent
 //     skipped, not taken for the store);
 //   - or the store with the same ID holds no leader record, or an older one,
 //     although this node knows that an epoch above it existed in it (Seen):
-//     the data is gone or was restored from an older backup.
+//     the data is gone or was restored from an older backup;
+//   - or a read begun after an earlier read ended shows the leader record at
+//     a lower revision than that one did (SeenRev, D34): the store went back
+//     in time, so its revisions are reused, and a compare-and-swap sent
+//     before (a write whose answer was lost) can land over a record it was
+//     not decided on. A record's revision never goes down otherwise: reads
+//     are linearizable, and deletes, compaction, defragmentation and member
+//     replacement do not lower it.
 //
 // A node that has not yet confirmed a store (first bring-up, an upgraded
 // state file, a migrated node: no ID, nothing seen) learns the ID from its
@@ -116,7 +123,7 @@ func (a *Agent) storeIdentity(sv *storeView, h etcdgw.Header) {
 		return
 	}
 	am.mu.Lock()
-	acc, seen := am.disk.EtcdCluster, am.disk.Seen
+	acc, seen, seenRev, seenRevAt := am.disk.EtcdCluster, am.disk.Seen, am.disk.SeenRev, am.seenRevAt
 	am.mu.Unlock()
 	id := strconv.FormatUint(h.ClusterID, 10)
 	if acc == "" {
@@ -130,15 +137,29 @@ func (a *Agent) storeIdentity(sv *storeView, h etcdgw.Header) {
 		return
 	}
 	switch {
-	case seen == 0:
-	case !sv.recFound:
+	case seen != 0 && !sv.recFound:
 		a.storeLost(fmt.Sprintf("the store holds no leader record, although this node knows that epoch %d existed in it: "+
 			"etcd lost its data, or was restored from an older backup", seen))
 		sv.err = errStoreLost
-	case sv.recErr == nil && sv.rec.Epoch < seen:
+	case seen != 0 && sv.recFound && sv.recErr == nil && sv.rec.Epoch < seen:
 		a.storeLost(fmt.Sprintf("the store's leader record is at epoch %d, although this node knows that epoch %d existed in it: "+
 			"etcd was restored from an older backup", sv.rec.Epoch, seen))
 		sv.err = errStoreLost
+	case sv.recFound && sv.recRev < seenRev && sv.at.After(seenRevAt):
+		// Only a read begun after the one that showed seenRev ended: one
+		// that overlapped it may be from before that revision.
+		a.storeLost(fmt.Sprintf("the store's leader record is at revision %d, although this node read it at revision %d: "+
+			"etcd was restored from a backup or lost writes it had acknowledged, and reuses revisions", sv.recRev, seenRev))
+		sv.err = errStoreLost
+	}
+	if sv.err == nil && sv.recFound && sv.recRev > seenRev {
+		ended := a.now()
+		am.mu.Lock()
+		if sv.recRev > am.disk.SeenRev {
+			am.seenRevAt = ended
+		}
+		am.mu.Unlock()
+		_ = a.autoSave(func(s *autoStateDisk) { s.SeenRev = max(s.SeenRev, sv.recRev) })
 	}
 }
 
@@ -297,7 +318,7 @@ func (a *Agent) AcceptStore(ctx context.Context, req AcceptStoreRequest) (Accept
 		am.mu.Unlock()
 	}()
 	ec.SetCluster(id)
-	rctx, cancel := context.WithTimeout(ctx, autoStoreTimeout)
+	rctx, cancel := context.WithTimeout(ctx, a.storeBudget())
 	kvs, _, err := ec.GetKeysAt(rctx, leaderKey(a.cfg.Auto.Cluster))
 	cancel()
 	if err != nil {
@@ -305,21 +326,27 @@ func (a *Agent) AcceptStore(ctx context.Context, req AcceptStoreRequest) (Accept
 		return res, refuse("etcd cannot be read as cluster %s (%v); nothing was changed", req.ClusterID, err)
 	}
 	var seen uint64
+	var seenRev int64
 	if kv, ok := kvs[leaderKey(a.cfg.Auto.Cluster)]; ok {
+		seenRev = kv.ModRevision
 		if rec, err := parseLeaderRecord(kv.Value); err == nil {
 			seen = rec.Epoch
 		}
 	}
+	readAt := a.now()
 	res.WasLost = a.storeLostWhy()
 	am.mu.Lock()
 	res.PostgresHeldDown = am.disk.PostgresHeldDown
 	am.mu.Unlock()
 	if err := a.autoSave(func(s *autoStateDisk) {
-		s.EtcdCluster, s.Seen, s.PostgresHeldDown = req.ClusterID, seen, false
+		s.EtcdCluster, s.Seen, s.SeenRev, s.PostgresHeldDown = req.ClusterID, seen, seenRev, false
 	}); err != nil {
 		ec.SetCluster(prev)
 		return res, fmt.Errorf("the acknowledgement could not be written to the local state file: %w", err)
 	}
+	am.mu.Lock()
+	am.seenRevAt = readAt
+	am.mu.Unlock()
 	// The machine: no longer lost, the floor raised, and a record known to
 	// have existed (the first claim waits).
 	a.serveStep(ctx, serve.StoreAccepted{Floor: req.EpochFloor})

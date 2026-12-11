@@ -127,8 +127,8 @@ func TestAutoWatchdogReadsTheStoreBeforeAStaleKill(t *testing.T) {
 
 // Rule (b) on time when the store cannot be read (seen in the end-to-end
 // suite, LeaderPaused: the kill came 0.5 s instead of 2 s before the lock's
-// expiry). The guard's own read begins fenceGuardRead before rule (b) acts and
-// fails before then; its evaluation of that failed read must not keep the
+// expiry). The guard's own read begins the read budget before rule (b) acts
+// and fails before then; its evaluation of that failed read must not keep the
 // guard from acting when rule (b)'s time comes.
 func TestAutoWatchdogActsOnTimeAfterItsOwnFailedRead(t *testing.T) {
 	aw := newAutoWorld(t)

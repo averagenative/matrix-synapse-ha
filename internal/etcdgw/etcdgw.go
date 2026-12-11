@@ -8,11 +8,28 @@
 // single conditional transactions. The client does not use authentication,
 // leases or watches.
 //
+// A write that fails after its request may have reached a member is not sent
+// to another one: its outcome is unknown until the key is read again. One
+// that certainly was not applied says so (NotApplied): etcd refused it (the
+// NOSPACE alarm, for one), or no attempt ever had a connection to send it on.
+//
 // Every answer carries the etcd cluster's ID. A client told which cluster it
 // belongs to (SetCluster) does not take an answer from another one: a read
 // tries the next endpoint, and when only other clusters answer it fails with
 // a ClusterMismatchError; a write that another cluster answered fails with
 // one at once, since it may have been applied there.
+//
+// Choosing an endpoint. A request goes first to the endpoint that last
+// answered, then to the others in order, and last to those that failed
+// within endpointCooldown without an answer (refused the connection, hung,
+// cut off) or answered for another cluster, and have not answered since: one
+// member that is down, hung or still starting costs at most one attempt per
+// cooldown, not one per request. Every endpoint is still tried when the others fail. Each attempt
+// is bounded by the client's request timeout (or WithAttemptTimeout's), and
+// the first one also by half of what is left of the caller's deadline, so
+// that a request always reaches a second member within its budget. Reads stay linearizable whatever happens: the client never
+// sets the serializable flag, so a member without a leader answers with an
+// error and the next one is asked.
 package etcdgw
 
 import (
@@ -26,6 +43,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +55,14 @@ import (
 // maxBody bounds how much of a response the client reads.
 const maxBody = 4 << 20
 
+// endpointCooldown is how long an endpoint that failed is tried after the
+// others, unless it answers meanwhile.
+const endpointCooldown = 10 * time.Second
+
+// minAttempt is the least time an attempt gets when the caller's deadline is
+// split between endpoints.
+const minAttempt = 100 * time.Millisecond
+
 // Client talks to an etcd cluster through the v3 JSON gateway.
 type Client struct {
 	endpoints []string
@@ -43,6 +70,10 @@ type Client struct {
 	hc        *http.Client
 	// cur is the index of the endpoint that last worked.
 	cur atomic.Int64
+	// failed[i] is when endpoint i last failed, as nanoseconds since base
+	// plus one; 0 when it has answered since (or never failed).
+	failed []atomic.Int64
+	base   time.Time
 	// cluster is the ID of the cluster whose answers count; 0 for any.
 	cluster atomic.Uint64
 }
@@ -104,7 +135,31 @@ func New(endpoints []string, tlsConfig *tls.Config, timeout time.Duration) *Clie
 		endpoints: eps,
 		timeout:   timeout,
 		hc:        &http.Client{Transport: tr},
+		failed:    make([]atomic.Int64, len(eps)),
+		base:      time.Now(),
 	}
+}
+
+func (c *Client) clock() int64 { return int64(time.Since(c.base)) + 1 }
+
+// order is the order in which a request tries the endpoints: the one that
+// last answered, then the others, then those that failed within
+// endpointCooldown and have not answered since.
+func (c *Client) order() []int {
+	n := len(c.endpoints)
+	start := int(c.cur.Load())
+	now := c.clock()
+	out := make([]int, 0, n)
+	var cooling []int
+	for i := range n {
+		idx := (start + i) % n
+		if f := c.failed[idx].Load(); f != 0 && now-f < int64(endpointCooldown) {
+			cooling = append(cooling, idx)
+			continue
+		}
+		out = append(out, idx)
+	}
+	return append(out, cooling...)
 }
 
 // jint is an int64 that the gateway renders as a JSON string but that also
@@ -181,11 +236,45 @@ func describeBody(b []byte) string {
 type attemptKind int
 
 const (
-	// notSent: the request certainly never reached the server (dial failure).
+	// notSent: the request certainly never reached a server (no connection
+	// was had for it).
 	notSent attemptKind = iota
 	// maybeSent: the request may have reached the server and been applied.
 	maybeSent
+	// refused: etcd answered that it did not carry the request out (HTTP
+	// 4xx: no space, too many requests, a request too large or malformed).
+	refused
 )
+
+// notAppliedError marks an error that proves a write was not applied.
+type notAppliedError struct{ err error }
+
+func (e notAppliedError) Error() string { return e.err.Error() }
+func (e notAppliedError) Unwrap() error { return e.err }
+
+// NotApplied reports whether err, from a write, proves that the write was
+// not applied: etcd answered that it refused it (the NOSPACE alarm, too many
+// requests, a request too large or malformed), or no attempt ever had a
+// connection to send it on. Any other failure may have been applied.
+func NotApplied(err error) bool {
+	var na notAppliedError
+	return errors.As(err, &na)
+}
+
+// MarkNotApplied marks err as the failure of a write known not to have been
+// applied, as NotApplied reports it; for stand-ins of this client.
+func MarkNotApplied(err error) error { return notAppliedError{err} }
+
+// refusal reports whether an HTTP status from the gateway says that etcd
+// did not carry the request out. The gateway answers a gRPC error with a
+// 4xx when the request was rejected before it was applied (InvalidArgument,
+// FailedPrecondition, OutOfRange: 400 or 412; Unauthenticated 401;
+// PermissionDenied 403; NotFound 404; ResourceExhausted, which is NOSPACE and
+// too-many-requests, 429). Canceled (408 or 499) and Aborted or AlreadyExists
+// (409) are not taken as proof.
+func refusal(status int) bool {
+	return status >= 400 && status < 500 && status != http.StatusRequestTimeout && status != http.StatusConflict && status != 499
+}
 
 type attemptKey struct{}
 
@@ -199,19 +288,64 @@ func WithAttemptTimeout(ctx context.Context, d time.Duration) context.Context {
 }
 
 // post sends one POST to one endpoint and returns the body of a 2xx reply.
-// retry reports whether the caller may try another endpoint.
-func (c *Client) post(ctx context.Context, endpoint, path string, body []byte) (resp []byte, retry bool, kind attemptKind, err error) {
+// retry reports whether the caller may try another endpoint. split is set
+// for the first attempt of a request that has other endpoints to try: it
+// must have its connection within half of what is left of the deadline
+// (attemptTimeout), or it is given up as never sent; once connected it has
+// the whole attempt timeout, so that a member that answers slowly is not cut
+// short (a write cut short would be in doubt).
+func (c *Client) post(ctx context.Context, endpoint, path string, body []byte, split bool) (resp []byte, retry bool, kind attemptKind, err error) {
+	var connectBy time.Duration
+	if split {
+		connectBy = c.attemptTimeout(ctx, true)
+	}
+	return c.postWithin(ctx, c.attemptTimeout(ctx, false), connectBy, endpoint, path, body)
+}
+
+// attemptTimeout bounds one attempt: the client's request timeout, or
+// WithAttemptTimeout's when shorter, and, with split, half of what is left
+// of ctx's deadline (at least minAttempt): the time by which the first
+// attempt of a write must have its connection (post), so that one endpoint
+// that cannot be reached never takes the whole budget. Later attempts keep
+// the whole timeout (ctx still bounds them): one member that answers slowly
+// is not cut short because another refused at once.
+func (c *Client) attemptTimeout(ctx context.Context, split bool) time.Duration {
 	timeout := c.timeout
 	if d, ok := ctx.Value(attemptKey{}).(time.Duration); ok && d > 0 && d < timeout {
 		timeout = d
 	}
-	return c.postWithin(ctx, timeout, endpoint, path, body)
+	if dl, ok := ctx.Deadline(); ok && split {
+		if half := max(time.Until(dl)/2, minAttempt); half < timeout {
+			timeout = half
+		}
+	}
+	return timeout
 }
 
-// postWithin is post with its own request timeout.
-func (c *Client) postWithin(ctx context.Context, timeout time.Duration, endpoint, path string, body []byte) (resp []byte, retry bool, kind attemptKind, err error) {
+// postWithin is post with its own request timeout, and, when connectBy is
+// not zero, a time by which it must have its connection.
+func (c *Client) postWithin(ctx context.Context, timeout, connectBy time.Duration, endpoint, path string, body []byte) (resp []byte, retry bool, kind attemptKind, err error) {
 	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	// A request that never had a connection (the dial was refused or timed
+	// out, the TLS handshake hung, the name did not resolve) certainly did
+	// not reach a server, so even a write may go to another endpoint. The
+	// transport reports the connection (GotConn) before it writes a byte of
+	// the request; once it has one, the request may have arrived. (Whether
+	// it was written is no proof: the transport reports that before its
+	// final flush, and writes a large body straight through.)
+	var connected atomic.Bool
+	rctx = httptrace.WithClientTrace(rctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	})
+	if connectBy > 0 && connectBy < timeout {
+		t := time.AfterFunc(connectBy, func() {
+			if !connected.Load() {
+				cancel()
+			}
+		})
+		defer t.Stop()
+	}
 	req, err := http.NewRequestWithContext(rctx, http.MethodPost, endpoint+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, false, notSent, err
@@ -219,8 +353,7 @@ func (c *Client) postWithin(ctx context.Context, timeout time.Duration, endpoint
 	req.Header.Set("Content-Type", "application/json")
 	res, err := c.hc.Do(req)
 	if err != nil {
-		var oe *net.OpError
-		if errors.As(err, &oe) && oe.Op == "dial" {
+		if !connected.Load() {
 			return nil, true, notSent, err
 		}
 		return nil, true, maybeSent, err
@@ -235,36 +368,53 @@ func (c *Client) postWithin(ctx context.Context, timeout time.Duration, endpoint
 		return data, false, notSent, nil
 	case res.StatusCode >= 500:
 		return nil, true, maybeSent, &apiError{res.StatusCode, describeBody(data)}
+	case refusal(res.StatusCode):
+		return nil, false, refused, &apiError{res.StatusCode, describeBody(data)}
 	default:
-		return nil, false, notSent, &apiError{res.StatusCode, describeBody(data)}
+		return nil, false, maybeSent, &apiError{res.StatusCode, describeBody(data)}
 	}
 }
 
-// do posts to the endpoints in order, starting from the one that last worked.
-// If idempotent is false, any failure after the request may have been sent
-// ends the attempt with an unknown-outcome error instead of trying elsewhere.
+// do posts to the endpoints in order (see order), starting from the one that
+// last worked. A read (idempotent) overlaps its attempts (doHedged). A write
+// tries one endpoint at a time, and any failure after the request may have
+// been sent ends it with an unknown-outcome error instead of trying
+// elsewhere. A failure is marked not applied (NotApplied) when no attempt
+// may have been carried out: each one had no connection, or etcd refused it.
 func (c *Client) do(ctx context.Context, path string, body []byte, idempotent bool) ([]byte, error) {
+	if idempotent && len(c.endpoints) > 1 {
+		return c.doHedged(ctx, path, body)
+	}
 	n := len(c.endpoints)
 	if n == 0 {
-		return nil, errors.New("etcd: no endpoints configured")
+		return nil, notAppliedError{errors.New("etcd: no endpoints configured")}
 	}
-	start := int(c.cur.Load())
 	var tried []string
 	var first *ClusterMismatchError
-	for i := 0; i < n; i++ {
-		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("etcd %s: %w (tried: %s)", path, err, strings.Join(tried, "; "))
+	// certain: no attempt so far may have been carried out.
+	certain := true
+	fail := func(err error) error {
+		if certain {
+			return notAppliedError{err}
 		}
-		idx := (start + i) % n
+		return err
+	}
+	for i, idx := range c.order() {
+		if err := ctx.Err(); err != nil {
+			return nil, fail(fmt.Errorf("etcd %s: %w (tried: %s)", path, err, strings.Join(tried, "; ")))
+		}
 		ep := c.endpoints[idx]
-		resp, retry, kind, err := c.post(ctx, ep, path, body)
+		resp, retry, kind, err := c.post(ctx, ep, path, body, i == 0 && n > 1)
 		if err == nil {
 			want := c.cluster.Load()
 			got := parseHeader(resp).ClusterID
 			if want == 0 || got == want {
 				c.cur.Store(int64(idx))
+				c.failed[idx].Store(0)
 				return resp, nil
 			}
+			c.failed[idx].Store(c.clock())
+			certain = false
 			mismatch := &ClusterMismatchError{Endpoint: ep, Want: want, Got: got}
 			if !idempotent {
 				return nil, fmt.Errorf("etcd %s: %w; the write may have been applied in that cluster", path, mismatch)
@@ -275,8 +425,18 @@ func (c *Client) do(ctx context.Context, path string, body []byte, idempotent bo
 			tried = append(tried, mismatch.Error())
 			continue
 		}
+		if kind == maybeSent {
+			certain = false
+		}
 		if !retry {
-			return nil, fmt.Errorf("etcd %s via %s: %w", path, ep, err)
+			return nil, fail(fmt.Errorf("etcd %s via %s: %w", path, ep, err))
+		}
+		var ae *apiError
+		if ctx.Err() == nil && !errors.As(err, &ae) {
+			// No answer at all (refused, hung, cut off), and not for the
+			// caller's deadline: the next requests try it last. A member
+			// that answers 5xx (no leader yet, say) costs only a round trip.
+			c.failed[idx].Store(c.clock())
 		}
 		if !idempotent && kind == maybeSent {
 			return nil, fmt.Errorf("etcd %s via %s: outcome unknown, the write may or may not have been applied (re-read the key): %w", path, ep, err)
@@ -286,7 +446,125 @@ func (c *Client) do(ctx context.Context, path string, body []byte, idempotent bo
 	if first != nil {
 		return nil, fmt.Errorf("etcd %s: no endpoint answered for etcd cluster %d (%s): %w", path, first.Want, strings.Join(tried, "; "), first)
 	}
-	return nil, fmt.Errorf("etcd %s: all %d endpoints failed: %s", path, n, strings.Join(tried, "; "))
+	return nil, fail(fmt.Errorf("etcd %s: all %d endpoints failed: %s", path, n, strings.Join(tried, "; ")))
+}
+
+// hedgeDelay is how long a read waits for an answer from one member before it
+// asks the next one too: a quarter of the attempt timeout, or of what is left
+// of the caller's deadline when that is shorter, and at least minAttempt.
+// With three members all are asked within half the budget, and the one asked
+// last still has the other half to answer.
+func (c *Client) hedgeDelay(ctx context.Context) time.Duration {
+	d := c.attemptTimeout(ctx, false)
+	if dl, ok := ctx.Deadline(); ok {
+		d = min(d, time.Until(dl))
+	}
+	return max(d/4, minAttempt)
+}
+
+// attemptResult is one attempt of a hedged read.
+type attemptResult struct {
+	idx   int
+	resp  []byte
+	retry bool
+	err   error
+}
+
+// doHedged is do for a read. It asks the members in order (see order), and
+// asks the next one as well when the ones asked so far have not answered
+// within hedgeDelay, or at once when one fails; it never abandons an attempt
+// that is still waiting, so a member that answers slowly is not cut short
+// because another is asked, and one that is dead or hangs costs at most
+// hedgeDelay. The first answer wins; the others are cancelled, and a member
+// asked earlier than the winner that had not answered yet counts as failed
+// (it is asked after the others for endpointCooldown). A refusal (HTTP 4xx)
+// is an answer too. Reads are linearizable whichever member answers: the
+// client never sets the serializable flag.
+func (c *Client) doHedged(ctx context.Context, path string, body []byte) ([]byte, error) {
+	order := c.order()
+	actx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan attemptResult, len(order))
+	timeout := c.attemptTimeout(ctx, false)
+	next := 0
+	// waiting: the members asked whose answer has not come in, in the order
+	// they were asked.
+	var waiting []int
+	start := func() {
+		idx := order[next]
+		next++
+		waiting = append(waiting, idx)
+		go func() {
+			resp, retry, _, err := c.postWithin(actx, timeout, 0, c.endpoints[idx], path, body)
+			results <- attemptResult{idx: idx, resp: resp, retry: retry, err: err}
+		}()
+	}
+	start()
+	pending := 1
+	hedge := time.NewTimer(c.hedgeDelay(ctx))
+	defer hedge.Stop()
+	var tried []string
+	var first *ClusterMismatchError
+	for pending > 0 {
+		select {
+		case <-hedge.C:
+			if next < len(order) {
+				start()
+				pending++
+				hedge.Reset(c.hedgeDelay(ctx))
+			}
+			continue
+		case r := <-results:
+			pending--
+			ep := c.endpoints[r.idx]
+			pos := slices.Index(waiting, r.idx)
+			earlier := slices.Clone(waiting[:pos])
+			waiting = slices.Delete(waiting, pos, pos+1)
+			switch {
+			case r.err == nil:
+				want, got := c.cluster.Load(), parseHeader(r.resp).ClusterID
+				if want == 0 || got == want {
+					c.cur.Store(int64(r.idx))
+					c.failed[r.idx].Store(0)
+					for _, idx := range earlier {
+						// Asked before the winner, and still silent.
+						c.failed[idx].Store(c.clock())
+					}
+					return r.resp, nil
+				}
+				c.failed[r.idx].Store(c.clock())
+				mismatch := &ClusterMismatchError{Endpoint: ep, Want: want, Got: got}
+				if first == nil {
+					first = mismatch
+				}
+				tried = append(tried, mismatch.Error())
+			case !r.retry:
+				return nil, fmt.Errorf("etcd %s via %s: %w", path, ep, r.err)
+			default:
+				var ae *apiError
+				if ctx.Err() == nil && !errors.As(r.err, &ae) {
+					// No answer at all (refused, hung, cut off), and not for
+					// the caller's deadline: the next requests ask it last.
+					c.failed[r.idx].Store(c.clock())
+				}
+				tried = append(tried, fmt.Sprintf("%s: %v", ep, r.err))
+			}
+			// That attempt is over without an answer that counts: the next
+			// member is asked at once.
+			if next < len(order) && ctx.Err() == nil {
+				start()
+				pending++
+				hedge.Reset(c.hedgeDelay(ctx))
+			}
+		}
+	}
+	if first != nil {
+		return nil, fmt.Errorf("etcd %s: no endpoint answered for etcd cluster %d (%s): %w", path, first.Want, strings.Join(tried, "; "), first)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("etcd %s: %w (tried: %s)", path, err, strings.Join(tried, "; "))
+	}
+	return nil, fmt.Errorf("etcd %s: all %d endpoints failed: %s", path, len(order), strings.Join(tried, "; "))
 }
 
 func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
@@ -595,6 +873,10 @@ func (c *Client) Status(ctx context.Context) []EndpointStatus {
 		go func() {
 			defer wg.Done()
 			out[i] = c.status(ctx, ep)
+			if !out[i].Reachable && ctx.Err() == nil {
+				// Requests try it last for a while (see order).
+				c.failed[i].Store(c.clock())
+			}
 		}()
 	}
 	wg.Wait()
@@ -612,7 +894,7 @@ const statusProbeTimeout = 4 * time.Second
 
 func (c *Client) status(ctx context.Context, ep string) EndpointStatus {
 	st := EndpointStatus{Endpoint: ep}
-	data, _, _, err := c.postWithin(ctx, max(c.timeout, statusProbeTimeout), ep, "/v3/maintenance/status", []byte("{}"))
+	data, _, _, err := c.postWithin(ctx, max(c.timeout, statusProbeTimeout), 0, ep, "/v3/maintenance/status", []byte("{}"))
 	if err != nil {
 		st.Err = err.Error()
 		return st

@@ -16,8 +16,8 @@ package serve_test
 // checks are written so that those steps are invisible to them: S2 and S3
 // look at the agent's own machine only against facts that its own store
 // writes change (and those disable the reduction), and S1's excuses are
-// world facts that change only at unit boundaries, restarts and engine
-// events, never in an agent's own steps. Further, a world and its mirror
+// world facts that change only at unit boundaries, restarts, engine events
+// and store restores, never in an agent's own steps. Further, a world and its mirror
 // image (a and b exchanged) are one state, and the machine's reasons in words
 // are encoded only as empty or not (model_world_test.go).
 //
@@ -501,6 +501,20 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 				t.logf("the store has not evaluated %s yet; its answer is lost", recStr(x.rec))
 				md.emit(out, t, "store")
 			}
+			if md.canOn(w, fWriteRefused, i) {
+				// The store refuses it before or at its apply, on every
+				// member alike (etcdgw.NotApplied): nothing is written, and
+				// the agent reports it as not sent.
+				t := md.newX(w, i, lab)
+				md.faulted(t, fWriteRefused)
+				nn := &t.w.n[i]
+				x := nn.write
+				x.evald = true
+				nn.inbox = append(nn.inbox, item{evs: []serve.Event{serve.Wrote{Op: x.op, Result: serve.NotSent}}, due: w.T, kind: 'w',
+					sent: x.sent, claim: !x.release})
+				t.logf("the store refuses %s (not applied: no space); its answer is NotSent", recStr(x.rec))
+				md.emit(out, t, "store")
+			}
 			if md.canOn(w, fWriteRejOK, i) {
 				probe := w.clone()
 				if md.commit(probe, i, wr.release, wr.rec, wr.rev) {
@@ -596,13 +610,19 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 		md.faulted(t, fRestore)
 		st := &t.w.st
 		if st.found && !st.rec.Released {
-			t.w.n[nodeIndex(st.rec.Node)].erased = true
+			n := &t.w.n[nodeIndex(st.rec.Node)]
+			n.erasedTo = max(n.erasedTo, w.T+md.W())
 		}
+		// When the last commit released the record the store goes back to,
+		// the restore undoes that release in the store only: its holder
+		// stopped serving under the record when it released it.
+		st.undone = st.prevUndone || st.found && st.rec.Released && st.prevFound && !st.prevRec.Released &&
+			st.rec.Node == st.prevRec.Node && st.rec.Epoch == st.prevRec.Epoch && st.rec.Nonce == st.prevRec.Nonce
 		st.found, st.rec, st.rev, st.next = st.prevFound, st.prevRec, st.prevRev, st.prevRev+1
 		if !st.found {
 			st.rev = 0
 		}
-		st.hasPrev, st.restored, st.sinceRestore = false, true, false
+		st.hasPrev, st.restored, st.sinceRestore, st.prevUndone = false, true, false, false
 		// Writes the old store had not yet committed die with it.
 		t.w.strays = nil
 		t.logf("env: the store is restored to its previous record")
@@ -695,6 +715,9 @@ func (md *model) engine(w *world, i int, lab bool, out *[]succ) {
 			if nn.missed && w.T <= nn.deadEnd {
 				nn.deadEnd = max(nn.deadEnd, again)
 			}
+			if w.T < nn.erasedTo {
+				nn.erasedTo = max(nn.erasedTo, again+1)
+			}
 			md.emit(out, t, "engine")
 		}
 	}
@@ -746,20 +769,27 @@ func (md *model) eval(t *x, due int, lost, rejOK bool) {
 //	dead-or-frozen-past-lease  its agent was dead, frozen or suspended past its lease's stop point
 //	                           with Synapse up or a start pending (D20: a frozen agent stops nothing),
 //	                           until one tick and a stop after it came back
-//	store-restored             a restore of the store erased its unreleased record, which a node that
-//	                           never saw it cannot tell (D24), until it is down with no start pending
+//	store-restored             a restore of the store erased its unreleased record R, which a node that
+//	                           never saw it cannot tell (D24): until W after the restore. Its agent, which
+//	                           cannot know of the restore before its next read, serves and starts
+//	                           Synapse under R's lease, confirmed by a read or claim that began before
+//	                           the restore, as it would without one (found by the pair sweep, wall-step
+//	                           + store-restore: an excuse that ended when Synapse was down with no start
+//	                           pending missed a restart under that lease); the lease ends by L - SB after
+//	                           the restore and the stop follows within St, so W, the bound D20 gives the
+//	                           holder of a record a claim replaced (danger), covers it
 //
 // A failed stop extends an excuse by one more try. Excuses are world facts
-// that change only at unit boundaries, restarts and engine events, never in
-// an agent's own steps (see the reduction). An excuse does not ask the
-// machine: a Synapse that its machine says may run, overlapping an excused
-// one, is not reported while the excuse lasts.
+// that change only at unit boundaries, restarts, engine events and store
+// restores, never in an agent's own steps (see the reduction). An excuse
+// does not ask the machine: a Synapse that its machine says may run,
+// overlapping an excused one, is not reported while the excuse lasts.
 func (md *model) excuse(w *world, i int) string {
 	n := &w.n[i]
 	switch {
 	case n.missed && w.T <= n.deadEnd:
 		return "dead-or-frozen-past-lease"
-	case n.erased:
+	case w.T < n.erasedTo:
 		return "store-restored"
 	}
 	return ""

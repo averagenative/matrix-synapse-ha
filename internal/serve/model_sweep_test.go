@@ -27,13 +27,28 @@ package serve_test
 //  3. with the shorter horizon of bounds.shortHorizon, when neither kind is
 //     a wall-clock step (exact by the argument there, cross-checked by
 //     TestModelHorizonCrossCheck);
-//  4. by how many faults have struck when Patroni's lock moves (0, 1, 2).
+//  4. by how many faults have struck when Patroni's lock moves (0, 1, 2);
+//  5. with the horizon one wall step needs (sweepWallH, 12), when one kind
+//     is a wall-clock step and the other is not (exact by bounds.wallHorizon
+//     and bounds.shortHorizon, checked by TestModelWallHorizon and
+//     cross-checked by TestModelWallHorizonCrossCheck);
+//  6. by the unit the first fault strikes in: one job for each of the
+//     units 0 to timeUnits-1, and one for the rest; a job for the rest that
+//     does not complete is split again the same way from its first unit,
+//     while that is below timeUnitsMax;
+//  7. under a first-fault window that cannot be split further, by the unit
+//     the second fault strikes in, the same way, from the window's first
+//     unit.
+//
+// Levels 6 and 7 cost no memory and are exact: model_split_test.go says why,
+// and TestModelSplitCrossCheck checks it.
 //
 // A pair is covered when its job completes or every job it was refined into
 // is covered. <dir>/coverage-K<m>G<o>-<hash>.txt says which pairs are, by
 // what. When every pair of the dangerous kinds has a result (refinements
-// included) it writes <dir>/milestone-dangerous-K<m>G<o>, and when every
-// pair has, <dir>/done-K<m>G<o>.
+// included, none deferred: SYNHA_MODEL_SWEEP_LEVELS) it writes
+// <dir>/milestone-dangerous-K<m>G<o>, and when every pair has,
+// <dir>/done-K<m>G<o>.
 //
 //	SYNHA_MODEL_SWEEP_MOVES, _OPS     lock moves and operator commands per pair (default 1, 0)
 //	SYNHA_MODEL_SWEEP_SET             "dangerous": only the pairs of the dangerous kinds; "with:k1,k2": only
@@ -45,6 +60,11 @@ package serve_test
 //	SYNHA_MODEL_SWEEP_SCHEDULE        1: workers by the local clock instead (sweepWorkers)
 //	SYNHA_MODEL_SWEEP_MAX             stop after this many jobs (default all)
 //	SYNHA_MODEL_SWEEP_STOP            1: stop after a job that found a violation, and at the milestone
+//	SYNHA_MODEL_SWEEP_LEVELS          refine no further than this level (default and at most sweepLevels:
+//	                                  all); a pass run with fewer can be run again with more, and only the
+//	                                  new refinements run. Until then the jobs left open only for want of
+//	                                  those levels are DEFERRED: never covered, and the pass ends with
+//	                                  "deferred past level" instead of "every pair and refinement"
 //	SYNHA_MODEL_SWEEP_FIRST           fault kinds whose pairs run first (comma separated)
 //	SYNHA_MODEL_SWEEP_DEFER           fault kinds whose pairs run last
 //	SYNHA_MODEL_SWEEP_PAUSE           a pause file: while it exists no job starts, and a job running when
@@ -175,6 +195,7 @@ func TestModelSweep(t *testing.T) {
 	bits := min(max(envInt("SYNHA_MODEL_SWEEP_BITS", 27), 16), 28)
 	workers := envInt("SYNHA_MODEL_SWEEP_WORKERS", 8)
 	pause := os.Getenv("SYNHA_MODEL_SWEEP_PAUSE")
+	maxLevel := min(max(envInt("SYNHA_MODEL_SWEEP_LEVELS", sweepLevels), 0), sweepLevels)
 	key := func(p [2]fault) string { return fmt.Sprintf("%s/K%d/G%d", pairName(p), moves, ops) }
 
 	recs := sweepResults(t, results)
@@ -296,7 +317,7 @@ func TestModelSweep(t *testing.T) {
 			var next []sweepJob
 			for _, j := range frontier {
 				if incomplete(j) {
-					next = append(next, refine(j, moves)...)
+					next = append(next, refine(j, moves, maxLevel)...)
 				}
 			}
 			frontier = next
@@ -311,6 +332,23 @@ func TestModelSweep(t *testing.T) {
 		}
 		return true
 	}
+	// deferred counts the jobs of the pairs ps left open only for want of the
+	// levels past maxLevel, and the refinements of theirs this pass does not
+	// make.
+	deferred := func(ps [][2]fault) (int, int) {
+		n, kids := 0, 0
+		for _, l := range levels(ps) {
+			for _, j := range l {
+				if r := recs[j.key]; r.hash == hash && r.status != "complete" && len(refine(j, moves, maxLevel)) == 0 {
+					if k := len(refine(j, moves, sweepLevels)); k > 0 {
+						n, kids = n+1, kids+k
+					}
+				}
+			}
+		}
+		return n, kids
+	}
+	noneDeferred := func(ps [][2]fault) bool { n, _ := deferred(ps); return n == 0 }
 	var dangerous [][2]fault
 	for _, p := range all {
 		if danger(p) {
@@ -325,13 +363,14 @@ func TestModelSweep(t *testing.T) {
 				break
 			}
 			if !run(lv[depth]) {
-				writeCoverage(t, dir, pass, hash, all, recs, moves, key)
+				writeCoverage(t, dir, pass, hash, all, recs, moves, maxLevel, key)
 				return
 			}
 		}
-		writeCoverage(t, dir, pass, hash, all, recs, moves, key)
+		writeCoverage(t, dir, pass, hash, all, recs, moves, maxLevel, key)
 		marker := filepath.Join(dir, "milestone-dangerous-"+pass)
-		if b, _ := os.ReadFile(marker); len(dangerous) > 0 && strings.TrimSpace(string(b)) != hash && recorded(dangerous) {
+		if b, _ := os.ReadFile(marker); len(dangerous) > 0 && strings.TrimSpace(string(b)) != hash && recorded(dangerous) &&
+			noneDeferred(dangerous) {
 			_ = os.WriteFile(marker, []byte(hash+"\n"), 0o644)
 			t.Logf("milestone: every pair of the dangerous kinds (and its refinements) has a result for serve.go %s", hash)
 			if envInt("SYNHA_MODEL_SWEEP_STOP", 0) != 0 {
@@ -340,54 +379,74 @@ func TestModelSweep(t *testing.T) {
 		}
 	}
 	if serveHash(t) == hash && recorded(all) {
+		if n, kids := deferred(all); n > 0 {
+			// Not done: the driver runs these pairs again with more levels.
+			t.Logf("every pair and refinement to level %d has a result for serve.go %s; %d jobs deferred past level %d "+
+				"(%d refinements not run; DEFERRED in coverage-%s-%s.txt)", maxLevel, hash, n, maxLevel, kids, pass, hash)
+			return
+		}
 		_ = os.WriteFile(filepath.Join(dir, "done-"+pass), []byte(hash+"\n"), 0o644)
 		t.Logf("every pair and refinement has a result for serve.go %s", hash)
 	}
 }
 
-// coverage says how pair p is covered: "complete" when its job or every job
-// it was refined into completed (recursively), with how; else which jobs
-// are still open.
-func coverage(j sweepJob, recs map[string]sweepRecord, hash string, moves int) (bool, []string) {
+// A pair's coverage: covered (its job, or every job it was refined into,
+// recursively, completed); deferred (not covered, and every job left open is
+// open only because the pass stops short of the levels that would split it:
+// sweepDeferred); or open.
+const (
+	sweepCovered = iota
+	sweepDeferred
+	sweepOpen
+)
+
+var sweepCoverage = [...]string{"COVERED", "DEFERRED", "open"}
+
+// coverage says how pair p is covered (sweepCovered, ...), with how: the jobs
+// that completed, and those still open or deferred.
+func coverage(j sweepJob, recs map[string]sweepRecord, hash string, moves, maxLevel int) (int, []string) {
 	r, ok := recs[j.key]
 	switch {
 	case !ok || r.hash != hash:
-		return false, []string{j.key + " (not run)"}
+		return sweepOpen, []string{j.key + " (not run)"}
 	case r.status == "complete":
-		return true, []string{j.key}
+		return sweepCovered, []string{j.key}
 	}
-	kids := refine(j, moves)
+	kids := refine(j, moves, maxLevel)
 	if len(kids) == 0 {
-		return false, []string{j.key + " (INCOMPLETE, nothing left to split)"}
+		if maxLevel < sweepLevels && len(refine(j, moves, sweepLevels)) > 0 {
+			return sweepDeferred, []string{j.key + fmt.Sprintf(" (DEFERRED: INCOMPLETE, its refinements past level %d not in this pass)", maxLevel)}
+		}
+		return sweepOpen, []string{j.key + " (INCOMPLETE, nothing left to split)"}
 	}
-	done := true
+	st := sweepCovered
 	var how []string
 	for _, k := range kids {
-		d, h := coverage(k, recs, hash, moves)
-		done = done && d
+		s, h := coverage(k, recs, hash, moves, maxLevel)
+		st = max(st, s)
 		how = append(how, h...)
 	}
-	return done, how
+	return st, how
 }
 
 // writeCoverage writes <dir>/coverage-<pass>-<hash>.txt: each pair, covered
 // or not, and the jobs that make it so.
-func writeCoverage(t *testing.T, dir, pass, hash string, ps [][2]fault, recs map[string]sweepRecord, moves int,
+func writeCoverage(t *testing.T, dir, pass, hash string, ps [][2]fault, recs map[string]sweepRecord, moves, maxLevel int,
 	key func([2]fault) string) {
 	t.Helper()
 	var b strings.Builder
-	n := 0
+	var n [len(sweepCoverage)]int
 	for _, p := range ps {
-		done, how := coverage(pairJob(p, key(p)), recs, hash, moves)
-		st := "open"
-		if done {
-			st = "COVERED"
-			n++
-		}
-		fmt.Fprintf(&b, "%s\t%s\t%s\n", key(p), st, strings.Join(how, " "))
+		st, how := coverage(pairJob(p, key(p)), recs, hash, moves, maxLevel)
+		n[st]++
+		fmt.Fprintf(&b, "%s\t%s\t%s\n", key(p), sweepCoverage[st], strings.Join(how, " "))
 	}
 	head := fmt.Sprintf("# serve.go %s, pass %s: %d of %d pairs covered (exhaustive, under the reductions recorded in results.tsv)\n",
-		hash, pass, n, len(ps))
+		hash, pass, n[sweepCovered], len(ps))
+	if n[sweepDeferred] > 0 {
+		head += fmt.Sprintf("# %d pairs DEFERRED: not covered; refined only to level %d in this pass (SYNHA_MODEL_SWEEP_LEVELS)\n",
+			n[sweepDeferred], maxLevel)
+	}
 	_ = os.WriteFile(filepath.Join(dir, "coverage-"+pass+"-"+hash+".txt"), []byte(head+b.String()), 0o644)
 }
 
@@ -399,8 +458,20 @@ type sweepJob struct {
 	level    int
 	nodeCaps *[nFaults][2]uint8
 	after    *[nFaults]int8
-	h        int  // the encoding's horizon, 0: the bounds'
-	moveAt   *int // the lock-move position split
+	h        int      // the encoding's horizon, 0: the bounds'
+	moveAt   *int     // the lock-move position split
+	wins     []window // the time splits (levels 6 and 7), one window per base
+}
+
+// win is the job's time window for the fault that makes the count base+1,
+// nil none.
+func (j sweepJob) win(base int) *window {
+	for i := range j.wins {
+		if j.wins[i].base == base {
+			return &j.wins[i]
+		}
+	}
+	return nil
 }
 
 func pairJob(p [2]fault, key string) sweepJob { return sweepJob{key: key, pair: p} }
@@ -408,27 +479,85 @@ func pairJob(p [2]fault, key string) sweepJob { return sweepJob{key: key, pair: 
 // nodeBound: a fault of kind f strikes one node (a store restore does not).
 func nodeBound(f fault) bool { return f != fRestore }
 
+// The time splits (levels 6 and 7): timeUnits jobs of one unit each, then
+// one for the rest, split again the same way while its first unit is below
+// timeUnitsMax (the searches of the sweep reach units up to about 64).
+const (
+	timeUnits    = 16
+	timeUnitsMax = 64
+)
+
+// The refinement levels (refine), and their number.
+const (
+	levelNode = 1 + iota
+	levelOrder
+	levelShortH
+	levelMove
+	levelWallH
+	levelFirstAt
+	levelSecondAt
+	sweepLevels = levelSecondAt
+)
+
+// sweepWallH is the horizon of the wall horizon level: what the other clocks
+// need (shortHorizon, 11) and what one wall step needs (wallHorizon(1),
+// L - SB + 7 = 12): 12 for the scaled bounds.
+var sweepWallH = max(scaled.shortHorizon(), scaled.wallHorizon(1))
+
 // refine is what a job that did not complete is split into: the first step
-// past its level that applies.
-func refine(j sweepJob, moves int) []sweepJob {
-	for lvl := j.level + 1; lvl <= 4; lvl++ {
+// past its level, up to maxLevel, that applies (a time split's job for the
+// rest can be split again at its own level).
+func refine(j sweepJob, moves, maxLevel int) []sweepJob {
+	from := j.level + 1
+	if j.level >= levelFirstAt {
+		from = j.level
+	}
+	for lvl := from; lvl <= maxLevel; lvl++ {
 		var out []sweepJob
 		switch lvl {
-		case 1:
+		case levelNode:
 			out = splitJobs(j)
-		case 2:
+		case levelOrder:
 			out = orderJobs(j)
-		case 3:
+		case levelShortH:
 			if j.pair[0] != fWallStep && j.pair[1] != fWallStep {
 				k := j
 				k.key, k.h = j.key+fmt.Sprintf("/H=%d", scaled.shortHorizon()), scaled.shortHorizon()
 				out = []sweepJob{k}
 			}
-		case 4:
+		case levelMove:
 			for n := 0; moves > 0 && n <= 2; n++ {
 				k := j
 				k.key, k.moveAt = j.key+fmt.Sprintf("/move-after=%d", n), &n
 				out = append(out, k)
+			}
+		case levelWallH:
+			// One wall step at most (two only in wall-step+wall-step, which
+			// needs 19 of the 20).
+			if (j.pair[0] == fWallStep) != (j.pair[1] == fWallStep) && j.h == 0 && sweepWallH < scaled.H {
+				k := j
+				k.key, k.h = j.key+fmt.Sprintf("/H=%d", sweepWallH), sweepWallH
+				out = []sweepJob{k}
+			}
+		case levelFirstAt:
+			switch w := j.win(0); {
+			case w == nil:
+				out = timeJobs(j, 0, 0, "first-at")
+			case w.hi < 0 && w.lo < timeUnitsMax:
+				out = timeJobs(j, 0, w.lo, "first-at")
+			}
+		case levelSecondAt:
+			// Under a first-fault window of one unit, or a rest that is
+			// not split again: the second fault comes no earlier.
+			w0 := j.win(0)
+			if w0 == nil || w0.hi < 0 && w0.lo < timeUnitsMax {
+				break
+			}
+			switch w := j.win(1); {
+			case w == nil:
+				out = timeJobs(j, 1, w0.lo, "second-at")
+			case w.hi < 0 && w.lo < timeUnitsMax:
+				out = timeJobs(j, 1, w.lo, "second-at")
 			}
 		}
 		if len(out) > 0 {
@@ -439,6 +568,25 @@ func refine(j sweepJob, moves int) []sweepJob {
 		}
 	}
 	return nil
+}
+
+// timeJobs splits job j by the unit the fault that makes the count base+1
+// strikes in, from unit lo on (it cannot strike earlier): one job for each
+// of the next timeUnits units, one for the rest. Traces where that fault
+// never strikes are in all of them.
+func timeJobs(j sweepJob, base, lo int, name string) []sweepJob {
+	var out []sweepJob
+	for _, wnd := range timeSplits(base, lo, timeUnits) {
+		k := j
+		k.wins = append(slices.DeleteFunc(slices.Clone(j.wins), func(x window) bool { return x.base == base }), wnd)
+		if wnd.hi < 0 {
+			k.key = j.key + fmt.Sprintf("/%s=%d+", name, wnd.lo)
+		} else {
+			k.key = j.key + fmt.Sprintf("/%s=%d", name, wnd.lo)
+		}
+		out = append(out, k)
+	}
+	return out
 }
 
 // splitJobs splits a job by the node each fault strikes: four ways for two
@@ -567,13 +715,9 @@ func paused(path string) bool {
 	return err == nil
 }
 
-// runSweepJob runs one job and returns its result line, or, when the
-// schedule (scheduleStop) or the pause file (pauseStop) stopped it, why
-// (nothing to record). A job the pause file stopped after it found a
-// violation is recorded, incomplete, with the violation.
-func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, workers int, limit time.Duration,
-	stopAt time.Time, pause string) (string, string) {
-	t.Helper()
+// config is the search a job runs, but for the run's own settings (table,
+// workers, limits).
+func (j sweepJob) config(moves, ops int) *config {
 	p := j.pair
 	caps := new([nFaults]uint8)
 	caps[p[0]]++
@@ -582,9 +726,19 @@ func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, w
 	if j.h > 0 {
 		b.H = j.h
 	}
-	cfg := &config{name: j.key, b: b, faults: menu(p[0], p[1]), F: 2, K: moves, G: ops, caps: caps, nodeCaps: j.nodeCaps,
-		after: j.after, moveAt: j.moveAt, mk: newPlain, liveness: true, tableBits: bits, workers: workers, timeout: limit,
-		masks: masks(), stopAt: stopAt, pause: pause}
+	return &config{name: j.key, b: b, faults: menu(p[0], p[1]), F: 2, K: moves, G: ops, caps: caps, nodeCaps: j.nodeCaps,
+		after: j.after, moveAt: j.moveAt, windows: j.wins, mk: newPlain, liveness: true, masks: masks()}
+}
+
+// runSweepJob runs one job and returns its result line, or, when the
+// schedule (scheduleStop) or the pause file (pauseStop) stopped it, why
+// (nothing to record). A job the pause file stopped after it found a
+// violation is recorded, incomplete, with the violation.
+func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, workers int, limit time.Duration,
+	stopAt time.Time, pause string) (string, string) {
+	t.Helper()
+	cfg := j.config(moves, ops)
+	cfg.tableBits, cfg.workers, cfg.timeout, cfg.stopAt, cfg.pause = bits, workers, limit, stopAt, pause
 	name := strings.NewReplacer("/", "-", "=", "-").Replace(j.key)
 	if err := os.MkdirAll(filepath.Join(dir, "growth"), 0o755); err == nil {
 		cfg.growth = filepath.Join(dir, "growth", fmt.Sprintf("%s-%s.tsv", name, hash))

@@ -115,15 +115,120 @@ func (b bounds) W() int { return b.L + b.S }
 // moment on the monotonic or boot clock (a suspend moves wall and boot clock
 // with real time, and the machine compares each only with itself), so all
 // of these lie within max(Hold, D, W, Freeze+Dr, Rmax) = 10 of now, and
-// H = 11 is exact. A wall step of +-7 shifts stored wall times by 7 (twice
-// with two steps), which is why H is 20 otherwise. A new duration in
-// serve.go, or larger bounds, must be checked against this list.
+// H = 11 is exact. With wall steps, the stored wall times need what
+// wallHorizon says (the other clocks never step back, and nothing on them
+// depends on the wall clock); search raises H to it when it is larger. A new
+// duration in serve.go, or larger bounds, must be checked against this list
+// and wallHorizon's.
 func (b bounds) shortHorizon() int {
 	h := max(b.Hold, b.D, b.W(), b.Rmax, b.L-b.SB+b.TM)
 	for _, f := range b.Freeze {
 		h = max(h, f+b.Dr)
 	}
 	return h + 1
+}
+
+// wallHorizon is the least H at which merging stored wall times past H is
+// exact in a search where k wall-clock steps can still strike a node. The
+// wall clock is the only one that steps back (a step is the only change of
+// wallOff), so it is the only one on which a time merged as "old" can come
+// back within H; which of the merged values the search kept then shows in
+// the encoding (the set of states it visits depends on the order it visits
+// them in), and the merge is exact only if no comparison can tell those
+// values apart, ever. Every read of a stored wall time (serve.go
+// 07455be1c468a20d and the world's start token; comparisons between two
+// stored times are all on the monotonic clock):
+//   - a confirmation (own.confirmed, from a read's or a write's start, kept
+//     by rule 5 from Persisted.Confirmed): the lease's stop, wall age >=
+//     L - SB (stopAt, left, leaseOver); rule 5's age, >= L - SB - M, and
+//     its sign (keepable). It is taken at or before now, so it is at most
+//     k*back ahead;
+//   - the start token's NotAfter (the world's tokUntil), by sign
+//     (tokenValid); written at most L - SB ahead, so at most L - SB + k*back;
+//   - Persisted.WaitUntil, by sign, in keepable only; written at most W
+//     ahead;
+//   - Persisted.LostAt and a Patroni or Postgres answer's wall time: never
+//     compared (only their monotonic time is kept).
+//
+// Past: a time merged as old (at least H+1 old) comes back at most k*back,
+// so it stays past every threshold above when H+1 - k*back >= L - SB.
+// Ahead: the confirmation and the token are never merged as "far" when
+// H >= L - SB + k*back.
+//
+// WaitUntil can be merged as far: written W ahead, k steps back put it up to
+// W + k*back ahead (22 with two steps), past H = 20. It is then dead, read by
+// no decision whatever its value, because:
+//   - keepable is its only reader, and it reads it only after its age test
+//     has passed: the Confirmed of the same Persisted is less than L - SB - M
+//     old on the boot clock (same boot), which never steps;
+//   - every write of Confirmed writes WaitUntil too: holdDisk sets both (the
+//     wait, or zero), clearHeld clears both, Start replaces the whole
+//     Persisted (TestModelWaitUntilWrittenWithConfirmed fails on a serve.go
+//     where a function writes one and not the other). So the Confirmed next
+//     to a WaitUntil was taken no later than that WaitUntil was written, and
+//     is at least as old as it;
+//   - a WaitUntil a units ahead reaches now only after a - k*fwd units at
+//     least (time and forward steps bring it closer, backward steps take it
+//     further); by then its Confirmed is at least that old on the boot clock.
+//
+// So a WaitUntil past H ahead, with H+1 - k*fwd >= L - SB - M, is read only
+// when the age test has already failed, and it is never read again until a
+// write replaces it (in every merged state alike). The same holds of any
+// WaitUntil with a - k*fwd + (its Confirmed's boot age) >= L - SB - M, or
+// whose Confirmed is of another boot (deadKey uses this).
+//
+// So H >= max(L - SB + k*back, L - SB - M - 1 + k*fwd) is exact: 12 for one
+// step, 19 for two (scaled), within H = 20; with no step, 5, within the
+// short horizon (which the other clocks need). The pair sweep has k <= 2
+// (two faults), and its wall horizon level uses the bound for k = 1;
+// TestModelWallHorizon checks both, TestModelWallHorizonCrossCheck compares
+// searches at 12 and 20.
+func (b bounds) wallHorizon(k int) int {
+	back, fwd := 0, 0
+	for _, d := range b.WallStep {
+		back, fwd = max(back, -d), max(fwd, d)
+	}
+	life := b.L - b.SB
+	return max(life+k*back, life-b.M-1+k*fwd)
+}
+
+// wallSteps bounds how many wall-clock steps can still strike one node in a
+// search of cfg: the most any of its roots (none yet: a fresh one) leaves of
+// the fault budget, within the pair sweep's caps.
+func wallSteps(cfg *config) int {
+	if cfg.faults&menu(fWallStep) == 0 {
+		return 0
+	}
+	roots := cfg.roots
+	if len(roots) == 0 {
+		roots = []*world{{}}
+	}
+	k := 0
+	for _, r := range roots {
+		k = max(k, remWallSteps(cfg, r, -1))
+	}
+	return k
+}
+
+// remWallSteps is how many wall steps can still strike node i of w (-1: the
+// node with the most) under cfg's budgets.
+func remWallSteps(cfg *config, w *world, i int) int {
+	if cfg.faults&menu(fWallStep) == 0 {
+		return 0
+	}
+	k := cfg.F - w.faults
+	if cfg.caps != nil {
+		k = min(k, int(cfg.caps[fWallStep])-int(w.fk[fWallStep]))
+	}
+	if c := cfg.nodeCaps; c != nil {
+		left := func(n int) int { return int(c[fWallStep][n]) - int(w.fkn[fWallStep][n]) }
+		if i < 0 {
+			k = min(k, max(left(0), left(1)))
+		} else {
+			k = min(k, left(i))
+		}
+	}
+	return max(k, 0)
 }
 
 func (b bounds) params(node string) serve.Params {
@@ -541,6 +646,9 @@ type enc struct {
 	T    int
 	// swap: encode the mirror image, a and b exchanged (node symmetry).
 	swap bool
+	// dead, when set: the dead-value-insensitive key (deadKey,
+	// model_horizon_test.go); nil for the search's own encoding.
+	dead *deadRule
 }
 
 func (e *enc) u(x uint64) { e.b = binary.AppendUvarint(e.b, x) }
@@ -600,6 +708,10 @@ func (e *enc) wallT(t time.Time) {
 		e.b = append(e.b, 0)
 		return
 	}
+	if e.dead != nil && e.dead.pastDead(e.wall.Sub(t)) {
+		e.b = append(e.b, 5)
+		return
+	}
 	e.relD(e.wall.Sub(t))
 }
 
@@ -657,6 +769,29 @@ type encOp struct {
 	off  uintptr
 	size uintptr // ints: their size; slices: the element's
 	elem *encPlan
+	// disk: a Persisted wall time the dead-value-insensitive key treats on
+	// its own (diskWait, diskLost), at back bytes into its Persisted.
+	disk uint8
+	back uintptr
+}
+
+const (
+	diskWait = 1 + iota // Persisted.WaitUntil.Wall
+	diskLost            // Persisted.LostAt
+)
+
+var (
+	persistedType = reflect.TypeOf(serve.Persisted{})
+	waitWallOff   = fieldOff(persistedType, "WaitUntil") + fieldOff(reflect.TypeOf(serve.Stamp{}), "Wall")
+	lostAtOff     = fieldOff(persistedType, "LostAt")
+)
+
+func fieldOff(t reflect.Type, name string) uintptr {
+	f, ok := t.FieldByName(name)
+	if !ok {
+		panic("model: no field " + name + " in " + t.String())
+	}
+	return f.Offset
 }
 
 type encPlan struct{ ops []encOp }
@@ -714,6 +849,7 @@ func (p *encPlan) compile(t reflect.Type, off uintptr) {
 	case reflect.Slice:
 		p.ops = append(p.ops, encOp{kind: opSlice, off: off, size: t.Elem().Size(), elem: planLocked(t.Elem())})
 	case reflect.Struct:
+		n0 := len(p.ops)
 		for j := 0; j < t.NumField(); j++ {
 			f := t.Field(j)
 			if f.Type.Kind() == reflect.String && reasons[f.Name] {
@@ -721,6 +857,16 @@ func (p *encPlan) compile(t reflect.Type, off uintptr) {
 				continue
 			}
 			p.compile(f.Type, off+f.Offset)
+		}
+		if t == persistedType {
+			for i := n0; i < len(p.ops); i++ {
+				switch op := &p.ops[i]; {
+				case op.kind == opTime && op.off == off+waitWallOff:
+					op.disk, op.back = diskWait, waitWallOff
+				case op.kind == opTime && op.off == off+lostAtOff:
+					op.disk, op.back = diskLost, lostAtOff
+				}
+			}
 		}
 	default:
 		panic(fmt.Sprintf("model: cannot encode %s (%s) in the machine's state", t, t.Kind()))
@@ -762,6 +908,10 @@ func (e *enc) run(p *encPlan, base unsafe.Pointer) {
 		case opDur:
 			e.monoT(*(*time.Duration)(ptr))
 		case opTime:
+			if e.dead != nil && op.disk != 0 {
+				e.deadDisk(op.disk, (*serve.Persisted)(unsafe.Add(ptr, -int(op.back))))
+				continue
+			}
 			e.wallT(*(*time.Time)(ptr))
 		case opBoot:
 			b := (*serve.Boot)(ptr)
@@ -891,6 +1041,17 @@ func (md *model) encode(e *enc, w *world) {
 	e.bit(st.undone)
 	e.node(w.lock)
 	e.i(int64(w.faults))
+	for _, c := range md.cfg.windows {
+		if w.faults == c.base {
+			// Before the windowed fault, where now is against its window:
+			// units until it opens, and until it closes (-1: closed, that
+			// fault never comes). Exact, never capped by the horizon.
+			e.i(int64(max(c.lo-w.T, 0)))
+			if c.hi >= 0 {
+				e.i(int64(max(c.hi-w.T, -1)))
+			}
+		}
+	}
 	if md.cfg.caps != nil {
 		e.b = append(e.b, w.fk[:]...)
 	}
@@ -936,6 +1097,9 @@ func (md *model) encode(e *enc, w *world) {
 		n := &w.n[i]
 		c := w.clock(i)
 		e.mono, e.wall, e.boot = c.Mono, c.Wall, c.Boot
+		if e.dead != nil {
+			e.dead.at(md, w, i)
+		}
 		e.bit(n.alive)
 		e.i(int64(max(n.frozenTo-w.T, 0)))
 		e.i(int64(max(n.suspTo-w.T, 0)))
@@ -1223,7 +1387,17 @@ func (md *model) canOn(w *world, f fault, i int) bool {
 func (md *model) can(w *world, f fault) bool {
 	c := md.cfg
 	return c.faults&(1<<f) != 0 && w.faults < c.F && (c.caps == nil || w.fk[f] < c.caps[f]) &&
-		(c.after == nil || c.after[f] < 0 || w.fk[c.after[f]] > 0)
+		(c.after == nil || c.after[f] < 0 || w.fk[c.after[f]] > 0) && md.inWindows(w)
+}
+
+// inWindows: the time windows (config.windows) let a fault strike now.
+func (md *model) inWindows(w *world) bool {
+	for _, wnd := range md.cfg.windows {
+		if !wnd.in(w.faults, w.T) {
+			return false
+		}
+	}
+	return true
 }
 
 // x is one transition in progress: the world it changes and, for traces,

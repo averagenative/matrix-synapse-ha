@@ -316,13 +316,24 @@ func TestModelFindsMutations(t *testing.T) {
 		t.Skip("model checker")
 	}
 	for _, tc := range mutationCases() {
-		t.Run(tc.kind, func(t *testing.T) {
+		t.Run(tc.name(), func(t *testing.T) {
 			found, _ := runMutation(t, tc, scaled, 0, 20*time.Second)
 			switch {
 			case tc.safe && found != "":
 				t.Errorf("a mutation held to be safe has a violation: %s", found)
 			case !tc.safe && found == "":
-				t.Errorf("the model did not find the planted bug %q", tc.kind)
+				t.Errorf("the model did not find the planted bug %q", tc.name())
+			}
+			if tc.needs != 0 {
+				without := tc
+				without.faults, without.safe = tc.faults&^tc.needs, true
+				v, rep := runMutation(t, without, scaled, 0, 60*time.Second)
+				switch {
+				case v != "":
+					t.Errorf("found without the faults the bug needs, too: %s", v)
+				case rep == nil || !rep.complete:
+					t.Errorf("the search without the faults the bug needs did not complete")
+				}
 			}
 		})
 	}
@@ -338,6 +349,18 @@ type mutationCase struct {
 	F, K, G int // more of them than the prefix used
 	// safe: not a bug in this design; the search must find nothing.
 	safe bool
+	// variant: another case of the same mutant (its subtest kind/variant).
+	variant string
+	// needs: faults without which the search must find nothing (a check
+	// that the bug is found only along the path the case is for).
+	needs uint32
+}
+
+func (tc mutationCase) name() string {
+	if tc.variant != "" {
+		return tc.kind + "/" + tc.variant
+	}
+	return tc.kind
 }
 
 func mutationCases() []mutationCase {
@@ -404,6 +427,20 @@ func mutationCases() []mutationCase {
 			s.do("a:poll", "a:wall-step", "label:steps -7")
 			s.do("a:read-fail")
 		}, faults: menu(fReadFail), F: 1},
+		// The same, with the step left to the search: a's lease has run
+		// out on the wall clock while a was suspended (its monotonic clock
+		// stood still), and only a step back brings it back. The path to the
+		// bug goes through an expired stored wall time that comes back under
+		// its threshold, which bounds.wallHorizon is about; without wall
+		// steps the search finds nothing.
+		{kind: "lease-no-boot", variant: "step-searched", root: aServing, prefix: func(s *script) {
+			s.tick()
+			s.do("a:suspend", "label:suspended for 9")
+			s.do("lock:b", "a:patroni-hung")
+			for !s.w.live(0) {
+				s.tick()
+			}
+		}, faults: menu(fReadFail, fWallStep), F: 2, needs: menu(fWallStep)},
 		// Rule 4's exception (EtcdNoSpace): a switchover's release whose
 		// answer was lost, taken as not applied, lets the resume serve again
 		// under a record whose release lands later.

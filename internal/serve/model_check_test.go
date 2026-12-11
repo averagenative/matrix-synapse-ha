@@ -75,6 +75,13 @@ type config struct {
 	// moveAt, when set: Patroni's lock moves only when exactly that many
 	// faults have struck (the lock-move position split of the sweep).
 	moveAt *int
+	// windows, when set: the fault that makes the count base+1 may strike
+	// only in a unit T of its window (the time splits of the sweep; at most
+	// one window per base). Until it strikes, the encoding keeps where now is
+	// against the window (model_split_test.go says why that is exact).
+	windows []window
+	// onState, when set, sees every new state (the split cross-check).
+	onState func(w *world)
 	// stop at the first violation (mutation checks).
 	first     bool
 	maxStates int
@@ -89,6 +96,16 @@ type config struct {
 	timeout   time.Duration
 	// growth: a file for the search's growth, a line a minute (the sweep's).
 	growth string
+}
+
+// window is a fault's time window (config.windows): the fault that makes
+// the count base+1 strikes in a unit T with lo <= T <= hi (hi -1: no end).
+type window struct{ base, lo, hi int }
+
+// in: a fault may strike now, at T with faults struck, as far as the window
+// is concerned.
+func (wnd window) in(faults, T int) bool {
+	return faults != wnd.base || T >= wnd.lo && (wnd.hi < 0 || T <= wnd.hi)
 }
 
 type succ struct {
@@ -1044,7 +1061,7 @@ func (rep *report) String() string {
 	}
 	state := "complete: every state within the budgets explored"
 	switch {
-	case rep.mode != "exhaustive":
+	case !strings.HasPrefix(rep.mode, "exhaustive"):
 		state = fmt.Sprintf("sampled: %d walks", rep.walks)
 	case rep.stopped != "":
 		state = "INCOMPLETE, stopped at " + rep.stopped

@@ -272,13 +272,26 @@ func (s *searcher) give(ts []task) {
 	s.mu.Unlock()
 }
 
-func search(cfg *config) *report {
+// searchModel is the model a search of cfg runs on: H raised to what its wall
+// steps need (wallHorizon), with a note for its report when it was; never in
+// the pair sweep (TestModelWallHorizon).
+func searchModel(cfg *config) (*model, string) {
 	md := &model{b: cfg.b, cfg: cfg}
+	if k := wallSteps(cfg); md.b.H < md.b.wallHorizon(k) {
+		md.b.H = md.b.wallHorizon(k)
+		return md, fmt.Sprintf(", horizon %d for %d wall steps", md.b.H, k)
+	}
+	return md, ""
+}
+
+func search(cfg *config) *report {
+	md, note := searchModel(cfg)
+	mode := "exhaustive" + note
 	bits := cfg.tableBits
 	if bits == 0 {
 		bits = 24
 	}
-	rep := &report{cfg: cfg, md: md, mode: "exhaustive", viol: map[string]*violation{}, excuses: map[string]int64{}, tableBits: bits}
+	rep := &report{cfg: cfg, md: md, mode: mode, viol: map[string]*violation{}, excuses: map[string]int64{}, tableBits: bits}
 	defer softLimit(int64(8) << bits)()
 	s := &searcher{cfg: cfg, md: md, vis: newTable(bits), live: newCache(20), start: time.Now(), rep: rep}
 	s.cond = sync.NewCond(&s.mu)
@@ -600,6 +613,9 @@ func (s *searcher) expand(c *counts, w *world, prefix []uint16, stack []frame) [
 			continue
 		}
 		c.states++
+		if cfg.onState != nil {
+			cfg.onState(nw)
+		}
 		c.maxT = max(c.maxT, nw.T)
 		if dbgT := envInt("SYNHA_MODEL_DEBUG_T", 0); dbgT > 0 && nw.T >= dbgT {
 			_, tr := s.rep.replay(pathOf(prefix, stack, uint16(j)))
@@ -688,8 +704,8 @@ func (s *searcher) liveness(c *counts, w *world, path []uint16) {
 // spent. Each walk has the config's fault budgets; faults are chosen with
 // probability pFault at each step where one is enabled.
 func walk(cfg *config, seed uint64, steps int64, pFault float64, maxLen int) *report {
-	md := &model{b: cfg.b, cfg: cfg}
-	rep := &report{cfg: cfg, md: md, mode: fmt.Sprintf("random (seed %d)", seed), viol: map[string]*violation{}, excuses: map[string]int64{}}
+	md, note := searchModel(cfg)
+	rep := &report{cfg: cfg, md: md, mode: fmt.Sprintf("random (seed %d)", seed) + note, viol: map[string]*violation{}, excuses: map[string]int64{}}
 	defer softLimit(0)()
 	start := time.Now()
 	workers := cfg.workers

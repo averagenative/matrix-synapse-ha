@@ -25,7 +25,8 @@ import (
 const (
 	// diskEvery is how often the volume is looked at.
 	diskEvery = 10 * time.Second
-	// diskTimeout bounds one look (a container exec, slow under load).
+	// diskTimeout bounds one look (through the probe shell in the
+	// container, postgres.Manager.Disk; slow under load).
 	diskTimeout = 20 * time.Second
 	// diskFresh is how old a reading may be and still count.
 	diskFresh = 6 * diskEvery
@@ -144,8 +145,9 @@ func (a *Agent) diskCheck(ctx context.Context) {
 	if err == nil {
 		was := w.disk.NoSpace()
 		w.at, w.disk = a.now(), d
-		// A look that failed (the container is stopped, an exec timed
-		// out) neither counts nor resets the run of failed writes.
+		// A look that failed (the container is stopped, the probe shell
+		// did not answer in time) neither counts nor resets the run of
+		// failed writes.
 		if d.NoSpace() {
 			w.failures++
 		} else {

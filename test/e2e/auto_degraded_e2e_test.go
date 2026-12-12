@@ -40,6 +40,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1165,20 +1166,34 @@ func (c *autoCluster) frozenStaleLock() {
 		code    int
 		problem string
 	}
+	// The poller uses no t: it must neither fail the test from its own
+	// goroutine nor outlive it (stopped and waited for on every return).
 	lapseSeen := make(chan lapseLook, 1)
+	stopPoll := make(chan struct{})
+	var polling sync.WaitGroup
+	polling.Add(1)
+	defer func() {
+		close(stopPoll)
+		polling.Wait()
+	}()
 	go func() {
+		defer polling.Done()
 		var got lapseLook
 		defer func() { lapseSeen <- got }()
-		for end := time.Now().Add(2 * time.Minute); time.Now().Before(end); time.Sleep(time.Second) {
-			rep, res, err := old.status()
-			if err != nil {
-				continue
-			}
-			for _, p := range rep.Problems {
-				if strings.Contains(p, "leader lock ended at") && strings.Contains(p, "(D36)") {
-					got = lapseLook{at: time.Now(), code: res.code, problem: p}
-					return
+		for end := time.Now().Add(2 * time.Minute); time.Now().Before(end); {
+			rep, code, err := old.statusQuiet()
+			if err == nil {
+				for _, p := range rep.Problems {
+					if strings.Contains(p, "leader lock ended at") && strings.Contains(p, "(D36)") {
+						got = lapseLook{at: time.Now(), code: code, problem: p}
+						return
+					}
 				}
+			}
+			select {
+			case <-stopPoll:
+				return
+			case <-time.After(time.Second):
 			}
 		}
 	}()
@@ -1280,6 +1295,24 @@ func (c *autoCluster) frozenStaleLock() {
 	}
 	nw.psqlMust(time.Minute, "postgres", "DROP TABLE e2e_probe")
 	c.assertFullHealth("FrozenStaleLock")
+}
+
+// statusQuiet is `synha status --json` on n without the test's t, for a
+// poller in its own goroutine: it returns the report, the exit code, and an
+// error when the command did not run or its output is not a report.
+func (n *node) statusQuiet() (agent.StatusReport, int, error) {
+	ctx, cancel := ctxFor(30 * time.Second)
+	defer cancel()
+	env := append(os.Environ(), "SYNHA_CONTAINER="+n.container(svcAgent), "SYNHA_ENGINE="+n.h.cli)
+	r, err := run(ctx, env, filepath.Join(n.e.root, "deploy/compose/synha"), "status", "--json")
+	var rep agent.StatusReport
+	if err != nil {
+		return rep, r.code, err
+	}
+	if err := json.Unmarshal([]byte(r.stdout), &rep); err != nil {
+		return rep, r.code, fmt.Errorf("parse status (exit %d): %w", r.code, err)
+	}
+	return rep, r.code, nil
 }
 
 // etcdctlWitness is etcdctl in the witness's etcd container, through the

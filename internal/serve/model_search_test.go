@@ -345,11 +345,9 @@ func search(cfg *config) *report {
 						s.halt(scheduleStop)
 						return
 					}
-					if cfg.pause != "" && n%10 == 0 {
-						if _, err := os.Stat(cfg.pause); err == nil {
-							s.halt(pauseStop)
-							return
-						}
+					if n%10 == 0 && paused(cfg.pause) {
+						s.halt(pauseStop)
+						return
 					}
 					s.mu.Lock()
 					d := s.done
@@ -510,7 +508,8 @@ func pathOf(prefix []uint16, stack []frame, extra ...uint16) []uint16 {
 // scheduleStop is the reason a search stopped at config.stopAt.
 const scheduleStop = "the sweep's worker schedule"
 
-// pauseStop is the reason a search stopped because config.pause exists.
+// pauseStop is the reason a search stopped because config.pause holds the
+// sweep (paused: it exists and is fresh).
 const pauseStop = "the sweep's pause file"
 
 // keepWindow is how many frames at the top of a stack keep their children's

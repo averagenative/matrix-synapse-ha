@@ -70,7 +70,11 @@ package serve_test
 //	SYNHA_MODEL_SWEEP_PAUSE           a pause file: while it exists no job starts, and a job running when
 //	                                  it appears stops within about a second and is not recorded (it
 //	                                  runs again); the test then ends with "sweep paused", and the
-//	                                  driver (.notes/model-sweep/sweep-all.sh) waits for the file to go
+//	                                  driver (.notes/model-sweep/sweep-all.sh) waits for the file to go.
+//	                                  The file holds the sweep only while it is fresh (pauseHolds:
+//	                                  changed in the last pauseStale, 10 minutes, or a guarded-run.sh
+//	                                  process is alive); a stale one is ignored, and the driver
+//	                                  removes it. Its owner keeps a long pause by touching it
 
 import (
 	"bufio"
@@ -85,6 +89,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -230,9 +235,11 @@ func TestModelSweep(t *testing.T) {
 				t.Logf("serve.go changed (%s, this binary is of %s): stopping; run the sweep again", h, hash)
 				return false
 			}
-			if paused(pause) {
+			if held, note := pauseState(pause); held {
 				t.Logf("sweep paused (%s exists) before %s", pause, j.key)
 				return false
+			} else if note != "" {
+				t.Logf("%s before %s", note, j.key)
 			}
 			if maxJobs > 0 && ran >= maxJobs {
 				t.Logf("stopped after %d jobs (SYNHA_MODEL_SWEEP_MAX)", maxJobs)
@@ -706,13 +713,76 @@ func loadAverage() float64 {
 	return v
 }
 
-// paused: the pause file is set and exists.
+// pauseStale is how long after its last change the pause file stops
+// holding the sweep, unless a guarded-run.sh process is alive (a container
+// run, which the file guards for as long as it runs). The owner of a longer
+// pause touches the file. Without this, a pause file its owner forgot held
+// the sweep a whole night (2026-12-11 17:58 to 12-12 08:54).
+const pauseStale = 10 * time.Minute
+
+// paused: the pause file is set, exists and holds the sweep (pauseHolds).
 func paused(path string) bool {
+	held, _ := pauseState(path)
+	return held
+}
+
+// pauseState: whether the pause file holds the sweep, and when it exists
+// but does not (it is stale) a note that says whose it is and how old.
+func pauseState(path string) (bool, string) {
 	if path == "" {
-		return false
+		return false, ""
 	}
-	_, err := os.Stat(path)
-	return err == nil
+	st, err := os.Stat(path)
+	if err != nil {
+		return false, ""
+	}
+	age := time.Since(st.ModTime())
+	if pauseHolds(age, guardedRunAlive) {
+		return true, ""
+	}
+	owner := "unknown"
+	if b, err := os.ReadFile(path); err == nil {
+		if s := strings.TrimSpace(string(b[:min(len(b), 40)])); s != "" {
+			owner = s
+		}
+	}
+	return false, fmt.Sprintf("ignoring stale PAUSE (owner %s, age %d min)", owner, int(age.Minutes()))
+}
+
+// pauseHolds: a pause file last changed age ago holds the sweep: it is
+// fresh, or a guarded run is alive (alive is called only for a stale file).
+func pauseHolds(age time.Duration, alive func() bool) bool {
+	return age < pauseStale || alive()
+}
+
+// guardedRunAlive: a process whose command line names guarded-run.sh
+// exists. The answer is kept for ten seconds (the search asks every second
+// while a stale file is there).
+func guardedRunAlive() bool {
+	guardCache.Lock()
+	defer guardCache.Unlock()
+	if time.Since(guardCache.at) < 10*time.Second {
+		return guardCache.alive
+	}
+	guardCache.at, guardCache.alive = time.Now(), false
+	ents, _ := os.ReadDir("/proc")
+	for _, e := range ents {
+		if _, err := strconv.Atoi(e.Name()); err != nil {
+			continue
+		}
+		if b, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline")); err == nil &&
+			strings.Contains(string(b), "guarded-run.sh") {
+			guardCache.alive = true
+			break
+		}
+	}
+	return guardCache.alive
+}
+
+var guardCache struct {
+	sync.Mutex
+	at    time.Time
+	alive bool
 }
 
 // config is the search a job runs, but for the run's own settings (table,
@@ -1012,5 +1082,83 @@ func TestModelSweepPause(t *testing.T) {
 	recs := sweepResults(t, filepath.Join(dir, "results.tsv"))
 	if r, ok := recs[j.key]; rows() != 1 || !ok || r.hash != hash {
 		t.Fatalf("without the pause file: %d rows, %s: %+v; want that job recorded", rows(), j.key, r)
+	}
+}
+
+// TestModelSweepPauseStale: a pause file holds the sweep only while it is
+// fresh (changed in the last pauseStale) or a guarded run is alive; a stale
+// one is ignored, with a note naming its owner and age, and the sweep
+// records its job as if the file were not there.
+func TestModelSweepPauseStale(t *testing.T) {
+	calls := 0
+	alive := func(v bool) func() bool { return func() bool { calls++; return v } }
+	for _, c := range []struct {
+		age   time.Duration
+		alive bool
+		want  bool
+	}{
+		{0, false, true},
+		{pauseStale - time.Second, false, true},
+		{pauseStale, false, false},
+		{3 * time.Hour, false, false},
+		{pauseStale, true, true},
+		{15 * time.Hour, true, true},
+	} {
+		calls = 0
+		if got := pauseHolds(c.age, alive(c.alive)); got != c.want {
+			t.Errorf("pauseHolds(%s, guarded run %v) = %v, want %v", c.age, c.alive, got, c.want)
+		}
+		if c.age < pauseStale && calls != 0 {
+			t.Errorf("pauseHolds(%s) looked for a guarded run; a fresh file needs no look", c.age)
+		}
+	}
+
+	dir := t.TempDir()
+	pause := filepath.Join(dir, "PAUSE")
+	if err := os.WriteFile(pause, []byte("etcd-fix4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if held, note := pauseState(pause); !held || note != "" {
+		t.Fatalf("fresh pause file: held %v, note %q; want held, no note", held, note)
+	}
+	old := time.Now().Add(-pauseStale - 90*time.Second)
+	if err := os.Chtimes(pause, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if guardedRunAlive() {
+		t.Skip("a guarded-run.sh process is alive: a stale pause file holds the sweep now, as it should")
+	}
+	held, note := pauseState(pause)
+	if want := "ignoring stale PAUSE (owner etcd-fix4, age 11 min)"; held || note != want {
+		t.Fatalf("stale pause file: held %v, note %q; want not held, %q", held, note, want)
+	}
+
+	// A search begun with the stale file there is not stopped by it (it runs
+	// to its 3 s limit; TestModelSweepPause: a fresh one stops it at once).
+	hash := serveHash(t)
+	j := pairJob([2]fault{fWallStep, fWriteRefused}, "wall-step+write-refused/K0/G2")
+	start := time.Now()
+	line, stopped := runSweepJob(t, t.TempDir(), hash, j, 0, 2, 22, 2, 3*time.Second, time.Time{}, pause)
+	if stopped == pauseStop || line == "" || time.Since(start) < 2500*time.Millisecond {
+		t.Fatalf("search begun with a stale pause file: stopped %q, line %q after %s; want it to run to its limit",
+			stopped, line, time.Since(start))
+	}
+
+	// The sweep with the stale file there records its job (the table at 2^16
+	// so that it ends at once, full).
+	t.Setenv("SYNHA_MODEL_SWEEP", dir)
+	t.Setenv("SYNHA_MODEL_SWEEP_SET", "with:write-refused")
+	t.Setenv("SYNHA_MODEL_SWEEP_FIRST", "wall-step")
+	t.Setenv("SYNHA_MODEL_SWEEP_MOVES", "0")
+	t.Setenv("SYNHA_MODEL_SWEEP_OPS", "2")
+	t.Setenv("SYNHA_MODEL_SWEEP_WORKERS", "2")
+	t.Setenv("SYNHA_MODEL_SWEEP_MINUTES", "1")
+	t.Setenv("SYNHA_MODEL_SWEEP_BITS", "16")
+	t.Setenv("SYNHA_MODEL_SWEEP_MAX", "1")
+	t.Setenv("SYNHA_MODEL_SWEEP_STOP", "1")
+	t.Setenv("SYNHA_MODEL_SWEEP_PAUSE", pause)
+	TestModelSweep(t)
+	if r, ok := sweepResults(t, filepath.Join(dir, "results.tsv"))[j.key]; !ok || r.hash != hash {
+		t.Fatalf("with a stale pause file: %s: %+v; want that job recorded", j.key, r)
 	}
 }

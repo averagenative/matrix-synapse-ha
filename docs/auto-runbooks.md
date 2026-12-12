@@ -976,6 +976,10 @@ back.
    Its guard starts Patroni. Patroni takes the lock. Then the other node's
    guard sees the cluster in etcd and starts its Patroni, which rewinds or
    follows. The leader's agent starts Synapse.
+   The other node's guard waits until the chosen node holds the leader lock,
+   not only until the cluster exists, and logs that it waits. If the chosen
+   node never takes the lock, its designation expires and the other node
+   starts as usual; or run step 7 on the other node to designate it instead.
 9. On one data node remove the designation, then look at the result on both.
    You do not need `finish-migration`.
 

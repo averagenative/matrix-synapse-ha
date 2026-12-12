@@ -138,6 +138,46 @@ func TestClearSpentDesignation(t *testing.T) {
 		})
 	}
 
+	t.Run("a restore stays until the designated node holds the leader lock", func(t *testing.T) {
+		leaderKey := auto.PatroniLeaderKey("spent")
+		restore := string(auto.NewDesignation("node-b", auto.DesignateRestore, sysid, "node-b", time.Now(), time.Hour).Marshal())
+		for _, leader := range []string{"", "node-a"} {
+			kv := map[string]string{initKey: sysid, desigKey: restore}
+			if leader != "" {
+				kv[leaderKey] = leader
+			}
+			cfg, cl, g := spentSetup(t, kv, map[string]int64{initKey: 3, desigKey: 4, leaderKey: 5})
+			removed, err := ClearSpentDesignation(context.Background(), cfg, cl)
+			if err != nil || removed || len(g.txns) != 0 {
+				t.Fatalf("leader %q: removed = %v err = %v txns = %v", leader, removed, err, g.txns)
+			}
+		}
+		cfg, cl, g := spentSetup(t, map[string]string{initKey: sysid, desigKey: restore, leaderKey: "node-b"},
+			map[string]int64{initKey: 3, desigKey: 4, leaderKey: 5})
+		removed, err := ClearSpentDesignation(context.Background(), cfg, cl)
+		if err != nil || !removed {
+			t.Fatalf("removed = %v err = %v", removed, err)
+		}
+		revs := map[string]string{}
+		for _, c := range g.txns[0]["compare"].([]any) {
+			m := c.(map[string]any)
+			k, _ := base64.StdEncoding.DecodeString(m["key"].(string))
+			revs[string(k)] = m["mod_revision"].(string)
+		}
+		if len(revs) != 3 || revs[leaderKey] != "5" {
+			t.Errorf("compares = %v, want the leader key's revision too", revs)
+		}
+	})
+
+	t.Run("an expired restore is spent once the cluster exists", func(t *testing.T) {
+		expired := string(auto.NewDesignation("node-b", auto.DesignateRestore, sysid, "node-b", time.Now().Add(-2*time.Hour), time.Hour).Marshal())
+		cfg, cl, _ := spentSetup(t, map[string]string{initKey: sysid, desigKey: expired}, map[string]int64{initKey: 3, desigKey: 4})
+		removed, err := ClearSpentDesignation(context.Background(), cfg, cl)
+		if err != nil || !removed {
+			t.Fatalf("removed = %v err = %v", removed, err)
+		}
+	})
+
 	t.Run("a failed compare removes nothing", func(t *testing.T) {
 		cfg, cl, g := spentSetup(t, map[string]string{initKey: sysid, desigKey: desig},
 			map[string]int64{initKey: 1, desigKey: 2})

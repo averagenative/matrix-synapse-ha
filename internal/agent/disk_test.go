@@ -218,6 +218,59 @@ func TestAutoDiskHandoverNeedsFailedWritesInARow(t *testing.T) {
 	}
 }
 
+// D37 in automatic mode: the probe does not start its shell in the Postgres
+// container until Patroni answers there as this node (the start guard may
+// still be clearing a stale postmaster.pid), nor while it answers as another
+// member or not at all.
+func TestAutoDiskWaitsForPatroni(t *testing.T) {
+	aw := newAutoWorld(t)
+	a := aw.addData("a", autoOpts{leader: true})
+	setDisk(a, fullDisk())
+	looked := func() bool {
+		w := &a.agent().disk
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return !w.at.IsZero()
+	}
+	a.agent().diskCheck(context.Background())
+	if looked() {
+		t.Fatal("looked before Patroni answered at all")
+	}
+	aw.pat("a").set(func(p *fakePatroni) { p.name = "someone-else" })
+	_ = autoTick(t, a)
+	a.agent().diskCheck(context.Background())
+	if looked() {
+		t.Fatal("looked while Patroni answers as another member")
+	}
+	aw.pat("a").set(func(p *fakePatroni) { p.name = "" })
+	_ = autoTick(t, a)
+	a.agent().diskCheck(context.Background())
+	if !looked() {
+		t.Fatal("did not look once Patroni answered as this node")
+	}
+	// The look does not wait for Postgres: a crash loop on a full volume,
+	// with Patroni answering, is still reported.
+	if !hasWarning(a, wDiskFull) {
+		t.Fatalf("warnings %v", a.agent().warn.list())
+	}
+	// An old answer is not enough.
+	w := &a.agent().disk
+	w.mu.Lock()
+	w.at = time.Time{}
+	w.mu.Unlock()
+	aw.clock.advance(diskPatroniFresh + time.Second)
+	a.agent().diskCheck(context.Background())
+	if looked() {
+		t.Fatal("looked on an answer from Patroni older than diskPatroniFresh")
+	}
+	aw.pat("a").set(func(p *fakePatroni) { p.err = errors.New("connection refused") })
+	_ = autoTick(t, a)
+	a.agent().diskCheck(context.Background())
+	if looked() {
+		t.Fatal("looked while Patroni does not answer")
+	}
+}
+
 // D37: a reading too old to trust is neither a problem nor a reason to hand
 // over.
 func TestAutoDiskStaleReadingIsIgnored(t *testing.T) {

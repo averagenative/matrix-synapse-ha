@@ -302,6 +302,60 @@ func TestBootstrapRestore(t *testing.T) {
 		}
 		e.noWrites(t)
 	})
+	stalled := func(mode, sysid, leader string) func(*gateway) {
+		return func(g *gateway) {
+			g.kv[auto.InitializeKey("clitest")] = sysid
+			g.kv[auto.BootstrapKey("clitest")] = string(auto.NewDesignation("vps", mode, testSysID, "vps", time.Now(), time.Hour).Marshal())
+			if leader != "" {
+				g.kv[auto.PatroniLeaderKey("clitest")] = leader
+			}
+		}
+	}
+	t.Run("a stalled restore of the other node is replaced", func(t *testing.T) {
+		e := newBootEnv(t, stalled(auto.DesignateRestore, testSysID, ""))
+		registerPeer(t, e.n, "vps", closedAddr(t))
+		out, err := e.run(t, args("--yes", "--other-node-down")...)
+		if err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		d, ok := e.designation(t)
+		if !ok || d.Node != "home" || d.Mode != auto.DesignateRestore || d.SysID != testSysID {
+			t.Fatalf("designation = %+v (found %v)", d, ok)
+		}
+		if !strings.Contains(out, "instead of vps") {
+			t.Errorf("output:\n%s", out)
+		}
+	})
+	t.Run("a stalled restore needs confirmation, and says what it replaces", func(t *testing.T) {
+		e := newBootEnv(t, stalled(auto.DesignateRestore, testSysID, ""))
+		registerPeer(t, e.n, "vps", closedAddr(t))
+		out, err := e.run(t, args("--other-node-down")...)
+		if err == nil || !strings.Contains(out, "its start has stalled") || !strings.Contains(out, "--yes") {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		if d, _ := e.designation(t); d.Node != "vps" {
+			t.Errorf("the designation changed: %+v", d)
+		}
+	})
+	for _, tt := range []struct {
+		name               string
+		mode, sysid, owner string
+	}{
+		{"the other node holds the leader lock", auto.DesignateRestore, testSysID, "vps"},
+		{"the cluster is another database", auto.DesignateRestore, "7000000000000000001", ""},
+		{"the other node's designation is not a restore", auto.DesignateAdopt, testSysID, ""},
+	} {
+		t.Run("not replaced when "+tt.name, func(t *testing.T) {
+			e := newBootEnv(t, stalled(tt.mode, tt.sysid, tt.owner))
+			out, err := e.run(t, args("--yes", "--other-node-down")...)
+			if err == nil || !strings.Contains(out, "not a restore") {
+				t.Fatalf("err = %v\n%s", err, out)
+			}
+			if d, _ := e.designation(t); d.Node != "vps" {
+				t.Errorf("the designation changed: %+v", d)
+			}
+		})
+	}
 	t.Run("a bad system identifier is refused", func(t *testing.T) {
 		e := newBootEnv(t, nil)
 		out, err := e.run(t, "restore", "--sysid", "123", "--yes", "--other-node-down")

@@ -104,6 +104,27 @@ type engineHandle struct {
 	compose []string
 	socket  string
 	svc     *exec.Cmd
+	// logConf is, on Podman, a containers.conf that sets the log driver
+	// k8s-file for every container the CLI or compose creates
+	// (CONTAINERS_CONF_OVERRIDE); "" otherwise.
+	logConf string
+}
+
+// podmanLogConf writes, for Podman, a containers.conf that makes the
+// containers log to files (k8s-file) instead of journald, and returns its
+// path. Podman's default log driver here is journald, whose rate limit
+// dropped container log lines during the error floods of the degraded
+// suite (user@1000.service: "Suppressed 2099 messages"), Postgres's PANIC
+// among them. An operator's own CONTAINERS_CONF_OVERRIDE is left alone.
+func podmanLogConf(dir string) string {
+	if os.Getenv("CONTAINERS_CONF_OVERRIDE") != "" {
+		return ""
+	}
+	p := filepath.Join(dir, "containers-k8s-file.conf")
+	if err := os.WriteFile(p, []byte("[containers]\nlog_driver = \"k8s-file\"\n"), 0o644); err != nil {
+		return ""
+	}
+	return p
 }
 
 type env struct {
@@ -251,6 +272,11 @@ func (e *env) openEngine(want, socket string) *engineHandle {
 		if path, lookErr := exec.LookPath("podman"); lookErr == nil {
 			sock := filepath.Join(e.dir, "podman.sock")
 			svc := exec.Command(path, "system", "service", "--time=0", "unix://"+sock)
+			if conf := podmanLogConf(e.dir); conf != "" {
+				// Containers created through this API service (compose
+				// providers that use the socket) log to files too.
+				svc.Env = append(os.Environ(), "CONTAINERS_CONF_OVERRIDE="+conf)
+			}
 			if startErr := svc.Start(); startErr != nil {
 				t.Fatalf("start podman service: %v", startErr)
 			}
@@ -274,6 +300,9 @@ func (e *env) openEngine(want, socket string) *engineHandle {
 	h.eng = eng
 	h.cli = eng.Info().Kind
 	h.socket = eng.Info().Socket
+	if h.cli == engine.KindPodman {
+		h.logConf = podmanLogConf(e.dir)
+	}
 	if _, err := exec.LookPath(h.cli); err != nil {
 		t.Skipf("%s CLI not found", h.cli)
 	}
@@ -628,9 +657,14 @@ func nodeConfig(example []byte, set map[string]any) ([]byte, error) {
 }
 
 // processEnv is the environment for compose and the CLI: the test's own,
-// plus the node's variables (later entries win).
+// plus the node's variables (later entries win), plus on Podman the
+// containers.conf that logs to files (podmanLogConf).
 func (n *node) processEnv() []string {
-	return append(os.Environ(), n.envVars...)
+	env := append(os.Environ(), n.envVars...)
+	if n.h != nil && n.h.logConf != "" {
+		env = append(env, "CONTAINERS_CONF_OVERRIDE="+n.h.logConf)
+	}
+	return env
 }
 
 // compose runs a compose subcommand for this node's project.
@@ -667,7 +701,11 @@ func (n *node) composeMust(args ...string) cmdResult {
 
 // cli runs the engine CLI.
 func (n *node) cli(ctx context.Context, args ...string) (cmdResult, error) {
-	return run(ctx, os.Environ(), n.h.cli, args...)
+	env := os.Environ()
+	if n.h.logConf != "" {
+		env = append(env, "CONTAINERS_CONF_OVERRIDE="+n.h.logConf)
+	}
+	return run(ctx, env, n.h.cli, args...)
 }
 
 // setRestart changes a container's restart policy in place. It reports

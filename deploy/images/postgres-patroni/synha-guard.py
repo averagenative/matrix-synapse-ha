@@ -37,6 +37,15 @@ The rule enforced here:
   checkpoint) and designates one with `synha auto bootstrap restore`: mode
   restore lets that node start from a standby's data directory, with the
   system identifier in the designation.
+* While an unexpired restore designation names another node, this node's
+  Patroni does not start, even once the initialize key exists, until
+  Patroni's leader key names the designated node. The designated node's
+  Patroni takes the initialize key first and the leader lock only after its
+  crash recovery and start; a Patroni started here in between finds the
+  cluster unlocked and may take the lock with data the operator did not
+  choose. The wait also ends when the designation expires (logged, then the
+  rule above applies) or when `synha auto bootstrap restore` designates this
+  node instead.
 * When etcd cannot be read with a linearizable read (no quorum, no
   connection), the script waits: Patroni could not do anything safe either.
 
@@ -50,6 +59,13 @@ configuration but that ALTER SYSTEM would silently override (see
 MANAGED_AUTO_CONF). Manual mode sets synchronous_standby_names that way, and
 under Patroni a leftover value names a standby that no longer exists, so every
 commit would wait forever.
+
+It also removes a postmaster.pid left by a Postgres that was killed (the
+fence kills the container), when nothing in this container uses the data
+directory (remove_stale_pid). Patroni's crash recovery in single-user mode
+does not check whether the PID in that file is a postmaster: when the PID
+now belongs to another process of the new container, the recovery fails
+with "lock file postmaster.pid already exists".
 
 Only the standard library and PyYAML (a Patroni dependency) are used. Run it
 with the Patroni virtualenv's interpreter and -I.
@@ -116,7 +132,7 @@ def b64(s):
 
 
 class Etcd:
-    """Reads two keys from etcd's v3 JSON gateway, as Patroni's etcd3 client
+    """Reads keys from etcd's v3 JSON gateway, as Patroni's etcd3 client
     would reach it: same hosts, protocol and certificates."""
 
     def __init__(self, conf):
@@ -257,33 +273,62 @@ class Decision(tuple):
         return d
 
 
+def restore_wait(desig, leader, name, init):
+    """While an unexpired restore designation names another node, (message,
+    None) until Patroni's leader key names that node. Once the designation
+    has expired without that, (None, note): the note says so and the usual
+    rule applies. (None, None) otherwise."""
+    if not desig or "invalid" in desig or desig.get("mode") != "restore":
+        return None, None
+    node = desig.get("node")
+    if node == name or leader == node:
+        return None, None
+    held = "nobody holds the leader lock" if not leader else "the leader key names %s" % leader
+    expires = desig.get("expires_unix")
+    if not isinstance(expires, (int, float)) or expires <= time.time():
+        when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)) if isinstance(expires, (int, float)) else "(no expiry)"
+        return None, ("The restore designation of %s expired at %s and %s, not %s: %s never took the lock, or lost it "
+                      "again. Patroni starts here under the usual rule." % (node, when, held, node, node))
+    until = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires))
+    return ("etcd holds cluster %s, and %s is designated to restore it (until %s), but %s. This node waits so that "
+            "its Patroni cannot take the lock first with data the operator did not choose. The wait ends when %s holds "
+            "the leader lock, when the designation expires, or when `synha auto bootstrap restore` designates this node"
+            % (init, node, until, held, node)), None
+
+
 def decide(etcd, keys, name, data_dir):
     """Returns (start, message): a tuple, or a Decision that also carries the
-    designation mode."""
-    init_key, desig_key = keys
+    designation mode. keys are the initialize key, the designation key and
+    Patroni's leader key."""
+    init_key, desig_key, leader_key = keys
     empty = data_dir_empty(data_dir)
     marker = None if empty else standby_marker(data_dir)
     sysid = None if empty else read_sysid(data_dir)
     try:
-        values = etcd.read([init_key, desig_key])
+        values = etcd.read([init_key, desig_key, leader_key])
     except DCSError as e:
         return False, "cannot read the cluster state from etcd (%s); Patroni starts once etcd answers with quorum" % e
     init = values.get(init_key)
     desig = parse_designation(values.get(desig_key))
+    leader = values.get(leader_key)
 
     if init is not None and sysid_valid(init):
-        if empty:
-            return True, "etcd holds cluster %s and this data directory is empty: Patroni clones it from the leader" % init
-        if sysid is None:
-            # Not a valid data directory; Patroni reports it and asks for a
-            # reinitialisation, which only the operator can decide.
-            return True, "etcd holds cluster %s; this data directory has no readable pg_control" % init
-        if sysid != init:
+        if sysid is not None and sysid != init:
             return False, ("this data directory belongs to the database with system identifier %s, but the cluster "
                            "in etcd is %s. It is not part of this cluster. Find out why before you touch it; to make "
                            "this node a replica of the cluster, move the data directory aside so that it is empty "
                            "and start the container again." % (sysid, init))
-        return True, "etcd holds cluster %s, which this data directory belongs to" % init
+        wait, note = restore_wait(desig, leader, name, init)
+        if wait:
+            return False, wait
+        note = (note + " ") if note else ""
+        if empty:
+            return True, note + "etcd holds cluster %s and this data directory is empty: Patroni clones it from the leader" % init
+        if sysid is None:
+            # Not a valid data directory; Patroni reports it and asks for a
+            # reinitialisation, which only the operator can decide.
+            return True, note + "etcd holds cluster %s; this data directory has no readable pg_control" % init
+        return True, note + "etcd holds cluster %s, which this data directory belongs to" % init
 
     if init is None:
         state = "etcd has no cluster yet (no %s key)" % init_key
@@ -541,6 +586,114 @@ def strip_auto_conf(data_dir):
         log("removed from postgresql.auto.conf, Patroni manages it: %s" % r)
 
 
+def postgres_users(data_dir, proc="/proc", self_pid=None):
+    """Processes of this PID namespace that may use data_dir: any Postgres
+    program (by its name), any process whose command line names data_dir
+    after -D or --pgdata, and any process whose working directory is in
+    data_dir (Postgres changes into its data directory). Returns a list of
+    "PID (description)". Conservative: a process whose details cannot be read
+    is listed if its name is that of a Postgres program."""
+    self_pid = os.getpid() if self_pid is None else self_pid
+    real = os.path.realpath(data_dir)
+    names = {"postgres", "postmaster", "pg_ctl", "pg_rewind", "pg_basebackup", "pg_resetwal", "initdb", "pg_upgrade"}
+    found = []
+    try:
+        pids = [int(e) for e in os.listdir(proc) if e.isdigit()]
+    except OSError as e:
+        return ["(cannot list %s: %s)" % (proc, e)]
+    for pid in sorted(pids):
+        if pid == self_pid:
+            continue
+        base = os.path.join(proc, str(pid))
+        try:
+            with open(os.path.join(base, "comm")) as f:
+                comm = f.read().strip()
+        except OSError:
+            continue  # gone
+        try:
+            with open(os.path.join(base, "cmdline"), "rb") as f:
+                argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+        except OSError:
+            argv = []
+        try:
+            cwd = os.path.realpath(os.readlink(os.path.join(base, "cwd")))
+        except OSError:
+            cwd = ""
+        names_dir = any(
+            (a in ("-D", "--pgdata") and i + 1 < len(argv) and os.path.realpath(argv[i + 1]) == real)
+            or (a.startswith("--pgdata=") and os.path.realpath(a[len("--pgdata="):]) == real)
+            or (a.startswith("-D") and len(a) > 2 and os.path.realpath(a[2:]) == real)
+            for i, a in enumerate(argv))
+        in_dir = cwd != "" and (cwd == real or cwd.startswith(real + os.sep))
+        if comm in names or names_dir or in_dir:
+            found.append("%d (%s)" % (pid, (" ".join(argv) or comm)[:120]))
+    return found
+
+
+def describe_pid(pid, proc="/proc"):
+    """What PID is now, in a few words."""
+    base = os.path.join(proc, str(pid))
+    try:
+        with open(os.path.join(base, "cmdline"), "rb") as f:
+            argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return "no process has that PID now"
+    try:
+        with open(os.path.join(base, "comm")) as f:
+            comm = f.read().strip()
+    except OSError:
+        comm = "?"
+    return "it is now %s: %s" % (comm, (" ".join(argv) or "(no command line)")[:120])
+
+
+def remove_stale_pid(data_dir, proc="/proc", main_process=None):
+    """Removes data_dir/postmaster.pid left by a Postgres that did not shut
+    down, before Patroni starts. Only when this script is the container's
+    main process (PID 1): then this PID namespace began with this container
+    instance, nothing of an earlier instance (its postmaster included)
+    survives, and the guard runs once per instance, before Patroni, which is
+    the only thing here that starts Postgres. Even then, only when no process
+    of this namespace may use the data directory (postgres_users): an
+    operator's exec, say. Under an init process (`--init`) or run by hand, it
+    leaves the file to Patroni. Logs the PID the file named and what that PID
+    is now. Returns whether it removed the file."""
+    path = os.path.join(data_dir, "postmaster.pid")
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        log("cannot read %s (%s); it is left to Patroni" % (path, e))
+        return False
+    pid = lines[0].strip() if lines else ""
+    started = lines[2].strip() if len(lines) > 2 else ""
+    if started.isdigit():
+        started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(started)))
+    named = "PID %s, started %s" % (pid or "(none)", started or "(unknown)")
+    now = describe_pid(int(pid), proc) if pid.isdigit() else "not a PID"
+    main_process = (os.getpid() == 1) if main_process is None else main_process
+    if not main_process:
+        log("a postmaster.pid is left from a Postgres that did not shut down (%s; %s). This script is not the container's "
+            "main process, so another Postgres of this container instance may live: the file is left to Patroni" % (named, now))
+        return False
+    users = postgres_users(data_dir, proc)
+    if users:
+        log("a postmaster.pid is left from a Postgres that did not shut down (%s; %s), but processes that may use the data "
+            "directory run: %s. The file is left in place" % (named, now, "; ".join(users)))
+        return False
+    os.unlink(path)
+    dfd = os.open(data_dir, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    log("removed a stale postmaster.pid (%s; %s): this container instance runs no Postgres yet and no process uses the "
+        "data directory. Left in place, a reused PID makes Patroni's crash recovery fail with \"lock file postmaster.pid "
+        "already exists\"" % (named, now))
+    return True
+
+
 def main(argv):
     if len(argv) < 4:
         die("usage: synha-guard.py PATRONI_YML DATA_DIR COMMAND [ARG...]")
@@ -572,7 +725,7 @@ def main(argv):
     namespace = conf.get("namespace") or "service"
     # Patroni's AbstractDCS._base_path.
     base = re.sub("/+", "/", "/".join(["", namespace, scope]))
-    keys = (base + "/initialize", "/synha/" + scope + "/bootstrap")
+    keys = (base + "/initialize", "/synha/" + scope + "/bootstrap", base + "/leader")
     etcd = Etcd(conf)
 
     last, last_at = None, 0.0
@@ -600,6 +753,7 @@ def main(argv):
 
     if not data_dir_empty(data_dir):
         strip_auto_conf(data_dir)
+        remove_stale_pid(data_dir)
     try:
         os.execvp(command[0], command)
     except OSError as e:

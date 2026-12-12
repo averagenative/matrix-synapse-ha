@@ -1927,6 +1927,7 @@ func (c *autoCluster) wholeEtcdLost() {
 	c.e.mon.note("WholeEtcdLost: synha auto bootstrap restore on %s", chosen)
 	chosen.synhaOK("auto", "bootstrap", "restore", "--sysid", guards[chosen].SystemID, "--yes")
 	designated := time.Now()
+	c.restoreForcedDelay(chosen, cluster, initKey, designated)
 	chosen.composeMust("logs", "--tail", "20", svcPostgres)
 	st := chosen.waitAutoLeader(5*time.Minute, 0)
 	c.leader, c.epoch = chosen, st.Node.Epoch
@@ -1958,6 +1959,84 @@ func (c *autoCluster) wholeEtcdLost() {
 		n.waitAutoCheck(2*time.Minute, []string{"--patroni"})
 	}
 	c.assertFullHealth("WholeEtcdLost")
+}
+
+// restoreForcedDelay checks that the node that was not designated waits for
+// the designated node's leader lock, not only for the cluster (deg15: the
+// designated node's Patroni wrote the initialize key, its crash recovery
+// then failed, and the other node's guard, seeing the cluster, started its
+// Patroni, which took the lock and promoted). The designated node's Patroni
+// writes the initialize key before its crash recovery and start, and takes
+// the lock only after them: as soon as the initialize key appears, the
+// designated node's Postgres container is frozen for restoreDelay, longer
+// than several polls of the other node's guard. Meanwhile nobody may take
+// the lock and the other node's guard must say that it waits. Then the
+// designated node must be the first to hold the lock.
+func (c *autoCluster) restoreForcedDelay(chosen *node, cluster, initKey string, designated time.Time) {
+	const restoreDelay = 20 * time.Second
+	t := c.t()
+	other := chosen.peer
+	leaderKey := "/service/" + cluster + "/leader"
+	read := func(key string) (string, error) {
+		out, err := c.etcdctlWitness("get", key, "--print-value-only")
+		return strings.TrimSpace(out), err
+	}
+	var initAt time.Time
+	for deadline := time.Now().Add(2 * time.Minute); initAt.IsZero() && time.Now().Before(deadline); {
+		if v, err := read(initKey); err == nil && v != "" {
+			initAt = time.Now()
+		} else {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if initAt.IsZero() {
+		t.Fatalf("WholeEtcdLost: no initialize key within 2 minutes of the designation of %s", chosen)
+	}
+	c.e.mon.note("WholeEtcdLost: freeze %s's Postgres container for %s", chosen, restoreDelay)
+	chosen.cliMust(context.Background(), "pause", chosen.container(svcPostgres))
+	paused := time.Now()
+	thawed := false
+	defer func() {
+		if !thawed {
+			ctx, cancel := ctxFor(time.Minute)
+			_, _ = chosen.cli(ctx, "unpause", chosen.container(svcPostgres))
+			cancel()
+		}
+	}()
+	holder, herr := read(leaderKey)
+	before := herr == nil && holder == ""
+	c.reportf("WholeEtcdLost: the initialize key appeared %s after the designation; %s's Postgres container was frozen %s "+
+		"later; the leader key then: %q (%v), so the freeze landed %s the lock", initAt.Sub(designated).Round(time.Millisecond), chosen,
+		paused.Sub(initAt).Round(time.Millisecond), holder, herr, map[bool]string{true: "before", false: "after (or at)"}[before])
+	for time.Since(paused) < restoreDelay {
+		if v, err := read(leaderKey); err == nil && v != "" && v != chosen.id {
+			t.Errorf("WholeEtcdLost: %s holds the leader lock while the designated %s is frozen", v, chosen)
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	logs := c.containerLogs(other, svcPostgres, designated)
+	waits := strings.Contains(logs, "is designated to restore it")
+	if before && !waits {
+		t.Errorf("WholeEtcdLost: %s's guard did not log the wait for %s's lock:\n%s", other, chosen, lastLines(logs, 10))
+	}
+	chosen.cliMust(context.Background(), "unpause", chosen.container(svcPostgres))
+	thawed = true
+	thawAt := time.Now()
+	var first string
+	c.e.waitFor(5*time.Minute, "a node holds Patroni's leader lock", func() (bool, string) {
+		v, err := read(leaderKey)
+		if err == nil && v != "" {
+			first = v
+			return true, ""
+		}
+		return false, fmt.Sprintf("leader key %q (%v)", v, err)
+	})
+	if first != chosen.id {
+		t.Errorf("WholeEtcdLost: %s took the leader lock first, not the designated %s", first, chosen)
+	}
+	c.reportf("WholeEtcdLost: %s was frozen %s; %s's guard logged the wait: %v; the first lock holder is %s, %s after the thaw",
+		chosen, thawAt.Sub(paused).Round(time.Second), other, waits, first, time.Since(thawAt).Round(time.Second))
 }
 
 // --- certificates near expiry and expired (D11.5) ------------------------------------

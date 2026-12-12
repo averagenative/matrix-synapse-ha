@@ -127,6 +127,12 @@ type Agent struct {
 
 	peerSrv atomic.Pointer[api.Server]
 
+	// housekeepSoon asks the etcd housekeeping loop for a round at its next
+	// tick (within housekeepingUnsealed) instead of at its interval: set when
+	// this node claims the leader record, so that a spent restore
+	// designation is removed seconds after the designated node leads.
+	housekeepSoon atomic.Bool
+
 	// cycleMu is held while a sync cycle runs.
 	cycleMu sync.Mutex
 

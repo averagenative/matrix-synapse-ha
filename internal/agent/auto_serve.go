@@ -292,6 +292,7 @@ func (a *Agent) serveWrite(ctx context.Context, op uint64, rec serve.Record, rev
 		w.Result, w.Rev = serve.Acked, h.Revision
 		if claim {
 			a.log.Info("claimed the leader record", "epoch", rec.Epoch, "revision", h.Revision)
+			a.housekeepSoon.Store(true)
 		} else {
 			a.log.Info("marked the leader record released: Synapse is stopped here", "epoch", rec.Epoch)
 		}

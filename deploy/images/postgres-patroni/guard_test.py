@@ -29,6 +29,7 @@ spec.loader.exec_module(guard)
 SCOPE, NAME = "synha", "vps"
 INIT_KEY = "/service/synha/initialize"
 DESIG_KEY = "/synha/synha/bootstrap"
+LEADER_KEY = "/service/synha/leader"
 SYSID = "7301234567890123456"
 
 
@@ -101,7 +102,7 @@ class GuardTest(unittest.TestCase):
         with open(self.conf_path, "w") as f:
             json.dump(conf, f)  # JSON is YAML
         self.client = guard.Etcd(conf)
-        self.keys = (INIT_KEY, DESIG_KEY)
+        self.keys = (INIT_KEY, DESIG_KEY, LEADER_KEY)
 
     def tearDown(self):
         self.etcd.close()
@@ -247,6 +248,201 @@ class GuardTest(unittest.TestCase):
         self.make_data(standby=True)
         self.etcd.kv[INIT_KEY] = ""
         self.assertWaits("not a system identifier")
+
+    # --- a restore designated another node (the deg15 race) -------------------
+
+    def test_restore_of_another_node_waits_for_its_lock(self):
+        # The designated node's Patroni took the initialize key, but its crash
+        # recovery has not finished: nobody holds the lock yet.
+        self.make_data(standby=True)
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.etcd.kv[DESIG_KEY] = designate("restore", node="other")
+        self.assertWaits("other is designated to restore it", "nobody holds the leader lock",
+                         "cannot take the lock first", "the designation expires")
+
+    def test_restore_of_another_node_waits_while_a_third_holds_the_lock(self):
+        self.make_data(standby=True)
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.etcd.kv[DESIG_KEY] = designate("restore", node="other")
+        self.etcd.kv[LEADER_KEY] = "third"
+        self.assertWaits("the leader key names third")
+
+    def test_restore_of_another_node_starts_once_it_leads(self):
+        self.make_data(standby=True)
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.etcd.kv[DESIG_KEY] = designate("restore", node="other")
+        self.etcd.kv[LEADER_KEY] = "other"
+        msg = self.assertStarts("which this data directory belongs to")
+        self.assertNotIn("expired", msg)
+
+    def test_restore_wait_applies_to_an_empty_data_dir(self):
+        # Harmless there (Patroni would wait for a leader to clone from), and
+        # one rule is simpler to reason about.
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.etcd.kv[DESIG_KEY] = designate("restore", node="other")
+        self.assertWaits("other is designated to restore it")
+        self.etcd.kv[LEADER_KEY] = "other"
+        self.assertStarts("Patroni clones it from the leader")
+
+    def test_expired_restore_of_another_node_starts_and_says_so(self):
+        self.make_data(standby=True)
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.etcd.kv[DESIG_KEY] = designate("restore", node="other", expires_in=-60)
+        self.assertStarts("restore designation of other expired", "nobody holds the leader lock",
+                          "never took the lock", "usual rule", "which this data directory belongs to")
+
+    def test_restore_designating_this_node_again_ends_the_wait(self):
+        # `synha auto bootstrap restore` run here replaces the other node's
+        # designation: the usual rule applies (the cluster exists).
+        self.make_data(standby=True)
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.etcd.kv[DESIG_KEY] = designate("restore", node=NAME)
+        self.assertStarts("which this data directory belongs to")
+
+    def test_cluster_without_any_designation_starts_without_a_leader(self):
+        # A normal start (a restart long after a restore, whose designation
+        # the agents removed, or any restart of a running cluster during a
+        # failover) never waits for the leader key.
+        self.make_data(standby=True)
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.assertStarts("which this data directory belongs to")
+
+    def test_other_designations_do_not_wait_for_a_leader(self):
+        # Only restore: adopt and new are spent once the cluster exists (the
+        # migration starts the other node's Patroni after the leader serves).
+        for mode in ("adopt", "new"):
+            self.make_data(standby=True)
+            self.etcd.kv[INIT_KEY] = SYSID
+            self.etcd.kv[DESIG_KEY] = designate(mode, node="other")
+            self.assertStarts("which this data directory belongs to")
+
+    def test_restore_wait_with_unreadable_store_waits_for_the_store(self):
+        self.make_data(standby=True)
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.etcd.kv[DESIG_KEY] = designate("restore", node="other")
+        self.etcd.fail = True
+        self.assertWaits("cannot read the cluster state")
+
+    def test_other_database_wins_over_the_restore_wait(self):
+        self.make_data(sysid="7300000000000000001")
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.etcd.kv[DESIG_KEY] = designate("restore", node="other")
+        self.assertWaits("not part of this cluster")
+
+    def test_guard_waits_then_starts_when_the_designated_node_leads(self):
+        self.make_data(standby=True)
+        self.etcd.kv[INIT_KEY] = SYSID
+        self.etcd.kv[DESIG_KEY] = designate("restore", node="other")
+        guard.POLL_SECONDS = 0.1
+        timer = threading.Timer(0.5, lambda: self.etcd.kv.__setitem__(LEADER_KEY, "other"))
+        timer.start()
+        try:
+            ran = []
+            orig_exec = guard.os.execvp
+            guard.os.execvp = lambda f, args: ran.append(args)
+            try:
+                t0 = time.time()
+                guard.main(["guard", self.conf_path, self.data, "patroni", "x"])
+                waited = time.time() - t0
+            finally:
+                guard.os.execvp = orig_exec
+                guard.POLL_SECONDS = 5
+        finally:
+            timer.cancel()
+        self.assertEqual(ran, [["patroni", "x"]])
+        self.assertGreaterEqual(waited, 0.4)
+
+    # --- a stale postmaster.pid -----------------------------------------------
+
+    def fake_proc(self, procs):
+        """A fake /proc: {pid: (comm, argv, cwd or None)}."""
+        root = os.path.join(self.tmp.name, "proc")
+        os.makedirs(root, exist_ok=True)
+        for pid, (comm, argv, cwd) in procs.items():
+            d = os.path.join(root, str(pid))
+            os.makedirs(d)
+            with open(os.path.join(d, "comm"), "w") as f:
+                f.write(comm + "\n")
+            with open(os.path.join(d, "cmdline"), "wb") as f:
+                f.write(b"".join(a.encode() + b"\0" for a in argv))
+            if cwd is not None:
+                os.symlink(cwd, os.path.join(d, "cwd"))
+        os.makedirs(os.path.join(root, "self"), exist_ok=True)
+        return root
+
+    def write_pid(self, pid=59, started=1797088828):
+        with open(os.path.join(self.data, "postmaster.pid"), "w") as f:
+            f.write("%d\n%s\n%d\n5432\n/var/run/postgresql\n*\n  0  0\nready   \n" % (pid, self.data, started))
+
+    def remove_pid(self, procs, main_process=True):
+        self.make_data()
+        self.write_pid()
+        proc = self.fake_proc(procs)
+        err = []
+        orig = guard.log
+        guard.log = err.append
+        try:
+            removed = guard.remove_stale_pid(self.data, proc=proc, main_process=main_process)
+        finally:
+            guard.log = orig
+        return removed, os.path.exists(os.path.join(self.data, "postmaster.pid")), "\n".join(err)
+
+    def test_stale_pid_removed_when_the_pid_is_reused(self):
+        # deg15: PID 59 belonged to a process of the new container instance.
+        removed, still, log = self.remove_pid({
+            1: ("patroni", ["/opt/patroni/bin/python3", "/opt/patroni/bin/patroni"], "/"),
+            52: ("sh", ["sh", "-c", "probe", "sh", self.data], "/"),
+            59: ("python3", ["/opt/patroni/bin/python3", "-c", "from multiprocessing.resource_tracker import main"], "/"),
+        })
+        self.assertTrue(removed, log)
+        self.assertFalse(still)
+        self.assertIn("PID 59, started 2026-12-12T15:20:28Z", log)
+        self.assertIn("it is now python3: /opt/patroni/bin/python3 -c from multiprocessing", log)
+
+    def test_stale_pid_removed_when_the_pid_is_free(self):
+        removed, still, log = self.remove_pid({1: ("python3", ["python3", "guard"], "/")})
+        self.assertTrue(removed, log)
+        self.assertIn("no process has that PID now", log)
+
+    def test_pid_kept_when_a_postgres_runs(self):
+        for procs in (
+            {77: ("postgres", ["postgres", "--single", "-F"], None)},  # cwd unreadable: the name decides
+            {77: ("postmaster", ["postmaster"], None)},
+            {77: ("ld-musl", ["/usr/local/bin/postgres", "-D", None], None)},
+            {77: ("sh", ["pg_ctl", "--pgdata=X"], None)},
+            {77: ("perl", ["perl"], "IN_DATA")},
+        ):
+            with self.subTest(procs=procs):
+                self.tearDown()
+                self.setUp()
+                procs = {pid: (comm, [self.data if a is None else a.replace("X", self.data) for a in argv],
+                               self.data if cwd == "IN_DATA" else cwd)
+                         for pid, (comm, argv, cwd) in procs.items()}
+                removed, still, log = self.remove_pid(procs)
+                self.assertFalse(removed, log)
+                self.assertTrue(still)
+                self.assertIn("processes that may use the data directory run: 77", log)
+
+    def test_pid_kept_unless_main_process(self):
+        removed, still, log = self.remove_pid({}, main_process=False)
+        self.assertFalse(removed)
+        self.assertTrue(still)
+        self.assertIn("not the container's main process", log)
+
+    def test_no_pid_file_is_nothing_to_do(self):
+        self.make_data()
+        self.assertFalse(guard.remove_stale_pid(self.data, proc=self.fake_proc({}), main_process=True))
+
+    def test_execs_without_removing_pid_when_not_pid1(self):
+        # As a child process (here, and under `--init`) the guard never
+        # removes the file.
+        self.make_data()
+        self.write_pid()
+        self.etcd.kv[INIT_KEY] = SYSID
+        r = self.run_guard(sys.executable, "-c", "print('patroni ran')")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.data, "postmaster.pid")))
+        self.assertIn("not the container's main process", r.stderr)
 
     # --- etcd cannot be read --------------------------------------------------
 

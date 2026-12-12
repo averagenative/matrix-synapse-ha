@@ -63,7 +63,7 @@ func (a *Agent) etcdHousekeeping(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		if now := time.Now(); housekeepingDue(a.cfg, last, now) {
+		if now := time.Now(); a.housekeepSoon.Swap(false) || housekeepingDue(a.cfg, last, now) {
 			a.housekeepOnce(ctx, started)
 			last = now
 		}
@@ -109,23 +109,38 @@ func (a *Agent) housekeepOnce(ctx context.Context, started time.Time) {
 	}
 }
 
-// ClearSpentDesignation removes the bootstrap designation once etcd holds the
-// cluster's initialize key with a valid system identifier: from then on the
-// designation is ignored, and left in place it would be one more thing that
-// could matter if the initialize key were ever removed. The delete is one
-// transaction that also checks that the designation and the initialize key
-// are as read. removed reports whether it deleted one.
+// ClearSpentDesignation removes the bootstrap designation once it is spent:
+// etcd holds the cluster's initialize key with a valid system identifier,
+// and, for an unexpired restore designation, Patroni's leader key names the
+// designated node. Until then the start guard of the other data node waits
+// for that leader key (synha-guard.py, restore_wait), so the restore
+// designation must outlive the initialize key, which the designated node's
+// Patroni writes before its crash recovery and before it takes the lock.
+// Left in place once spent, a designation would be one more thing that could
+// matter if the initialize key were ever removed. The delete is one
+// transaction that also checks that the designation, the initialize key and
+// (for a restore) the leader key are as read. removed reports whether it
+// deleted one.
 func ClearSpentDesignation(ctx context.Context, cfg config.Config, cl *etcdgw.Client) (removed bool, err error) {
 	initKey, desigKey := auto.InitializeKey(cfg.Auto.Cluster), auto.BootstrapKey(cfg.Auto.Cluster)
 	v, initRev, found, err := cl.Get(ctx, initKey)
 	if err != nil || !found || !auto.ValidSysID(string(v)) {
 		return false, err
 	}
-	_, desigRev, found, err := cl.Get(ctx, desigKey)
+	dv, desigRev, found, err := cl.Get(ctx, desigKey)
 	if err != nil || !found {
 		return false, err
 	}
-	return cl.DeleteIfModRevisions(ctx, desigKey, map[string]int64{desigKey: desigRev, initKey: initRev})
+	revs := map[string]int64{desigKey: desigRev, initKey: initRev}
+	if d, perr := auto.ParseDesignation(dv); perr == nil && d.Mode == auto.DesignateRestore && !d.Expired(time.Now()) {
+		leaderKey := auto.PatroniLeaderKey(cfg.Auto.Cluster)
+		lv, leaderRev, found, err := cl.Get(ctx, leaderKey)
+		if err != nil || !found || string(lv) != d.Node {
+			return false, err
+		}
+		revs[leaderKey] = leaderRev
+	}
+	return cl.DeleteIfModRevisions(ctx, desigKey, revs)
 }
 
 // RecordEtcdBootstrap seals this member's etcd state once its etcd is a

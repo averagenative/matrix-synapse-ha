@@ -127,10 +127,41 @@ func (a *Agent) diskLoop(ctx context.Context) {
 	}
 }
 
+// diskPatroniFresh is how recent an answer from Patroni as this node must be
+// for a look at the data volume in automatic mode (diskWaitsForPatroni).
+const diskPatroniFresh = 30 * time.Second
+
+// diskWaitsForPatroni reports whether, in automatic mode on a data node, the
+// look waits because Patroni has not answered as this node lately. The
+// probe's shell is a process in the Postgres container. Before Patroni runs
+// there, the container runs only the start guard, which waits for etcd and
+// then clears a stale postmaster.pid; a shell started then would be one more
+// process of the new container instance, holding a PID that a stale
+// postmaster.pid may name, and Postgres's crash recovery in single-user mode
+// refuses to start while the PID in that file is alive (see
+// remove_stale_pid in synha-guard.py, which removes such a file when the
+// guard is the container's main process). The look does not wait for
+// Postgres itself: a volume so full that Postgres crashes in a loop, while
+// Patroni keeps answering, must still be reported.
+func (a *Agent) diskWaitsForPatroni() bool {
+	if a.am == nil || a.am.witness {
+		return false
+	}
+	a.am.mu.Lock()
+	v := a.am.view
+	a.am.mu.Unlock()
+	return !v.asked || v.status.Name != a.cfg.NodeID || a.now().Sub(v.at) > diskPatroniFresh
+}
+
 // diskCheck takes one look at the data volume and updates the warnings.
 func (a *Agent) diskCheck(ctx context.Context) {
 	p, ok := a.postgres().(DiskProber)
 	if !ok {
+		return
+	}
+	if a.diskWaitsForPatroni() {
+		// No look: like a failed one, it neither counts nor resets.
+		a.diskWarnings()
 		return
 	}
 	dctx, cancel := context.WithTimeout(ctx, diskTimeout)

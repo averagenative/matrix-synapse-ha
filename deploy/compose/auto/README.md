@@ -36,6 +36,17 @@ it; `SYNHA_ENGINE='sudo podman' ../synha ...` names the engine). Where
 aliases work as they are. Rootful and rootless Podman keep separate
 containers and volumes: use the same one for every command on a node.
 
+On Podman, every command run in a container through its API (an exec)
+leaves two `conmon` helper processes alive for five minutes after it ends.
+The agent therefore keeps its commands in the Postgres container running
+instead of starting one per look: one `psql` session and one shell for the
+data volume probe. A data node in steady state has two such `conmon`
+processes besides the one of each container (`pgrep -xc conmon` counts
+them all). While Postgres is down inside a running container, the agent
+retries its `psql` session with a backoff that grows to 30 s, which keeps
+up to about 20 more alive; each `synha auto check` adds a few for five
+minutes. Docker keeps no such processes.
+
 Run the commands of a data node in `deploy/compose/auto` and those of the
 witness in `deploy/compose/auto/witness`. `../synha` (on the witness
 `../../synha`) runs `synha` inside the agent container, so no host binary is

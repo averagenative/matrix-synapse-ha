@@ -320,7 +320,9 @@ func (a *app) bootstrapRestoreCommand() *cobra.Command {
 			"each waiting Patroni container logs its data directory's system identifier, timeline and latest checkpoint " +
 			"(`compose logs --tail 20 postgres`). Run this on the node with the newest data, with its system identifier. " +
 			"It refuses while etcd holds a cluster or synha's leader record, while the other data node reports a writable " +
-			"Postgres, and when the other data node's agent cannot be asked, unless --other-node-down says it is down.",
+			"Postgres, and when the other data node's agent cannot be asked, unless --other-node-down says it is down. " +
+			"The other data node's Patroni waits until the designated node holds the leader lock. If the designated node's " +
+			"Patroni registered the cluster but never takes the lock, run it on the other node to designate that one instead.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, self, err := a.loadAuto(config.RoleData)
@@ -339,11 +341,25 @@ func (a *app) bootstrapRestoreCommand() *cobra.Command {
 			if err := requireQuorum(ctx, cl); err != nil {
 				return err
 			}
-			if st, err := readBootstrapState(ctx, cfg, cl); err != nil {
+			st, err := readBootstrapState(ctx, cfg, cl)
+			if err != nil {
 				return err
-			} else if st.initFound {
-				return fmt.Errorf("etcd holds a cluster (%s = %q): this is not a restore. Start the other nodes' Patroni containers; "+
-					"they join it", auto.InitializeKey(cfg.Auto.Cluster), st.initialized)
+			}
+			// replacing is the designation of another node whose restore
+			// stalled: its Patroni registered the cluster (the initialize
+			// key) but nobody holds the leader lock. This node's start guard
+			// waits for that node's lock; designating this node ends the wait.
+			var replacing *auto.Designation
+			if st.initFound {
+				stalled, err := stalledRestore(ctx, cfg, cl, st, self.NodeID, sysid, time.Now())
+				if err != nil {
+					return err
+				}
+				if stalled == nil {
+					return fmt.Errorf("etcd holds a cluster (%s = %q): this is not a restore. Start the other nodes' Patroni containers; "+
+						"they join it", auto.InitializeKey(cfg.Auto.Cluster), st.initialized)
+				}
+				replacing = stalled
 			}
 			secrets, _ := auto.LoadSecrets(cfg.Auto.Dir)
 			if in, state, err := agent.InspectLocalPostgres(ctx, cfg, secrets); err == nil && state == agent.LocalPostgresRunning && !in.InRecovery {
@@ -378,6 +394,12 @@ func (a *app) bootstrapRestoreCommand() *cobra.Command {
 					"identifier %s) and become the primary. Any write that only the other data node has is lost when it "+
 					"rejoins. Use it only after etcd lost its data and when this node has the newest data (higher timeline, "+
 					"then later checkpoint). Continue?", self.NodeID, sysid)
+				if replacing != nil {
+					prompt = fmt.Sprintf("%s was designated to restore the cluster (until %s) and its Patroni registered it, but "+
+						"nobody holds the leader lock: its start has stalled. This designates %s instead: its Patroni starts, finds "+
+						"the cluster registered and unlocked, and takes the lock. If %s's Patroni takes it first after all, %s "+
+						"joins it as a replica. %s", replacing.Node, replacing.Expires, self.NodeID, replacing.Node, self.NodeID, prompt)
+				}
 				if !other.known {
 					prompt = fmt.Sprintf("%s could NOT be asked whether its Postgres accepts writes (%v). You state that it is "+
 						"down. If its Postgres in fact runs as a primary, restoring here makes a second primary, and the writes "+
@@ -389,10 +411,20 @@ func (a *app) bootstrapRestoreCommand() *cobra.Command {
 			}
 			now := time.Now()
 			d := auto.NewDesignation(self.NodeID, auto.DesignateRestore, sysid, self.NodeID, now, ttl)
+			out := &printer{w: cmd.OutOrStdout()}
+			if replacing != nil {
+				if err := replaceStalledRestore(ctx, cfg, cl, st, d); err != nil {
+					return err
+				}
+				out.f("Designated %s to restore the cluster from its data (system identifier %s), until %s, instead of %s, "+
+					"whose Patroni registered the cluster but did not take the leader lock.\n", self.NodeID, sysid, d.Expires, replacing.Node)
+				out.f("This node's waiting Patroni container starts within a few seconds; check with `compose logs --tail 20 postgres` " +
+					"and `synha status`. Find out on the other node why its Patroni did not take the lock.\n")
+				return out.err
+			}
 			if err := writeDesignation(ctx, cfg, cl, d, now); err != nil {
 				return err
 			}
-			out := &printer{w: cmd.OutOrStdout()}
 			out.f("Designated %s to restore the cluster from its data (system identifier %s), until %s.\n", self.NodeID, sysid, d.Expires)
 			out.f("Its waiting Patroni container starts within a few seconds; check with `compose logs --tail 20 postgres` " +
 				"and `synha status`. Then the other data node's Patroni starts by itself and rejoins.\n")
@@ -404,6 +436,47 @@ func (a *app) bootstrapRestoreCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&yes, "yes", false, "do not ask for confirmation")
 	cmd.Flags().BoolVar(&otherDown, "other-node-down", false, "go on although the other data node's agent cannot be asked; only when that node is down for certain")
 	return cmd
+}
+
+// stalledRestore returns the designation of another node whose restore
+// stalled, which `bootstrap restore` on this node may replace: an unexpired
+// restore designation of another node, an initialize key that holds this
+// node's system identifier (that node's Patroni registered the same
+// database), and no Patroni leader key. nil when any of that does not hold.
+func stalledRestore(ctx context.Context, cfg config.Config, cl *etcdgw.Client, st bootstrapState, self, sysid string,
+	now time.Time) (*auto.Designation, error) {
+	// An unparsable designation is not one this command replaces.
+	d := st.desig
+	replaceable := st.desigErr == nil && d != nil && d.Mode == auto.DesignateRestore && d.Node != self && !d.Expired(now) &&
+		st.initialized == sysid
+	if !replaceable {
+		return nil, nil
+	}
+	_, _, found, err := cl.Get(ctx, auto.PatroniLeaderKey(cfg.Auto.Cluster))
+	if err != nil {
+		return nil, fmt.Errorf("read %s from etcd: %w", auto.PatroniLeaderKey(cfg.Auto.Cluster), err)
+	}
+	if found {
+		return nil, nil
+	}
+	return d, nil
+}
+
+// replaceStalledRestore writes d over the stalled designation read in st, in
+// one transaction that checks the designation and the initialize key are as
+// read and that nobody holds Patroni's leader lock.
+func replaceStalledRestore(ctx context.Context, cfg config.Config, cl *etcdgw.Client, st bootstrapState, d auto.Designation) error {
+	key := auto.BootstrapKey(cfg.Auto.Cluster)
+	ok, err := cl.PutIfModRevisions(ctx, key, d.Marshal(), map[string]int64{
+		key: st.desigRev, auto.InitializeKey(cfg.Auto.Cluster): st.initRev, auto.PatroniLeaderKey(cfg.Auto.Cluster): 0,
+	})
+	if err != nil {
+		return fmt.Errorf("write the designation: %w", err)
+	}
+	if !ok {
+		return errors.New("the designation, the cluster or Patroni's leader lock changed while this command ran; run `synha auto bootstrap show`")
+	}
+	return nil
 }
 
 // otherNode is what the other data node's agent said about its Postgres.

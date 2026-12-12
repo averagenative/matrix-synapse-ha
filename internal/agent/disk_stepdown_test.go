@@ -361,3 +361,94 @@ func TestAutoDiskHoldEndsUnderAnotherHold(t *testing.T) {
 		}
 	})
 }
+
+// D37 (sub1): once the other node holds the lock after the step-down,
+// status keeps saying that this node gave up leadership, across an agent
+// restart and while the volume stays full or the test write cannot be run
+// (0 B free reads full, never almost full); Postgres held while Patroni
+// reports it stopped says that the volume is full. A test write that works
+// clears it.
+func TestAutoDiskGaveUpStaysUntilAWriteWorks(t *testing.T) {
+	aw, a, _ := diskPair(t, peerVolume(roomyVolume))
+	setDisk(a, fullDisk())
+	diskChecks(t, aw, a, diskStepDownAfter)
+	if n := diskKills(aw, "a"); n != 1 {
+		t.Fatalf("kills = %d, want 1", n)
+	}
+	r := a.agent().Status(context.Background())
+	if hasLine(r.Problems, "gave up leadership") {
+		t.Fatalf("during the hold the hold is the problem, not the handover: %q", r.Problems)
+	}
+	aw.etcd.setLock("b", time.Time{})
+	mustAutoTick(t, a)
+	if a.agent().diskHoldHolds() || !pgRunning(a) {
+		t.Fatalf("after b took the lock: held %v, running %v", a.agent().diskHoldHolds(), pgRunning(a))
+	}
+	gaveUp := func(when string) StatusReport {
+		t.Helper()
+		r := a.agent().Status(context.Background())
+		if r.Healthy || !hasLine(r.Problems, "this node gave up leadership at ") ||
+			!hasLine(r.Problems, " to b because its Postgres data volume was full (D37); free space") {
+			t.Fatalf("%s: problems %q", when, r.Problems)
+		}
+		if hasLine(r.Problems, "almost full") {
+			t.Fatalf("%s: a full volume reads almost full: %q", when, r.Problems)
+		}
+		return r
+	}
+	gaveUp("after the hold")
+	// The restarted container before Patroni put a database in the
+	// directory: 0 B free and no test write.
+	// (The first look waits: the tick that started the container asked
+	// Patroni before it ran.)
+	setDisk(a, &postgres.Disk{SizeBytes: 1 << 30})
+	diskChecks(t, aw, a, 2)
+	r = gaveUp("with the test write not run")
+	if !hasLine(r.Problems, "is full: 0 B of 1.0 GiB free, less than one block; the test write could not be run") {
+		t.Fatalf("0 B free without a test write: %q", r.Problems)
+	}
+	// Patroni reports the restarted container's Postgres stopped: the
+	// agent's queries are held, and the reason names the volume.
+	aw.pat("a").set(func(p *fakePatroni) { p.state = "stopped" })
+	mustAutoTick(t, a)
+	a.pg.w.mu.Lock()
+	held := a.pg.held
+	a.pg.w.mu.Unlock()
+	if held != "Patroni reports Postgres stopped; its data volume is full, and Postgres needs room to start (D37)" {
+		t.Fatalf("Postgres held with %q", held)
+	}
+	aw.restartAuto(a)
+	mustAutoTick(t, a)
+	gaveUp("after an agent restart")
+	setDisk(a, fullDisk())
+	diskChecks(t, aw, a, 2)
+	gaveUp("with the test write failing")
+	// Space freed: a test write works.
+	setDisk(a, &postgres.Disk{SizeBytes: 1 << 30, AvailBytes: 512 << 20, Probed: true})
+	diskChecks(t, aw, a, 1)
+	r = a.agent().Status(context.Background())
+	if hasLine(r.Problems, "gave up leadership") {
+		t.Fatalf("after a test write worked: %q", r.Problems)
+	}
+	a.agent().am.mu.Lock()
+	persisted := a.agent().am.disk.DiskGaveUp
+	a.agent().am.mu.Unlock()
+	if persisted != nil {
+		t.Fatalf("record still in the state file: %+v", persisted)
+	}
+}
+
+// D37: a hold that ends with nobody holding the lock leaves no record that
+// this node gave up leadership (the handover warning says what happened).
+func TestAutoDiskNoGaveUpWhenNobodyTookTheLock(t *testing.T) {
+	aw, a, _ := diskPair(t, peerVolume(roomyVolume))
+	setDisk(a, fullDisk())
+	diskChecks(t, aw, a, diskStepDownAfter)
+	aw.ticks(t, a, int(diskHoldMax/time.Second)+5, time.Second)
+	if a.agent().diskHoldHolds() {
+		t.Fatal("still held after diskHoldMax")
+	}
+	if m := a.agent().diskGaveUpMessage(); m != "" {
+		t.Fatalf("gave-up record without a taker: %q", m)
+	}
+}

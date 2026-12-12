@@ -179,6 +179,9 @@ type autoFacts struct {
 	// diskHold is the hold of a Postgres container killed for a full data
 	// volume (D37) as a problem, or "".
 	diskHold string
+	// diskGaveUp is a handover for a full data volume that the other node
+	// took (D37), as a problem until a test write works here again, or "".
+	diskGaveUp string
 	// extra problems (Patroni's configuration).
 	extra []string
 }
@@ -236,6 +239,8 @@ func autoProblems(f autoFacts) []string {
 	}
 	if f.diskHold != "" && !f.witness {
 		add("%s", f.diskHold)
+	} else if f.diskGaveUp != "" && !f.witness {
+		add("%s", f.diskGaveUp)
 	}
 	return append(out, f.extra...)
 }
@@ -254,7 +259,8 @@ func (a *Agent) autoCachedFacts() autoFacts {
 	return autoFacts{witness: am.witness, materialErr: am.loadErr, view: am.view,
 		confirmed: st.Standing == "active", epochWhy: st.Why, waitLeft: st.WaitLeft,
 		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, announced: announced, disk: a.diskProblem(),
-		lapseHeld: am.lapse != nil && am.lapse.hold, lapse: lapseText(am.lapse), diskHold: diskHoldText(am.diskHold)}
+		lapseHeld: am.lapse != nil && am.lapse.hold, lapse: lapseText(am.lapse), diskHold: diskHoldText(am.diskHold),
+		diskGaveUp: diskGaveUpText(am.disk.DiskGaveUp)}
 }
 
 // autoStatus is Status in auto and witness modes.
@@ -326,7 +332,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 	}
 
 	f := autoFacts{witness: witness, materialErr: lerr, announced: announced, disk: a.diskProblem(), lapseHeld: a.lapseHolds(),
-		lapse: a.lapseMessage(), diskHold: a.diskHoldMessage()}
+		lapse: a.lapseMessage(), diskHold: a.diskHoldMessage(), diskGaveUp: a.diskGaveUpMessage()}
 	if ec != nil {
 		q := etcdgw.Summarise(eps)
 		f.quorumKnown, f.quorum = true, q

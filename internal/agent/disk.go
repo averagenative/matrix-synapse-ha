@@ -44,6 +44,9 @@ const (
 	diskCriticalMin  = 64 << 20
 	diskCriticalFrac = 0.01
 	diskLowFrac      = 0.10
+	// diskBlock is one Postgres block: with less than that free the volume
+	// is full whatever the test write said, or when it was not run.
+	diskBlock = 8192
 )
 
 // DiskProber is a Postgres that can look at its data volume.
@@ -91,6 +94,13 @@ func diskVerdict(d postgres.Disk) (diskLevel, string) {
 			"Postgres cannot grow any table, so most of Synapse's writes fail", d.WriteErr, free)
 	case d.WriteErr != "":
 		return diskWriteFails, fmt.Sprintf("writes to the Postgres data volume fail: a test write of one block failed (%s); %s", d.WriteErr, free)
+	case d.AvailBytes < diskBlock && !d.Probed:
+		// The probe writes only once the directory holds a database: after
+		// a restart on a full volume Postgres may not get that far.
+		return diskFull, fmt.Sprintf("the Postgres data volume is full: %s, less than one block; the test write could not be run "+
+			"(the data directory holds no database)", free)
+	case d.AvailBytes < diskBlock:
+		return diskFull, fmt.Sprintf("the Postgres data volume is full: %s, less than one block", free)
 	case d.AvailBytes < critical:
 		return diskAlmostFull, fmt.Sprintf("the Postgres data volume is almost full: %s", free)
 	case float64(d.AvailBytes) < float64(d.SizeBytes)*diskLowFrac:
@@ -187,6 +197,9 @@ func (a *Agent) diskCheck(ctx context.Context) {
 		} else {
 			w.failures = 0
 		}
+		if d.Probed && d.WriteErr == "" {
+			defer a.diskGaveUpClear()
+		}
 		switch {
 		case d.NoSpace() && !was:
 			a.log.Warn("the Postgres data volume is full: a test write failed", "error", d.WriteErr,
@@ -237,6 +250,13 @@ func (a *Agent) diskWarnings() {
 	}
 }
 
+// diskIsFull reports whether the fresh reading grades the volume full.
+func (a *Agent) diskIsFull() bool {
+	d, _, ok := a.diskReading()
+	lvl, _ := diskVerdict(d)
+	return ok && lvl == diskFull
+}
+
 // diskProblem is the volume as a problem for status: full, almost full, or
 // failing writes; "" otherwise.
 func (a *Agent) diskProblem() string {
@@ -260,7 +280,7 @@ func (a *Agent) diskReport() *api.DataVolume {
 		return nil
 	}
 	return &api.DataVolume{SizeBytes: d.SizeBytes, AvailBytes: d.AvailBytes, WriteError: d.WriteErr,
-		NoSpace: d.NoSpace(), AgeSeconds: a.now().Sub(at).Seconds()}
+		NoSpace: d.NoSpace(), Probed: d.Probed, AgeSeconds: a.now().Sub(at).Seconds()}
 }
 
 // peerDiskBlocker says why the other node's data volume does not let it
@@ -275,7 +295,8 @@ func peerDiskBlocker(ns api.NodeState, err error) string {
 		return fmt.Sprintf("its last look at its data volume is %.0fs old", ns.DataVolume.AgeSeconds)
 	}
 	dv := ns.DataVolume
-	lvl, msg := diskVerdict(postgres.Disk{SizeBytes: dv.SizeBytes, AvailBytes: dv.AvailBytes, WriteErr: dv.WriteError})
+	// An older peer does not report Probed: it reads as a write not tried.
+	lvl, msg := diskVerdict(postgres.Disk{SizeBytes: dv.SizeBytes, AvailBytes: dv.AvailBytes, WriteErr: dv.WriteError, Probed: dv.Probed})
 	if dv.NoSpace && lvl < diskFull {
 		lvl, msg = diskFull, "its data volume is full"
 	}

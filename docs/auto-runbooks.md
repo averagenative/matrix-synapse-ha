@@ -649,7 +649,12 @@ Use this when a data node's Postgres data volume is full or almost full
   container stopped. The other node leads. The full node's `status` says
   `the Postgres container was killed at ... and is kept stopped until <the
   other node> holds the leader lock`; once it does, the container starts
-  again as a replica. If the leader did not hand over, the warning
+  again as a replica. From then on its `status` says `this node gave up
+  leadership at ... to <the other node> because its Postgres data volume
+  was full`, until a test write works there again. With less than one
+  block (8 KiB) free the volume reads `full`, also when the test write
+  could not be run because Postgres has not put a database in the
+  directory yet. If the leader did not hand over, the warning
   `auto.disk_handover` says why: the other node is not a streaming replica,
   does not answer, its own volume is full too, or it did not catch up in
   time.

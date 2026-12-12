@@ -49,6 +49,12 @@ func TestDiskVerdict(t *testing.T) {
 		{"full", *fullDisk(), diskFull, "the Postgres data volume is full: a test write of one block failed"},
 		// df may still show room the database's user cannot have.
 		{"full with room shown", postgres.Disk{SizeBytes: gib, AvailBytes: gib / 2, Probed: true, WriteErr: enospc}, diskFull, "is full"},
+		// 0 B is never "almost full" (sub1): not probed (no database in the
+		// directory, as after a restart on a full volume), or probed.
+		{"no room, write not run", postgres.Disk{SizeBytes: gib}, diskFull,
+			"is full: 0 B of 1.0 GiB free, less than one block; the test write could not be run (the data directory holds no database)"},
+		{"no room, write worked", postgres.Disk{SizeBytes: gib, AvailBytes: 4096, Probed: true}, diskFull, "is full: 4.0 KiB of 1.0 GiB free, less than one block"},
+		{"one block is almost full", postgres.Disk{SizeBytes: gib, AvailBytes: diskBlock}, diskAlmostFull, "almost full"},
 	} {
 		lvl, msg := diskVerdict(c.d)
 		if lvl != c.want || !strings.Contains(msg, c.text) {

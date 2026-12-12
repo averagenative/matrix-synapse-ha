@@ -112,8 +112,11 @@ type autoStateDisk struct {
 	// DiskHold is the Postgres container killed for a full data volume and
 	// kept stopped (D37, disk_stepdown.go), so that an agent restart keeps
 	// it stopped.
-	DiskHold  *diskHoldDisk `json:"disk_hold,omitempty"`
-	UpdatedAt time.Time     `json:"updated_at"`
+	DiskHold *diskHoldDisk `json:"disk_hold,omitempty"`
+	// DiskGaveUp is a handover for a full data volume that the other node
+	// took (D37): status names it until a test write works again here.
+	DiskGaveUp *diskGaveUpDisk `json:"disk_gave_up,omitempty"`
+	UpdatedAt  time.Time       `json:"updated_at"`
 }
 
 func loadAutoState(path, nodeID string) (autoStateDisk, error) {

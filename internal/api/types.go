@@ -54,6 +54,9 @@ type DataVolume struct {
 	WriteError string `json:"write_error,omitempty"`
 	// NoSpace is set when it failed for lack of space.
 	NoSpace bool `json:"no_space,omitempty"`
+	// Probed is set when a test write was tried (only once the directory
+	// holds a database).
+	Probed bool `json:"probed,omitempty"`
 	// AgeSeconds is how long ago the look was.
 	AgeSeconds float64 `json:"age_seconds"`
 }

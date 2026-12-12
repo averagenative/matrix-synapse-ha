@@ -595,7 +595,11 @@ func (a *Agent) holdPostgres(v patroniView) {
 		pg.Resume()
 		return
 	}
-	pg.Hold(fmt.Sprintf("Patroni reports Postgres %s", v.status.State))
+	why := fmt.Sprintf("Patroni reports Postgres %s", v.status.State)
+	if a.diskIsFull() {
+		why += "; its data volume is full, and Postgres needs room to start (D37)"
+	}
+	pg.Hold(why)
 }
 
 // evalPatroni asks Patroni once (GET /leader) and judges the answer, without

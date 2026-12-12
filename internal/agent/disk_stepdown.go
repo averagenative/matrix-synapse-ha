@@ -179,6 +179,52 @@ func diskHoldText(h *diskHoldState) string {
 		h.why, h.other, h.killed.Add(diskHoldMax).UTC().Format(time.RFC3339))
 }
 
+// diskGaveUpDisk is a handover for a full data volume that the other node
+// took (D37), persisted until a test write works again on this node.
+type diskGaveUpDisk struct {
+	At time.Time `json:"at"`
+	To string    `json:"to"`
+}
+
+// diskGaveUpText is status's problem for g, "" for nil.
+func diskGaveUpText(g *diskGaveUpDisk) string {
+	if g == nil {
+		return ""
+	}
+	return fmt.Sprintf("this node gave up leadership at %s to %s because its Postgres data volume was full (D37); free space on "+
+		"this node's data volume (runbook \"Disk full on the leader\"): it then rejoins as a replica by itself, and this clears "+
+		"once a test write works here again", g.At.UTC().Format(time.RFC3339), g.To)
+}
+
+// diskGaveUpMessage is diskGaveUpText for this node's record.
+func (a *Agent) diskGaveUpMessage() string {
+	if a.am == nil {
+		return ""
+	}
+	a.am.mu.Lock()
+	defer a.am.mu.Unlock()
+	return diskGaveUpText(a.am.disk.DiskGaveUp)
+}
+
+// diskGaveUpClear drops the record once a test write worked here.
+func (a *Agent) diskGaveUpClear() {
+	if a.am == nil {
+		return
+	}
+	a.am.mu.Lock()
+	g := a.am.disk.DiskGaveUp
+	a.am.mu.Unlock()
+	if g == nil {
+		return
+	}
+	if err := a.autoSave(func(s *autoStateDisk) { s.DiskGaveUp = nil }); err != nil {
+		a.log.Warn("could not clear the record of the handover for the full data volume in the state file", "error", err)
+		return
+	}
+	a.log.Info("a test write on the Postgres data volume works again; the handover for the full volume is history",
+		"to", g.To, "at", g.At)
+}
+
 // diskHandOver hands leadership to other because this leader's data volume
 // stays full: the sequence at the top of this file. The caller has checked
 // the trigger and the blockers and recorded the attempt (the backoff).
@@ -429,6 +475,17 @@ func (a *Agent) diskHoldStep(ctx context.Context, sv storeView) {
 		a.log.Warn("the Postgres container held for the full data volume cannot be found", "error", err)
 		return
 	}
+	// gave: the handover worked, another node holds the lock; status says
+	// so until a test write works here again.
+	var gave *diskGaveUpDisk
+	if fresh && sv.lockFound && sv.lockHolder != self {
+		gave = &diskGaveUpDisk{At: cur.killed.Round(0), To: sv.lockHolder}
+	}
+	keep := func(s *autoStateDisk) {
+		if gave != nil {
+			s.DiskGaveUp = gave
+		}
+	}
 	if end == "" {
 		if ct.Running {
 			a.log.Error("KILLING POSTGRES again: it was started while the hold for the full data volume lasts")
@@ -447,7 +504,7 @@ func (a *Agent) diskHoldStep(ctx context.Context, sv storeView) {
 		am.mu.Lock()
 		am.diskHold = nil
 		am.mu.Unlock()
-		_ = a.autoSave(func(s *autoStateDisk) { s.DiskHold, s.PostgresHeldDown = nil, true })
+		_ = a.autoSave(func(s *autoStateDisk) { s.DiskHold, s.PostgresHeldDown = nil, true; keep(s) })
 		a.warn.clear(wAutoDiskHold)
 		return
 	}
@@ -459,7 +516,7 @@ func (a *Agent) diskHoldStep(ctx context.Context, sv storeView) {
 		am.mu.Lock()
 		am.diskHold, am.fenceRestartPending = nil, true
 		am.mu.Unlock()
-		_ = a.autoSave(func(s *autoStateDisk) { s.DiskHold, s.PostgresRestartPending = nil, true })
+		_ = a.autoSave(func(s *autoStateDisk) { s.DiskHold, s.PostgresRestartPending = nil, true; keep(s) })
 		a.warn.clear(wAutoDiskHold)
 		return
 	}
@@ -473,11 +530,11 @@ func (a *Agent) diskHoldStep(ctx context.Context, sv storeView) {
 	am.mu.Lock()
 	am.diskHold = nil
 	am.mu.Unlock()
-	if err := a.diskHoldSave(); err != nil {
+	if err := a.autoSave(func(s *autoStateDisk) { s.DiskHold = nil; keep(s) }); err != nil {
 		a.log.Warn("could not clear the hold of the Postgres container in the state file", "error", err)
 	}
 	a.warn.clear(wAutoDiskHold)
-	if fresh && sv.lockFound && sv.lockHolder != self {
+	if gave != nil {
 		a.log.Warn("started the Postgres container again after the hold for the full data volume; Patroni makes it a replica",
 			"reason", end)
 	} else {

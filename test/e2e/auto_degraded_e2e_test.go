@@ -2675,14 +2675,20 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 	if err != nil {
 		t.Errorf("%s: status on %s: %v", scenario, small, err)
 	}
+	// The node that stepped down says so until a test write works there
+	// again; a volume with less than one block free reads full, never
+	// almost full (sub1).
 	handedText := ""
-	for _, w := range sr.Warnings {
-		if strings.Contains(w.Message, "leadership was handed to "+other.id) {
-			handedText = w.Message
+	for _, p := range sr.Problems {
+		if strings.Contains(p, "this node gave up leadership at ") && strings.Contains(p, " to "+other.id+" because its Postgres data volume was full") {
+			handedText = p
+		}
+		if strings.Contains(p, "almost full") {
+			t.Errorf("%s: %s's full volume reads almost full: %q", scenario, small, p)
 		}
 	}
-	if handedText == "" || !hasProblem(sr, "Postgres data volume") {
-		t.Errorf("%s: %s's status after the handover must name the volume and the step-down; problems %v, warnings %v", scenario, small, sr.Problems, sr.Warnings)
+	if handedText == "" || !hasProblem(sr, "the Postgres data volume is full") {
+		t.Errorf("%s: %s's status after the handover must name the full volume and the step-down; problems %v, warnings %v", scenario, small, sr.Problems, sr.Warnings)
 	}
 	or, _, err := other.status()
 	if err != nil || or.Node.Role != "leader" || !or.Healthy {
@@ -2692,6 +2698,16 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 		other, or.Node.Role, or.Healthy, or.Problems)
 
 	c.diskFullRepair(scenario, small)
+	freed := time.Now()
+	small.waitStatus(time.Minute, "the note of the step-down clears once a test write works", func(r agent.StatusReport) (bool, string) {
+		for _, p := range r.Problems {
+			if strings.Contains(p, "gave up leadership") {
+				return false, p
+			}
+		}
+		return true, ""
+	})
+	c.reportf("%s: %s's note of the step-down cleared %v after it streamed again", scenario, small, time.Since(freed).Round(time.Second))
 	c.assertFullHealth(scenario)
 }
 

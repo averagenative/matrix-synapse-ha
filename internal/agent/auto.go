@@ -426,6 +426,11 @@ func (a *Agent) autoTick(ctx context.Context) error {
 	// The watchdog acts on what this poll saw, whoever serves.
 	a.autoFence(ctx, v, sv, "poll")
 	tr.step("database watchdog")
+	// A container killed for a full data volume (D37): kept stopped until
+	// another node holds the lock; and the backstop for a stop that hangs.
+	a.diskHoldStep(ctx, sv)
+	a.diskBackstop(ctx, v)
+	tr.step("data volume hold")
 	if why := a.storeLostWhy(); why != "" {
 		// The store is not the one this node confirmed (auto_store.go).
 		return a.autoStoreLost(ctx, why)

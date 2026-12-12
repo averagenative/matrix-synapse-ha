@@ -64,6 +64,9 @@ const (
 	wDiskFull         = "postgres.disk_full"
 	wDiskLow          = "postgres.disk_low"
 	wAutoDiskHandover = "auto.disk_handover"
+	// wAutoDiskHold: the Postgres container was killed for a full data
+	// volume and is kept stopped (disk_stepdown.go).
+	wAutoDiskHold = "auto.disk_hold"
 	// wAutoStoreOther: a member answers for another etcd cluster.
 	wAutoStoreOther = "auto.store_other"
 	// wAutoStoreSlow: reads of the store take half their budget or more.

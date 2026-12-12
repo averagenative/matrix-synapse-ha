@@ -778,11 +778,33 @@ type fakePG struct {
 	// otherwise a half-empty 100 GiB volume.
 	disk    *postgres.Disk
 	diskErr error
+	// wal, when set, answers WALPositions (D37); otherwise they cannot be
+	// read.
+	wal func() (postgres.WALPositions, error)
 }
 
 var _ Postgres = (*fakePG)(nil)
 
 var _ DiskProber = (*fakePG)(nil)
+
+var _ WALPositioner = (*fakePG)(nil)
+
+// WALPositions answers from wal and records "pg.wal".
+func (p *fakePG) WALPositions(context.Context) (postgres.WALPositions, error) {
+	if err := p.enter("pg.wal"); err != nil {
+		return postgres.WALPositions{}, err
+	}
+	f, running := p.wal, p.running
+	p.w.recordLocked(p.id, "pg.wal")
+	p.leave()
+	switch {
+	case !running:
+		return postgres.WALPositions{}, postgres.ErrNotRunning
+	case f == nil:
+		return postgres.WALPositions{}, errors.New("fake: no WAL positions")
+	}
+	return f()
+}
 
 func (p *fakePG) Disk(context.Context) (postgres.Disk, error) {
 	p.w.mu.Lock()

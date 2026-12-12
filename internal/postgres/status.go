@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -215,6 +216,89 @@ func humanBytes(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+// WALPositions is, on a primary, how far it has flushed its WAL and how far
+// each connected standby says it has received and replayed it.
+type WALPositions struct {
+	// InRecovery: the server is a replica; nothing else is set.
+	InRecovery bool
+	// Flush is pg_current_wal_flush_lsn(): every commit acknowledged with
+	// synchronous_commit on ends at or before it.
+	Flush    LSN
+	Standbys []StandbyPosition
+}
+
+// StandbyPosition is one row of pg_stat_replication. Flush and Replay are
+// what the standby last reported (it reports after each write it receives,
+// and otherwise every wal_receiver_status_interval, 10 s by default); both
+// only grow while it streams from this server.
+type StandbyPosition struct {
+	// Name is the standby's application_name: under Patroni, its member
+	// name.
+	Name          string
+	State         string
+	Flush, Replay LSN
+}
+
+// Standby returns the position of the standby named name.
+func (w WALPositions) Standby(name string) (StandbyPosition, bool) {
+	for _, s := range w.Standbys {
+		if s.Name == name {
+			return s, true
+		}
+	}
+	return StandbyPosition{}, false
+}
+
+// WALPositions reads the WAL positions through the session (one statement).
+func (m *Manager) WALPositions(ctx context.Context) (WALPositions, error) {
+	rows, err := m.rows(ctx, `
+SELECT 'self', pg_is_in_recovery()::text,
+       CASE WHEN pg_is_in_recovery() THEN '0/0' ELSE pg_current_wal_flush_lsn()::text END, ''
+UNION ALL
+SELECT 'standby', COALESCE(application_name, '') || '|' || COALESCE(state, ''),
+       COALESCE(flush_lsn::text, '0/0'), COALESCE(replay_lsn::text, '0/0')
+FROM pg_stat_replication`)
+	if err != nil {
+		return WALPositions{}, err
+	}
+	return parseWALPositions(rows)
+}
+
+// parseWALPositions reads WALPositions' rows: one "self" row, then one
+// "standby" row per row of pg_stat_replication.
+func parseWALPositions(rows [][]string) (WALPositions, error) {
+	var w WALPositions
+	var err error
+	self := false
+	for _, c := range rows {
+		if len(c) != 4 {
+			return WALPositions{}, fmt.Errorf("unexpected WAL positions output %v", rows)
+		}
+		switch c[0] {
+		case "self":
+			self = true
+			w.InRecovery = c[1] == "true"
+			if w.Flush, err = ParseLSN(c[2]); err != nil {
+				return WALPositions{}, err
+			}
+		case "standby":
+			name, state, _ := strings.Cut(c[1], "|")
+			sp := StandbyPosition{Name: name, State: state}
+			if sp.Flush, err = ParseLSN(c[2]); err != nil {
+				return WALPositions{}, err
+			}
+			if sp.Replay, err = ParseLSN(c[3]); err != nil {
+				return WALPositions{}, err
+			}
+			w.Standbys = append(w.Standbys, sp)
+		}
+	}
+	if !self {
+		return WALPositions{}, fmt.Errorf("unexpected WAL positions output %v", rows)
+	}
+	return w, nil
 }
 
 // WaitReplayed waits until this replica has replayed WAL up to target.

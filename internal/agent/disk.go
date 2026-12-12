@@ -8,8 +8,11 @@ package agent
 // volume from inside the Postgres container (it does not mount it): df, and a
 // test write of one new block as the database's user. Status names the
 // condition on every data node, in both modes. In automatic mode a leader
-// whose test write keeps failing hands leadership to the other node with the
-// planned switchover (auto_handover.go), when that node can take it.
+// whose test write keeps failing hands leadership to the other node, when
+// that node can take it: Synapse stops, the standby catches up, and this
+// node's Postgres is killed and held stopped (disk_stepdown.go), not
+// Patroni's switchover, whose demotion checkpoints, and a checkpoint on a
+// full volume PANICs.
 
 import (
 	"context"
@@ -289,8 +292,9 @@ func peerDiskBlocker(ns api.NodeState, err error) string {
 // stays full (D37): diskStepDownAfter failed test writes in a row, the other
 // node a streaming replica within the lag limit whose own volume is not
 // full, and no such handover in the last diskStepDownBackoff. The handover is
-// the planned one: Synapse stops here first, Patroni switches over, and the
-// other node claims the next epoch.
+// diskHandOver's: Synapse stops here first, the standby catches up, this
+// node's Postgres is killed and held, and the other node claims the next
+// epoch.
 func (a *Agent) autoDiskStepDown(ctx context.Context, pc PatroniClient) {
 	w := &a.disk
 	w.mu.Lock()
@@ -333,17 +337,7 @@ func (a *Agent) autoDiskStepDown(ctx context.Context, pc PatroniClient) {
 	w.mu.Unlock()
 	a.log.Warn("handing leadership to the other data node: the Postgres data volume is full", "to", other.NodeID,
 		"failed_writes", failures)
-	res := a.handOver(ctx, pc, other.NodeID, "the Postgres data volume is full; handing leadership to "+other.NodeID)
-	switch {
-	case res.err == nil:
-		a.warn.set(wAutoDiskHandover, fmt.Sprintf("the Postgres data volume stayed full, so a handover to %s was requested at %s", other.NodeID, res.at))
-	case res.refused:
-		a.warn.set(wAutoDiskHandover, fmt.Sprintf("the Postgres data volume stays full; Patroni refused the handover to %s at %s (%v), "+
-			"so Synapse is restarted here", other.NodeID, res.at, res.err))
-	default:
-		a.warn.set(wAutoDiskHandover, fmt.Sprintf("the Postgres data volume stayed full, so a handover to %s was requested at %s; "+
-			"Patroni's answer was lost (%v)", other.NodeID, res.at, res.err))
-	}
+	a.diskHandOver(ctx, other.NodeID)
 }
 
 // peerDiskBlocker asks the other node's agent about its data volume.

@@ -458,6 +458,13 @@ func (p *strictPG) InRecovery(ctx context.Context) (bool, error) {
 	return p.fakePG.InRecovery(ctx)
 }
 
+func (p *strictPG) WALPositions(ctx context.Context) (postgres.WALPositions, error) {
+	if err := p.isHeld(); err != nil {
+		return postgres.WALPositions{}, err
+	}
+	return p.fakePG.WALPositions(ctx)
+}
+
 func (p *strictPG) Writable(ctx context.Context) (bool, error) {
 	if err := p.isHeld(); err != nil {
 		return false, err

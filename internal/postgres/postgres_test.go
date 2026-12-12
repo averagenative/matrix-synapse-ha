@@ -520,3 +520,32 @@ func TestParseProbe(t *testing.T) {
 		t.Errorf("garbage: %s %v", got, err)
 	}
 }
+
+func TestParseWALPositions(t *testing.T) {
+	w, err := parseWALPositions([][]string{
+		{"self", "false", "0/5000148", ""},
+		{"standby", "node-b|streaming", "0/5000148", "0/5000000"},
+		{"standby", "|", "0/0", "0/0"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.InRecovery || w.Flush != 0x5000148 || len(w.Standbys) != 2 {
+		t.Fatalf("%+v", w)
+	}
+	sp, ok := w.Standby("node-b")
+	if !ok || sp.State != "streaming" || sp.Flush != 0x5000148 || sp.Replay != 0x5000000 {
+		t.Fatalf("node-b = %+v, %v", sp, ok)
+	}
+	if _, ok := w.Standby("node-c"); ok {
+		t.Fatal("node-c found")
+	}
+	if w, err := parseWALPositions([][]string{{"self", "true", "0/0", ""}}); err != nil || !w.InRecovery {
+		t.Fatalf("replica: %+v, %v", w, err)
+	}
+	for _, rows := range [][][]string{nil, {{"standby", "b|streaming", "0/1", "0/1"}}, {{"self", "false", "x", ""}}, {{"self", "false"}}} {
+		if _, err := parseWALPositions(rows); err == nil {
+			t.Errorf("%v: no error", rows)
+		}
+	}
+}

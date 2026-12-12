@@ -176,6 +176,9 @@ type autoFacts struct {
 	// keeps the Postgres container, and with it Patroni, stopped.
 	lapse     string
 	lapseHeld bool
+	// diskHold is the hold of a Postgres container killed for a full data
+	// volume (D37) as a problem, or "".
+	diskHold string
 	// extra problems (Patroni's configuration).
 	extra []string
 }
@@ -198,6 +201,8 @@ func autoProblems(f autoFacts) []string {
 		case !f.view.asked:
 		case f.view.err != nil && f.lapseHeld:
 			add("Patroni does not answer because the Postgres container it runs in is kept stopped: this node's lock lapsed (D36)")
+		case f.view.err != nil && f.diskHold != "":
+			add("Patroni does not answer because the Postgres container it runs in is kept stopped: its data volume is full (D37)")
 		case f.view.err != nil:
 			add("%s", f.view.why)
 		case leader && !f.confirmed:
@@ -229,6 +234,9 @@ func autoProblems(f autoFacts) []string {
 	if f.lapse != "" && !f.witness {
 		add("%s", f.lapse)
 	}
+	if f.diskHold != "" && !f.witness {
+		add("%s", f.diskHold)
+	}
 	return append(out, f.extra...)
 }
 
@@ -246,7 +254,7 @@ func (a *Agent) autoCachedFacts() autoFacts {
 	return autoFacts{witness: am.witness, materialErr: am.loadErr, view: am.view,
 		confirmed: st.Standing == "active", epochWhy: st.Why, waitLeft: st.WaitLeft,
 		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, announced: announced, disk: a.diskProblem(),
-		lapseHeld: am.lapse != nil && am.lapse.hold, lapse: lapseText(am.lapse)}
+		lapseHeld: am.lapse != nil && am.lapse.hold, lapse: lapseText(am.lapse), diskHold: diskHoldText(am.diskHold)}
 }
 
 // autoStatus is Status in auto and witness modes.
@@ -318,7 +326,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 	}
 
 	f := autoFacts{witness: witness, materialErr: lerr, announced: announced, disk: a.diskProblem(), lapseHeld: a.lapseHolds(),
-		lapse: a.lapseMessage()}
+		lapse: a.lapseMessage(), diskHold: a.diskHoldMessage()}
 	if ec != nil {
 		q := etcdgw.Summarise(eps)
 		f.quorumKnown, f.quorum = true, q

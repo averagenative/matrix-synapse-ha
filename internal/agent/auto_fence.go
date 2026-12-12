@@ -746,6 +746,11 @@ func (a *Agent) fenceKill(ctx context.Context, id string, d fenceDecision, state
 // stopped with the restart pending, until it is resolved or another node
 // holds the lock.
 func (a *Agent) fenceRestart(ctx context.Context, id string) {
+	if a.diskHoldHolds() {
+		a.log.Warn("the Postgres container stays stopped: it was killed for a full data volume and is held until the other node " +
+			"holds the leader lock (D37)")
+		return
+	}
 	if a.lapseHolds() {
 		a.log.Warn("the Postgres container stays stopped: this node's lock lapsed while it was gone (D36)")
 		return
@@ -778,7 +783,7 @@ func (a *Agent) autoFenceRestartPending(ctx context.Context) {
 	am.mu.Lock()
 	pending := am.disk.PostgresRestartPending || am.fenceRestartPending
 	am.mu.Unlock()
-	if !pending || a.storeLostWhy() != "" || a.lapseHolds() {
+	if !pending || a.storeLostWhy() != "" || a.lapseHolds() || a.diskHoldHolds() {
 		return
 	}
 	am.fenceMu.Lock()

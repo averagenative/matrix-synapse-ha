@@ -643,11 +643,24 @@ Use this when a data node's Postgres data volume is full or almost full
   space left on device`.
 - In automatic mode, about 30 seconds after the leader's volume filled, its
   agent logs `handing leadership to the other data node: the Postgres data
-  volume is full` and the other node leads. If it did not, the warning
+  volume is full`, stops Synapse, waits (up to 30 seconds) until the other
+  node has flushed and replayed everything this node wrote, then logs
+  `KILLING POSTGRES: the data volume is full` and keeps its Postgres
+  container stopped. The other node leads. The full node's `status` says
+  `the Postgres container was killed at ... and is kept stopped until <the
+  other node> holds the leader lock`; once it does, the container starts
+  again as a replica. If the leader did not hand over, the warning
   `auto.disk_handover` says why: the other node is not a streaming replica,
-  does not answer, or its own volume is full too.
+  does not answer, its own volume is full too, or it did not catch up in
+  time.
 - If Postgres crashed instead (its log says `PANIC: could not write to file
-  "pg_wal/xlogtemp...`), Patroni failed over by itself.
+  "pg_wal/xlogtemp...` or `... "pg_logical/replorigin_checkpoint.tmp"`),
+  Patroni failed over by itself.
+
+A full volume PANICs Postgres at its next checkpoint: every checkpoint
+creates a new small file. Checkpoints come at least every
+`checkpoint_timeout` (5 minutes), so a primary on a full volume does not
+stay up for long even if nothing else needs space.
 
 A warning `postgres.disk_low` (below 10 % free) is the time to act, before
 any of this.
@@ -677,10 +690,13 @@ Run the commands on the node with the full volume, in `deploy/compose/auto`.
 1. Free space or grow the volume. Remove what does not belong to Postgres
    (old dumps, logs), drop a slot that holds WAL for a standby that is gone,
    or move the volume to a larger disk.
-2. If the node still leads and the other node can take over (it streams and
-   its volume has room), you can move leadership first:
-   `../synha switchover`. In manual mode this is the only way; nothing hands
-   over by itself.
+2. Do not run `../synha switchover` while the leader's volume is full: a
+   switchover shuts the leader down with a checkpoint, which PANICs on a
+   full volume. With PostgreSQL 17 the shutdown that follows can hang for
+   good (Patroni then shows the node `stopping` and keeps the lock); in
+   automatic mode the agent kills the container after a minute of that. In
+   automatic mode the agent hands over by itself (above); in manual mode,
+   free space first, then switch over if you still want to.
 3. Wait a minute. The agent looks at the volume every 10 seconds. A node
    that handed over or failed over starts its Postgres as a replica again
    once there is room.
@@ -699,7 +715,15 @@ Run the commands on the node with the full volume, in `deploy/compose/auto`.
   the leader first: it serves again as soon as its writes work.
 - **The leader did not hand over within a minute.** Read the warning
   `auto.disk_handover`. After one handover attempt, the next comes after 30
-  minutes; use `../synha switchover` meanwhile.
+  minutes. Free space meanwhile; see step 2 before you switch over by hand.
+- **The other node did not take the lock after the kill.** The agent starts
+  the killed container again 90 seconds after the kill, so that the cluster
+  is not left without a database, and logs it as an error; the node may
+  lead again on its full volume. Find out on the other node why its Patroni
+  did not take the lock (`../synha status`, `compose logs postgres`).
+- **Patroni shows the node `stopping` for minutes.** That is the shutdown
+  hang of step 2. The agent kills the container after 60 seconds while the
+  volume is full and holds it as after a handover.
 - **etcd on the full node stopped.** The other two members keep the quorum.
   It starts again with `compose up -d etcd` once there is room.
 

@@ -91,6 +91,7 @@ func diskPair(t *testing.T, peer api.NodeState) (*autoWorld, *node, *node) {
 	a := aw.addData("a", autoOpts{leader: true, peer: &PeerInfo{NodeID: "b", APIAddress: "b:7480"}, token: "tok"})
 	b := aw.addData("b", autoOpts{})
 	serving(t, aw, a)
+	diskStepDownWorld(t, aw, a)
 	return aw, a, b
 }
 
@@ -99,64 +100,6 @@ func peerVolume(d *api.DataVolume) api.NodeState {
 }
 
 var roomyVolume = &api.DataVolume{SizeBytes: 10 << 30, AvailBytes: 5 << 30, AgeSeconds: 2}
-
-// D37: a leader whose data volume stays full hands over with the planned
-// switchover: Synapse stops and the record is released before Patroni is
-// asked, and it is not asked again within the backoff.
-func TestAutoDiskFullLeaderHandsOver(t *testing.T) {
-	aw, a, _ := diskPair(t, peerVolume(roomyVolume))
-	var atSwitchover leaderRecord
-	aw.pat("a").set(func(p *fakePatroni) {
-		p.onSwitchover = func(string, string) { atSwitchover = aw.etcd.record() }
-	})
-	setDisk(a, fullDisk())
-	diskChecks(t, aw, a, diskStepDownAfter-1)
-	if n := aw.pat("a").switchoverCount(); n != 0 {
-		t.Fatalf("handed over after %d failed writes: switchovers = %d", diskStepDownAfter-1, n)
-	}
-	r := a.agent().Status(context.Background())
-	if r.Healthy || !hasLine(r.Problems, "the Postgres data volume is full") {
-		t.Fatalf("status of a leader on a full volume: healthy %v, problems %q", r.Healthy, r.Problems)
-	}
-	if !hasWarning(a, wDiskFull) || r.Node.Postgres.Disk == nil || !r.Node.Postgres.Disk.NoSpace {
-		t.Fatalf("no disk warning or report: %v, %+v", a.agent().warn.list(), r.Node.Postgres.Disk)
-	}
-	diskChecks(t, aw, a, 1)
-	if n := aw.pat("a").switchoverCount(); n != 1 {
-		t.Fatalf("switchovers after %d failed writes = %d, want 1\n%s", diskStepDownAfter, n, strings.Join(aw.eventsCopy(), "\n"))
-	}
-	if atSwitchover.Node != "a" || !atSwitchover.Released {
-		t.Fatalf("record when Patroni was asked to switch over: %+v, want a's, released", atSwitchover)
-	}
-	if a.synapseRunning() {
-		t.Fatal("Synapse still runs on the node that handed over")
-	}
-	if w := warningText(a, wAutoDiskHandover); !strings.Contains(w, "a handover to b was requested") {
-		t.Fatalf("handover warning = %q", w)
-	}
-	if !strings.Contains(a.logs.String(), "handing leadership to the other data node: the Postgres data volume is full") {
-		t.Fatal("the handover is not logged")
-	}
-	// Patroni did not move the lock (the fake does nothing): after the
-	// hold, a serves again, and is not handed over again before the backoff.
-	aw.clock.advance(autoHandoverWait)
-	diskChecks(t, aw, a, 10)
-	if n := aw.pat("a").switchoverCount(); n != 1 {
-		t.Fatalf("switchovers within the backoff = %d, want 1", n)
-	}
-	if w := warningText(a, wAutoDiskHandover); !strings.Contains(w, "is not requested again before") {
-		t.Fatalf("handover warning within the backoff = %q", w)
-	}
-	// Space freed: the warnings go, and status is healthy again.
-	setDisk(a, nil)
-	diskChecks(t, aw, a, 2)
-	if hasWarning(a, wAutoDiskHandover) || hasWarning(a, wDiskFull) {
-		t.Fatalf("warnings after space was freed: %v", a.agent().warn.list())
-	}
-	if p := a.agent().diskProblem(); p != "" {
-		t.Fatalf("problem after space was freed: %q", p)
-	}
-}
 
 // D37: no handover when the other node's volume is full too, or it cannot
 // say: the leader keeps serving and says why.
@@ -173,8 +116,8 @@ func TestAutoDiskFullNoHandoverWhenThePeerCannotTakeIt(t *testing.T) {
 			aw, a, _ := diskPair(t, c.peer)
 			setDisk(a, fullDisk())
 			diskChecks(t, aw, a, diskStepDownAfter+2)
-			if n := aw.pat("a").switchoverCount(); n != 0 {
-				t.Fatalf("switchovers = %d, want 0", n)
+			if n := diskKills(aw, "a"); n != 0 {
+				t.Fatalf("kills = %d, want 0", n)
 			}
 			if !a.synapseRunning() {
 				t.Fatal("Synapse was stopped although nothing could take over")
@@ -199,8 +142,8 @@ func TestAutoDiskHandoverNeedsFailedWritesInARow(t *testing.T) {
 	}
 	setDisk(a, &postgres.Disk{SizeBytes: 1 << 30, AvailBytes: 1 << 29, Probed: true, WriteErr: "Read-only file system"})
 	diskChecks(t, aw, a, diskStepDownAfter+2)
-	if n := aw.pat("a").switchoverCount(); n != 0 {
-		t.Fatalf("switchovers = %d, want 0", n)
+	if n := diskKills(aw, "a"); n != 0 {
+		t.Fatalf("kills = %d, want 0", n)
 	}
 	r := a.agent().Status(context.Background())
 	if r.Healthy || !hasLine(r.Problems, "writes to the Postgres data volume fail") {
@@ -213,8 +156,8 @@ func TestAutoDiskHandoverNeedsFailedWritesInARow(t *testing.T) {
 	diskChecks(t, aw, a, 2)
 	a.pg.set(func(p *fakePG) { p.diskErr = nil })
 	diskChecks(t, aw, a, 1)
-	if n := aw.pat("a").switchoverCount(); n != 1 {
-		t.Fatalf("switchovers after %d failed writes with failed looks between = %d, want 1", diskStepDownAfter, n)
+	if n := diskKills(aw, "a"); n != 1 {
+		t.Fatalf("kills after %d failed writes with failed looks between = %d, want 1", diskStepDownAfter, n)
 	}
 }
 
@@ -281,8 +224,8 @@ func TestAutoDiskStaleReadingIsIgnored(t *testing.T) {
 	}
 	aw.clock.advance(diskFresh + time.Second)
 	mustAutoTick(t, a)
-	if n := aw.pat("a").switchoverCount(); n != 0 {
-		t.Fatalf("switchovers on a stale reading = %d", n)
+	if n := diskKills(aw, "a"); n != 0 {
+		t.Fatalf("kills on a stale reading = %d", n)
 	}
 	if p := a.agent().diskProblem(); p != "" {
 		t.Fatalf("stale reading is a problem: %q", p)

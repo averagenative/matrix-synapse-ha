@@ -108,8 +108,12 @@ type autoStateDisk struct {
 	LeaderTimeline int64 `json:"leader_timeline,omitempty"`
 	// Lapse is this node's lapsed tenure while it is not resolved (D36,
 	// auto_lapse.go): an agent restart keeps holding Postgres down.
-	Lapse     *lapseDisk `json:"lapse,omitempty"`
-	UpdatedAt time.Time  `json:"updated_at"`
+	Lapse *lapseDisk `json:"lapse,omitempty"`
+	// DiskHold is the Postgres container killed for a full data volume and
+	// kept stopped (D37, disk_stepdown.go), so that an agent restart keeps
+	// it stopped.
+	DiskHold  *diskHoldDisk `json:"disk_hold,omitempty"`
+	UpdatedAt time.Time     `json:"updated_at"`
 }
 
 func loadAutoState(path, nodeID string) (autoStateDisk, error) {
@@ -182,7 +186,13 @@ type autoMode struct {
 	// lapse is this node's lapsed tenure while it is not resolved (D36);
 	// nil otherwise.
 	lapse *lapseState
-	pcfg  patroniConfigState
+	// diskHold is the Postgres container killed for a full data volume and
+	// kept stopped (D37); nil otherwise. diskStuckSince is when Patroni
+	// began reporting this node's Postgres stopping on a full volume (the
+	// backstop), zero when it does not.
+	diskHold       *diskHoldState
+	diskStuckSince time.Time
+	pcfg           patroniConfigState
 	// kick wakes the lease guard.
 	kick chan struct{}
 	// startCancel ends the start of Synapse in flight.
@@ -336,6 +346,7 @@ func (a *Agent) autoStart() {
 		a.fenceRestoreDeadline()
 		a.lapseRestore()
 		a.lapseAtStart()
+		a.diskHoldRestore()
 		if !a.cfg.Auto.FencePostgres {
 			a.warn.set(wAutoFenceOff, FenceOffWarning)
 		}

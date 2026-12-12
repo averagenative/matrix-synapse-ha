@@ -2486,14 +2486,37 @@ func (c *autoCluster) diskFullRepair(scenario string, small *node) {
 }
 
 // diskFullStaysUpBound is the longest the workload may fail from the fill to
-// the other node serving: three probes of 10 s, the planned switchover and
-// Synapse's start.
+// the other node serving: three probes of 10 s, the standby's catch-up (up to
+// 30 s), the kill, the other node's promotion and Synapse's start.
 const diskFullStaysUpBound = 150 * time.Second
+
+// diskStepDownLog is the order in which the full node's agent logs the
+// step-down (internal/agent/disk_stepdown.go).
+var diskStepDownLog = []struct{ name, line string }{
+	{"the decision", "handing leadership to the other data node: the Postgres data volume is full"},
+	{"Synapse stopped", "Synapse stopped"},
+	{"the catch-up", "the standby has everything this node acknowledged"},
+	{"the kill", "KILLING POSTGRES: the data volume is full"},
+	{"the key delete", "deleted Patroni's leader key, which named this node"},
+	{"the restart", "started the Postgres container again after the hold for the full data volume"},
+}
+
+// logLineTime is the time= field of an agent log line.
+func logLineTime(l string) (time.Time, bool) {
+	m := regexp.MustCompile(`time=(\S+)`).FindStringSubmatch(l)
+	if m == nil {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, m[1])
+	return t, err == nil
+}
 
 // leaderDiskFullStaysUp fills the leader's data volume while pg_wal holds
 // recycled future segments. Postgres needs no new space for WAL, so it stays
 // up and only the heap fails ("could not extend file"). The agent's write
-// probe sees it and hands leadership to the other node.
+// probe sees it and steps down: Synapse stops, the standby catches up, the
+// agent kills its Postgres container, holds it stopped and deletes Patroni's
+// leader key; the other node's Patroni takes the lock and its agent serves.
 func (c *autoCluster) leaderDiskFullStaysUp() {
 	const scenario = "LeaderDiskFullStaysUp"
 	t := c.t()
@@ -2513,19 +2536,29 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 	full := time.Now()
 	c.reportf("%s: the fill took %v", scenario, full.Sub(t0).Round(time.Millisecond))
 
-	// While the volume is full `synha status` on it must say so. Space that
-	// Postgres frees (a checkpoint removing a WAL segment) is filled again at
-	// once, as whatever filled the volume would.
-	reported := false
+	// While the volume is full `synha status` on it must say so, and during
+	// the hold it names the hold. Space that Postgres frees (a checkpoint
+	// removing a WAL segment) is filled again at once, as whatever filled
+	// the volume would.
+	reported, holdSeen := false, ""
 	topUps := 0
 	handed := waitOtherServes(other, diskFullStaysUpBound+time.Minute, func() {
 		topUps++
 		_, _ = small.cliExec(30*time.Second, svcPostgres, "sh", "-c",
 			fmt.Sprintf("dd if=/dev/zero of=%s/e2e-filler-%d bs=64k 2>/dev/null; true", diskFullData, topUps))
+		r, _, err := small.status()
+		if err != nil {
+			return
+		}
+		for _, p := range r.Problems {
+			if holdSeen == "" && strings.Contains(p, "is kept stopped until "+other.id+" holds the leader lock") {
+				holdSeen = p
+			}
+		}
 		if reported {
 			return
 		}
-		if r, _, err := small.status(); err == nil && hasProblem(r, "Postgres data volume") {
+		if hasProblem(r, "Postgres data volume") {
 			reported = true
 			if st, _, rep := c.degradedReport(scenario, small); st.code != 1 || !hasProblem(rep, "Postgres data volume") {
 				t.Errorf("%s: `synha status` on %s with its disk full must exit 1 and name the Postgres data volume:\n%s", scenario, small, st)
@@ -2554,32 +2587,109 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 	c.reportf("%s: %s writable %s and its Synapse started %s after the fill (epoch %d); workload: %s", scenario, other,
 		since(full, wb.from), since(full, syn), c.epoch, outage(failed))
 	if span > diskFullStaysUpBound {
-		t.Errorf("%s: the workload failed for %v from the fill to %s serving, want at most %v (3 probes of 10 s, the switchover, Synapse's start)",
+		t.Errorf("%s: the workload failed for %v from the fill to %s serving, want at most %v (3 probes of 10 s, the catch-up, the kill, the promotion, Synapse's start)",
 			scenario, span.Round(time.Second), other, diskFullStaysUpBound)
 	}
 	lost := c.verifyServes(other, scenario, func(s wlSend) bool { return s.via == small.id && s.seq > lastSeq })
 	c.reportf("%s: %d acknowledged messages lost", scenario, len(lost))
 
-	// Postgres stayed up: no PANIC since the fill; "could not extend file"
-	// is what the heap got.
-	pg := c.containerLogs(small, svcPostgres, t0)
+	// The order, from the full node's agent log: the decision, Synapse
+	// stopped, the catch-up, the kill, the key delete, the restart once the
+	// other node held the lock; and the other node's claim after the kill.
+	var ag string
+	var at [6]time.Time
+	c.e.waitFor(2*time.Minute, small.id+"'s agent logs the restart after the hold", func() (bool, string) {
+		ag = c.containerLogs(small, svcAgent, t0)
+		return strings.Contains(ag, diskStepDownLog[len(diskStepDownLog)-1].line), lastLines(ag, 5)
+	})
+	lines := strings.Split(ag, "\n")
+	next := 0
+	for i, step := range diskStepDownLog {
+		for ; next < len(lines); next++ {
+			if strings.Contains(lines[next], step.line) {
+				at[i], _ = logLineTime(lines[next])
+				break
+			}
+		}
+		if next == len(lines) {
+			t.Errorf("%s: %s's agent log has no %q (%s) after the previous step:\n%s", scenario, small, step.line, step.name, lastLines(ag, 40))
+			break
+		}
+	}
+	claim := time.Time{}
+	for _, l := range strings.Split(c.containerLogs(other, svcAgent, t0), "\n") {
+		if strings.Contains(l, "claimed the leader record") {
+			claim, _ = logLineTime(l)
+			break
+		}
+	}
+	switch {
+	case claim.IsZero():
+		t.Errorf("%s: %s's agent log has no claim of the leader record since the fill", scenario, other)
+	case !at[3].IsZero() && claim.Before(at[3]):
+		t.Errorf("%s: %s claimed at %s, before %s's Postgres was killed at %s", scenario, other, claim.Format(time.RFC3339Nano), small, at[3].Format(time.RFC3339Nano))
+	}
+	rel := func(x time.Time) string {
+		if x.IsZero() {
+			return "never"
+		}
+		return "+" + x.Sub(full).Round(10*time.Millisecond).String()
+	}
+	c.reportf("%s: after the fill: decision %s, Synapse stopped %s, standby caught up %s, kill %s, key deleted %s, %s claimed %s, "+
+		"%s's container started again %s", scenario, rel(at[0]), rel(at[1]), rel(at[2]), rel(at[3]), rel(at[4]), other, rel(claim), small, rel(at[5]))
+
+	// Postgres stayed up until the kill: no PANIC between the fill and the
+	// kill ("could not extend file" is what the heap got). After the kill
+	// the container's crash recovery on the full volume may PANIC: not
+	// checked.
 	panics, extend := 0, 0
-	for _, l := range strings.Split(pg, "\n") {
-		if strings.Contains(l, "PANIC") {
-			panics++
+	if !at[3].IsZero() {
+		ctx, cancel := ctxFor(30 * time.Second)
+		r, _ := small.cli(ctx, "logs", "--since", t0.Format(time.RFC3339Nano), "--until", at[3].Format(time.RFC3339Nano), small.container(svcPostgres))
+		cancel()
+		for _, l := range strings.Split(r.output(), "\n") {
+			if strings.Contains(l, "PANIC") {
+				panics++
+			}
+			if strings.Contains(l, "could not extend file") {
+				extend++
+			}
 		}
-		if strings.Contains(l, "could not extend file") {
-			extend++
+		if panics > 0 {
+			t.Errorf("%s: %s's Postgres PANICked between the fill and the kill, but pg_wal held recycled segments:\n%s", scenario, small, lastLines(r.output(), 20))
 		}
 	}
-	c.reportf("%s: %s's Postgres logged %d PANIC lines and %d \"could not extend file\" lines since the fill", scenario, small, panics, extend)
-	if panics > 0 {
-		t.Errorf("%s: %s's Postgres PANICked after the fill, but pg_wal held recycled segments:\n%s", scenario, small, lastLines(pg, 20))
-	}
-	// The agent's own account of it.
+	c.reportf("%s: %s's Postgres logged %d PANIC lines and %d \"could not extend file\" lines between the fill and the kill", scenario, small, panics, extend)
 	if ag := c.containerLogs(small, svcAgent, t0); !strings.Contains(ag, "the Postgres data volume is full") {
 		t.Errorf("%s: %s's agent did not log that the Postgres data volume is full:\n%s", scenario, small, lastLines(ag, 30))
 	}
+
+	// Status on both nodes after the handover: the full node names its
+	// volume and the step-down; the other node serves.
+	if holdSeen != "" {
+		c.reportf("%s: %s's status during the hold: %s", scenario, small, holdSeen)
+	} else {
+		c.reportf("%s: %s's status was not read during the hold (it lasts from the kill until %s holds the lock)", scenario, small, other)
+	}
+	sr, _, err := small.status()
+	if err != nil {
+		t.Errorf("%s: status on %s: %v", scenario, small, err)
+	}
+	handedText := ""
+	for _, w := range sr.Warnings {
+		if strings.Contains(w.Message, "leadership was handed to "+other.id) {
+			handedText = w.Message
+		}
+	}
+	if handedText == "" || !hasProblem(sr, "Postgres data volume") {
+		t.Errorf("%s: %s's status after the handover must name the volume and the step-down; problems %v, warnings %v", scenario, small, sr.Problems, sr.Warnings)
+	}
+	or, _, err := other.status()
+	if err != nil || or.Node.Role != "leader" || !or.Healthy {
+		t.Errorf("%s: %s's status after the handover: role %s, healthy %v, problems %v (%v)", scenario, other, or.Node.Role, or.Healthy, or.Problems, err)
+	}
+	c.reportf("%s: status on %s: %q; problems %v. Status on %s: %s, healthy %v, problems %v", scenario, small, handedText, sr.Problems,
+		other, or.Node.Role, or.Healthy, or.Problems)
 
 	c.diskFullRepair(scenario, small)
 	c.assertFullHealth(scenario)

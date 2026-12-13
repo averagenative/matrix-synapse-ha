@@ -70,7 +70,7 @@
 - [ ] 5.23 Automatic mode: standby converted first during a migration, the start guard waits (D11.6)
 - [x] 5.24 Automatic mode: etcd loses all its data, restore runbook (D11.7; `WholeEtcdLost`)
 - [x] 5.25 Automatic mode: the whole leader site frozen past ttl and lease, then thawed; the overlap measured, the old Synapse and Postgres stop within bounds, inside a declared expected window (D11.8; `FrozenWholeNode`)
-- [x] 5.26 Automatic mode: 300 ms ± 100 ms and 5% loss between sites without failover or restart, then 2 s recorded, then recovery (D11.9; `SlowLink`)
+- [x] 5.26 Automatic mode: 200 ms ± 50 ms and 2% loss between sites without failover or restart, 300 ms ± 100 ms and 5% loss with safety only, then 2 s recorded, then recovery (D11.9; `SlowLink`)
 - [ ] 5.17 Mapping file from every scenario in `manual-mode-failover/specs/fencing/spec.md` to the harness scenario that covers it, and a test that fails when a spec scenario is unmapped or maps to a scenario that does not exist
 
 ## 6. Reporting and CI

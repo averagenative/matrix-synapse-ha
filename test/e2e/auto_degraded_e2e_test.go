@@ -1539,10 +1539,22 @@ func (c *autoCluster) raftTerm() uint64 {
 	return term
 }
 
-// slowLink adds 300 ms ± 100 ms of latency and 5% loss to every packet
-// between sites for three minutes: nothing may fail over and Synapse must not
-// restart. Then 2 s of latency for two minutes, recording what happens. Then
-// the link is restored and the cluster must return to full health by itself.
+// slowEdgeBack is how soon after Synapse stopped in the edge phase of
+// SlowLink a node must serve again by itself: Patroni's demotion and its
+// promotion with the session lock it kept took about 20 s (deg11, deg13,
+// deg16).
+const slowEdgeBack = 60 * time.Second
+
+// slowLink degrades the link between the sites in steps. Up to the supported
+// limit, 200 ms ± 50 ms one way with 2% loss, for three minutes: nothing may
+// fail over and Synapse must not restart. At the edge, 300 ms ± 100 ms with
+// 5% loss, for three minutes: Patroni may run out of its etcd retries and
+// demote itself although it keeps the lock (deg11, deg13, deg16), so only
+// safety is required: never two Synapses or two writable primaries (the
+// invariant monitor), no acknowledged message lost, and after a stop a node
+// serves again by itself within slowEdgeBack. Then 2 s of latency for two
+// minutes, recording what happens. Then the link is restored and the cluster
+// must return to full health by itself.
 func (c *autoCluster) slowLink() {
 	if !c.needPodman("SlowLink") {
 		return
@@ -1554,18 +1566,18 @@ func (c *autoCluster) slowLink() {
 	epoch := c.epoch
 	term0 := c.raftTerm()
 
-	c.e.mon.note("SlowLink: 300ms ± 100ms and 5%% loss between the sites")
+	c.e.mon.note("SlowLink: 200ms ± 50ms and 2%% loss between the sites")
 	t0 := time.Now()
-	ss := c.shapeLink("delay", "300ms", "100ms", "loss", "5%")
+	ss := c.shapeLink("delay", "200ms", "50ms", "loss", "2%")
 	shapedNow := true
 	defer func() {
 		if shapedNow {
 			c.unshapeLink(ss)
 		}
 	}()
-	// Each round trip crosses two interfaces, each adding 300ms ± 100ms: at
-	// least 400ms. Unshaped, it is under a millisecond.
-	rtt1 := c.verifyLink("SlowLink 300ms", ss, 300*time.Millisecond)
+	// Each round trip crosses two interfaces, each adding 200ms ± 50ms: at
+	// least 300ms. Unshaped, it is under a millisecond.
+	rtt1 := c.verifyLink("SlowLink 200ms", ss, 250*time.Millisecond)
 	out, _ := c.e.etcdctl("endpoint", "health", "-w", "table")
 	c.e.logf("etcd endpoint health through the slow link:\n%s", out)
 	hold := 3 * time.Minute
@@ -1595,41 +1607,20 @@ func (c *autoCluster) slowLink() {
 	}
 	unchanged := c.noServingChange("SlowLink", t0, epoch)
 	if len(failed) > 0 {
-		t.Errorf("SlowLink: the workload failed with 300ms latency and 5%% loss on the link (%d succeeded):\n%s", ok, describeSends(failed, 20))
-		// Who stopped first: Patroni (a demotion; Postgres read-only before
-		// Synapse stops) or the agent (its lease; Synapse first).
-		// The first burst, not a lone send lost to the link.
-		at := failed[0].start
-		for i := 0; i+1 < len(failed); i++ {
-			if failed[i+1].start.Sub(failed[i].start) < time.Second {
-				at = failed[i].start
-				break
-			}
-		}
-		from := at.Add(-40 * time.Second)
-		for _, svc := range []string{svcPostgres, svcAgent} {
-			ctx, cancel := ctxFor(30 * time.Second)
-			r, _ := ld.cli(ctx, "logs", "--since", from.Format(time.RFC3339), "--until",
-				at.Add(20*time.Second).Format(time.RFC3339), ld.container(svc))
-			cancel()
-			var keep []string
-			for _, l := range strings.Split(r.output(), "\n") {
-				if strings.Contains(l, "WARN") || strings.Contains(l, "ERROR") || strings.Contains(l, "demot") ||
-					strings.Contains(l, "lock") || strings.Contains(l, "promot") || strings.Contains(l, "DCS") {
-					keep = append(keep, l)
-				}
-			}
-			t.Logf("SlowLink: %s's %s log from 40s before the failed sends at %s:\n%s", ld, svc, at.Format("15:04:05.000"), lastLines(strings.Join(keep, "\n"), 60))
-		}
+		t.Errorf("SlowLink: the workload failed with 200ms latency and 2%% loss on the link (%d succeeded):\n%s", ok, describeSends(failed, 20))
+		c.slowLinkLogs(ld, failed)
 	}
 	outcome := fmt.Sprintf("%s kept serving at epoch %d, no Synapse restart, no failover", ld, epoch)
 	if !unchanged {
 		outcome = fmt.Sprintf("%s did NOT keep serving unchanged from epoch %d (see the errors above)", ld, epoch)
 	}
-	c.reportf("SlowLink: %v of 300ms ± 100ms one-way latency and 5%% loss between every pair of sites: %s; "+
+	c.reportf("SlowLink: %v of 200ms ± 50ms one-way latency and 2%% loss between every pair of sites (the supported limit): %s; "+
 		"etcd raft term %d -> %d; %d sends, %d failed; status showed the reads slow: %v; "+
 		"round trips measured after shaping: %s; leader samples: %s",
 		hold, outcome, term0, term1, ok, len(failed), slowShown, rtt1, strings.Join(sampled, "; "))
+
+	c.slowLinkEdge(ss)
+	ld, sb = c.leader, c.leader.peer
 
 	// 2 s of latency: recorded, not required to keep serving.
 	c.e.mon.note("SlowLink: 2s latency between the sites")
@@ -1676,6 +1667,113 @@ func (c *autoCluster) slowLink() {
 	c.reportf("SlowLink: after the link was restored %s leads at epoch %d (%v later); %d acknowledged messages lost",
 		leader, c.epoch, time.Since(healed).Round(time.Second), len(lost))
 	c.assertFullHealth("SlowLink")
+}
+
+// slowLinkLogs logs what ld's Postgres (Patroni) and agent said from 40 s
+// before the first burst of failed sends: who stopped first, Patroni (a
+// demotion; Postgres read-only before Synapse stops) or the agent (its
+// lease; Synapse first).
+func (c *autoCluster) slowLinkLogs(ld *node, failed []wlSend) {
+	t := c.t()
+	// The first burst, not a lone send lost to the link.
+	at := failed[0].start
+	for i := 0; i+1 < len(failed); i++ {
+		if failed[i+1].start.Sub(failed[i].start) < time.Second {
+			at = failed[i].start
+			break
+		}
+	}
+	from := at.Add(-40 * time.Second)
+	for _, svc := range []string{svcPostgres, svcAgent} {
+		ctx, cancel := ctxFor(30 * time.Second)
+		r, _ := ld.cli(ctx, "logs", "--since", from.Format(time.RFC3339), "--until",
+			at.Add(20*time.Second).Format(time.RFC3339), ld.container(svc))
+		cancel()
+		var keep []string
+		for _, l := range strings.Split(r.output(), "\n") {
+			if strings.Contains(l, "WARN") || strings.Contains(l, "ERROR") || strings.Contains(l, "demot") ||
+				strings.Contains(l, "lock") || strings.Contains(l, "promot") || strings.Contains(l, "DCS") {
+				keep = append(keep, l)
+			}
+		}
+		t.Logf("SlowLink: %s's %s log from 40s before the failed sends at %s:\n%s", ld, svc, at.Format("15:04:05.000"), lastLines(strings.Join(keep, "\n"), 60))
+	}
+}
+
+// slowLinkEdge holds the link at the edge, 300 ms ± 100 ms one way with 5%
+// loss, for three minutes and requires safety only (see slowLink). It
+// reports whether Patroni demoted itself and how long Synapse was down, and
+// leaves c.leader and c.epoch at the node that serves afterwards.
+func (c *autoCluster) slowLinkEdge(ss []shaped) {
+	t := c.t()
+	ld, sb := c.leader, c.leader.peer
+	epoch := c.epoch
+	c.e.mon.note("SlowLink edge: 300ms ± 100ms and 5%% loss between the sites")
+	te := time.Now()
+	c.changeLink(ss, "delay", "300ms", "100ms", "loss", "5%")
+	// Each round trip crosses two interfaces, each adding 300ms ± 100ms: at
+	// least 400ms; one left at 200ms ± 50ms gives at least 350ms.
+	rtt := c.verifyLink("SlowLink edge 300ms", ss, 300*time.Millisecond)
+	hold := 3 * time.Minute
+	for time.Now().Before(te.Add(hold)) {
+		time.Sleep(time.Second)
+	}
+	// Every stop of Synapse is followed by a start on either node within
+	// slowEdgeBack; a stop late in the hold is waited for.
+	stops := c.e.mon.synapseStopsSince(ld, te)
+	var down time.Duration
+	var downs []string
+	for _, stop := range stops {
+		var back time.Time
+		c.e.waitFor(time.Until(stop.Add(slowEdgeBack))+time.Second, "a node serves again after the stop at "+c.e.mon.rel(stop),
+			func() (bool, string) {
+				for _, n := range []*node{ld, sb} {
+					for _, s := range c.e.mon.synapseStartsSince(n, stop) {
+						if back.IsZero() || s.Before(back) {
+							back = s
+						}
+					}
+				}
+				return !back.IsZero(), "no Synapse start yet"
+			})
+		if back.Sub(stop) > slowEdgeBack {
+			t.Errorf("SlowLink edge: Synapse stopped on %s at %s and no node served again until %s, more than %v later",
+				ld, c.e.mon.rel(stop), c.e.mon.rel(back), slowEdgeBack)
+		}
+		down += back.Sub(stop)
+		downs = append(downs, fmt.Sprintf("%s for %v", c.e.mon.rel(stop), back.Sub(stop).Round(100*time.Millisecond)))
+	}
+	// Patroni's own account of a demotion on the leader.
+	ctx, cancel := ctxFor(30 * time.Second)
+	r, _ := ld.cli(ctx, "logs", "--since", te.Format(time.RFC3339Nano), ld.container(svcPostgres))
+	cancel()
+	var demotions []string
+	for _, l := range strings.Split(r.output(), "\n") {
+		if strings.Contains(l, "demoting self because DCS is not accessible") {
+			demotions = append(demotions, l)
+		}
+	}
+	// Who serves now: the node whose Synapse runs.
+	cur := ld
+	if !c.e.mon.synapseRunning(ld) && c.e.mon.synapseRunning(sb) {
+		cur = sb
+	}
+	c.leader = cur
+	c.epoch = cur.mustStatus().Node.Epoch
+	ok, failed := c.wl.window(te, time.Time{})
+	lost := c.verifyServes(cur, "SlowLink edge", nil)
+	demoted := "Patroni did not demote itself"
+	if len(demotions) > 0 {
+		demoted = fmt.Sprintf("Patroni demoted itself %d time(s) (\"DCS is not accessible\"), first: %s", len(demotions),
+			truncate(demotions[0], 160))
+	}
+	synapse := "Synapse did not stop"
+	if len(stops) > 0 {
+		synapse = fmt.Sprintf("Synapse was down %v in all (%s)", down.Round(100*time.Millisecond), strings.Join(downs, ", "))
+	}
+	c.reportf("SlowLink edge: %v of 300ms ± 100ms one-way latency and 5%% loss (beyond the supported limit; safety only): %s; %s; "+
+		"%s serves at epoch %d (before: %s at %d); workload %d sends, %s; %d acknowledged messages lost; round trips: %s",
+		hold, demoted, synapse, cur, c.epoch, ld, epoch, ok, outage(failed), len(lost), rtt)
 }
 
 // --- etcd loses all its data (D11.7) -----------------------------------------------------

@@ -929,11 +929,17 @@ waiting for the slow one meanwhile. One read may fail between two that
 answer; Synapse stops about 13s after the start of the last read that
 answered.
 
-With the defaults that holds for 300ms +/- 100ms of latency each way with 5%
-packet loss, which the test suite checks: reads then take up to about 3.5s,
-and the lease is renewed at least every 4s of its 13s. Without loss it holds
-up to about 500ms each way (a 1s round trip); loss lowers that, since each
-lost packet costs a retransmission of a round trip or more.
+The supported limit is 200ms +/- 50ms of latency each way with 2% packet
+loss, which the test suite checks for three minutes: nothing fails over and
+Synapse does not stop. Patroni, not the agent, sets that limit: it must
+finish its own requests to etcd within `retry_timeout` (10s, shared by the
+three members), and demotes when it cannot. At 300ms +/- 100ms with 5% loss
+the agent's reads still answer (up to about 3.5s, the lease renewed at least
+every 4s of its 13s), but Patroni may give up its retries, demote and promote
+again although it kept the lock: about 20s without Synapse, nothing lost
+(measured on 2026-12-11 and 2026-12-12; the test suite checks only that
+nothing unsafe happens there). Loss lowers every figure, since each lost
+packet costs a retransmission of a round trip or more.
 `../synha status` shows the agent's reads of the last minute on the
 `Store reads` line (the longest, how many failed, the budget, and the longest
 the lease went without a renewal against the 13s), and warns once a read
@@ -943,12 +949,12 @@ and warns on the same threshold. Run it on the data nodes: the witness
 serves no lease, so its own reads may take 5s. A longer `auto.serve_lease` gives reads more
 time (up to 5s from a 25s lease), at the cost of a longer unplanned failover.
 
-The 300ms/5% figure assumes that etcd and Patroni get the CPU they need. On a
-host that is also busy (the test suite saw it at load 9 to 15), Patroni on the
-leader can fail to finish its requests to etcd within `retry_timeout` (10s,
-shared by the three members), and then demotes and promotes again although it
-never lost the lock: about 16s without Synapse, nothing lost, the same node
-leading. Its log (`compose logs postgres`) shows `demoting self because DCS is
+The 200ms/2% figure assumes that etcd and Patroni get the CPU they need. On a
+host that is also busy (the test suite saw it at load 9 to 15), or on a link
+beyond it (300ms/5%, also with an idle host), Patroni on the leader can fail
+to finish its requests to etcd within `retry_timeout`, and then demotes and
+promotes again although it never lost the lock: 16 to 21s without Synapse,
+nothing lost, the same node leading. Its log (`compose logs postgres`) shows `demoting self because DCS is
 not accessible and I was a leader`, followed some seconds later by `promoted
 self to leader because I had the session lock`; etcd's log shows `apply
 request took too long` and slow transactions at the same time. Give the
@@ -1034,10 +1040,12 @@ Commands that help on a running cluster:
 
 ## Known limits
 
-- A link between the sites with more latency or loss than about 300ms each
-  way with 5% loss (the tested case; up to about 500ms without loss) makes
-  reads of etcd fail, and the leader stops Synapse although nothing else
-  failed (see "Slow links"). Patroni's own requests fail on such a link too.
+- A link between the sites with more latency or loss than 200ms +/- 50ms
+  each way with 2% loss (the supported, tested case) may make Patroni give
+  up its requests to etcd and demote the leader for about 20s (seen at
+  300ms +/- 100ms with 5% loss), and more makes the agent's reads of etcd
+  fail, so that the leader stops Synapse although nothing else failed (see
+  "Slow links").
 
 - Synapse's start gate (design D33) needs the host's `/proc/uptime` and boot
   ID inside the Synapse container. Docker and Podman give a container the

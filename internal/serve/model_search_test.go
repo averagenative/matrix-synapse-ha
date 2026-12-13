@@ -187,6 +187,9 @@ type report struct {
 	tableBits  int
 	walks      int64
 	steps      int64
+	// mismatch: the key self-check failed (searcher.checkKey), with both
+	// encodings; the report is then never complete.
+	mismatch string
 }
 
 type searcher struct {
@@ -211,6 +214,36 @@ type searcher struct {
 	all []*counts
 
 	rep *report
+	// debugT: SYNHA_MODEL_DEBUG_T, read once (reading it for each state
+	// cost a lookup and an error to throw away).
+	debugT int
+	// mismatch: the first failed key self-check (checkKey).
+	mismatch string
+}
+
+// keyCheckShift: checkKey sees the worlds whose key's top 12 bits are 0,
+// about 1 in 4096 (by the key, so the same ones in every run).
+const keyCheckShift = 52
+
+// checkKey recomputes world w's key with encode alone (plainKey: none of
+// key's fast paths, encodeBoth and the cache of enc.machine and enc.disk),
+// and when it is not k, the key the search computed, it halts the search
+// with both encodings: a wrong key merges distinct states without a trace.
+func (s *searcher) checkKey(w *world, k uint64) {
+	pk, own, mirror := s.md.plainKey(w)
+	if pk == k {
+		return
+	}
+	fown, fmirror := s.md.fastEncoding(w)
+	msg := fmt.Sprintf("key self-check failed: the search's key %016x is not encode's %016x, at T=%d: %s\n"+
+		"  key's encoding         %x\n  encode's               %x\n  key's mirror encoding  %x\n  encode's with swap     %x",
+		k, pk, w.T, s.md.summary(w), fown, own, fmirror, mirror)
+	s.mu.Lock()
+	if s.mismatch == "" {
+		s.mismatch = msg
+	}
+	s.mu.Unlock()
+	s.halt("key self-check failed")
 }
 
 // counts are a worker's tallies, merged at the end.
@@ -293,7 +326,8 @@ func search(cfg *config) *report {
 	}
 	rep := &report{cfg: cfg, md: md, mode: mode, viol: map[string]*violation{}, excuses: map[string]int64{}, tableBits: bits}
 	defer softLimit(int64(8) << bits)()
-	s := &searcher{cfg: cfg, md: md, vis: newTable(bits), live: newCache(20), start: time.Now(), rep: rep}
+	s := &searcher{cfg: cfg, md: md, vis: newTable(bits), live: newCache(20), start: time.Now(), rep: rep,
+		debugT: envInt("SYNHA_MODEL_DEBUG_T", 0)}
 	s.cond = sync.NewCond(&s.mu)
 	s.workers = cfg.workers
 	if s.workers <= 0 {
@@ -392,6 +426,12 @@ func search(cfg *config) *report {
 	rep.stopped = s.why
 	rep.complete = s.why == "" && rep.truncated == 0
 	rep.elapsed = time.Since(s.start)
+	if rep.mismatch = s.mismatch; rep.mismatch != "" {
+		rep.complete = false
+		if !cfg.reportMismatch {
+			panic("model: " + rep.mismatch)
+		}
+	}
 	return rep
 }
 
@@ -599,16 +639,39 @@ func (s *searcher) work(c *counts) {
 func (s *searcher) expand(c *counts, w *world, prefix []uint16, stack []frame) []kid {
 	md, cfg := s.md, s.cfg
 	var out []kid
-	for j, sc := range md.successors(w, false) {
+	succs := md.successors(w, false)
+	var seen []*world // visited before: given back to worldPool at the end
+	defer func() {
+		for _, nw := range seen {
+			// Only a world no other successor shares, so none kept it
+			// (each successor is a clone of its own, but this does not
+			// rely on it).
+			n := 0
+			for _, sc := range succs {
+				if sc.w == nw {
+					n++
+				}
+			}
+			if n == 1 {
+				worldPool.Put(nw)
+			}
+		}
+	}()
+	for j, sc := range succs {
 		nw := sc.w
 		md.track(nw)
 		c.tried.Add(1)
-		added, full := s.vis.add(md.key(nw))
+		k := md.key(nw)
+		if k>>keyCheckShift == 0 {
+			s.checkKey(nw, k)
+		}
+		added, full := s.vis.add(k)
 		if full {
 			s.halt(fmt.Sprintf("the visited table is full (2^%d slots)", s.rep.tableBits))
 			return nil
 		}
 		if !added {
+			seen = append(seen, nw)
 			continue
 		}
 		c.states++
@@ -616,7 +679,7 @@ func (s *searcher) expand(c *counts, w *world, prefix []uint16, stack []frame) [
 			cfg.onState(nw)
 		}
 		c.maxT = max(c.maxT, nw.T)
-		if dbgT := envInt("SYNHA_MODEL_DEBUG_T", 0); dbgT > 0 && nw.T >= dbgT {
+		if dbgT := s.debugT; dbgT > 0 && nw.T >= dbgT {
 			_, tr := s.rep.replay(pathOf(prefix, stack, uint16(j)))
 			panic(fmt.Sprintf("DEBUG state at T=%d:\n%s", nw.T, tr))
 		}
@@ -726,7 +789,7 @@ func walk(cfg *config, seed uint64, steps int64, pFault float64, maxLen int) *re
 		go func() {
 			defer wg.Done()
 			rng := rand.New(rand.NewPCG(seed, uint64(k)))
-			s := &searcher{cfg: cfg, md: md, live: cache}
+			s := &searcher{cfg: cfg, md: md, live: cache, debugT: envInt("SYNHA_MODEL_DEBUG_T", 0)}
 			for !stop.Load() && budget.Load() > 0 && (cfg.timeout <= 0 || time.Since(start) < cfg.timeout) {
 				walks.Add(1)
 				j := rng.IntN(len(cfg.roots))

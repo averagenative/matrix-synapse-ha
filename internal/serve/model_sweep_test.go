@@ -875,6 +875,7 @@ func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, w
 	t.Helper()
 	cfg := j.config(moves, ops)
 	cfg.tableBits, cfg.workers, cfg.timeout, cfg.stopAt, cfg.pause = bits, workers, limit, stopAt, pause
+	cfg.reportMismatch = true
 	name := strings.NewReplacer("/", "-", "=", "-").Replace(j.key)
 	if err := os.MkdirAll(filepath.Join(dir, "growth"), 0o755); err == nil {
 		cfg.growth = filepath.Join(dir, "growth", fmt.Sprintf("%s-%s.tsv", name, hash))
@@ -884,6 +885,10 @@ func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, w
 	runtime.GC()
 	debug.FreeOSMemory()
 	rep := search(cfg)
+	if rep.mismatch != "" {
+		// No row: the job is not complete, nor INCOMPLETE for want of room.
+		t.Fatalf("%s: %s", j.key, rep.mismatch)
+	}
 	if rep.stopped == scheduleStop || rep.stopped == pauseStop && len(rep.viol) == 0 {
 		return "", rep.stopped
 	}

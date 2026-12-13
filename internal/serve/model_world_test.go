@@ -340,7 +340,7 @@ func (m plain) InDoubt(now serve.Clock) bool  { return m.s.InDoubt(now) }
 func (m plain) StartSeq() uint64              { return m.s.StartSeq() }
 func (m plain) Disk() serve.Persisted         { return m.s.Disk() }
 func (m plain) WhyNot(now serve.Clock) string { return m.s.WhyNot(now) }
-func (m plain) encode(e *enc)                 { s := m.s; e.run(statePlan, unsafe.Pointer(&s)) }
+func (m plain) encode(e *enc)                 { e.run(statePlan, unsafe.Pointer(&m.s)) }
 
 // --- the world -------------------------------------------------------------------
 
@@ -515,7 +515,8 @@ type world struct {
 }
 
 func (w *world) clone() *world {
-	c := *w
+	c := worldPool.Get().(*world)
+	*c = *w
 	c.strays = slices.Clone(w.strays)
 	c.tags = nil
 	c.viol = ""
@@ -537,8 +538,13 @@ func (w *world) clone() *world {
 			n.stop = &x
 		}
 	}
-	return &c
+	return c
 }
+
+// worldPool holds worlds no one refers to any more, for clone to reuse
+// (searcher.expand gives back the successors it finds already visited):
+// allocating them was a fifth of the search's allocations.
+var worldPool = sync.Pool{New: func() any { return new(world) }}
 
 // bootID is node i's boot ID after b boots. The IDs of the first boots are
 // made once (bootIDs): Sprintf here cost an eighth of the search's time.
@@ -665,6 +671,134 @@ type enc struct {
 	// dead, when set: the dead-value-insensitive key (deadKey,
 	// model_horizon_test.go); nil for the search's own encoding.
 	dead *deadRule
+	// mc, when set: the machines this encoder wrote last (machine).
+	mc *mcache
+	// mirror: note in flips where each name's first letter is, which the
+	// mirror image exchanges (encodeBoth).
+	mirror bool
+	flips  []int
+}
+
+// mcache holds the encodings of the machines and state files an encoder
+// wrote last. A world's successors share most of their machines with it (a
+// transition steps at most one), and a machine never changes (Step makes a
+// new one), so a machine read on the same clocks encodes to the same bytes
+// again; a state file seldom changes. Their encoding was a third of the
+// search's time.
+type mcache struct {
+	m     [8]mcMachine
+	mnext int
+	d     [4]mcDisk
+	dnext int
+}
+
+// mcMachine: machine m's encoding. It holds m, so that no other machine can
+// be put at its address while the entry lasts.
+type mcMachine struct {
+	m   machine
+	ctx encCtx
+	out encoded
+}
+
+// mcDisk: state file d's encoding.
+type mcDisk struct {
+	d   serve.Persisted
+	ok  bool
+	ctx encCtx
+	out encoded
+}
+
+// encCtx is all of an encoder's own state that a machine's or a state
+// file's encoding depends on: the node's clocks, the horizon, the mirror.
+type encCtx struct {
+	mono         time.Duration
+	wall         time.Time
+	boot         serve.Boot
+	h            time.Duration
+	swap, mirror bool
+}
+
+func (e *enc) ctx() encCtx { return encCtx{e.mono, e.wall, e.boot, e.h, e.swap, e.mirror} }
+
+// encoded is a part of an encoding: its bytes, and where its names are
+// (enc.flips, when mirror).
+type encoded struct {
+	b     []byte
+	flips []int
+}
+
+// keep stores in c what e wrote since start and flips[f0].
+func (e *enc) keep(c *encoded, start, f0 int) {
+	c.b = append(c.b[:0], e.b[start:]...)
+	c.flips = c.flips[:0]
+	for _, p := range e.flips[f0:] {
+		c.flips = append(c.flips, p-start)
+	}
+}
+
+// replay writes c again.
+func (e *enc) replay(c *encoded) {
+	start := len(e.b)
+	e.b = append(e.b, c.b...)
+	for _, p := range c.flips {
+		e.flips = append(e.flips, start+p)
+	}
+	if mcPoison != nil {
+		mcPoison(e.b[start:])
+	}
+}
+
+// mcPoison, set by a test only, spoils each encoding taken from the cache
+// (TestModelKeySelfCheck).
+var mcPoison func(b []byte)
+
+// machine writes m's encoding (m.encode), from e.mc when it holds it.
+func (e *enc) machine(m machine) {
+	if e.mc == nil || e.dead != nil {
+		m.encode(e)
+		return
+	}
+	ctx := e.ctx()
+	for k := range e.mc.m {
+		if c := &e.mc.m[k]; c.m != nil && sameMachine(c.m, m) && c.ctx == ctx {
+			e.replay(&c.out)
+			return
+		}
+	}
+	start, f0 := len(e.b), len(e.flips)
+	m.encode(e)
+	c := &e.mc.m[e.mc.mnext]
+	e.mc.mnext = (e.mc.mnext + 1) % len(e.mc.m)
+	c.m, c.ctx = m, ctx
+	e.keep(&c.out, start, f0)
+}
+
+// sameMachine: a and b are one machine (the same type and value at the same
+// address; a machine's type need not be comparable).
+func sameMachine(a, b machine) bool {
+	x, y := (*[2]unsafe.Pointer)(unsafe.Pointer(&a)), (*[2]unsafe.Pointer)(unsafe.Pointer(&b))
+	return x[0] == y[0] && x[1] == y[1]
+}
+
+// disk writes state file d's encoding (diskPlan), from e.mc when it holds it.
+func (e *enc) disk(d *serve.Persisted) {
+	if e.mc == nil || e.dead != nil {
+		e.run(diskPlan, unsafe.Pointer(d))
+		return
+	}
+	ctx := e.ctx()
+	for k := range e.mc.d {
+		if c := &e.mc.d[k]; c.ok && c.d == *d && c.ctx == ctx {
+			e.replay(&c.out)
+			return
+		}
+	}
+	start, f0 := len(e.b), len(e.flips)
+	e.run(diskPlan, unsafe.Pointer(d))
+	c := &e.mc.d[e.mc.dnext]
+	e.mc.dnext = (e.mc.dnext + 1) % len(e.mc.d)
+	c.d, c.ok, c.ctx = *d, true, ctx
+	e.keep(&c.out, start, f0)
 }
 
 func (e *enc) u(x uint64) { e.b = binary.AppendUvarint(e.b, x) }
@@ -681,11 +815,19 @@ func (e *enc) s(x string) { e.u(uint64(len(x))); e.b = append(e.b, x...) }
 // name writes a string that names a node or starts with its name (a node, a
 // lock holder, a token, a nonce, a boot ID), exchanged in the mirror image.
 func (e *enc) name(x string) {
-	if e.swap && x != "" && (x[0] == 'a' || x[0] == 'b') {
-		e.u(uint64(len(x)))
-		e.b = append(e.b, 'a'+'b'-x[0])
-		e.b = append(e.b, x[1:]...)
-		return
+	if x != "" && (x[0] == 'a' || x[0] == 'b') {
+		switch {
+		case e.swap:
+			e.u(uint64(len(x)))
+			e.b = append(e.b, 'a'+'b'-x[0])
+			e.b = append(e.b, x[1:]...)
+			return
+		case e.mirror:
+			e.u(uint64(len(x)))
+			e.flips = append(e.flips, len(e.b))
+			e.b = append(e.b, x...)
+			return
+		}
 	}
 	e.s(x)
 }
@@ -957,7 +1099,9 @@ var (
 	statePlan = planOf(reflect.TypeOf(serve.State{}))
 	diskPlan  = planOf(reflect.TypeOf(serve.Persisted{}))
 	hashSeed  = maphash.MakeSeed()
-	encBufs   = sync.Pool{New: func() any { b := make([]byte, 0, 2048); return &b }}
+	// encs: encoders for hash to reuse, with their buffers (an enc of its
+	// own escapes to the heap through the machine's encode).
+	encs = sync.Pool{New: func() any { return &enc{b: make([]byte, 0, 2048), mc: &mcache{}} }}
 )
 
 func (e *enc) clock(c serve.Clock) {
@@ -1020,25 +1164,101 @@ func (e *enc) event(ev serve.Event) {
 // (no milestones, which name nodes) the smaller of its own and its mirror
 // image's, so that a world and its mirror are one state.
 func (md *model) key(w *world) uint64 {
-	k := md.hash(w, false)
-	if len(md.cfg.milestones) == 0 && !md.cfg.noSymmetry && md.cfg.nodeCaps == nil {
-		k = min(k, md.hash(w, true))
+	if !md.symmetric() {
+		return md.hash(w, false)
 	}
+	e := encs.Get().(*enc)
+	own, mirror := md.encodeBoth(e, w)
+	k := min(maphash.Bytes(hashSeed, own), maphash.Bytes(hashSeed, mirror))
+	encs.Put(e)
 	return k
 }
 
+// symmetric: a world and its mirror image are one state (key).
+func (md *model) symmetric() bool {
+	return len(md.cfg.milestones) == 0 && !md.cfg.noSymmetry && md.cfg.nodeCaps == nil
+}
+
+// plainKey is key computed with encode alone: no encodeBoth, no cache
+// (searcher.checkKey). own and mirror are the encodings (mirror nil when the
+// model has no symmetry).
+func (md *model) plainKey(w *world) (k uint64, own, mirror []byte) {
+	enc1 := func(swap bool) []byte {
+		e := &enc{h: time.Duration(md.b.H) * unit, T: w.T, swap: swap}
+		md.encode(e, w)
+		return e.b
+	}
+	own = enc1(false)
+	k = maphash.Bytes(hashSeed, own)
+	if md.symmetric() {
+		mirror = enc1(true)
+		k = min(k, maphash.Bytes(hashSeed, mirror))
+	}
+	return k, own, mirror
+}
+
+// fastEncoding: the encodings key hashes (copies).
+func (md *model) fastEncoding(w *world) (own, mirror []byte) {
+	e := encs.Get().(*enc)
+	defer encs.Put(e)
+	if md.symmetric() {
+		o, m := md.encodeBoth(e, w)
+		return slices.Clone(o), slices.Clone(m)
+	}
+	*e = enc{b: e.b[:0], h: time.Duration(md.b.H) * unit, T: w.T, mc: e.mc}
+	md.encode(e, w)
+	return slices.Clone(e.b), nil
+}
+
+// encodeBoth writes w's encoding and its mirror image's, what encode writes
+// without and with swap, encoding each node's part once: the mirror's is the
+// same bytes but for the first letter of each name (enc.name), and comes in
+// the other order. (The node parts were most of the encoding's time.)
+func (md *model) encodeBoth(e *enc, w *world) (own, mirror []byte) {
+	*e = enc{b: e.b[:0], h: time.Duration(md.b.H) * unit, T: w.T, mc: e.mc, mirror: true, flips: e.flips[:0]}
+	md.encodeWorld(e, w)
+	var at [3]int
+	at[0] = len(e.b)
+	md.encodeNode(e, w, 0)
+	at[1] = len(e.b)
+	md.encodeNode(e, w, 1)
+	at[2] = len(e.b)
+	e.swap, e.mirror = true, false
+	md.encodeWorld(e, w)
+	for _, i := range [2]int{1, 0} {
+		from, to, start := at[i], at[i+1], len(e.b)
+		e.b = append(e.b, e.b[from:to]...)
+		for _, p := range e.flips {
+			if p >= from && p < to {
+				e.b[start+p-from] = 'a' + 'b' - e.b[start+p-from]
+			}
+		}
+	}
+	return e.b[:at[2]], e.b[at[2]:]
+}
+
 func (md *model) hash(w *world, swap bool) uint64 {
-	buf := encBufs.Get().(*[]byte)
-	e := enc{b: (*buf)[:0], h: time.Duration(md.b.H) * unit, T: w.T, swap: swap}
-	md.encode(&e, w)
+	e := encs.Get().(*enc)
+	*e = enc{b: e.b[:0], h: time.Duration(md.b.H) * unit, T: w.T, swap: swap, mc: e.mc}
+	md.encode(e, w)
 	k := maphash.Bytes(hashSeed, e.b)
-	*buf = e.b
-	encBufs.Put(buf)
+	encs.Put(e)
 	return k
 }
 
 func (md *model) encode(e *enc, w *world) {
-	b := md.b
+	md.encodeWorld(e, w)
+	order := [2]int{0, 1}
+	if e.swap {
+		order = [2]int{1, 0}
+	}
+	for _, i := range order {
+		md.encodeNode(e, w, i)
+	}
+}
+
+// encodeWorld writes the part of w's encoding that is not a node's.
+func (md *model) encodeWorld(e *enc, w *world) {
 	st := &w.st
 	e.bit(st.found)
 	e.rec(st.rec)
@@ -1106,10 +1326,16 @@ func (md *model) encode(e *enc, w *world) {
 		e.i(s.rev)
 		e.i(int64(w.T - s.sent))
 	}
+}
+
+// encodeNode writes node i's part of w's encoding. Only the names in it
+// (enc.name) differ in the mirror image (encodeBoth).
+func (md *model) encodeNode(e *enc, w *world, i int) {
+	b := md.b
 	ago := func(t, limit int) int64 { return int64(min(w.T-t, limit+1)) }
 	// What only matters as a lease's stop point against now.
 	stop := func(t int) int64 { return int64(min(max(t+b.L-b.SB-w.T, -1), b.H)) }
-	for _, i := range order {
+	{
 		n := &w.n[i]
 		c := w.clock(i)
 		e.mono, e.wall, e.boot = c.Mono, c.Wall, c.Boot
@@ -1206,10 +1432,9 @@ func (md *model) encode(e *enc, w *world) {
 		e.bit(n.missed)
 		e.i(int64(min(max(n.deadEnd-w.T, -1), b.St+1)))
 		e.realT(n.erasedTo, w.T)
-		d := n.disk
-		e.run(diskPlan, unsafe.Pointer(&d))
+		e.disk(&n.disk)
 		if n.alive {
-			n.m.encode(e)
+			e.machine(n.m)
 		}
 	}
 }

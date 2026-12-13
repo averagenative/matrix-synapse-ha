@@ -82,6 +82,9 @@ type config struct {
 	windows []window
 	// onState, when set, sees every new state (the split cross-check).
 	onState func(w *world)
+	// reportMismatch: the caller fails the test on the report's mismatch
+	// (searcher.checkKey) itself, as the sweep does; otherwise search panics.
+	reportMismatch bool
 	// stop at the first violation (mutation checks).
 	first     bool
 	maxStates int

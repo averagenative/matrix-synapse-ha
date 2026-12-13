@@ -540,7 +540,23 @@ func (w *world) clone() *world {
 	return &c
 }
 
-func bootID(i, b int) string { return fmt.Sprintf("%s-boot%d", names[i], b) }
+// bootID is node i's boot ID after b boots. The IDs of the first boots are
+// made once (bootIDs): Sprintf here cost an eighth of the search's time.
+func bootID(i, b int) string {
+	if b >= 0 && b < len(bootIDs[i]) {
+		return bootIDs[i][b]
+	}
+	return fmt.Sprintf("%s-boot%d", names[i], b)
+}
+
+var bootIDs = func() (ids [len(names)][16]string) {
+	for i := range ids {
+		for b := range ids[i] {
+			ids[i][b] = fmt.Sprintf("%s-boot%d", names[i], b)
+		}
+	}
+	return ids
+}()
 
 func token(i, proc int) string { return fmt.Sprintf("%s%d", names[i], proc) }
 
@@ -1456,7 +1472,9 @@ func (t *x) run(acts []serve.Action) {
 			return
 		}
 		if t.nacts == t.crashAt {
-			t.logf("CRASH before %s", actStr(a, w.clock(i)))
+			if t.lab {
+				t.logf("CRASH before %s", actStr(a, w.clock(i)))
+			}
 			t.md.crash(w, i)
 			t.dead = true
 			return

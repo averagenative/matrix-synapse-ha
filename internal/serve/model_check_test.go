@@ -239,7 +239,9 @@ func (md *model) locals(w *world, i int, lab bool, out *[]succ) {
 		md.issueStop(t.w, i)
 		t.w.n[i].guarded = true
 		t.tag("guard")
-		t.logf("the guard stops Synapse (%s)", n.m.WhyNot(now))
+		if t.lab {
+			t.logf("the guard stops Synapse (%s)", n.m.WhyNot(now))
+		}
 		md.emit(out, t, "guard")
 	}
 	if md.startNeeded(w, i, now) {
@@ -502,7 +504,9 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 				t := md.newX(w, i, lab)
 				md.faulted(t, fSlowWrite)
 				t.w.n[i].write.slow = true
-				t.logf("the store is slow with %s: it is evaluated up to T=%d", recStr(wr.rec), wr.sent+b.Dw)
+				if t.lab {
+					t.logf("the store is slow with %s: it is evaluated up to T=%d", recStr(wr.rec), wr.sent+b.Dw)
+				}
 				md.emit(out, t, "store")
 			}
 			if md.canOn(w, fWriteLost, i) {
@@ -520,7 +524,9 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 				t.w.strays = append(t.w.strays, stray{node: i, release: x.release, rec: x.rec, rev: x.rev, sent: x.sent})
 				nn.inbox = append(nn.inbox, item{evs: []serve.Event{serve.Wrote{Op: x.op, Result: serve.InDoubt}}, due: late, kind: 'w',
 					sent: x.sent, claim: !x.release})
-				t.logf("the store has not evaluated %s yet; its answer is lost", recStr(x.rec))
+				if t.lab {
+					t.logf("the store has not evaluated %s yet; its answer is lost", recStr(x.rec))
+				}
 				md.emit(out, t, "store")
 			}
 			if md.canOn(w, fWriteRefused, i) {
@@ -534,7 +540,9 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 				x.evald = true
 				nn.inbox = append(nn.inbox, item{evs: []serve.Event{serve.Wrote{Op: x.op, Result: serve.NotSent}}, due: w.T, kind: 'w',
 					sent: x.sent, claim: !x.release})
-				t.logf("the store refuses %s (not applied: no space); its answer is NotSent", recStr(x.rec))
+				if t.lab {
+					t.logf("the store refuses %s (not applied: no space); its answer is NotSent", recStr(x.rec))
+				}
 				md.emit(out, t, "store")
 			}
 			if md.canOn(w, fWriteRejOK, i) {
@@ -584,9 +592,13 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 		t.w.strays = slices.Delete(t.w.strays, j, j+1)
 		if md.commit(t.w, s.node, s.release, s.rec, s.rev) {
 			t.tag("stray-commit")
-			t.logf("its earlier write %s on rev %d commits now", recStr(s.rec), s.rev)
+			if t.lab {
+				t.logf("its earlier write %s on rev %d commits now", recStr(s.rec), s.rev)
+			}
 		} else {
-			t.logf("its earlier write %s on rev %d is evaluated now and fails", recStr(s.rec), s.rev)
+			if t.lab {
+				t.logf("its earlier write %s on rev %d is evaluated now and fails", recStr(s.rec), s.rev)
+			}
 		}
 		md.emit(out, t, "store")
 	}
@@ -760,7 +772,9 @@ func (md *model) lin(t *x, k int, fail bool, due int) {
 	}
 	n.inbox = append(n.inbox, item{evs: []serve.Event{ev}, due: due, kind: 'r', sent: r.sent, seen: r.seen, tick: r.tick})
 	t.tag("lin")
-	t.logf("the store answers its read (due T=%d): %s", due, evStr(ev, w.clock(i)))
+	if t.lab {
+		t.logf("the store answers its read (due T=%d): %s", due, evStr(ev, w.clock(i)))
+	}
 }
 
 func (md *model) eval(t *x, due int, lost, rejOK bool) {
@@ -781,7 +795,9 @@ func (md *model) eval(t *x, due int, lost, rejOK bool) {
 	}
 	n.inbox = append(n.inbox, item{evs: []serve.Event{res}, due: due, kind: 'w', sent: wr.sent, claim: !wr.release})
 	t.tag("eval")
-	t.logf("the store evaluates %s on rev %d: committed %v; answer %s due T=%d", recStr(wr.rec), wr.rev, ok, evStr(res, w.clock(i)), due)
+	if t.lab {
+		t.logf("the store evaluates %s on rev %d: committed %v; answer %s due T=%d", recStr(wr.rec), wr.rev, ok, evStr(res, w.clock(i)), due)
+	}
 }
 
 // --- checks --------------------------------------------------------------------------

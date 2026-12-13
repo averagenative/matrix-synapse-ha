@@ -1042,8 +1042,9 @@ Commands that help on a running cluster:
 
 - A link between the sites with more latency or loss than 200ms +/- 50ms
   each way with 2% loss (the supported, tested case) may make Patroni give
-  up its requests to etcd and demote the leader for about 20s (seen at
-  300ms +/- 100ms with 5% loss), and more makes the agent's reads of etcd
+  up its requests to etcd and demote the leader for 10 to 35s at a time,
+  sometimes twice in a few minutes (seen at 300ms +/- 100ms with 5% loss),
+  and more makes the agent's reads of etcd
   fail, so that the leader stops Synapse although nothing else failed (see
   "Slow links").
 

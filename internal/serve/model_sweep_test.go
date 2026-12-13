@@ -65,6 +65,9 @@ package serve_test
 //	                                  new refinements run. Until then the jobs left open only for want of
 //	                                  those levels are DEFERRED: never covered, and the pass ends with
 //	                                  "deferred past level" instead of "every pair and refinement"
+//	SYNHA_MODEL_SWEEP_PRESPLIT        a job whose last this many searched siblings did not complete is not
+//	                                  searched but split at once (presplit; default 2, 0: off): its row says
+//	                                  SKIPPED, with 0 states, and it is refined like an INCOMPLETE job
 //	SYNHA_MODEL_SWEEP_FIRST           fault kinds whose pairs run first (comma separated)
 //	SYNHA_MODEL_SWEEP_DEFER           fault kinds whose pairs run last
 //	SYNHA_MODEL_SWEEP_PAUSE           a pause file: while it exists no job starts, and a job running when
@@ -175,6 +178,58 @@ func sweepResults(t *testing.T, path string) map[string]sweepRecord {
 	return out
 }
 
+// sweepSkipped is the result of a job presplit did not search.
+const sweepSkipped = "SKIPPED"
+
+// presplit says why job j is not searched but split at once, or "": its
+// last after searched siblings (its parent's other refinements with a
+// result for hash, SKIPPED ones aside, in the order they were recorded)
+// all ended INCOMPLETE, so it would most likely fill the table too, and the
+// states it explored before that would be thrown away when it is split. A
+// time window's siblings are its neighbours in time, which fill the table
+// alike (2026-12-13: 44 of 44 such predictions on serve.go 07455be1's K1G0
+// rows were right, 1 of 1 in its write-refused pass was wrong, at the cost
+// of splitting a 37M-state job that completed).
+//
+// It is sound because a job's result covers something only when the job
+// completes: an INCOMPLETE job, and so a SKIPPED one, is covered only when
+// every job it is refined into is (coverage), and those hold all its
+// traces (model_split_test.go). Only a job with refinements within the
+// pass's levels is skipped: a SKIPPED job is never a leaf with nothing left
+// to split, and never DEFERRED. A pair's own job (level 0) is never skipped.
+func presplit(recs map[string]sweepRecord, hash string, j sweepJob, moves, maxLevel, after int) string {
+	if after <= 0 || j.level == 0 || len(refine(j, moves, maxLevel)) == 0 {
+		return ""
+	}
+	parent := j.key[:strings.LastIndex(j.key, "/")+1]
+	var sibs []sweepRecord
+	for k, r := range recs {
+		if k != j.key && r.hash == hash && r.status != sweepSkipped && strings.HasPrefix(k, parent) &&
+			!strings.Contains(k[len(parent):], "/") {
+			sibs = append(sibs, r)
+		}
+	}
+	if len(sibs) < after {
+		return ""
+	}
+	sort.Slice(sibs, func(a, b int) bool { return sibs[a].line < sibs[b].line })
+	for _, r := range sibs[len(sibs)-after:] {
+		if r.status != "INCOMPLETE" {
+			return ""
+		}
+	}
+	return fmt.Sprintf("not searched: its last %d searched siblings did not complete, so it is split at once "+
+		"and its refinements run instead (SYNHA_MODEL_SWEEP_PRESPLIT)", after)
+}
+
+// skippedLine is the results row of a job presplit did not search: result
+// SKIPPED, 0 states, 0 seconds, and why. No violation is claimed for it
+// ("none": nothing was searched); its refinements search its traces.
+func skippedLine(hash string, j sweepJob, why string, bits int) string {
+	return strings.Join([]string{time.Now().UTC().Format(time.RFC3339), hash, j.key, "0", sweepSkipped, why, "none",
+		"0", "0", "0", "0", "-", j.reductions(), "0", fmt.Sprintf("2^%d", bits)}, "\t")
+}
+
 // allFresh: every job has a result for hash.
 func allFresh(recs map[string]sweepRecord, hash string, jobs []sweepJob) bool {
 	for _, j := range jobs {
@@ -213,6 +268,7 @@ func TestModelSweep(t *testing.T) {
 		fmt.Fprintf(f, "# time\tserve.go\tpair/moves/ops[/refinements]\tstates\tresult\twhy\tviolations\tseconds\theap MB\tdepth\tmax T\tmasks\treductions\tworkers\ttable\n")
 	}
 	maxJobs := envInt("SYNHA_MODEL_SWEEP_MAX", 0)
+	presplitAfter := envInt("SYNHA_MODEL_SWEEP_PRESPLIT", 2)
 	ran := 0
 	// run runs the jobs not recorded for this hash, stale ones first; false
 	// when the sweep stops (serve.go changed, or the job limit).
@@ -240,6 +296,16 @@ func TestModelSweep(t *testing.T) {
 				return false
 			} else if note != "" {
 				t.Logf("%s before %s", note, j.key)
+			}
+			if why := presplit(recs, hash, j, moves, maxLevel, presplitAfter); why != "" {
+				line := skippedLine(hash, j, why, bits)
+				if _, err := fmt.Fprintln(f, line); err != nil {
+					t.Fatal(err)
+				}
+				_ = f.Sync()
+				recs = sweepResults(t, results)
+				t.Logf("%s: %s %s", j.key, sweepSkipped, why)
+				continue
 			}
 			if maxJobs > 0 && ran >= maxJobs {
 				t.Logf("stopped after %d jobs (SYNHA_MODEL_SWEEP_MAX)", maxJobs)

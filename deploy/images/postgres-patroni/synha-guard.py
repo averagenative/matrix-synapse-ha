@@ -65,7 +65,11 @@ fence kills the container), when nothing in this container uses the data
 directory (remove_stale_pid). Patroni's crash recovery in single-user mode
 does not check whether the PID in that file is a postmaster: when the PID
 now belongs to another process of the new container, the recovery fails
-with "lock file postmaster.pid already exists".
+with "lock file postmaster.pid already exists". Postgres's Unix socket lock
+files (.s.PGSQL.<port>.lock in unix_socket_directories, /var/run/postgresql by
+default) name the postmaster's PID too and survive a kill and a start of the
+same container: the guard removes them and their sockets under the same rule
+(remove_stale_sockets), also when the data directory is empty.
 
 Only the standard library and PyYAML (a Patroni dependency) are used. Run it
 with the Patroni virtualenv's interpreter and -I.
@@ -694,6 +698,106 @@ def remove_stale_pid(data_dir, proc="/proc", main_process=None):
     return True
 
 
+# DEFAULT_SOCKET_DIR is where the image's Postgres puts its Unix sockets when
+# unix_socket_directories is not set (the official images' build default).
+DEFAULT_SOCKET_DIR = "/var/run/postgresql"
+
+# A Unix socket of Postgres, or its lock file: .s.PGSQL.<port>[.lock].
+SOCKET_FILE = re.compile(r"^\.s\.PGSQL\.[0-9]+(\.lock)?$")
+
+
+def socket_dirs(conf):
+    """The directories of Postgres's Unix sockets: unix_socket_directories
+    from Patroni's postgresql.parameters (a comma-separated list, entries
+    possibly quoted; an abstract socket, "@...", has no file), else the
+    image's default."""
+    params = ((conf or {}).get("postgresql") or {}).get("parameters") or {}
+    raw = params.get("unix_socket_directories")
+    if raw is None:
+        return [DEFAULT_SOCKET_DIR]
+    dirs = []
+    for d in str(raw).split(","):
+        d = d.strip().strip('"').strip()
+        if d and not d.startswith("@"):
+            dirs.append(d)
+    return dirs
+
+
+def lock_file_owner(path, proc):
+    """The PID a Postgres lock file names, when it started, and what that PID
+    is now, in words; None when the file cannot be read."""
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    pid = lines[0].strip() if lines else ""
+    started = lines[2].strip() if len(lines) > 2 else ""
+    if started.isdigit():
+        started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(started)))
+    now = describe_pid(int(pid), proc) if pid.isdigit() else "not a PID"
+    return "PID %s, started %s; %s" % (pid or "(none)", started or "(unknown)", now)
+
+
+def remove_stale_sockets(dirs, data_dir, proc="/proc", main_process=None):
+    """Removes the Unix sockets of a Postgres that did not shut down, and
+    their lock files (.s.PGSQL.<port>.lock), before Patroni starts: under the
+    same rule as remove_stale_pid, since a lock file names its postmaster's
+    PID like postmaster.pid, and survives a kill and a start of the same
+    container like it (auto7: Postgres refused to start, "lock file
+    .s.PGSQL.5432.lock already exists", because a process of the new container
+    instance had that PID). Only as the container's main process, and only
+    when no process of this namespace may use the data directory. Logs each
+    lock file's PID and what that PID is now. Returns the paths it removed."""
+    found = []
+    for d in dirs:
+        try:
+            names = sorted(n for n in os.listdir(d) if SOCKET_FILE.match(n))
+        except OSError:
+            continue
+        found += [os.path.join(d, n) for n in names]
+    if not found:
+        return []
+    locks = {p: lock_file_owner(p, proc) for p in found if p.endswith(".lock")}
+    what = "; ".join("%s (%s)" % (p, o or "unreadable") for p, o in locks.items()) or ", ".join(found)
+    main_process = (os.getpid() == 1) if main_process is None else main_process
+    if not main_process:
+        log("Unix sockets or their lock files are left from a Postgres that did not shut down (%s). This script is not the "
+            "container's main process, so another Postgres of this container instance may live: they are left in place" % what)
+        return []
+    users = postgres_users(data_dir, proc)
+    if users:
+        log("Unix sockets or their lock files are left from a Postgres that did not shut down (%s), but processes that may "
+            "use the data directory run: %s. They are left in place" % (what, "; ".join(users)))
+        return []
+    removed = []
+    for p in found:
+        try:
+            os.unlink(p)
+            removed.append(p)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log("cannot remove %s (%s); Postgres may refuse to start" % (p, e))
+    for d in sorted({os.path.dirname(p) for p in removed}):
+        try:
+            dfd = os.open(d, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    for p in removed:
+        if p in locks:
+            log("removed a stale socket lock file %s (%s): this container instance runs no Postgres yet and no process uses "
+                "the data directory. Left in place, a reused PID makes Postgres refuse to start with \"lock file %s already "
+                "exists\"" % (p, locks[p] or "unreadable", os.path.basename(p)))
+        else:
+            log("removed a stale Unix socket %s" % p)
+    return removed
+
+
 def main(argv):
     if len(argv) < 4:
         die("usage: synha-guard.py PATRONI_YML DATA_DIR COMMAND [ARG...]")
@@ -754,6 +858,9 @@ def main(argv):
     if not data_dir_empty(data_dir):
         strip_auto_conf(data_dir)
         remove_stale_pid(data_dir)
+    # Also with an empty data directory: the socket directory is the
+    # container's own and outlives a data volume that was emptied.
+    remove_stale_sockets(socket_dirs(conf), data_dir)
     try:
         os.execvp(command[0], command)
     except OSError as e:

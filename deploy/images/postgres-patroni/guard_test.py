@@ -444,6 +444,100 @@ class GuardTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.data, "postmaster.pid")))
         self.assertIn("not the container's main process", r.stderr)
 
+    # --- stale Unix sockets and their lock files -------------------------------
+
+    def make_sockets(self, pid=68, started=1797120627, port=5432):
+        d = os.path.join(self.tmp.name, "run-postgresql")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, ".s.PGSQL.%d.lock" % port), "w") as f:
+            f.write("%d\n%s\n%d\n%d\n/var/run/postgresql\n*\n  0  0\nready   \n" % (pid, self.data, started, port))
+        with open(os.path.join(d, ".s.PGSQL.%d" % port), "w"):
+            pass  # stands for the socket
+        with open(os.path.join(d, "other-file"), "w"):
+            pass
+        return d
+
+    def remove_sockets(self, procs, main_process=True, dirs=None):
+        self.make_data()
+        d = self.make_sockets()
+        proc = self.fake_proc(procs)
+        err = []
+        orig = guard.log
+        guard.log = err.append
+        try:
+            removed = guard.remove_stale_sockets(dirs or [d], self.data, proc=proc, main_process=main_process)
+        finally:
+            guard.log = orig
+        return removed, sorted(os.listdir(d)), "\n".join(err)
+
+    def test_stale_socket_lock_removed_when_the_pid_is_free(self):
+        removed, left, log = self.remove_sockets({1: ("python3", ["python3", "guard"], "/")})
+        self.assertEqual(len(removed), 2, log)
+        self.assertEqual(left, ["other-file"])
+        self.assertIn("removed a stale socket lock file", log)
+        self.assertIn("PID 68, started 2026-12-13T00:10:27Z; no process has that PID now", log)
+        self.assertIn("removed a stale Unix socket", log)
+
+    def test_stale_socket_lock_removed_when_the_pid_is_reused(self):
+        # auto7: PID 68 belonged to a process of the new container instance
+        # that is not a Postgres.
+        removed, left, log = self.remove_sockets({
+            1: ("patroni", ["/opt/patroni/bin/python3", "/opt/patroni/bin/patroni"], "/"),
+            68: ("sh", ["sh", "-c", "probe", "sh", "/var/lib/postgresql/data"], "/"),
+        })
+        self.assertEqual(len(removed), 2, log)
+        self.assertEqual(left, ["other-file"])
+        self.assertIn("PID 68, started 2026-12-13T00:10:27Z; it is now sh: sh -c probe", log)
+
+    def test_socket_lock_kept_when_a_postgres_runs(self):
+        removed, left, log = self.remove_sockets({77: ("postgres", ["postgres", "-D", "X"], None)})
+        self.assertEqual(removed, [])
+        self.assertEqual(left, [".s.PGSQL.5432", ".s.PGSQL.5432.lock", "other-file"])
+        self.assertIn("processes that may use the data directory run: 77", log)
+
+    def test_socket_lock_kept_unless_main_process(self):
+        removed, left, log = self.remove_sockets({}, main_process=False)
+        self.assertEqual(removed, [])
+        self.assertEqual(left, [".s.PGSQL.5432", ".s.PGSQL.5432.lock", "other-file"])
+        self.assertIn("not the container's main process", log)
+
+    def test_no_socket_files_is_nothing_to_do(self):
+        self.make_data()
+        d = os.path.join(self.tmp.name, "empty-run")
+        os.makedirs(d)
+        err = []
+        orig = guard.log
+        guard.log = err.append
+        try:
+            self.assertEqual(guard.remove_stale_sockets([d, os.path.join(self.tmp.name, "missing")], self.data,
+                                                       proc=self.fake_proc({}), main_process=True), [])
+        finally:
+            guard.log = orig
+        self.assertEqual(err, [])
+
+    def test_socket_dirs(self):
+        self.assertEqual(guard.socket_dirs({}), ["/var/run/postgresql"])
+        self.assertEqual(guard.socket_dirs({"postgresql": {"parameters": {"port": 5432}}}), ["/var/run/postgresql"])
+        self.assertEqual(guard.socket_dirs({"postgresql": {"parameters": {
+            "unix_socket_directories": '/tmp, "/run/pg", @abstract,'}}}), ["/tmp", "/run/pg"])
+
+    def test_main_removes_stale_sockets_of_the_configured_directory(self):
+        # The guard reads unix_socket_directories from Patroni's file; as a
+        # child process (here) it leaves the files and says why.
+        self.make_data()
+        d = self.make_sockets()
+        with open(self.conf_path) as f:
+            conf = json.load(f)
+        conf.setdefault("postgresql", {}).setdefault("parameters", {})["unix_socket_directories"] = d
+        with open(self.conf_path, "w") as f:
+            json.dump(conf, f)  # JSON is YAML
+        self.etcd.kv[INIT_KEY] = SYSID
+        r = self.run_guard(sys.executable, "-c", "print('patroni ran')")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(".s.PGSQL.5432.lock", sorted(os.listdir(d)))
+        self.assertIn("Unix sockets or their lock files are left", r.stderr)
+        self.assertIn(d + "/.s.PGSQL.5432.lock (PID 68", r.stderr)
+
     # --- etcd cannot be read --------------------------------------------------
 
     def test_etcd_without_quorum_waits(self):

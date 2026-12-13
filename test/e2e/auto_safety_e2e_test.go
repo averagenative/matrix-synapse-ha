@@ -800,4 +800,21 @@ func (c *autoCluster) leaderPaused() {
 	}
 	c.assertLeaderEndpoints()
 	c.reportf("LeaderPaused: after the heal %s is a streaming replica again in %v", old, time.Since(healed).Round(time.Second))
+
+	// The kill left the killed postmaster's Unix socket lock file in the
+	// container, which the next start keeps; the start guard removes it
+	// before Patroni starts (D25; auto7, where a new process had its PID).
+	guard := c.containerLogs(old, svcPostgres, killed)
+	var removed []string
+	for _, l := range strings.Split(guard, "\n") {
+		if strings.Contains(l, "synha-guard: removed a stale socket lock file") {
+			removed = append(removed, strings.TrimSpace(l))
+		}
+	}
+	if len(removed) == 0 {
+		t.Errorf("%s's start guard logged no removal of the killed postmaster's socket lock file; its postgres log since the kill ends:\n%s",
+			old, lastLines(guard, 40))
+	} else {
+		c.reportf("LeaderPaused: %s's start guard after the kill: %s", old, strings.Join(removed, " | "))
+	}
 }

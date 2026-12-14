@@ -1,8 +1,9 @@
 package serve_test
 
-// The sweep's time splits (levels 6 and 7 of model_sweep_test.go): a search
+// The sweep's time splits (levels 6 to 8 of model_sweep_test.go): a search
 // is split by the unit in which its first fault strikes, and under a window
-// of the first fault, by the unit of the second. They cost no memory.
+// of the first fault, by the unit of the second; level 8 splits a first
+// fault's rest window again under a second-fault window. They cost no memory.
 //
 // Why they are exact. A split only takes transitions out: a fault that would
 // make the count base+1 outside its window (config.windows, model.can; every
@@ -35,7 +36,9 @@ package serve_test
 // So the sub-jobs together reach exactly the unsplit search's states and
 // run every check on each; a violation the unsplit search can reach, some
 // sub-job reaches. A nested split (level 7) is the same argument applied to
-// a sub-job's graph with base 1.
+// a sub-job's graph with base 1, and level 8 the same again with base 0 or 1
+// on a sub-job's graph that has both windows (the window it does not split
+// is kept, so it takes out the same edges in every sub-job).
 //
 // TestModelSplitCrossCheck tests that claim: on searches small enough to
 // complete, the states the sub-jobs reach are the unsplit search's, for
@@ -148,8 +151,9 @@ func setDiff(a, b map[uint64]struct{}) (int, int) {
 
 // splitShapes are the window sets the cross-check tries, each a list of
 // sub-jobs, from a root at unit T0 with f0 faults: the first fault by unit
-// (n units, then the rest); the rest split again; and the second fault by
-// unit under each first-fault window (level 7's shape, also under the rest).
+// (n units, then the rest); the rest split again; the second fault by unit
+// under each first-fault window (level 7's shape, also under the rest); and
+// that with level 8's splits.
 func splitShapes(T0, f0 int) map[string][][]window {
 	one := func(n int) [][]window {
 		var out [][]window
@@ -180,10 +184,35 @@ func splitShapes(T0, f0 int) map[string][][]window {
 		}
 		return out
 	}
+	// late: level 8's shape on nested(n): under the first fault's rest, a
+	// second-fault window of one unit splits the first fault's rest by unit
+	// again (that window kept); under a first window of one unit, the second
+	// fault's rest is split again.
+	late := func(n int) [][]window {
+		var out [][]window
+		for _, w := range timeSplits(f0, T0, n) {
+			for _, s := range timeSplits(f0+1, w.lo, n) {
+				switch {
+				case w.hi < 0 && s.hi >= 0:
+					for _, r := range timeSplits(f0, w.lo, n) {
+						out = append(out, []window{s, r})
+					}
+				case w.hi >= 0 && s.hi < 0:
+					for _, r := range timeSplits(f0+1, s.lo, n) {
+						out = append(out, []window{w, r})
+					}
+				default:
+					out = append(out, []window{w, s})
+				}
+			}
+		}
+		return out
+	}
 	return map[string][][]window{
 		"first fault, 10 units then the rest":        one(10),
 		"first fault, the rest split again (2+2+1)":  resplit(2),
 		"second fault under each first window (3x3)": nested(2),
+		"late: level 8 under the 3x3 (17 sub-jobs)":  late(2),
 	}
 }
 
@@ -420,6 +449,9 @@ func TestSweepRefineLevels(t *testing.T) {
 			if len(kids) == 0 {
 				return out
 			}
+			if i == 40 {
+				t.Fatalf("%v: a chain of 40 refinements does not end: %s", p, j.key)
+			}
 			var ks []string
 			next := kids[0]
 			for _, k := range kids {
@@ -451,12 +483,20 @@ func TestSweepRefineLevels(t *testing.T) {
 			"first-at=48+", "first-at=64+", "second-at=80+"}, []string{
 			"1:split=aa split=ab split=ba split=bb", "2:first=wall-step first=write-refused", wh,
 			"6:" + units("first-at", 0, 16), "6:" + units("first-at", 16, 16), "6:" + units("first-at", 32, 16),
-			"6:" + units("first-at", 48, 16), "7:" + units("second-at", 64, 16)}},
+			"6:" + units("first-at", 48, 16), "7:" + units("second-at", 64, 16),
+			"8:" + units("first-at", 64, 16), "8:" + units("second-at", 80, 16)}},
 		{"wall-step K0G2, second rest", ws, 0, 2, []string{"split=aa", "first=write-refused", whKey, "first-at=3",
 			"second-at=19+", "second-at=35+", "second-at=51+", "second-at=67+"}, []string{
 			"1:split=aa split=ab split=ba split=bb", "2:first=wall-step first=write-refused", wh,
 			"6:" + units("first-at", 0, 16), "7:" + units("second-at", 3, 16), "7:" + units("second-at", 19, 16),
-			"7:" + units("second-at", 35, 16), "7:" + units("second-at", 51, 16)}},
+			"7:" + units("second-at", 35, 16), "7:" + units("second-at", 51, 16), "8:" + units("second-at", 67, 16)}},
+		{"wall-step K0G2, late rests to the end", ws, 0, 2, []string{"split=aa", "first=write-refused", whKey, "first-at=16+",
+			"first-at=32+", "first-at=48+", "first-at=64+", "second-at=66", "first-at=80+", "first-at=96+", "first-at=112+",
+			"first-at=128+"}, []string{
+			"1:split=aa split=ab split=ba split=bb", "2:first=wall-step first=write-refused", wh,
+			"6:" + units("first-at", 0, 16), "6:" + units("first-at", 16, 16), "6:" + units("first-at", 32, 16),
+			"6:" + units("first-at", 48, 16), "7:" + units("second-at", 64, 16), "8:" + units("first-at", 64, 16),
+			"8:" + units("first-at", 80, 16), "8:" + units("first-at", 96, 16), "8:" + units("first-at", 112, 16)}},
 		{"store-restore K0G2", sr, 0, 2, []string{"split=a", "first=store-restore"}, []string{
 			"1:split=a split=b", "2:first=store-restore first=write-refused",
 			fmt.Sprintf("3:H=%d", scaled.shortHorizon()), "6:" + units("first-at", 0, 16), "7:" + units("second-at", 0, 16)}},
@@ -512,7 +552,7 @@ func TestSweepRefineLevels(t *testing.T) {
 			}
 			return false
 		}
-		if !find(j, 8) {
+		if !find(j, 16) {
 			t.Fatalf("no job %s", key)
 		}
 		if !slices.Equal(k.wins, want) {
@@ -534,4 +574,320 @@ func TestSweepRefineLevels(t *testing.T) {
 	check(pre+"/first-at=5/second-at=7", []window{{0, 5, 5}, {1, 7, 7}})
 	check(pre+"/first-at=5/second-at=21+", []window{{0, 5, 5}, {1, 21, -1}})
 	check(pre+"/first-at=5/second-at=21+/second-at=30", []window{{0, 5, 5}, {1, 30, 30}})
+	// Level 8: the second fault's window is kept, the first's split again.
+	late := pre + "/first-at=16+/first-at=32+/first-at=48+/first-at=64+"
+	check(late+"/second-at=66/first-at=65", []window{{1, 66, 66}, {0, 65, 65}})
+	check(late+"/second-at=66/first-at=80+", []window{{1, 66, 66}, {0, 80, -1}})
+	check(late+"/second-at=80+/first-at=70/second-at=96+", []window{{0, 70, 70}, {1, 96, -1}})
+	check(pre+"/first-at=5/second-at=21+/second-at=37+/second-at=53+/second-at=69+/second-at=85+",
+		[]window{{0, 5, 5}, {1, 85, -1}})
+}
+
+// eqPtr: both nil, or both set to equal values.
+func eqPtr[T comparable](a, b *T) bool {
+	return a == nil && b == nil || a != nil && b != nil && *a == *b
+}
+
+// sameRest: a and b are alike but for key, level and windows.
+func sameRest(a, b sweepJob) bool {
+	return eqPtr(a.nodeCaps, b.nodeCaps) && eqPtr(a.after, b.after) && eqPtr(a.moveAt, b.moveAt) && a.h == b.h &&
+		a.pair == b.pair
+}
+
+// TestSweepTimeSplitsPartition: the time splits (levels 6 to 8) partition
+// their job, levels 1 to 7 are as they were before level 8, and the
+// refinement tree ends. Over the whole tree of two pairs (patroni-no+
+// store-restore K1G0, the pair of the leaf level 8 was made for, and
+// wall-step+write-refused K0G2), for every job:
+//
+//   - the refinements up to level 7 are the same jobs (keys, levels,
+//     windows) with level 8 as without it, so no key changes its meaning
+//     and no recorded row is run again; level 8 refines only jobs that
+//     levels 6 and 7 leave whole, and keys never repeat;
+//   - a split by time changes one fault's window (base k) and nothing else
+//     (the other window, node caps, order, horizon, move split are the
+//     job's), and for every unit x below a bound past every window's
+//     bounds, exactly one sub-job's window admits x when the job's does,
+//     none when it does not, by window.in (the model's own guard); past the
+//     bound, exactly one sub-job, a rest window, admits every unit. The
+//     second fault's units are those from the first fault's window's first
+//     unit on (it cannot strike earlier). With the job's other window kept,
+//     that is: each trace in which the fault of base k strikes is in exactly
+//     one sub-job, a trace in which it never strikes in all of them;
+//   - for every split with a window at or past timeUnitsMax, the same on
+//     the traces themselves: every (first unit, second unit) pair, with
+//     "never" for each, against both windows at once;
+//   - every level-8 split lowers phi, the sum over the job's rest windows
+//     below timeUnitsLate of the 16-unit rounds left to timeUnitsLate, by
+//     at least 1 (phi is at most 8 when level 8 begins, so a chain of level-8
+//     splits is at most 8 long; the walk also fails at once on a longer one);
+//   - every leaf has one unit for each fault, or a rest window from
+//     timeUnitsLate on that cannot be split (the first fault's, or the
+//     second's under one first unit): such a leaf is open if it does not
+//     complete (TestSweepLateLeafOpen).
+func TestSweepTimeSplitsPartition(t *testing.T) {
+	phi := func(j sweepJob) int {
+		n := 0
+		for _, w := range j.wins {
+			if w.hi < 0 && w.lo < timeUnitsLate {
+				n += (timeUnitsLate - w.lo + timeUnits - 1) / timeUnits
+			}
+		}
+		return n
+	}
+	// units: the units at which the fault of base k may strike under j's
+	// windows, as far as they are concerned.
+	admits := func(j sweepJob, k, x int) bool {
+		if w := j.win(k); w != nil && !w.in(k, x) {
+			return false
+		}
+		if w0 := j.win(0); k == 1 && w0 != nil && x < w0.lo {
+			return false
+		}
+		return true
+	}
+	// trace: j's windows admit a trace whose first fault strikes at a and
+	// second at b (-1: never; b >= a when both strike).
+	trace := func(j sweepJob, a, b int) bool {
+		return (a < 0 || admits(j, 0, a)) && (b < 0 || admits(j, 1, b))
+	}
+	same := func(a, b []sweepJob) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i].key != b[i].key || a[i].level != b[i].level || !slices.Equal(a[i].wins, b[i].wins) || !sameRest(a[i], b[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	others := func(j sweepJob, k int) []window {
+		return slices.DeleteFunc(slices.Clone(j.wins), func(w window) bool { return w.base == k })
+	}
+	for _, c := range []struct {
+		p          [2]fault
+		moves, ops int
+	}{{[2]fault{fPatNo, fRestore}, 1, 0}, {[2]fault{fWallStep, fWriteRefused}, 0, 2}} {
+		root := pairJob(c.p, fmt.Sprintf("%s/K%d/G%d", pairName(c.p), c.moves, c.ops))
+		seen, traced := map[string]bool{}, map[string]bool{}
+		var jobs, splits, late, late64, twoD, leaves, maxChain int
+		var walk func(j sweepJob, chain int)
+		walk = func(j sweepJob, chain int) {
+			if seen[j.key] {
+				t.Fatalf("key %s twice", j.key)
+			}
+			seen[j.key] = true
+			if jobs++; jobs > 1_000_000 {
+				t.Fatalf("%s: over %d jobs: the tree does not end", root.key, jobs)
+			}
+			kids := refine(j, c.moves, sweepLevels)
+			old := refine(j, c.moves, levelSecondAt)
+			if len(old) > 0 && !same(old, kids) {
+				t.Fatalf("%s: refined differently with level 8: %s ..., before %s ...", j.key, kids[0].key, old[0].key)
+			}
+			if len(kids) == 0 {
+				leaves++
+				w0, w1 := j.win(0), j.win(1)
+				switch {
+				case w0 == nil || w1 == nil:
+					t.Fatalf("%s: a leaf without both time windows", j.key)
+				case w0.hi >= 0 && w1.hi >= 0:
+				case w0.hi < 0 && w0.lo >= timeUnitsLate:
+				case w0.hi >= 0 && w1.hi < 0 && w1.lo >= timeUnitsLate:
+				default:
+					t.Fatalf("%s: a leaf with windows %+v", j.key, j.wins)
+				}
+				return
+			}
+			if kids[0].level == levelLate {
+				late++
+				if len(old) > 0 {
+					t.Fatalf("%s: level 8 for a job level 7 splits", j.key)
+				}
+				// A fixed bound, not one from the constants: it fails
+				// fast when level 8 does not end.
+				if chain++; chain > 8 {
+					t.Fatalf("%s: a chain of %d level-8 splits", j.key, chain)
+				}
+				maxChain = max(maxChain, chain)
+			}
+			// Which fault's window the split changes (-1: none), and a
+			// bound past every window's bounds.
+			k := -1
+			lim := 2
+			for _, w := range j.wins {
+				lim = max(lim, w.lo+2, w.hi+2)
+			}
+			for _, kid := range kids {
+				if !strings.HasPrefix(kid.key, j.key+"/") || strings.Contains(kid.key[len(j.key)+1:], "/") {
+					t.Fatalf("%s: sub-job %s is not one step under it", j.key, kid.key)
+				}
+				for _, w := range kid.wins {
+					lim = max(lim, w.lo+2, w.hi+2)
+				}
+				for b := 0; b <= 1; b++ {
+					if w, kw := j.win(b), kid.win(b); (w == nil) != (kw == nil) || w != nil && *w != *kw {
+						if k >= 0 && k != b {
+							t.Fatalf("%s: sub-jobs change both windows", j.key)
+						}
+						k = b
+					}
+				}
+			}
+			if k < 0 {
+				if kids[0].level >= levelFirstAt {
+					t.Fatalf("%s: a time split that changes no window", j.key)
+				}
+				for _, kid := range kids {
+					if !slices.Equal(kid.wins, j.wins) {
+						t.Fatalf("%s: %s changes the windows", j.key, kid.key)
+					}
+				}
+			} else {
+				splits++
+				rests := 0
+				for _, kid := range kids {
+					if !slices.Equal(others(kid, k), others(j, k)) || !sameRest(kid, j) {
+						t.Fatalf("%s: %s changes more than the window of base %d", j.key, kid.key, k)
+					}
+					if w := kid.win(k); w.hi < 0 {
+						rests++
+						if w.lo >= lim {
+							t.Fatalf("%s: rest window %+v past the bound %d", j.key, *w, lim)
+						}
+					} else if w.hi >= lim {
+						t.Fatalf("%s: window %+v past the bound %d", j.key, *w, lim)
+					}
+				}
+				if rests != 1 {
+					t.Fatalf("%s: %d rest windows among its sub-jobs, want 1", j.key, rests)
+				}
+				for x := 0; x <= lim; x++ {
+					n := 0
+					for _, kid := range kids {
+						if admits(kid, k, x) {
+							n++
+						}
+					}
+					if want := map[bool]int{true: 1, false: 0}[admits(j, k, x)]; n != want {
+						t.Fatalf("%s: unit %d of base %d in %d sub-jobs, want %d", j.key, x, k, n, want)
+					}
+				}
+				if kids[0].level == levelLate {
+					if p := phi(j); p > 2*((timeUnitsLate-timeUnitsMax)/timeUnits) {
+						t.Fatalf("%s: phi %d at level 8", j.key, p)
+					}
+					for _, kid := range kids {
+						if phi(kid) >= phi(j) {
+							t.Fatalf("%s: phi %d, sub-job %s phi %d", j.key, phi(j), kid.key, phi(kid))
+						}
+					}
+				}
+				past := func(s sweepJob) bool {
+					return slices.ContainsFunc(s.wins, func(w window) bool { return w.lo >= timeUnitsMax })
+				}
+				// The sub-jobs' windows follow from the job's level and
+				// windows alone: each such split is checked on traces once.
+				sig := fmt.Sprint(j.level, j.wins)
+				if (past(j) || slices.ContainsFunc(kids, past)) && !traced[sig] {
+					traced[sig] = true
+					late64++
+					for a := -1; a <= lim; a++ {
+						for b := -1; b <= lim; b++ {
+							if a < 0 && b >= 0 || b >= 0 && b < a {
+								continue
+							}
+							n := 0
+							for _, kid := range kids {
+								if trace(kid, a, b) {
+									n++
+								}
+							}
+							want := 0
+							if trace(j, a, b) {
+								want = 1
+								if k == 0 && a < 0 || k == 1 && b < 0 {
+									want = len(kids)
+								}
+							}
+							if n != want {
+								t.Fatalf("%s: trace (%d, %d) in %d sub-jobs, want %d", j.key, a, b, n, want)
+							}
+							twoD++
+						}
+					}
+				}
+			}
+			for _, kid := range kids {
+				walk(kid, chain)
+			}
+		}
+		walk(root, 0)
+		if late == 0 || late64 == 0 {
+			t.Fatalf("%s: no level-8 split (%d) or none past %d (%d)", root.key, late, timeUnitsMax, late64)
+		}
+		t.Logf("%s: %d jobs, %d leaves; %d time splits partition their job (%d distinct ones with a window from %d on, "+
+			"checked on %d traces); %d level-8 splits, chains of them at most %d long",
+			root.key, jobs, leaves, splits, late64, timeUnitsMax, twoD, late, maxChain)
+	}
+}
+
+// TestSweepLateLeafOpen: a leaf with one unit for each fault, and one whose
+// rest starts at timeUnitsLate, are open when they do not complete, never
+// covered; and the leaf level 8 was made for (patroni-no+store-restore,
+// first-at=64+/second-at=66) is covered when the jobs level 8 splits it into
+// complete, open while one of them is missing or does not complete.
+func TestSweepLateLeafOpen(t *testing.T) {
+	const hash = "h"
+	pre := "patroni-no+store-restore/K1/G0/split=a/first=patroni-no/H=11/move-after=2/first-at=16+/first-at=32+/first-at=48+/first-at=64+"
+	leaf := jobByKey(t, pre+"/second-at=66", 1)
+	kids := refine(leaf, 1, sweepLevels)
+	if len(kids) != timeUnits+1 || kids[0].level != levelLate || kids[0].key != leaf.key+"/first-at=64" ||
+		kids[timeUnits].key != leaf.key+"/first-at=80+" {
+		t.Fatalf("%s: refined into %d jobs (%v ...)", leaf.key, len(kids), kids[0].key)
+	}
+	cov := func(j sweepJob, recs map[string]sweepRecord) (int, []string) {
+		return coverage(j, recs, hash, 1, sweepLevels)
+	}
+	recs := map[string]sweepRecord{}
+	rec := func(key, status string) {
+		recs[key] = sweepRecord{hash: hash, pair: key, status: status, line: len(recs)}
+	}
+	rec(leaf.key, "INCOMPLETE")
+	if st, how := cov(leaf, recs); st != sweepOpen {
+		t.Errorf("%s INCOMPLETE, its refinements not run: %s (%v)", leaf.key, sweepCoverage[st], how)
+	}
+	for _, k := range kids {
+		rec(k.key, "complete")
+	}
+	if st, how := cov(leaf, recs); st != sweepCovered {
+		t.Errorf("every refinement complete: %s (%v)", sweepCoverage[st], how)
+	}
+	// One unit for each fault, and it does not complete: open, nothing left.
+	one := kids[1] // first-at=65 under second-at=66
+	if len(refine(one, 1, sweepLevels)) != 0 {
+		t.Fatalf("%s: has refinements", one.key)
+	}
+	rec(one.key, "INCOMPLETE")
+	st, how := cov(leaf, recs)
+	if st != sweepOpen || !strings.Contains(strings.Join(how, " "), one.key+" (INCOMPLETE, nothing left to split)") {
+		t.Errorf("%s INCOMPLETE: %s (%v), want open with nothing left to split", one.key, sweepCoverage[st], how)
+	}
+	// A rest from timeUnitsLate on, INCOMPLETE: open too.
+	j := kids[timeUnits]
+	for i := 0; j.win(0).lo < timeUnitsLate; i++ {
+		ks := refine(j, 1, sweepLevels)
+		if i == 8 || len(ks) == 0 {
+			t.Fatalf("%s: %d rests on, %d refinements", j.key, i, len(ks))
+		}
+		j = ks[len(ks)-1]
+	}
+	if j.key != leaf.key+"/first-at=80+/first-at=96+/first-at=112+/first-at=128+" || len(refine(j, 1, sweepLevels)) != 0 {
+		t.Fatalf("%s: want the last rest, a leaf", j.key)
+	}
+	recs = map[string]sweepRecord{j.key: {hash: hash, pair: j.key, status: "INCOMPLETE"}}
+	if st, how := cov(j, recs); st != sweepOpen || !strings.Contains(strings.Join(how, " "), "nothing left to split") {
+		t.Errorf("%s INCOMPLETE: %s (%v), want open with nothing left to split", j.key, sweepCoverage[st], how)
+	}
 }

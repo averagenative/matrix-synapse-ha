@@ -38,10 +38,19 @@ package serve_test
 //     while that is below timeUnitsMax;
 //  7. under a first-fault window that cannot be split further, by the unit
 //     the second fault strikes in, the same way, from the window's first
-//     unit.
+//     unit;
+//  8. past timeUnitsMax, only a job levels 6 and 7 leave whole (its windows
+//     are each one unit or a rest from timeUnitsMax on): the first fault's
+//     rest window by unit again, its second-fault window kept; under a
+//     first-fault window of one unit, the second fault's rest window; each
+//     the same way, while the rest's first unit is below timeUnitsLate. A
+//     job with one unit for each fault, or whose rest starts at
+//     timeUnitsLate or later, is not split again: if it does not complete,
+//     its pair is open.
 //
-// Levels 6 and 7 cost no memory and are exact: model_split_test.go says why,
-// and TestModelSplitCrossCheck checks it.
+// Levels 6 to 8 cost no memory and are exact: model_split_test.go says why,
+// and TestModelSplitCrossCheck checks it; TestSweepTimeSplitsPartition checks
+// that the windows of each split partition its job's.
 //
 // A pair is covered when its job completes or every job it was refined into
 // is covered. <dir>/coverage-K<m>G<o>-<hash>.txt says which pairs are, by
@@ -552,12 +561,17 @@ func pairJob(p [2]fault, key string) sweepJob { return sweepJob{key: key, pair: 
 // nodeBound: a fault of kind f strikes one node (a store restore does not).
 func nodeBound(f fault) bool { return f != fRestore }
 
-// The time splits (levels 6 and 7): timeUnits jobs of one unit each, then
+// The time splits (levels 6 to 8): timeUnits jobs of one unit each, then
 // one for the rest, split again the same way while its first unit is below
-// timeUnitsMax (the searches of the sweep reach units up to about 64).
+// timeUnitsMax (levels 6 and 7), or timeUnitsLate (level 8, only for jobs
+// levels 6 and 7 leave whole). The searches of the sweep reach units up to
+// about 100 (max T); past the point where the fault-free run repeats itself,
+// a rest window holds the same behaviour wherever it starts, so splitting it
+// again would not end: timeUnitsLate ends it.
 const (
-	timeUnits    = 16
-	timeUnitsMax = 64
+	timeUnits     = 16
+	timeUnitsMax  = 64
+	timeUnitsLate = 128
 )
 
 // The refinement levels (refine), and their number.
@@ -569,7 +583,8 @@ const (
 	levelWallH
 	levelFirstAt
 	levelSecondAt
-	sweepLevels = levelSecondAt
+	levelLate
+	sweepLevels = levelLate
 )
 
 // sweepWallH is the horizon of the wall horizon level: what the other clocks
@@ -631,6 +646,23 @@ func refine(j sweepJob, moves, maxLevel int) []sweepJob {
 				out = timeJobs(j, 1, w0.lo, "second-at")
 			case w.hi < 0 && w.lo < timeUnitsMax:
 				out = timeJobs(j, 1, w.lo, "second-at")
+			}
+		case levelLate:
+			// Reached only by a job of level 7 or 8 that the level before
+			// leaves whole (levels 6 and 7 always split a job of a lower
+			// level), so no job's refinement below changes: each window is
+			// one unit or a rest from timeUnitsMax on. The first fault's
+			// rest first, keeping the second's window; then, under one
+			// first unit, the second fault's rest.
+			w0, w1 := j.win(0), j.win(1)
+			if j.level < levelSecondAt || w0 == nil || w1 == nil {
+				break
+			}
+			switch {
+			case w0.hi < 0 && w0.lo < timeUnitsLate:
+				out = timeJobs(j, 0, w0.lo, "first-at")
+			case w0.hi >= 0 && w1.hi < 0 && w1.lo < timeUnitsLate:
+				out = timeJobs(j, 1, w1.lo, "second-at")
 			}
 		}
 		if len(out) > 0 {

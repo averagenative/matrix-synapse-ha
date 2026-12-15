@@ -840,11 +840,14 @@ This runbook sets etcd up empty. Do not restore etcd from a snapshot
 instead. If you ever restore a snapshot anyway, run `etcdutl snapshot
 restore` with `--bump-revision` set above the number of writes since the
 snapshot (for example `--bump-revision 1000000`) and with `--mark-compacted`.
-Without it, etcd reuses revisions, and a compare-and-swap that an agent sent
-before the restore can land over a record it was not meant for. The agents
-hold a store whose leader record went back, to an older epoch or an older
-revision, as lost. Run `../synha auto accept-store` on both data nodes before
-Postgres starts, as in step 4.
+Without it, etcd reuses revisions. The agents' writes of their leader record
+compare its value as well as its revision, so a write that an agent sent
+before the restore lands after it only on the record it was decided on (a
+claim made while no record existed lands on any empty store). A restore that
+reuses revisions can still undo writes that were acknowledged, and the agents
+see that only in part. They hold a store whose leader record went back, to an
+older epoch or an older revision, as lost. Run `../synha auto accept-store` on
+both data nodes before Postgres starts, as in step 4.
 
 Warning: writes that reached only the other data node are lost. You pick the
 node with the newest data. The other node then rewinds or copies from it.

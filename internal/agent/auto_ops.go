@@ -62,7 +62,7 @@ func (a *Agent) autoSwitchover(ctx context.Context) (SwitchoverResult, error) {
 		return res, refuse("this node is not the lock-holding primary (%s); run `synha switchover` on the leader", v.why)
 	}
 	sv := a.readStore(ctx, ec)
-	a.serveStep(ctx, a.readEvent(sv))
+	a.serveRead(ctx, sv)
 	st := a.serveStatus()
 	switch {
 	case !sv.ok():

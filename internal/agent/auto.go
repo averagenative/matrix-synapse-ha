@@ -315,7 +315,7 @@ func (a *Agent) watchRenew(ctx, rctx context.Context, ec EtcdClient, after time.
 	if !sv.ok() || rctx.Err() != nil {
 		return false
 	}
-	a.serveStep(ctx, a.readEvent(sv))
+	a.serveRead(ctx, sv)
 	// The read's own word, not just the standing: the tick may have given
 	// the record up meanwhile for a reason of its own.
 	why := sv.notHolder(a.cfg.NodeID)
@@ -416,7 +416,7 @@ func (a *Agent) autoTick(ctx context.Context) error {
 	// gives the record up and wakes the lease guard before the watchdog
 	// below looks at Postgres. The store's word comes first: a hung Patroni
 	// can still answer yes after its lock has gone (D24).
-	a.serveStep(ctx, a.readEvent(sv))
+	a.serveRead(ctx, sv)
 	a.serveStep(ctx, a.patroniEvent(v))
 	tr.step("serving machine")
 	if v.leader && sv.notHolder(a.cfg.NodeID) != "" {
@@ -660,11 +660,12 @@ type storeView struct {
 	clk serve.Clock
 	err error
 	// The leader record. recErr is errBadRecord for a value that is not a
-	// record.
+	// record; recVal is the value exactly as read (a claim compares it, D34).
 	rec      leaderRecord
 	recRev   int64
 	recFound bool
 	recErr   error
+	recVal   []byte
 	// Patroni's leader key, with its mod revision (D36 deletes it by
 	// compare-and-swap).
 	lockFound  bool
@@ -737,7 +738,7 @@ func (a *Agent) readStore(ctx context.Context, ec EtcdClient) storeView {
 		return sv
 	}
 	if kv, ok := kvs[recKey]; ok {
-		sv.recFound, sv.recRev = true, kv.ModRevision
+		sv.recFound, sv.recRev, sv.recVal = true, kv.ModRevision, kv.Value
 		sv.rec, sv.recErr = parseLeaderRecord(kv.Value)
 	}
 	if kv, ok := kvs[lockKey]; ok {

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -702,8 +703,11 @@ type fakeEtcd struct {
 	clientDown map[string]bool
 	// putFaults are consumed one per write by the node: "condfail" (the
 	// compare fails), "unknown-applied" (written, but the answer is lost),
-	// "unknown-lost" (not written, answer lost), "down" (not sent).
+	// "unknown-lost" (not written, answer lost), "unknown-held" (not
+	// written yet, answer lost: the write is kept in held, and landHeld
+	// applies it later, compares and all), "down" (not sent).
 	putFaults map[string][]string
+	held      []heldTxn
 	// noSpace: etcd's NOSPACE alarm is on, and every write is refused (not
 	// applied); writesTried counts the writes asked for, refused or not.
 	noSpace     bool
@@ -1053,20 +1057,67 @@ func (c etcdFor) putIf(key string, value []byte, compares ...etcdgw.Compare) (bo
 		return false, nil
 	case "unknown-lost":
 		return false, errors.New("etcd /v3/kv/txn via https://10.0.0.1:2379: outcome unknown, the write may or may not have been applied (re-read the key): EOF")
+	case "unknown-held":
+		c.e.held = append(c.e.held, heldTxn{node: c.node, key: key, value: append([]byte(nil), value...),
+			compares: slices.Clone(compares)})
+		return false, errors.New("etcd /v3/kv/txn via https://10.0.0.1:2379: outcome unknown, the write may or may not have been applied (re-read the key): EOF")
 	}
+	if !c.e.txnLocked(c.node, key, value, compares...) {
+		return false, nil
+	}
+	if fault == "unknown-applied" {
+		return false, errors.New("etcd /v3/kv/txn via https://10.0.0.1:2379: outcome unknown, the write may or may not have been applied (re-read the key): EOF")
+	}
+	return true, nil
+}
+
+// heldTxn is a write whose answer was lost and that has not landed yet: a
+// stray write (the model's write-stray).
+type heldTxn struct {
+	node     string
+	key      string
+	value    []byte
+	compares []etcdgw.Compare
+}
+
+// heldWrites is the stray writes not landed yet.
+func (e *fakeEtcd) heldWrites() []heldTxn {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.held)
+}
+
+// landHeld applies node's oldest stray write now, with the compares it was
+// sent with, and reports whether they held.
+func (e *fakeEtcd) landHeld(node string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i, h := range e.held {
+		if h.node == node {
+			e.held = slices.Delete(e.held, i, i+1)
+			return e.txnLocked(h.node, h.key, h.value, h.compares...)
+		}
+	}
+	panic("no held write of " + node)
+}
+
+// txnLocked applies one compare-and-swap: the put happens when every compare
+// holds. e.mu is held.
+func (e *fakeEtcd) txnLocked(node, key string, value []byte, compares ...etcdgw.Compare) bool {
+	c := etcdFor{e: e, node: node}
 	for _, cmp := range compares {
 		switch {
 		case cmp.Key == patroniLeaderKey("synha") && cmp.Value != nil:
 			if h, _ := c.e.lockLocked(); h == "" || h != string(cmp.Value) {
-				return false, nil
+				return false
 			}
 		case cmp.ModRevision != nil:
 			if c.e.kv[cmp.Key].mod != *cmp.ModRevision {
-				return false, nil
+				return false
 			}
 		case cmp.Value != nil:
 			if kv, ok := c.e.kv[cmp.Key]; !ok || string(kv.val) != string(cmp.Value) {
-				return false, nil
+				return false
 			}
 		}
 	}
@@ -1082,10 +1133,7 @@ func (c etcdFor) putIf(key string, value []byte, compares ...etcdgw.Compare) (bo
 			c.e.aw.record(c.node, fmt.Sprintf("epoch@%d", r.Epoch))
 		}
 	}
-	if fault == "unknown-applied" {
-		return false, errors.New("etcd /v3/kv/txn via https://10.0.0.1:2379: outcome unknown, the write may or may not have been applied (re-read the key): EOF")
-	}
-	return true, nil
+	return true
 }
 
 // Status reports every member's endpoint; members that are down do not

@@ -92,7 +92,9 @@ func (a *Agent) monoTime(m time.Duration) time.Time { return a.am.procStart.Add(
 // engine reports of Synapse (rule 5).
 func (a *Agent) serveStart() {
 	am := a.am
-	am.sm = serve.New(a.serveParams())
+	am.mu.Lock()
+	am.sm, am.rec, am.wcmp = serve.New(a.serveParams()), recMirror{}, writeCompare{}
+	am.mu.Unlock()
 	// Before anything else, the start token an earlier process may have left
 	// is deleted (D33): once it is gone, no start brings Synapse up, so what
 	// the engine reports after it is all there is.
@@ -128,13 +130,151 @@ func (a *Agent) serveState() serve.State {
 }
 
 // serveApply steps the machine. Its actions are the caller's to carry out.
-func (a *Agent) serveApply(ev serve.Event) []serve.Action {
+// A read is fed with serveReadApply, and a write's answer with
+// serveApplyVal, which keep the leader record's value beside the machine.
+func (a *Agent) serveApply(ev serve.Event) []serve.Action { return a.serveApplyVal(ev, nil) }
+
+// serveApplyVal steps the machine, and keeps in step with it what its
+// compare-and-swap writes compare (D34): val is the leader record's value as
+// read, with a Read, or as written, with an acknowledged Wrote. The value a
+// claim or a release compares is taken when the machine decides the write,
+// in the same step: a read stepped later cannot change it.
+func (a *Agent) serveApplyVal(ev serve.Event, val []byte) []serve.Action {
 	now := a.serveClock()
-	a.am.mu.Lock()
+	am := a.am
+	am.mu.Lock()
+	defer am.mu.Unlock()
 	var acts []serve.Action
-	a.am.sm, acts = serve.Step(a.am.sm, now, ev)
-	a.am.mu.Unlock()
+	am.sm, acts = serve.Step(am.sm, now, ev)
+	switch e := ev.(type) {
+	case serve.Start:
+		am.rec.started = true
+	case serve.Read:
+		am.rec.read(e, val)
+	case serve.Wrote:
+		if e.Op == am.wcmp.op {
+			if e.Result == serve.Acked {
+				am.rec.wrote(e.Rev, val)
+			}
+			am.wcmp = writeCompare{}
+		}
+	}
+	for _, act := range acts {
+		switch x := act.(type) {
+		case serve.Claim:
+			am.wcmp = am.rec.claimCompare(x)
+		case serve.Release:
+			am.wcmp = am.rec.releaseCompare(x)
+		}
+	}
 	return acts
+}
+
+// serveReadApply steps the machine with a read of the store.
+func (a *Agent) serveReadApply(sv storeView) []serve.Action {
+	val := sv.recVal
+	if sv.recFound && val == nil {
+		val = []byte{} // an empty value is a value
+	}
+	return a.serveApplyVal(a.readEvent(sv), val)
+}
+
+// serveRead steps the machine with a read of the store and carries out what
+// follows.
+func (a *Agent) serveRead(ctx context.Context, sv storeView) { a.serveRun(ctx, a.serveReadApply(sv)) }
+
+// recMirror is the serving machine's newest read of the leader record, as
+// serve.State keeps it, with the record's exact value: the machine takes
+// what a read stands for only from a read begun no earlier than the one
+// before (serve.go, onRead), and an acknowledged write of this node stands
+// for the record at its revision, the read's start unchanged (onWrote). A
+// claim compares the revision of that read (0: no record), so here it
+// compares the value too.
+type recMirror struct {
+	// started: the machine has had its Start (it ignores every event before).
+	started bool
+	have    bool
+	at      time.Duration // the read's start on the machine's monotonic clock
+	found   bool
+	rev     int64
+	val     []byte
+	// known: val is the value at rev. A read stepped without its value
+	// (serveApply) leaves it unknown, and no claim on rev is sent.
+	known bool
+}
+
+func (m *recMirror) read(r serve.Read, val []byte) {
+	if !m.started || !r.OK || m.have && r.At.Mono < m.at {
+		return
+	}
+	*m = recMirror{started: true, have: true, at: r.At.Mono, found: r.Found, rev: r.Rev}
+	if r.Found {
+		m.val, m.known = append([]byte{}, val...), val != nil
+	}
+}
+
+func (m *recMirror) wrote(rev int64, val []byte) {
+	m.found, m.rev, m.val, m.known = true, rev, append([]byte{}, val...), val != nil
+}
+
+// writeCompare is the leader record's value a write decided as op compares
+// besides the record's revision; ok false: none can be named, and the write
+// is not sent.
+type writeCompare struct {
+	op  uint64
+	val []byte
+	ok  bool
+	why string
+}
+
+// claimCompare: a claim on a revision above 0 compares the value of the read
+// it was decided on, the machine's newest. When the mirror does not hold
+// that revision's value, the two disagree, and the claim is not sent.
+func (m recMirror) claimCompare(c serve.Claim) writeCompare {
+	w := writeCompare{op: c.Op, ok: true}
+	switch {
+	case c.Rev == 0:
+	case !m.found || m.rev != c.Rev:
+		w.ok = false
+		w.why = fmt.Sprintf("the claim compares revision %d, but the newest read this agent kept is of revision %d (found %v)",
+			c.Rev, m.rev, m.found)
+	case !m.known:
+		w.ok = false
+		w.why = fmt.Sprintf("the value of revision %d, which the claim compares, was not kept", c.Rev)
+	default:
+		w.val = m.val
+	}
+	return w
+}
+
+// releaseCompare: a release compares this node's own record, unreleased. The
+// value kept from the newest read when that is the record at the release's
+// revision (the exact bytes there, also when an earlier process wrote
+// them); otherwise the record as this agent writes it, which etcd then
+// refuses when it holds anything else (Rejected, not a loop of not sent).
+func (m recMirror) releaseCompare(r serve.Release) writeCompare {
+	own := r.Record
+	own.Released = false
+	if m.found && m.known && m.rev == r.Rev {
+		if got, err := parseLeaderRecord(m.val); err == nil && got == own {
+			return writeCompare{op: r.Op, val: m.val, ok: true}
+		}
+	}
+	val, err := json.Marshal(own)
+	if err != nil {
+		return writeCompare{op: r.Op, why: "the record cannot be encoded: " + err.Error()}
+	}
+	return writeCompare{op: r.Op, val: val, ok: true}
+}
+
+// writeCompareFor is the value the write op compares.
+func (a *Agent) writeCompareFor(op uint64) writeCompare {
+	a.am.mu.Lock()
+	defer a.am.mu.Unlock()
+	if w := a.am.wcmp; w.op == op {
+		return w
+	}
+	return writeCompare{op: op, why: fmt.Sprintf("no compare value was kept for write %d", op)}
 }
 
 // serveStep steps the machine and carries out what follows.
@@ -151,12 +291,12 @@ func (a *Agent) serveStep(ctx context.Context, ev serve.Event) {
 // more: the machine writes again after the next tick's read.
 func (a *Agent) serveRun(ctx context.Context, acts []serve.Action) {
 	lost := 0
-	write := func(op uint64, rec serve.Record, rev int64, claim bool) serve.Wrote {
-		w := a.serveWrite(ctx, op, rec, rev, claim)
+	write := func(op uint64, rec serve.Record, rev int64, claim bool) []serve.Action {
+		w, val := a.serveWrite(ctx, op, rec, rev, claim)
 		if w.Result == serve.InDoubt {
 			lost++
 		}
-		return w
+		return a.serveApplyVal(w, val)
 	}
 	for round := 0; len(acts) > 0 && round < serveRounds; round++ {
 		var next []serve.Action
@@ -166,22 +306,22 @@ func (a *Agent) serveRun(ctx context.Context, acts []serve.Action) {
 			case serve.Persist:
 				persisted = a.servePersist() == nil
 			case serve.Claim:
-				next = append(next, a.serveApply(write(x.Op, x.Record, x.Rev, true))...)
+				next = append(next, write(x.Op, x.Record, x.Rev, true)...)
 			case serve.Release:
 				// The give-up is on disk before the release (rule 4): it was
 				// written in an earlier step, and is written again here when
 				// that write failed (a no-op when the file is current).
-				w := serve.Wrote{Op: x.Op, Result: serve.NotSent}
 				if persisted && a.servePersist() == nil {
-					w = write(x.Op, x.Record, x.Rev, false)
+					next = append(next, write(x.Op, x.Record, x.Rev, false)...)
+				} else {
+					next = append(next, a.serveApply(serve.Wrote{Op: x.Op, Result: serve.NotSent})...)
 				}
-				next = append(next, a.serveApply(w)...)
 			case serve.ReadStore:
 				if lost >= 2 {
 					continue
 				}
 				if ec := a.etcdClient(); ec != nil {
-					next = append(next, a.serveApply(a.readEvent(a.readStore(ctx, ec)))...)
+					next = append(next, a.serveReadApply(a.readStore(ctx, ec))...)
 				}
 			case serve.StopSynapse:
 				a.log.Info("Synapse must not run here", "reason", x.Why)
@@ -253,16 +393,31 @@ func (a *Agent) cancelStart() {
 }
 
 // serveWrite writes a claim (with the compare that Patroni's lock names this
-// node) or a release, by compare-and-swap on rev.
-func (a *Agent) serveWrite(ctx context.Context, op uint64, rec serve.Record, rev int64, claim bool) serve.Wrote {
+// node) or a release, by compare-and-swap on rev and, above revision 0, on
+// the record's value there (D34): a restore that reuses revisions can put
+// another record at rev, and a write decided on one record must not land on
+// another. It returns the answer and, when acknowledged, the value written.
+func (a *Agent) serveWrite(ctx context.Context, op uint64, rec serve.Record, rev int64, claim bool) (serve.Wrote, []byte) {
 	w := serve.Wrote{Op: op, Result: serve.NotSent}
 	ec := a.etcdClient()
 	val, err := json.Marshal(rec)
 	if ec == nil || err != nil {
-		return w
+		return w, nil
 	}
 	key := leaderKey(a.cfg.Auto.Cluster)
 	cmps := []etcdgw.Compare{etcdgw.ModIs(key, rev)}
+	if rev != 0 {
+		wc := a.writeCompareFor(op)
+		if !wc.ok {
+			// The mirror of the machine's read disagrees with the machine: a
+			// bug, not a state of the store. Nothing is sent; the machine
+			// reads again and decides again.
+			a.log.Error("BUG: the leader record's write was not sent, because the value it must compare is not known; it is "+
+				"decided again after the next read", "epoch", rec.Epoch, "revision", rev, "claim", claim, "why", wc.why)
+			return w, nil
+		}
+		cmps = append(cmps, etcdgw.ValueIs(key, wc.val))
+	}
 	if claim {
 		cmps = append(cmps, etcdgw.ValueIs(patroniLeaderKey(a.cfg.Auto.Cluster), []byte(a.cfg.NodeID)))
 	}
@@ -296,8 +451,9 @@ func (a *Agent) serveWrite(ctx context.Context, op uint64, rec serve.Record, rev
 		} else {
 			a.log.Info("marked the leader record released: Synapse is stopped here", "epoch", rec.Epoch)
 		}
+		return w, val
 	}
-	return w
+	return w, nil
 }
 
 // readEvent is a read of the store as the machine sees it.

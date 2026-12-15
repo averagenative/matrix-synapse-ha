@@ -183,6 +183,11 @@ type autoMode struct {
 	// sm is the serving machine (internal/serve, D32): the one record of
 	// whether this node may run Synapse. Stepped under mu only.
 	sm serve.State
+	// rec mirrors the machine's newest read of the leader record with its
+	// exact value, and wcmp is the value the write in flight compares (D34,
+	// auto_serve.go). Changed under mu only, with sm.
+	rec  recMirror
+	wcmp writeCompare
 	// store is the last read of the leader record and Patroni's lock.
 	store storeView
 	fence pgFenceState

@@ -323,6 +323,8 @@ func TestModelFindsMutations(t *testing.T) {
 				t.Errorf("a mutation held to be safe has a violation: %s", found)
 			case !tc.safe && found == "":
 				t.Errorf("the model did not find the planted bug %q", tc.name())
+			case !tc.safe && !strings.HasPrefix(found, tc.by):
+				t.Errorf("the planted bug %q was found by another check than %s: %s", tc.name(), tc.by, found)
 			}
 			if tc.needs != 0 {
 				without := tc
@@ -354,6 +356,8 @@ type mutationCase struct {
 	// needs: faults without which the search must find nothing (a check
 	// that the bug is found only along the path the case is for).
 	needs uint32
+	// by: the check that must find it (a prefix of the violation), if any.
+	by string
 }
 
 func (tc mutationCase) name() string {
@@ -466,6 +470,24 @@ func mutationCases() []mutationCase {
 		// releases a record whose Synapse is down. It costs liveness (a
 		// wait), not safety.
 		{kind: "indoubt-as-rejected", root: fresh, faults: menu(fWriteLost, fWriteStray, fPatNo), F: 2, K: 1, safe: true},
+		// The store compares a write's revision only, not the record's
+		// value (as before D34's value compare): after a restore reuses
+		// revisions, a's release sent before it, left in the network by a
+		// crash, lands on the record a's next process claimed on the same
+		// revision, while that process starts Synapse (the pair sweep's
+		// crash + store-restore trace, TestModelScenarioStaleReleaseAfterARestore).
+		// The bug is not in the machine: the mutant is the plain machine,
+		// the store is planted (config.revOnly). Without a restore
+		// revisions are never reused and the search finds nothing.
+		{kind: "store-revision-only", root: fresh, prefix: func(s *script) {
+			s.do("a:poll")
+			s.do("a:lin")
+			s.do("a:deliver-r")
+			s.do("a:deliver-p", "a:claim-sent")
+			s.do("a:giveup")
+			s.do("a:eval", "a:commit")
+			s.do("a:deliver-w", "a:release-sent")
+		}, faults: menu(fCrash, fRestore), F: 2, needs: menu(fRestore), by: "S3"},
 	}
 }
 
@@ -478,6 +500,8 @@ func runMutation(t *testing.T, tc mutationCase, b bounds, workers int, timeout t
 	// The mutant from here on, for restarts in the prefix too; a violation
 	// the prefix reaches is found.
 	s.md.cfg.mk, s.calm.cfg.mk, s.expect = mutation(tc.kind), mutation(tc.kind), "*"
+	revOnly := tc.kind == "store-revision-only"
+	s.md.cfg.revOnly, s.calm.cfg.revOnly = revOnly, revOnly
 	for i := range s.w.n {
 		if s.w.n[i].alive {
 			s.w.n[i].m = s.md.wrap(s.w.n[i].m)
@@ -493,7 +517,7 @@ func runMutation(t *testing.T, tc mutationCase, b bounds, workers int, timeout t
 	root := s.w.clone()
 	root.tags, root.viol, root.steps = nil, "", 0
 	cfg := &config{name: "mutation " + tc.kind, b: b, faults: tc.faults, F: root.faults + tc.F, K: root.moves + tc.K,
-		G: root.ops + tc.G, mk: mutation(tc.kind), first: !tc.safe, liveness: true, tableBits: 23, workers: workers,
+		G: root.ops + tc.G, mk: mutation(tc.kind), revOnly: revOnly, first: !tc.safe, liveness: true, tableBits: 23, workers: workers,
 		timeout: timeout, masks: masks(), noSymmetry: envInt("SYNHA_MODEL_NOSYM", 0) != 0}
 	cfg.roots = []*world{root}
 	rep := search(cfg)
@@ -587,14 +611,16 @@ func TestModelMirrorIsTheSwappedEncoding(t *testing.T) {
 	// The store's transitions (a restore) are a world's, tagged with a.
 	mirror := strings.NewReplacer("a:store-restore", "a:store-restore", "a:", "b:", "b:", "a:", "lock:a", "lock:b", "lock:b", "lock:a")
 	scripts := map[string][]string{
-		// The write-stray + store-restore trace (8699bd6a).
+		// The write-stray + store-restore trace (8699bd6a), but for the
+		// commit of b's claim in flight, which the store's value compare
+		// refuses since (D34; TestModelScenarioClaimOverAnUndoneRelease).
 		"claim over an undone release": {
 			"a:poll", "a:lin", "a:deliver-r", "a:deliver-p|a:claim-sent", "b:poll", "a:eval|a:commit", "a:deliver-w",
 			"a:start-request", "b:lin", "b:deliver-r", "b:deliver-p", "b:deliver-o", "a:deliver-o", "lock:b", "next",
 			"a:poll", "a:lin", "a:deliver-r", "a:deliver-p", "a:deliver-s|a:token-delete|end:[DeleteToken(gen 1)]",
 			"a:deliver-k", "label:Release(", "a:eval|a:commit", "a:deliver-w", "b:poll", "b:lin", "b:deliver-r",
 			"b:deliver-p|b:claim-sent", "b:deliver-o", "a:store-restore", "b:write-stray", "next", "b:deliver-w",
-			"b:poll", "b:lin", "b:deliver-r|b:claim-sent", "b:eval|b:commit", "b:stray-commit", "b:lin", "b:deliver-r",
+			"b:poll", "b:lin", "b:deliver-r|b:claim-sent", "b:eval|b:commit", "b:lin", "b:deliver-r",
 		},
 		// The wall-step + store-restore trace (0963a334).
 		"restart under an erased record": {

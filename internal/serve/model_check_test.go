@@ -26,6 +26,7 @@ package serve_test
 //	S1   two Synapses never run at once, but for the excuses (excuse)
 //	S2   a node does not get to run within W of its claim committing over the other's unreleased record
 //	S3   a release in the store (written since any restore) never while its node's Synapse runs or may start
+//	     (a stale release landing on a record a restore gave its revision again is one: commit compares values, D34)
 //	S3b  a release never commits within W of its node's claim over the other's unreleased record
 //	S4   claims' epochs grow, but for rule 5's claim over the node's own record at its epoch
 //	L1   with the faults over and a node holding the lock, it serves within liveBound units
@@ -52,7 +53,10 @@ type config struct {
 	K      int    // moves of Patroni's lock per trace
 	G      int    // operator commands (GiveUp, Resume) per trace
 	mk     func(serve.Params) machine
-	roots  []*world
+	// revOnly: the store compares a write's revision only, not the record's
+	// value (the bug D34's value compare closes; TestModelFindsMutations).
+	revOnly bool
+	roots   []*world
 	// milestones a scenario must reach (tags of transitions, in order).
 	milestones []string
 	liveness   bool
@@ -286,6 +290,7 @@ func (md *model) deliver(t *x, j int) {
 	n := &w.n[i]
 	it := n.inbox[j]
 	n.inbox = slices.Delete(n.inbox, j, j+1)
+	wr := n.write
 	if it.kind == 'w' {
 		n.write = nil
 	}
@@ -349,6 +354,15 @@ func (md *model) deliver(t *x, j int) {
 			n.sawUp = v.Started
 		case serve.Stopped:
 			n.sawUp = false
+		}
+		if r, ok := ev.(serve.Read); ok && r.OK && (!n.lr.have || r.At.Mono >= n.lr.at) {
+			// The machine takes what a read stands for from its newest one.
+			n.lr = lastRead{have: true, at: r.At.Mono, found: r.Found, rev: r.Rev, rec: r.Rec}
+		}
+		if v, ok := ev.(serve.Wrote); ok && it.kind == 'w' && v.Result == serve.Acked && wr != nil && wr.op == v.Op {
+			// An acknowledged write of its own stands for the record at its
+			// revision (the machine's read becomes it; the read's time stays).
+			n.lr.found, n.lr.rev, n.lr.rec = true, v.Rev, wr.rec
 		}
 		t.step(ev)
 	}
@@ -524,7 +538,7 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 				nn := &t.w.n[i]
 				x := nn.write
 				x.evald = true
-				t.w.strays = append(t.w.strays, stray{node: i, release: x.release, rec: x.rec, rev: x.rev, sent: x.sent})
+				t.w.strays = append(t.w.strays, stray{node: i, release: x.release, rec: x.rec, rev: x.rev, sent: x.sent, want: x.want})
 				nn.inbox = append(nn.inbox, item{evs: []serve.Event{serve.Wrote{Op: x.op, Result: serve.InDoubt}}, due: late, kind: 'w',
 					sent: x.sent, claim: !x.release})
 				if t.lab {
@@ -550,7 +564,7 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 			}
 			if md.canOn(w, fWriteRejOK, i) {
 				probe := w.clone()
-				if md.commit(probe, i, wr.release, wr.rec, wr.rev) {
+				if md.commit(probe, i, wr.release, wr.rec, wr.rev, wr.want) {
 					t := md.newX(w, i, lab)
 					md.faulted(t, fWriteRejOK)
 					md.eval(t, w.T, false, true)
@@ -593,7 +607,7 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 		}
 		t := md.newX(w, s.node, lab)
 		t.w.strays = slices.Delete(t.w.strays, j, j+1)
-		if md.commit(t.w, s.node, s.release, s.rec, s.rev) {
+		if md.commit(t.w, s.node, s.release, s.rec, s.rev, s.want) {
 			t.tag("stray-commit")
 			if t.lab {
 				t.logf("its earlier write %s on rev %d commits now", recStr(s.rec), s.rev)
@@ -660,7 +674,10 @@ func (md *model) globals(w *world, lab bool, out *[]succ) {
 			st.rev = 0
 		}
 		st.hasPrev, st.restored, st.sinceRestore, st.prevUndone = false, true, false, false
-		// Writes the old store had not yet committed die with it.
+		// Writes the old store had not yet committed die with it. A write a
+		// node has sent and the store not yet evaluated (wnode.write) is
+		// evaluated by the restored store, where revisions come again: it
+		// commits only on the record it was decided on (commit, D34).
 		t.w.strays = nil
 		t.logf("env: the store is restored to its previous record")
 		md.emit(out, t, "store")
@@ -785,7 +802,7 @@ func (md *model) eval(t *x, due int, lost, rejOK bool) {
 	n := &w.n[i]
 	wr := n.write
 	wr.evald = true
-	ok := md.commit(w, i, wr.release, wr.rec, wr.rev)
+	ok := md.commit(w, i, wr.release, wr.rec, wr.rev, wr.want)
 	res := serve.Wrote{Op: wr.op, Result: serve.Rejected}
 	if ok {
 		res.Result, res.Rev = serve.Acked, w.st.rev
@@ -861,7 +878,10 @@ func (md *model) check(w *world) (string, string) {
 			return fmt.Sprintf("S2: %s may run at T=%d, but %s's replaced lease may run until T=%d", names[i], w.T, names[1-i], w.danger[1-i]), ""
 		}
 	}
-	// A record the store was restored to is not anyone's release.
+	// A record the store was restored to is not anyone's release. A release
+	// committed since is (the store's value compare keeps a stale one off a
+	// record a restore gave its revision again: the K0G1 crash +
+	// store-restore trace, TestModelScenarioStaleReleaseAfterARestore).
 	if st := &w.st; st.found && st.rec.Released && (!st.restored || st.sinceRestore) {
 		h := nodeIndex(st.rec.Node)
 		n := &w.n[h]

@@ -274,7 +274,7 @@ func TestModelSweep(t *testing.T) {
 	}
 	defer f.Close()
 	if len(recs) == 0 {
-		fmt.Fprintf(f, "# time\tserve.go\tpair/moves/ops[/refinements]\tstates\tresult\twhy\tviolations\tseconds\theap MB\tdepth\tmax T\tmasks\treductions\tworkers\ttable\n")
+		fmt.Fprintf(f, "# time\tserve.go\tpair/moves/ops[/refinements]\tstates\tresult\twhy\tviolations\tseconds\theap MB\tdepth\tmax T\tmasks\treductions\tworkers\ttable\tmodel\n")
 	}
 	maxJobs := envInt("SYNHA_MODEL_SWEEP_MAX", 0)
 	presplitAfter := envInt("SYNHA_MODEL_SWEEP_PRESPLIT", 2)
@@ -954,8 +954,18 @@ func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, w
 	sort.Strings(ms)
 	return strings.Join([]string{time.Now().UTC().Format(time.RFC3339), hash, j.key, strconv.FormatInt(rep.states, 10),
 		status, why, viol, strconv.Itoa(int(rep.elapsed.Seconds())), strconv.FormatUint(rep.heapMax>>20, 10),
-		strconv.Itoa(rep.depth), strconv.Itoa(rep.maxT), strings.Join(ms, ","), j.reductions(), strconv.Itoa(workers), fmt.Sprintf("2^%d", bits)}, "\t"), ""
+		strconv.Itoa(rep.depth), strconv.Itoa(rep.maxT), strings.Join(ms, ","), j.reductions(), strconv.Itoa(workers), fmt.Sprintf("2^%d", bits),
+		sweepModel}, "\t"), ""
 }
+
+// sweepModel names the model's rules in each result row (its last column),
+// where serve.go's hash alone does not tell them apart: "store-value", the
+// store compares a write's revision and the record's value (D34, from
+// 2026-12-15). A row without it is of the store that compared the revision
+// only; such rows of pairs that a restore can reach a reused revision in
+// were moved out (superseded-revonly.tsv beside results.tsv), the others
+// stand (they behave the same under both stores).
+const sweepModel = "store-value"
 
 // TestModelHorizonCrossCheck checks the shorter horizon (bounds.shortHorizon)
 // against the full one: each planted mutant without wall steps must be found

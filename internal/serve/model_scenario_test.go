@@ -560,12 +560,15 @@ func TestModelScenarioRestartUnderAnErasedRecord(t *testing.T) {
 // 2 over it with no wait. Then the store is restored to a's record before
 // the release, and b's claim, not yet evaluated, is left in flight (its
 // answer lost). b reads a's record unreleased and claims epoch 3 over it,
-// which owes W; that claim commits, then the one in flight commits on the
-// revision the restore reused, and b may run under it at once. The world
-// held a's lease as running until W after b's second claim (S2), but a's
-// own release had landed: its Synapse was down, no start of it was in
-// doubt, and it never serves under that record again. Whether the store
-// was restored or not, b's Synapse may run with no overlap.
+// which owes W; that claim commits. The world held a's lease as running
+// until W after b's second claim (S2), but a's own release had landed: its
+// Synapse was down, no start of it was in doubt, and it never serves under
+// that record again. Then, as the store compared revisions only, the claim
+// in flight committed on the revision the restore reused, over b's own
+// epoch 3, and b could run under it at once; since D34's value compare it
+// was decided on a's released record, not on epoch 3, and never lands.
+// Whether the store was restored or not, b's Synapse may run with no
+// overlap.
 func TestModelScenarioClaimOverAnUndoneRelease(t *testing.T) {
 	s := newScript(t, scaled, func(md *model) *world { return md.fresh(0) })
 	s.do("a:poll")
@@ -611,15 +614,81 @@ func TestModelScenarioClaimOverAnUndoneRelease(t *testing.T) {
 	if s.w.danger[0] > s.w.T {
 		s.fail("b's claim over a's released record left a danger until T=%d", s.w.danger[0])
 	}
-	s.do("b:stray-commit")
-	s.do("b:lin")
-	s.do("b:deliver-r")
-	if b := s.w.n[1]; !b.m.MayRun(s.w.clock(1)) {
-		s.fail("b may not run under its claim that landed: %s", b.m.WhyNot(s.w.clock(1)))
+	if c, ok := s.offers("stray-commit"); ok {
+		s.fail("b's claim decided on a's released record lands on epoch 3, at the revision the restore reused: %s", c)
 	}
 	// a never serves under the record it released: every continuation,
 	// with one more fault of any kind, is safe.
 	s.explore(allFaults(), 1, 0, 0, 60*time.Second)
+}
+
+// offers: a transition the world offers now with the tag, and its label.
+func (s *script) offers(tag string) (string, bool) {
+	for _, c := range s.md.succs(s.w, true, true) {
+		if slices.ContainsFunc(c.w.tags, func(t string) bool { return strings.HasSuffix(t, tag) }) {
+			return c.label, true
+		}
+	}
+	return "", false
+}
+
+// The pair sweep's trace crash + store-restore (K0, G1, split a; serve.go
+// 07455be1c468a20d), replayed step by step. a claims epoch 1; the operator
+// gives a up before the claim's answer comes, so the answer brings a's
+// release at once (on revision 1), with nothing persisted of revision 1.
+// The store is restored to no record (revision 0) while the release is
+// still a's write in flight; a crashes, which leaves the release in the
+// network, and the hold dies with the process. a's new process finds no
+// record on its disk and none in the store, claims epoch 2, which commits on
+// revision 1 again, and is allowed to start. A store that compared revisions
+// only then committed the old release over epoch 2: the store held a's
+// released record while a's Synapse started (S3). The store compares the
+// record's value too (D34): the release was decided on epoch 1 and never
+// lands, and every continuation is safe.
+func TestModelScenarioStaleReleaseAfterARestore(t *testing.T) {
+	replay := func(s *script) {
+		s.do("a:poll")
+		s.do("a:lin")
+		s.do("a:deliver-r")
+		s.do("a:deliver-p", "a:claim-sent")
+		s.do("a:giveup")
+		s.do("a:eval", "a:commit")
+		s.do("a:deliver-w", "a:release-sent")
+		s.do("a:store-restore")
+		s.do("a:deliver-o", "a:crash")
+		s.do("a:restart")
+		s.do("a:poll")
+		s.do("a:lin")
+		s.do("a:deliver-r")
+		s.do("a:deliver-p", "a:claim-sent")
+		s.do("a:eval", "a:commit")
+		s.do("a:deliver-w")
+		s.do("a:start-request")
+		if len(s.w.strays) != 1 || !s.w.strays[0].release || s.w.strays[0].rev != s.w.st.rev || s.w.st.rec.Nonce == s.w.strays[0].rec.Nonce {
+			s.fail("not the shape of the trace: a's old release in the network, on the revision of a's new record")
+		}
+	}
+	t.Run("the store compares the value", func(t *testing.T) {
+		s := newScript(t, scaled, func(md *model) *world { return md.fresh(0) })
+		replay(s)
+		if c, ok := s.offers("stray-commit"); ok {
+			s.fail("a's release decided on epoch 1 lands on epoch 2: %s", c)
+		}
+		rep := s.explore(menu(fCrash, fRestore), 0, 0, 0, 60*time.Second)
+		if !rep.complete {
+			t.Errorf("the continuations' search did not complete: %s", rep.stopped)
+		}
+	})
+	t.Run("the store compares the revision only", func(t *testing.T) {
+		s := newScript(t, scaled, func(md *model) *world { return md.fresh(0) })
+		s.md.cfg.revOnly = true
+		replay(s)
+		s.expect = "S3"
+		s.do("a:stray-commit")
+		if !strings.HasPrefix(s.got, "S3") {
+			s.fail("the old release landed without S3: %q", s.got)
+		}
+	})
 }
 
 // EtcdNoSpace (degraded run deg5): a switchover gives a's record up and

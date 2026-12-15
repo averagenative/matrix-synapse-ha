@@ -39,11 +39,16 @@ package serve_test
 //   - A start is made only when the driver believes Synapse is down and
 //     MayStart says yes; a start whose persist failed is not made. A claim is
 //     sent even when the persist before it failed (D23).
+//   - A claim or release is one compare-and-swap transaction (commit): on
+//     the record's revision and its value, the exact bytes of the record it
+//     was decided on (D34: a store restored without --bump-revision reuses
+//     revisions); a claim on revision 0 compares that there is no record.
 
 import (
 	"encoding/binary"
 	"fmt"
 	"hash/maphash"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -373,7 +378,8 @@ type wreq struct {
 	rev     int64
 	sent    int
 	evald   bool
-	slow    bool // evaluated up to Dw after it was sent, not in its unit
+	slow    bool         // evaluated up to Dw after it was sent, not in its unit
+	want    serve.Record // the record it was decided on, which the store compares (rev > 0)
 }
 
 type stray struct {
@@ -382,6 +388,30 @@ type stray struct {
 	rec     serve.Record
 	rev     int64
 	sent    int
+	want    serve.Record // the record the write was decided on, which the store compares (rev > 0)
+}
+
+// Test switches for the store's value compare (commit, D34),
+// SYNHA_MODEL_VALUECMP_ASSERT: "1" panics when a world that was never
+// restored refuses a write by its value, or a claim's revision is not that of
+// the read lastRead mirrors (the claims that the value compare changes
+// nothing without a restore, and that lastRead is the machine's read);
+// "strict" panics on any write the value compare refuses, restored or not (a
+// job that never refuses one behaves as under a store that compares the
+// revision only).
+var (
+	labValueAsserts = os.Getenv("SYNHA_MODEL_VALUECMP_ASSERT") != ""
+	labValueStrict  = os.Getenv("SYNHA_MODEL_VALUECMP_ASSERT") == "strict"
+)
+
+// lastRead mirrors the machine's newest read (serve.State.read): an answered
+// read sent no earlier than the one before.
+type lastRead struct {
+	have  bool
+	at    time.Duration // the read's start, mono
+	found bool
+	rev   int64
+	rec   serve.Record
 }
 
 // estart is a start the driver is waiting for; the engine carries it out
@@ -423,7 +453,8 @@ type wnode struct {
 	reads            []rreq // reads sent and not linearized yet
 	readWanted       bool
 	write            *wreq
-	sawUp            bool // the driver's view: Synapse runs
+	lr               lastRead // the machine's newest read, mirrored: what a claim is decided on
+	sawUp            bool     // the driver's view: Synapse runs
 	up               bool
 	upBy             byte // g: a granted start, l: a start carried out after its client was gone, o: an operator
 	start            *estart
@@ -477,7 +508,8 @@ type wstore struct {
 	prevRec   serve.Record
 	prevRev   int64
 	// restored: the store was restored from a backup; sinceRestore: a record
-	// was written since.
+	// was written since. A restore reuses revisions (no --bump-revision):
+	// next goes back with rev, which is why commit compares values too.
 	restored, sinceRestore bool
 	// undone: rec is unreleased only because a restore undid its holder's
 	// release, which had committed (prevUndone: the same for prevRec). The
@@ -1325,6 +1357,9 @@ func (md *model) encodeWorld(e *enc, w *world) {
 		e.rec(s.rec)
 		e.i(s.rev)
 		e.i(int64(w.T - s.sent))
+		if s.rev != 0 && md.restores() {
+			e.rec(s.want)
+		}
 	}
 }
 
@@ -1389,8 +1424,18 @@ func (md *model) encodeNode(e *enc, w *world, i int) {
 			e.i(int64(w.T - x.sent))
 			e.bit(x.evald)
 			e.bit(x.slow)
+			if x.rev != 0 && md.restores() {
+				e.rec(x.want)
+			}
 		} else {
 			e.b = append(e.b, 0)
+		}
+		if md.restores() {
+			// A function of the machine's read when the mirror is exact
+			// (lastRead); only a restore makes it matter.
+			e.bit(n.lr.found)
+			e.i(n.lr.rev)
+			e.rec(n.lr.rec)
 		}
 		e.bit(n.sawUp)
 		e.bit(n.up)
@@ -1718,14 +1763,23 @@ func (t *x) run(acts []serve.Action) {
 		case serve.Claim:
 			// The agent sends a claim whether or not the persist before it
 			// failed (D23: a loud warning, not a refusal).
-			n.write = &wreq{op: a.Op, rec: a.Record, rev: a.Rev, sent: w.T}
+			var want serve.Record
+			if a.Rev != 0 {
+				if labValueAsserts && (!n.lr.have || !n.lr.found || n.lr.rev != a.Rev) {
+					panic(fmt.Sprintf("claim on rev %d, mirrored read %+v", a.Rev, n.lr))
+				}
+				want = n.lr.rec
+			}
+			n.write = &wreq{op: a.Op, rec: a.Record, rev: a.Rev, sent: w.T, want: want}
 			t.tag("claim-sent")
 		case serve.Release:
 			if failed {
 				t.step(serve.Wrote{Op: a.Op, Result: serve.NotSent})
 				continue
 			}
-			n.write = &wreq{op: a.Op, release: true, rec: a.Record, rev: a.Rev, sent: w.T}
+			want := a.Record
+			want.Released = false
+			n.write = &wreq{op: a.Op, release: true, rec: a.Record, rev: a.Rev, sent: w.T, want: want}
 			t.tag("release-sent")
 		case serve.ReadStore:
 			w.sendRead(i)
@@ -1787,9 +1841,10 @@ func (md *model) crash(w *world, i int) {
 	n.alive, n.deadSince, n.m = false, w.T, nil
 	n.inbox, n.reads, n.readWanted = nil, nil, false
 	if x := n.write; x != nil && !x.evald {
-		w.strays = append(w.strays, stray{node: i, release: x.release, rec: x.rec, rev: x.rev, sent: x.sent})
+		w.strays = append(w.strays, stray{node: i, release: x.release, rec: x.rec, rev: x.rev, sent: x.sent, want: x.want})
 	}
 	n.write = nil
+	n.lr = lastRead{}
 	if s := n.start; s != nil {
 		n.late = append(n.late, elate{deadline: s.issued + md.b.Ds, errT: w.T})
 		n.start = nil
@@ -1841,10 +1896,26 @@ func (w *world) writeToken(i int, until time.Time, bootUntil serve.Boot) {
 	n.tokBootID, n.tokWritten, n.tokBootUp = bootUntil.ID, int(c.Boot.Up/unit), int(bootUntil.Up/unit)
 }
 
+// restores: the search's faults include store restores, the only way a
+// revision is reused; only then does the encoding carry the records writes
+// were decided on (wreq.want, stray.want, wnode.lr), so other searches' keys
+// are as before the store compared values.
+func (md *model) restores() bool { return md.cfg.faults&(1<<fRestore) != 0 }
+
 // commit applies a compare-and-swap in the store, and checks what the world
 // says about it: epochs (S4), the danger a claim over an unreleased record
 // leaves (D20), a release before the wait it owed ended (S3b).
-func (md *model) commit(w *world, node int, release bool, rec serve.Record, rev int64) bool {
+//
+// The store compares what the agent's transaction does (D34): a claim on
+// revision 0 that there is no record; any other write the record's revision
+// and its value, the exact record the write was decided on (want: for a
+// claim the record of the machine's newest read, for a release the node's
+// own record), so that a write decided on one record never lands on another
+// that a restore gave the same revision. A claim also needs Patroni's lock.
+// Without a restore revisions are never reused and the value never decides
+// (labValueAsserts checks that). config.revOnly plants the revision-only
+// compare (TestModelFindsMutations).
+func (md *model) commit(w *world, node int, release bool, rec serve.Record, rev int64, want serve.Record) bool {
 	st := &w.st
 	if release {
 		if !st.found || st.rev != rev {
@@ -1854,6 +1925,13 @@ func (md *model) commit(w *world, node int, release bool, rec serve.Record, rev 
 		if rev == 0 && st.found || rev != 0 && (!st.found || st.rev != rev) || w.lock != node {
 			return false
 		}
+	}
+	if rev != 0 && !md.cfg.revOnly && st.rec != want {
+		if !st.restored && labValueAsserts || labValueStrict {
+			panic(fmt.Sprintf("value compare refused %s on rev %d (decided on %s, store %s; restored %v, T=%d)",
+				recStr(rec), rev, recStr(want), recStr(st.rec), st.restored, w.T))
+		}
+		return false
 	}
 	if release {
 		if w.T < w.danger[1-node] && w.viol == "" {

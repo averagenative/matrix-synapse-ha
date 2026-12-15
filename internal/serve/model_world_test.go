@@ -905,6 +905,9 @@ func (e *enc) wallT(t time.Time) {
 	e.relD(e.wall.Sub(t))
 }
 
+// bootT: a time on the node's boot clock. One of another boot is written
+// with its ID and its uptime, which is absolute (deadRule leaves the uptime
+// out: it is never read).
 func (e *enc) bootT(id string, up time.Duration) {
 	switch {
 	case id == "" && up == 0:
@@ -912,7 +915,9 @@ func (e *enc) bootT(id string, up time.Duration) {
 	case id != e.boot.ID:
 		e.b = append(e.b, 4)
 		e.name(id)
-		e.i(int64(up))
+		if e.dead == nil || e.dead.uptimes {
+			e.i(int64(up))
+		}
 	default:
 		e.relD(e.boot.Up - up)
 	}

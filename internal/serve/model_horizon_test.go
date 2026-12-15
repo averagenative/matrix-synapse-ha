@@ -20,8 +20,9 @@ import (
 )
 
 // deadRule makes the dead-value-insensitive key: the encoding, with every
-// stored wall time that no decision can read any more, in any continuation,
-// written as "dead" instead of its value (bounds.wallHorizon says which):
+// stored value that no decision can read any more, in any continuation,
+// written as "dead" or left out. The stored wall times it treats so
+// (bounds.wallHorizon says why):
 //   - a wall time at least L - SB + k*back old (k: the wall steps that can
 //     still strike the node): past every threshold for good;
 //   - Persisted.LostAt: never compared;
@@ -29,14 +30,37 @@ import (
 //     boot age >= L - SB - M, or its Confirmed is of another boot or none:
 //     rule 5's age test fails before it is read.
 //
-// States with equal keys under it then differ only in values no decision
+// And the uptime of a boot-clock time of another boot than the node's (or
+// of none), which it leaves out (the boot ID stays): serve.go reads a Boot's
+// uptime only once its ID is now's (token.expired, leaseStop.left,
+// leaseOver, the start token's due time, keepable), and so does the world's
+// start token (tokenValid); a node's boot IDs never repeat, and no Boot
+// leaves its node.
+//
+// The exact key merges states too, and the search keeps the first of them
+// it meets, so its exact keys (and its count) depend on its order wherever
+// a value the key merged can come back:
+//   - a stored wall time merged as old or far, brought back within H by a
+//     wall step (bounds.wallHorizon);
+//   - absolute time: every time is written against now, so states a shift
+//     in time apart share a key, but another boot's uptime is written as it
+//     is (bootT), and after a reboot the uptimes of the old boot (the
+//     persisted confirmation's and wait's, the start token's) show when
+//     they were written.
+//
+// States with equal keys under the rule differ only in values no decision
 // reads, so they behave alike; two exact searches of one config reach the
-// same set of these keys, whatever their horizons and orders. Merging more
-// than that (dropping behaviour) shows as keys one search lacks.
+// same set of these keys, whatever their horizons and orders
+// (TestModelWallHorizonCrossCheck for horizons, TestModelSearchOrder for
+// orders). Merging more than that (dropping behaviour) shows as keys one
+// search lacks.
 type deadRule struct {
 	past time.Duration // a past wall time at least this old is dead (the node being encoded)
 	fwd  time.Duration // how far forward steps can still move the node's wall clock
 	life time.Duration // L - SB - M: rule 5's age limit
+	// uptimes: write another boot's uptimes after all (the rule without its
+	// boot part, for TestModelSearchOrder to show it is needed).
+	uptimes bool
 }
 
 // at sets the rule for node i of w.
@@ -74,9 +98,13 @@ func (e *enc) deadDisk(which uint8, p *serve.Persisted) {
 }
 
 // deadKey is w's dead-value-insensitive key (with node symmetry, as key).
-func (md *model) deadKey(w *world) uint64 {
+func (md *model) deadKey(w *world) uint64 { return md.deadKeyBy(w, deadRule{}) }
+
+// deadKeyBy is deadKey with the rule's switches as in d.
+func (md *model) deadKeyBy(w *world, d deadRule) uint64 {
 	h := func(swap bool) uint64 {
-		e := enc{h: time.Duration(md.b.H) * unit, T: w.T, swap: swap, dead: &deadRule{}}
+		r := d
+		e := enc{h: time.Duration(md.b.H) * unit, T: w.T, swap: swap, dead: &r}
 		md.encode(&e, w)
 		return maphash.Bytes(hashSeed, e.b)
 	}

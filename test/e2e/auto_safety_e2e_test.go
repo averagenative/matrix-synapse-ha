@@ -537,6 +537,37 @@ func (c *autoCluster) plannedSwitchover() {
 	old.waitAutoStandby(5*time.Minute, c.epoch)
 }
 
+// --- a switchover and back with a stream idle ---------------------------------------
+
+// streamPositionsAfterSwitchback switches over and back with the to-device
+// stream idle on the peer (sequences_e2e_test.go), while the workload runs.
+func (c *autoCluster) streamPositionsAfterSwitchback() {
+	t0 := time.Now()
+	switchbackCase{e: c.e, user: "e2e", password: c.password, switchover: c.quietSwitchover, reportf: c.reportf}.run(c.leader)
+	c.noKills("StreamPositionsAfterSwitchback", t0, c.leader, c.leader.peer)
+	c.verifyServes(c.leader, "StreamPositionsAfterSwitchback", nil)
+}
+
+// quietSwitchover runs `synha switchover` on from, which must lead, and
+// waits until its peer serves and from streams from it.
+func (c *autoCluster) quietSwitchover(from *node) {
+	t := c.t()
+	if c.leader != from {
+		t.Fatalf("switchover from %s, but %s leads", from, c.leader)
+	}
+	nw := from.peer
+	nw.waitAutoStandby(time.Minute, c.epoch)
+	c.e.mon.note("synha switchover on %s", from)
+	r := from.synhaOK("switchover")
+	if !strings.Contains(r.stdout, "Switched over: "+nw.id+" is leader") {
+		t.Fatalf("unexpected switchover output:\n%s", r)
+	}
+	c.epoch++
+	c.leader = nw
+	nw.waitAutoLeader(2*time.Minute, c.epoch)
+	from.waitAutoStandby(5*time.Minute, c.epoch)
+}
+
 // --- the agent cannot reach Patroni for a few seconds --------------------------------
 
 // agentBlip drops the leader agent's packets to Patroni's REST API for 5 s.

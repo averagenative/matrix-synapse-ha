@@ -161,6 +161,7 @@ func (a *Agent) reconcileLeader(ctx context.Context, st leadership.State) error 
 		// Withdraw before the gate stops Synapse, and no token (D33).
 		a.withdraw(ctx)
 		a.dropStartToken("Synapse may not run here")
+		a.warn.clear(wSequences)
 	}
 	gst, gerr := a.gate.Reconcile(ctx, cond)
 	a.synapseWarnings(gst, gerr)

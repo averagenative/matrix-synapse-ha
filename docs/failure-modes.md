@@ -23,6 +23,7 @@ Procedures are in [Runbooks](runbooks.md).
 | You promote while the old leader is alive but cut off | Both nodes serve. The old leader runs at the old epoch, and the new leader at the next epoch. Each accepts writes, and the proxy can send users to both. When the link returns, the old leader sees the higher epoch within `fencing.poll_interval` (5 seconds by default) and stops Synapse and Postgres. | Prevent this: before you confirm, power off or isolate the old leader. After the fact, run `synha rejoin` on the old leader. Its writes during the split are discarded. See [the split-brain note](#split-brain-after-a-wrong-confirmation). |
 | Synapse crashes on the leader | The agent checks Synapse's health endpoint every `synapse.health_interval`. While Synapse is unhealthy, `/leader` answers `503` and the proxy stops sending traffic to the node. After `synapse.health_failures` failed checks in a row, the agent restarts Synapse in place. The agent never fails over by itself. | Watch `synha status` and the Synapse logs. If Synapse keeps failing, fix the cause. If the node cannot be fixed, fail over. |
 | Postgres crashes on the leader | The agent stops Synapse while Postgres is not a writable primary. It starts Postgres, which recovers, and starts Synapse again once Postgres is writable. | Check `synha status` and the Postgres logs if this repeats. If the data directory is damaged, fail over to the standby. |
+| Synapse's sequences cannot be written to the WAL before a start | The agent does not start Synapse. `status` shows the warning `synapse.sequences` with the Postgres error, and every tick tries again. Synapse starts as soon as a write succeeds. See [stream positions after a switchover and back](#stream-positions-after-a-switchover-and-back). | Read the error in `status` and the Postgres log. The write needs a writable primary, the Synapse database, and the `postgres.superuser` role. |
 | Postgres crashes on the standby | The agent starts Postgres again as a replica, if its last state was a replica. Replication resumes. | Check `synha status`. If `status` says the standby is stopped and was last a primary, run `synha rejoin` on it. |
 | The standby falls far behind, or the slot is invalidated | `status` on the leader warns when the slot nears its limit (`unreserved`), and again when Postgres invalidates it (`lost`). An invalidated slot cannot catch up. | Run `synha rejoin` on the standby. It rebuilds the database with a base backup. A larger `replication.max_slot_wal_keep_size` gives a standby that is offline longer more room, at the cost of disk on the leader. |
 | File sync fails | The leader keeps serving. The standby's media and configuration grow stale. After `sync.warn_after` (10 minutes by default) without a successful cycle, `status` warns that file sync is behind. | Find the cause. See [File sync fails](#file-sync-fails). Files uploaded since the last successful sync are missing after an unplanned failover. |
@@ -114,6 +115,30 @@ some clients need a re-sync or a fresh login after an unplanned failover.
 A planned [switchover](runbooks.md#planned-switchover) does not have these
 problems. It stops Synapse, waits for the standby to replay every transaction,
 and then promotes it, so it loses nothing.
+
+### Stream positions after a switchover and back
+
+Postgres writes a sequence to the WAL 32 values ahead of the value it hands
+out, so a promoted standby starts with its sequences up to 32 ahead of the old
+leader's own copy. Synapse reads its stream positions from these sequences
+when it starts, and gives clients tokens with them. Before the agent wrote the
+sequences to the WAL before each start, a switchover and a switchover back
+could leave the leader below the tokens that clients got from the other node,
+even though no data was lost. Synapse then logs `Got to-device.since from the
+future` or `Bounding token from the future`, and those clients get no
+to-device messages, and so no new room keys, until the stream passes their
+token. Messages written at the positions in between never reach them.
+
+The agent now writes the current value of every sequence in the Synapse
+database to the WAL before every start of Synapse, in both modes. See
+[Stream positions and sequences](how-it-works.md#stream-positions-and-sequences).
+This covers switchovers, and failovers where the standby received the
+leader's WAL. It does not cover writes lost in an asynchronous failover. See
+the section above.
+
+A cluster that ran an earlier version can already have such clients. To
+repair it, see
+[Repair stream positions after a switchover and back](runbooks.md#repair-stream-positions-after-a-switchover-and-back).
 
 ### Synchronous replication avoids the loss and costs availability
 

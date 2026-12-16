@@ -55,6 +55,7 @@ Runbooks in this page:
 - [A node frozen longer than the lock](#a-node-frozen-longer-than-the-lock)
 - [Renew certificates](#renew-certificates)
 - [Rolling upgrade](#rolling-upgrade)
+- [Repair stream positions after a switchover and back](#repair-stream-positions-after-a-switchover-and-back)
 - [Start over](#start-over)
 
 ## Commands
@@ -1343,6 +1344,55 @@ members.
   (`compose stop synapse`) and recreate it from this release's compose file
   (`compose up --no-start --force-recreate synapse`). Only the agent may start
   Synapse.
+
+## Repair stream positions after a switchover and back
+
+### When to use it
+
+Use this when the cluster switched over and back, or failed over and back,
+with a synha version that did not yet write Synapse's sequences to the WAL
+before each start, and clients stop getting to-device messages or new room
+keys. Synapse's log on the leader shows `Got to-device.since from the future`
+or `Bounding token from the future`. The cause, the sequences that can be
+behind, and why the gaps are harmless are in the manual-mode runbook
+[Repair stream positions after a switchover and back](runbooks.md#repair-stream-positions-after-a-switchover-and-back).
+The current version prevents this but does not repair positions that are
+already behind.
+
+### Steps
+
+Run these on the leader (`../synha status` shows which node it is).
+
+1. Raise every sequence of the Synapse database that has handed out a value
+   by 64. Synapse can keep running: raising never hands out a value twice,
+   because Synapse takes values only through the sequence. The output is the
+   number of sequences raised:
+
+   ```sh
+   compose exec -T postgres psql -U synapse -d synapse -c "SELECT count(setval(c.oid, pg_sequence_last_value(c.oid) + 64, true)) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND c.relpersistence = 'p' AND n.nspname NOT IN ('pg_catalog', 'information_schema')"
+   ```
+
+2. Stop Synapse, so that it reads the raised positions when it starts again:
+
+   ```sh
+   compose stop synapse
+   ```
+
+   The agent starts Synapse again within seconds, after its usual checks. Do
+   not stop the agent for this: a restarted agent can wait out its serving
+   lease before it starts Synapse.
+
+### Verify
+
+1. `../synha status` on the leader shows Synapse running and healthy again.
+2. Synapse's log shows no new `from the future` lines, and a client that was
+   stuck receives the next to-device message.
+
+### What can go wrong
+
+- **Messages written before the repair stay missed.** See the manual-mode
+  runbook. Clients recover room keys from key backup or from the user's other
+  devices, and a client whose timeline stays stuck needs a fresh sync.
 
 ## Start over
 

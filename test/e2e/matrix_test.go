@@ -3,7 +3,7 @@
 package e2e
 
 // A minimal Matrix client: shared-secret registration, login, rooms,
-// messages and media. net/http only.
+// messages, media, to-device messages and sync tokens. net/http only.
 
 import (
 	"bytes"
@@ -22,10 +22,11 @@ import (
 )
 
 type matrixClient struct {
-	base   string
-	token  string
-	userID string
-	hc     *http.Client
+	base     string
+	token    string
+	userID   string
+	deviceID string
+	hc       *http.Client
 }
 
 type matrixError struct {
@@ -143,6 +144,7 @@ func (c *matrixClient) login(ctx context.Context, user, password string) error {
 	var res struct {
 		AccessToken string `json:"access_token"`
 		UserID      string `json:"user_id"`
+		DeviceID    string `json:"device_id"`
 	}
 	err := c.jsonCall(ctx, http.MethodPost, "/_matrix/client/v3/login", map[string]any{
 		"type":       "m.login.password",
@@ -152,7 +154,7 @@ func (c *matrixClient) login(ctx context.Context, user, password string) error {
 	if err != nil {
 		return fmt.Errorf("log in as %s: %w", user, err)
 	}
-	c.token, c.userID = res.AccessToken, res.UserID
+	c.token, c.userID, c.deviceID = res.AccessToken, res.UserID, res.DeviceID
 	return nil
 }
 
@@ -263,4 +265,71 @@ func (c *matrixClient) history(ctx context.Context, room string) ([]string, erro
 func (c *matrixClient) health(ctx context.Context) error {
 	var b []byte
 	return c.do(ctx, http.MethodGet, "/health", nil, "", &b)
+}
+
+// sendToDevice sends one to-device message of type evType to a device of a
+// user.
+func (c *matrixClient) sendToDevice(ctx context.Context, evType, user, device string, content map[string]any) error {
+	txn := fmt.Sprintf("e2e-%d", time.Now().UnixNano())
+	err := c.jsonCall(ctx, http.MethodPut,
+		"/_matrix/client/v3/sendToDevice/"+url.PathEscape(evType)+"/"+txn,
+		map[string]any{"messages": map[string]any{user: map[string]any{device: content}}}, nil)
+	if err != nil {
+		return fmt.Errorf("send a to-device message to %s %s: %w", user, device, err)
+	}
+	return nil
+}
+
+// toDeviceEvent is a to-device message as a sync returns it.
+type toDeviceEvent struct {
+	Type    string         `json:"type"`
+	Sender  string         `json:"sender"`
+	Content map[string]any `json:"content"`
+}
+
+// toDeviceSync makes a sliding sync request (MSC4186, the one Element X
+// makes) with only the to-device extension, from since ("" for none), and
+// returns the extension's next_batch and messages.
+func (c *matrixClient) toDeviceSync(ctx context.Context, since string) (string, []toDeviceEvent, error) {
+	ext := map[string]any{"enabled": true}
+	if since != "" {
+		ext["since"] = since
+	}
+	var res struct {
+		Extensions struct {
+			ToDevice *struct {
+				NextBatch string          `json:"next_batch"`
+				Events    []toDeviceEvent `json:"events"`
+			} `json:"to_device"`
+		} `json:"extensions"`
+	}
+	err := c.jsonCall(ctx, http.MethodPost, "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync?timeout=0",
+		map[string]any{"lists": map[string]any{}, "extensions": map[string]any{"to_device": ext}}, &res)
+	if err != nil {
+		return "", nil, fmt.Errorf("sliding sync (to-device since %q): %w", since, err)
+	}
+	td := res.Extensions.ToDevice
+	if td == nil || td.NextBatch == "" {
+		return "", nil, fmt.Errorf("sliding sync (to-device since %q): no to-device extension in the answer", since)
+	}
+	return td.NextBatch, td.Events, nil
+}
+
+// syncToken makes a /sync request from since ("" for an initial sync), with
+// a filter that leaves out every room, and returns next_batch.
+func (c *matrixClient) syncToken(ctx context.Context, since string) (string, error) {
+	q := url.Values{"timeout": {"0"}, "filter": {`{"room":{"rooms":[]},"presence":{"types":[]}}`}}
+	if since != "" {
+		q.Set("since", since)
+	}
+	var res struct {
+		NextBatch string `json:"next_batch"`
+	}
+	if err := c.jsonCall(ctx, http.MethodGet, "/_matrix/client/v3/sync?"+q.Encode(), nil, &res); err != nil {
+		return "", fmt.Errorf("sync since %q: %w", since, err)
+	}
+	if res.NextBatch == "" {
+		return "", fmt.Errorf("sync since %q: no next_batch", since)
+	}
+	return res.NextBatch, nil
 }

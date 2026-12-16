@@ -1143,6 +1143,19 @@ func (p *fakePG) EnsureSlot(_ context.Context, slot string) error {
 	return nil
 }
 
+// LogSequences records "pg.sequences" on a running primary (D38).
+func (p *fakePG) LogSequences(context.Context) (int, int, error) {
+	if err := p.enter("pg.sequences"); err != nil {
+		return 0, 0, err
+	}
+	defer p.leave()
+	if !p.running || !p.primary {
+		return 0, 0, errors.New("cannot execute setval() in a read-only transaction")
+	}
+	p.w.recordLocked(p.id, "pg.sequences")
+	return 22, 24, nil
+}
+
 func (p *fakePG) SetSynchronous(_ context.Context, standby string) error {
 	if err := p.enter("pg.sync"); err != nil {
 		return err

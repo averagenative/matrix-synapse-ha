@@ -210,8 +210,10 @@ func LocalSynapseStartGate(ctx context.Context, eng engine.Engine, ref engine.Re
 
 // --- manual mode -----------------------------------------------------------------
 
-// manualStartGuard is the gate's start guard in manual mode: the token,
-// valid for manualTokenFor, is written right before the engine is asked. A
+// manualStartGuard is the gate's start guard in manual mode: Synapse's
+// sequences are written to the WAL (D38; a failure refuses the start), and
+// the token, valid for manualTokenFor, is written right before the engine
+// is asked. A
 // Synapse container without the start gate needs no token (an existing
 // installation keeps working; status warns), so a failed write refuses the
 // start only when the container runs the gate. A failed start deletes it.
@@ -219,6 +221,9 @@ func (a *Agent) manualStartGuard(epoch uint64) func(ctx context.Context) (contex
 	return func(ctx context.Context) (context.Context, func(error), error) {
 		problem, gerr := a.synapseStartGate(ctx)
 		a.noteStartGate(problem, gerr)
+		if err := a.logSequences(ctx); err != nil {
+			return nil, nil, err
+		}
 		err := errors.New("the boot clock cannot be read, which the start token needs")
 		if id, up, berr := a.boot(); berr == nil {
 			err = a.writeStartToken(a.now().Add(manualTokenFor), serve.Boot{ID: id, Up: up + manualTokenFor}, epoch, "")

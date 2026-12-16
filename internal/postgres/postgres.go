@@ -268,6 +268,17 @@ func (m *Manager) session(st engine.Streamer, db string) *Session {
 	return s
 }
 
+// closeSession ends the persistent psql session to db, if there is one.
+func (m *Manager) closeSession(db string) {
+	m.mu.Lock()
+	s := m.sessions[db]
+	delete(m.sessions, db)
+	m.mu.Unlock()
+	if s != nil {
+		s.Close()
+	}
+}
+
 // Close ends the persistent psql sessions and the disk probe's shell. The
 // Manager remains usable; the next query or look opens a new session.
 func (m *Manager) Close() {

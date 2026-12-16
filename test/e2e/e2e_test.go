@@ -8,7 +8,8 @@ package e2e
 // invariant monitor runs for the whole time and is checked at the end of
 // every scenario. A failed scenario stops the run, because later ones
 // depend on its end state. Everything is removed at the end, also after a
-// failure.
+// failure. SYNHA_E2E_SCENARIOS, a comma-separated list of scenario names,
+// runs only those (after BringUp), in the suite's order.
 
 import (
 	"context"
@@ -31,11 +32,17 @@ func TestE2EFailover(t *testing.T) {
 	}{
 		{"BringUp", c.bringUp},
 		{"Switchover", c.switchover},
+		{"StreamPositionsAfterSwitchback", c.streamPositionsAfterSwitchback},
 		{"FailoverAndReturn", c.failoverAndReturn},
 		{"PartitionForcedPromoteHeal", c.partition},
 		{"Refusals", c.refusals},
 	}
+	selected := scenarioSelector()
 	for _, s := range scenarios {
+		if !selected(s.name) {
+			e.logf("scenario %s not selected (SYNHA_E2E_SCENARIOS)", s.name)
+			continue
+		}
 		ok := t.Run(s.name, func(t *testing.T) {
 			restore := e.use(t)
 			defer restore()
@@ -43,7 +50,9 @@ func TestE2EFailover(t *testing.T) {
 			start := time.Now()
 			s.run()
 			e.mon.check(t, s.name)
-			e.logf("scenario %s passed in %v", s.name, time.Since(start).Round(time.Second))
+			if !t.Failed() {
+				e.logf("scenario %s passed in %v", s.name, time.Since(start).Round(time.Second))
+			}
 		})
 		if !ok {
 			t.Fatalf("scenario %s failed; the later scenarios start from its end state and are not run", s.name)
@@ -366,6 +375,34 @@ func (c *cluster) switchoverWithTraffic() {
 	c.assertConfigEqual()
 	c.waitPeers()
 	c.assertLeaderEndpoints()
+}
+
+// --- stream positions after a switchover and back ----------------------------------
+
+// streamPositionsAfterSwitchback switches over and back with the to-device
+// stream idle on the peer (sequences_e2e_test.go).
+func (c *cluster) streamPositionsAfterSwitchback() {
+	switchbackCase{e: c.e, user: c.user, password: c.password, switchover: c.quietSwitchover, reportf: c.e.logf}.run(c.leader)
+}
+
+// quietSwitchover runs `synha switchover` on from, which must lead, and
+// waits until its peer leads and from streams from it.
+func (c *cluster) quietSwitchover(from *node) {
+	t := c.t()
+	if c.leader != from {
+		t.Fatalf("switchover from %s, but %s leads", from, c.leader)
+	}
+	c.e.mon.note("switchover %s -> %s", from, from.peer)
+	r := from.synhaReachOK("switchover")
+	want := fmt.Sprintf("Switched over: %s is leader at epoch %d", from.peer.id, c.epoch+1)
+	if !strings.Contains(r.stdout, want) {
+		t.Fatalf("unexpected switchover output, want %q:\n%s", want, r)
+	}
+	c.epoch++
+	c.leader = from.peer
+	c.leader.waitLeader(c.epoch)
+	from.waitStandby(c.epoch)
+	c.waitPeers()
 }
 
 // --- 12.3 failover and return ------------------------------------------------------------

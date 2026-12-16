@@ -26,9 +26,12 @@ const (
 	// wStartGate: the Synapse container does not run the start gate (D33);
 	// wStartToken and wStartTokenDel: the start token could not be written,
 	// or deleted.
-	wStartGate       = "synapse.start_gate"
-	wStartToken      = "synapse.start_token"
-	wStartTokenDel   = "synapse.start_token_delete"
+	wStartGate     = "synapse.start_gate"
+	wStartToken    = "synapse.start_token"
+	wStartTokenDel = "synapse.start_token_delete"
+	// wSequences: Synapse's sequences could not be written to the WAL
+	// before a start (D38).
+	wSequences       = "synapse.sequences"
 	wPostgres        = "postgres"
 	wPGMisconfigured = "postgres.misconfigured"
 	wAnomaly         = "postgres.anomaly"

@@ -327,10 +327,10 @@ compose up -d postgres        # first node
 
 The first node finds an empty data directory, runs initdb and takes the
 leader lock. The database that Synapse uses does not exist yet. Create it now,
-on the first node, before you start the second node's Patroni. Until then
-Synapse fails to start here, and the agent counts that toward
-`handover_after_restarts`; without a standby there is nothing to hand over to,
-so the lock cannot move while you set the database up. Use the superuser role
+on the first node, before you start the second node's Patroni. Until then the
+agent does not start Synapse here: `../synha status` warns that Synapse's
+sequences could not be written to the WAL because the database does not
+exist, and the agent tries again every few seconds. Use the superuser role
 named in `postgres.superuser` and give it the password from `.env`. Adjust
 the role name if `\du` shows another one:
 

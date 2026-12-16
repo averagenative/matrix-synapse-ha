@@ -514,6 +514,7 @@ func (a *Agent) serveSynapse(ctx context.Context) (synapse.Status, error) {
 		cond.Why = s.WhyNot(now)
 		a.cancelSync()
 		a.autoWithdraw(ctx)
+		a.warn.clear(wSequences)
 	}
 	gctx, cancel := context.WithTimeout(ctx, a.gateBudget())
 	gst, gerr := a.gate.Reconcile(gctx, cond)
@@ -529,10 +530,11 @@ func (a *Agent) serveSynapse(ctx context.Context) (synapse.Status, error) {
 	return gst, gerr
 }
 
-// autoStartGuard is the gate's start guard: the machine decides (MayStart),
-// after Postgres and Patroni are asked again when their answers would be too
-// old by the time both have answered (C6, P6). The start is on disk before
-// it is made (rule 4); its context ends at the lease's stop or on a cancel.
+// autoStartGuard is the gate's start guard: Synapse's sequences are written
+// to the WAL (D38), then the machine decides (MayStart), after Postgres and
+// Patroni are asked again when their answers would be too old by the time
+// both have answered (C6, P6). The start is on disk before it is made (rule
+// 4); its context ends at the lease's stop or on a cancel.
 func (a *Agent) autoStartGuard(ctx context.Context) (context.Context, func(error), error) {
 	// D33: only a container that runs the start gate keeps a start that the
 	// engine carries out late, or that another made, from running Synapse.
@@ -544,6 +546,11 @@ func (a *Agent) autoStartGuard(ctx context.Context) (context.Context, func(error
 		return nil, nil, errors.New("the Synapse container does not run synha's start gate: " + problem)
 	}
 	a.warn.clear(wStartGate)
+	// D38: the stream positions Synapse will read, in the WAL for the other
+	// node, before the answers are made fresh for the machine's decision.
+	if err := a.logSequences(ctx); err != nil {
+		return nil, nil, err
+	}
 	a.refreshStartAnswers(ctx)
 	var allow *serve.AllowStart
 	for _, act := range a.serveApply(serve.StartRequest{}) {

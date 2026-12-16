@@ -4,8 +4,8 @@ package e2e
 
 // End-to-end scenarios of automatic mode (design D19 to D23). A new
 // three-site cluster is brought up the way deploy/compose/auto/README.md
-// says, then driven through a planned `synha switchover`, a short loss of the
-// agent's access to Patroni, a `patronictl switchover` behind the agents'
+// says, then driven through a planned `synha switchover`, a switchover and
+// back with a stream idle, a short loss of the agent's access to Patroni, a `patronictl switchover` behind the agents'
 // backs, the loss of the leader site, the old leader's return, the loss of
 // the standby site and of the witness, a partition of the leader, a frozen
 // Patroni on the leader, a paused leader cut off the link and the loss of
@@ -58,6 +58,7 @@ func TestE2EAutoFailover(t *testing.T) {
 	}{
 		{"BringUp", c.bringUp},
 		{"PlannedSwitchover", c.plannedSwitchover},
+		{"StreamPositionsAfterSwitchback", c.streamPositionsAfterSwitchback},
 		{"AgentBlip", c.agentBlip},
 		{"AgentRestartOnLeader", c.agentRestartOnLeader},
 		{"PatroniSwitchoverBehindOurBack", c.patroniSwitchoverBehindOurBack},
@@ -85,7 +86,9 @@ func TestE2EAutoFailover(t *testing.T) {
 			start := time.Now()
 			s.run()
 			e.mon.check(t, s.name)
-			c.reportf("%s passed in %v", s.name, time.Since(start).Round(time.Second))
+			if !t.Failed() {
+				c.reportf("%s passed in %v", s.name, time.Since(start).Round(time.Second))
+			}
 		})
 		if !ok {
 			c.reportf("%s FAILED; the later scenarios start from its end state and are not run", s.name)
@@ -119,11 +122,13 @@ type autoCluster struct {
 	epoch   uint64
 	ttl     time.Duration
 
-	mx    *matrixClient
-	room  string
-	sent  []string
-	media []mediaItem
-	wl    *workload
+	mx *matrixClient
+	// password is the Matrix user's, for more devices.
+	password string
+	room     string
+	sent     []string
+	media    []mediaItem
+	wl       *workload
 	// excused are acknowledged workload messages that a failover lost, with
 	// the scenario that accounted for them.
 	excused map[string]string
@@ -287,6 +292,7 @@ func (c *autoCluster) bringUp() {
 	defer cancel()
 	c.mx = newMatrixClient(a.synapseURL())
 	pw := randomHex(t, 12)
+	c.password = pw
 	if err := c.mx.register(ctx, m[1], "e2e", pw); err != nil {
 		t.Fatal(err)
 	}

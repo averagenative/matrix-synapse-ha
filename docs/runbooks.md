@@ -24,6 +24,7 @@ Runbooks in this page:
 - [Bring the old leader back with rejoin](#bring-the-old-leader-back-with-rejoin)
 - [Start a leader that waits for confirmation](#start-a-leader-that-waits-for-confirmation)
 - [Recover from a failed switchover](#recover-from-a-failed-switchover)
+- [Repair stream positions after a switchover and back](#repair-stream-positions-after-a-switchover-and-back)
 - [Roll back to a single node](#roll-back-to-a-single-node)
 
 ## Planned switchover
@@ -372,6 +373,107 @@ stopped after a clean shutdown, and it holds every committed transaction.
 - **Neither node is reachable from the other.** `promote` on the old leader
   asks the peer for its state. If the peer cannot be reached, it asks you to
   confirm that the peer is down. Be sure before you confirm.
+
+## Repair stream positions after a switchover and back
+
+### When to use it
+
+Use this on a cluster that switched over and back, or failed over and back
+after a rejoin, with a synha version that did not yet write Synapse's
+sequences to the WAL before each start, when clients stop getting to-device
+messages or new room keys. Synapse's log on the
+leader shows lines such as:
+
+```text
+Got to-device.since from the future. since token: 77 is ahead of our current to_device stream position: 48
+Bounding token from the future 'StreamKeyType.TO_DEVICE': token: 77, bound: 48
+```
+
+Some of the leader's sequences are below the positions that Synapse on the
+other node gave clients. The current version prevents this; see
+[Stream positions and sequences](how-it-works.md#stream-positions-and-sequences).
+It does not repair positions that are already behind.
+
+A stream is behind when the leader took values from its sequence before the
+first switchover, and Synapse on the other node took none while it led. These
+are the sequences that Synapse 1.130 reads as stream positions when it starts:
+
+| Sequence | Stream |
+| --- | --- |
+| `device_inbox_sequence` | to-device messages, which carry room keys |
+| `events_stream_seq`, `events_backfill_stream_seq` | room events |
+| `account_data_sequence` | account data |
+| `receipts_sequence` | read receipts |
+| `presence_stream_sequence` | presence |
+| `device_lists_sequence` | device list changes |
+| `e2e_cross_signing_keys_sequence` | cross-signing keys |
+| `push_rules_stream_sequence`, `pushers_sequence` | push rules and pushers |
+| `cache_invalidation_stream_seq` | cache invalidation (internal) |
+| `un_partial_stated_event_stream_sequence`, `un_partial_stated_room_stream_sequence` | partial-state joins |
+
+In the end-to-end tests, a switchover and back left `device_inbox_sequence`
+behind in both modes, and `events_stream_seq` too on a cluster without other
+traffic. Other sequences, such as `state_group_id_seq` and
+`event_auth_chain_id`, can be behind as well. That is harmless: Synapse takes
+values from them only with `nextval` and never gives them to clients. The step
+below raises every sequence.
+
+### Steps
+
+Run these on the leader. Synapse is down while they run, usually for less than
+a minute. Use `podman` instead of `docker` if that is your engine, and put
+`CONTAINER_PREFIX` in front of the container names if you set it.
+
+1. Stop the agent, so that nothing starts Synapse, and then stop Synapse.
+   Stopping the agent leaves Postgres running:
+
+   ```sh
+   docker stop synha-agent
+   docker stop synapse
+   ```
+
+2. Raise every sequence of the Synapse database that has handed out a value
+   by 64. Use your database name instead of `synapse` after `-d` if it
+   differs. The output is the number of sequences raised:
+
+   ```sh
+   docker exec synapse-postgres psql -U synapse -d synapse -c "SELECT count(setval(c.oid, pg_sequence_last_value(c.oid) + 64, true)) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND c.relpersistence = 'p' AND n.nspname NOT IN ('pg_catalog', 'information_schema')"
+   ```
+
+3. Start the agent. It starts Synapse, which reads the raised positions:
+
+   ```sh
+   docker start synha-agent
+   ```
+
+### Verify
+
+1. On the leader, run `synha status`. Expect Synapse `running, healthy`.
+2. Synapse's log shows no new `from the future` lines. A client that was stuck
+   receives the next to-device message.
+3. On the standby, `docker exec synapse-postgres psql -U synapse -d synapse -At
+   -c "SELECT last_value FROM device_inbox_sequence"` is at least the
+   leader's value.
+
+### Why the gaps are harmless
+
+Synapse's stream positions only need to grow. Synapse already expects gaps: a
+transaction that rolls back leaves one, and Postgres skips up to 32 values
+after every crash. Clients compare positions and never count them. A sequence
+can be behind by at most 32, so 64 is enough, and Synapse's sequences are
+64-bit, so the values skipped do not matter.
+
+### What can go wrong
+
+- **Messages written before the repair stay missed.** A message that the
+  leader wrote at a position at or below a client's token never reaches that
+  client. For room keys, clients fall back to key backup or ask the user's
+  other devices; until then, some messages show as unable to decrypt. A
+  client whose timeline stays stuck needs a fresh sync: clear its cache.
+- **Raising one sequence with Synapse running.** This also works for that
+  stream: Synapse takes the raised value at its next write there, and clients
+  waiting on that stream continue from then. Stopping Synapse makes it read
+  every raised position at once.
 
 ## Roll back to a single node
 

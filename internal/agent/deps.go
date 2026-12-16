@@ -51,6 +51,10 @@ type Postgres interface {
 	Rejoin(ctx context.Context, primary postgres.Primary, slot string) (postgres.RejoinMethod, error)
 	EnsureSlot(ctx context.Context, slot string) error
 	SetSynchronous(ctx context.Context, standbySlot string) error
+	// LogSequences writes the value of every sequence of the Synapse
+	// database to the WAL, unchanged, and returns how many it wrote of how
+	// many (D38).
+	LogSequences(ctx context.Context) (logged, total int, err error)
 	CheckPrereqs(ctx context.Context, opts postgres.CheckOptions) (postgres.Prereqs, error)
 	ApplyPrereqs(ctx context.Context, p postgres.Prereqs) (bool, error)
 	EnsureReplicationRole(ctx context.Context) error

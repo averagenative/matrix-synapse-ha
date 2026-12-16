@@ -240,8 +240,10 @@ func TestModelSweepPresplit(t *testing.T) {
 			continue
 		}
 		skipped[key] = true
-		if r.f[1] != hash || r.f[3] != "0" || !strings.HasPrefix(r.f[5], "not searched:") || r.f[6] != "none" || r.f[7] != "0" {
-			t.Errorf("SKIPPED row %q: want this serve.go, 0 states, why \"not searched: ...\", violations none, 0 s", r.f)
+		if r.f[1] != hash || r.f[3] != "0" || !strings.HasPrefix(r.f[5], "not searched:") || r.f[6] != "none" || r.f[7] != "0" ||
+			len(r.f) != 16 || r.f[15] != sweepModel {
+			t.Errorf("SKIPPED row %q: want this serve.go, 0 states, why \"not searched: ...\", violations none, 0 s, "+
+				"model %s (column 16, as in a searched row)", r.f, sweepModel)
 		}
 		j := jobByKey(t, key, 0)
 		if j.level == 0 || len(refine(j, 0, sweepLevels)) == 0 {

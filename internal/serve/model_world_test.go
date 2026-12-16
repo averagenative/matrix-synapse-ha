@@ -1325,6 +1325,15 @@ func (md *model) encodeWorld(e *enc, w *world) {
 			}
 		}
 	}
+	for _, c := range md.cfg.opWindows {
+		if w.ops == c.base {
+			// The same before a windowed operator command.
+			e.i(int64(max(c.lo-w.T, 0)))
+			if c.hi >= 0 {
+				e.i(int64(max(c.hi-w.T, -1)))
+			}
+		}
+	}
 	if md.cfg.caps != nil {
 		e.b = append(e.b, w.fk[:]...)
 	}
@@ -1685,6 +1694,17 @@ func (md *model) can(w *world, f fault) bool {
 func (md *model) inWindows(w *world) bool {
 	for _, wnd := range md.cfg.windows {
 		if !wnd.in(w.faults, w.T) {
+			return false
+		}
+	}
+	return true
+}
+
+// opInWindows: the operator time windows (config.opWindows) let an operator
+// command be given now.
+func (md *model) opInWindows(w *world) bool {
+	for _, wnd := range md.cfg.opWindows {
+		if !wnd.in(w.ops, w.T) {
 			return false
 		}
 	}

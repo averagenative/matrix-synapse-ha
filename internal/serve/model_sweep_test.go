@@ -46,11 +46,22 @@ package serve_test
 //     the same way, while the rest's first unit is below timeUnitsLate. A
 //     job with one unit for each fault, or whose rest starts at
 //     timeUnitsLate or later, is not split again: if it does not complete,
-//     its pair is open.
+//     its pair is open;
+//  9. in a pass with operator commands, only a job levels 1 to 8 leave
+//     whole: by the unit the first command is given in (opSplit): the units
+//     before the first fault's window in windows of timeUnits units from
+//     unit 0, one job for each of the timeUnits units from its first unit
+//     on, one for the rest; a window before it that does not complete, by
+//     unit; a rest window by unit again while it starts less than
+//     opUnitsMax units past the first fault's; under one unit for the
+//     first command, by the unit of the second the same way. A job with one
+//     unit for each command, or whose rest is past that, is not split
+//     again: if it does not complete, its pair is open.
 //
-// Levels 6 to 8 cost no memory and are exact: model_split_test.go says why,
-// and TestModelSplitCrossCheck checks it; TestSweepTimeSplitsPartition checks
-// that the windows of each split partition its job's.
+// Levels 6 to 9 cost no memory and are exact: model_split_test.go says why,
+// and TestModelSplitCrossCheck checks it; TestSweepTimeSplitsPartition and
+// TestSweepOpSplitsPartition check that the windows of each split partition
+// its job's.
 //
 // A pair is covered when its job completes or every job it was refined into
 // is covered. <dir>/coverage-K<m>G<o>-<hash>.txt says which pairs are, by
@@ -236,7 +247,7 @@ func presplit(recs map[string]sweepRecord, hash string, j sweepJob, moves, maxLe
 // ("none": nothing was searched); its refinements search its traces.
 func skippedLine(hash string, j sweepJob, why string, bits int) string {
 	return strings.Join([]string{time.Now().UTC().Format(time.RFC3339), hash, j.key, "0", sweepSkipped, why, "none",
-		"0", "0", "0", "0", "-", j.reductions(), "0", fmt.Sprintf("2^%d", bits)}, "\t")
+		"0", "0", "0", "0", "-", j.reductions(), "0", fmt.Sprintf("2^%d", bits), sweepModel}, "\t")
 }
 
 // allFresh: every job has a result for hash.
@@ -543,6 +554,7 @@ type sweepJob struct {
 	h        int      // the encoding's horizon, 0: the bounds'
 	moveAt   *int     // the lock-move position split
 	wins     []window // the time splits (levels 6 and 7), one window per base
+	opWins   []window // the operator time split (level 9), one window per base
 }
 
 // win is the job's time window for the fault that makes the count base+1,
@@ -554,6 +566,31 @@ func (j sweepJob) win(base int) *window {
 		}
 	}
 	return nil
+}
+
+// opWin is the job's window for the operator command that makes the count
+// base+1, nil none.
+func (j sweepJob) opWin(base int) *window {
+	for i := range j.opWins {
+		if j.opWins[i].base == base {
+			return &j.opWins[i]
+		}
+	}
+	return nil
+}
+
+// commands: how many operator commands the job's pass searches (its key
+// is pair/Kk/Gg/...), 0 when the key does not say.
+func (j sweepJob) commands() int {
+	parts := strings.SplitN(j.key, "/", 4)
+	var g int
+	if len(parts) < 3 {
+		return 0
+	}
+	if _, err := fmt.Sscanf(parts[2], "G%d", &g); err != nil {
+		return 0
+	}
+	return g
 }
 
 func pairJob(p [2]fault, key string) sweepJob { return sweepJob{key: key, pair: p} }
@@ -584,8 +621,24 @@ const (
 	levelFirstAt
 	levelSecondAt
 	levelLate
-	sweepLevels = levelLate
+	levelOpAt
+	sweepLevels = levelOpAt
 )
+
+// The operator time split (level 9), for a job no time level splits any
+// more in a pass with operator commands: by the unit the first command is
+// given in, against the first fault's first unit N (the job's first-fault
+// window starts there): the units before N in windows of timeUnits units
+// from unit 0, each by unit again if it does not complete; one job for each
+// of the timeUnits units from N on, one for the rest, a rest by unit again
+// while it starts less than opUnitsMax units past N; with two commands,
+// under one unit for the first, by the unit of the second the same way
+// from that unit on. Measured 2026-12-16 (one worker, 2^28) on the leaf it
+// was made for, patroni-no+store-restore/K0/G1/split=a/first=patroni-no/
+// H=11/first-at=16+/first-at=30/second-at=32 (INCOMPLETE): its 18 jobs with
+// the units before N as one window all complete, 418.9M states in all
+// (before N 154.4M, units N to N+15 2.2M to 33.1M each, the rest 9.9M).
+const opUnitsMax = 64
 
 // sweepWallH is the horizon of the wall horizon level: what the other clocks
 // need (shortHorizon, 11) and what one wall step needs (wallHorizon(1),
@@ -647,6 +700,8 @@ func refine(j sweepJob, moves, maxLevel int) []sweepJob {
 			case w.hi < 0 && w.lo < timeUnitsMax:
 				out = timeJobs(j, 1, w.lo, "second-at")
 			}
+		case levelOpAt:
+			out = opSplit(j)
 		case levelLate:
 			// Reached only by a job of level 7 or 8 that the level before
 			// leaves whole (levels 6 and 7 always split a job of a lower
@@ -673,6 +728,77 @@ func refine(j sweepJob, moves, maxLevel int) []sweepJob {
 		}
 	}
 	return nil
+}
+
+// opSplit is level 9's split of j (nil: none applies). Only a job with a
+// first-fault window reaches it (level 6 gives one to every job).
+func opSplit(j sweepJob) []sweepJob {
+	g, w0 := j.commands(), j.win(0)
+	if g == 0 || w0 == nil {
+		return nil
+	}
+	o0, o1 := j.opWin(0), j.opWin(1)
+	switch {
+	case o0 == nil:
+		// The units before N in windows of timeUnits from unit 0 (the
+		// last one ends at N-1), then by unit from N on, and the rest.
+		var out []sweepJob
+		for lo := 0; lo < w0.lo; lo += timeUnits {
+			out = append(out, opJob(j, window{base: 0, lo: lo, hi: min(lo+timeUnits, w0.lo) - 1}))
+		}
+		return append(out, opJobs(j, 0, w0.lo)...)
+	case o0.hi > o0.lo:
+		// A window of more than one unit, before N: by unit.
+		var out []sweepJob
+		for x := o0.lo; x <= o0.hi; x++ {
+			out = append(out, opJob(j, window{base: 0, lo: x, hi: x}))
+		}
+		return out
+	case o0.hi < 0:
+		if o0.lo < w0.lo+opUnitsMax {
+			return opJobs(j, 0, o0.lo)
+		}
+	case g >= 2:
+		// One unit for the first command: the second comes no earlier.
+		switch {
+		case o1 == nil:
+			return opJobs(j, 1, o0.lo)
+		case o1.hi < 0 && o1.lo < o0.lo+opUnitsMax:
+			return opJobs(j, 1, o1.lo)
+		}
+	}
+	return nil
+}
+
+// opJobs: one job for each of the timeUnits units from lo on in which the
+// command that makes the count base+1 may be given, one for the rest.
+func opJobs(j sweepJob, base, lo int) []sweepJob {
+	var out []sweepJob
+	for _, wnd := range timeSplits(base, lo, timeUnits) {
+		out = append(out, opJob(j, wnd))
+	}
+	return out
+}
+
+// opJob is j with the command window wnd (in place of its window of that
+// base), named after it: op-at (the first command) or second-op-at, then
+// the unit, the first unit and "+" for a rest, or the first and the last.
+func opJob(j sweepJob, wnd window) sweepJob {
+	k := j
+	k.opWins = append(slices.DeleteFunc(slices.Clone(j.opWins), func(x window) bool { return x.base == wnd.base }), wnd)
+	name := "op-at"
+	if wnd.base == 1 {
+		name = "second-op-at"
+	}
+	switch {
+	case wnd.hi < 0:
+		k.key = j.key + fmt.Sprintf("/%s=%d+", name, wnd.lo)
+	case wnd.hi == wnd.lo:
+		k.key = j.key + fmt.Sprintf("/%s=%d", name, wnd.lo)
+	default:
+		k.key = j.key + fmt.Sprintf("/%s=%d-%d", name, wnd.lo, wnd.hi)
+	}
+	return k
 }
 
 // timeJobs splits job j by the unit the fault that makes the count base+1
@@ -895,7 +1021,7 @@ func (j sweepJob) config(moves, ops int) *config {
 		b.H = j.h
 	}
 	return &config{name: j.key, b: b, faults: menu(p[0], p[1]), F: 2, K: moves, G: ops, caps: caps, nodeCaps: j.nodeCaps,
-		after: j.after, moveAt: j.moveAt, windows: j.wins, mk: newPlain, liveness: true, masks: masks()}
+		after: j.after, moveAt: j.moveAt, windows: j.wins, opWindows: j.opWins, mk: newPlain, liveness: true, masks: masks()}
 }
 
 // runSweepJob runs one job and returns its result line, or, when the

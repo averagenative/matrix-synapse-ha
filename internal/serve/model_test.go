@@ -457,6 +457,17 @@ func mutationCases() []mutationCase {
 			s.until("the lost answer is delivered", 3, func(w *world) bool { return w.n[0].write == nil })
 			s.do("a:resume")
 		}},
+		// The same with the resume left to the search: an operator command
+		// at any unit (the mutant for the sweep's operator time split,
+		// TestModelSplitCrossCheck).
+		{kind: "release-doubt-as-notsent", variant: "resume-searched", root: aServing, prefix: func(s *script) {
+			s.do("a:giveup")
+			s.until("a's release is sent", 3, func(w *world) bool {
+				return w.n[0].write != nil && w.n[0].write.release && !w.n[0].write.evald
+			})
+			s.do("a:write-stray")
+			s.until("the lost answer is delivered", 3, func(w *world) bool { return w.n[0].write == nil })
+		}, G: 1},
 		{kind: "indoubt-as-acked", root: fresh, prefix: func(s *script) {
 			s.do("a:poll")
 			s.do("a:lin")

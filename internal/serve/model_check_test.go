@@ -84,6 +84,11 @@ type config struct {
 	// one window per base). Until it strikes, the encoding keeps where now is
 	// against the window (model_split_test.go says why that is exact).
 	windows []window
+	// opWindows, when set: the operator command that makes the count base+1
+	// may be given only in a unit T of its window (the operator time split
+	// of the sweep; at most one window per base), kept in the encoding as
+	// windows are.
+	opWindows []window
 	// onState, when set, sees every new state (the split cross-check).
 	onState func(w *world)
 	// reportMismatch: the caller fails the test on the report's mismatch
@@ -106,13 +111,14 @@ type config struct {
 }
 
 // window is a fault's time window (config.windows): the fault that makes
-// the count base+1 strikes in a unit T with lo <= T <= hi (hi -1: no end).
+// the count base+1 strikes in a unit T with lo <= T <= hi (hi -1: no end);
+// or an operator command's (config.opWindows), with the commands' count.
 type window struct{ base, lo, hi int }
 
-// in: a fault may strike now, at T with faults struck, as far as the window
-// is concerned.
-func (wnd window) in(faults, T int) bool {
-	return faults != wnd.base || T >= wnd.lo && (wnd.hi < 0 || T <= wnd.hi)
+// in: the next fault (command) may come now, at T with n struck (given), as
+// far as the window is concerned.
+func (wnd window) in(n, T int) bool {
+	return n != wnd.base || T >= wnd.lo && (wnd.hi < 0 || T <= wnd.hi)
 }
 
 type succ struct {
@@ -265,7 +271,7 @@ func (md *model) locals(w *world, i int, lab bool, out *[]succ) {
 			t.step(serve.StartResult{Op: s.op})
 		})
 	}
-	if w.ops < md.cfg.G {
+	if w.ops < md.cfg.G && md.opInWindows(w) {
 		t := md.newX(w, i, lab)
 		t.w.ops++
 		if !n.gaveUp {

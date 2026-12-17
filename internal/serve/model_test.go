@@ -369,6 +369,17 @@ func (tc mutationCase) name() string {
 
 func mutationCases() []mutationCase {
 	fresh := func(md *model) *world { return md.fresh(0) }
+	// releaseInFlight: a claims, gives its record up as it commits, and
+	// sends the release.
+	releaseInFlight := func(s *script) {
+		s.do("a:poll")
+		s.do("a:lin")
+		s.do("a:deliver-r")
+		s.do("a:deliver-p", "a:claim-sent")
+		s.do("a:giveup")
+		s.do("a:eval", "a:commit")
+		s.do("a:deliver-w", "a:release-sent")
+	}
 	claimAndStart := func(s *script) {
 		s.do("a:poll")
 		s.do("a:lin")
@@ -488,17 +499,21 @@ func mutationCases() []mutationCase {
 		// revision, while that process starts Synapse (the pair sweep's
 		// crash + store-restore trace, TestModelScenarioStaleReleaseAfterARestore).
 		// The bug is not in the machine: the mutant is the plain machine,
-		// the store is planted (config.revOnly). Without a restore
-		// revisions are never reused and the search finds nothing.
+		// the store is planted (config.revOnly). The prefix makes the
+		// restore, with the release in flight, and leaves the crash to the
+		// search: without it a's release is evaluated by the restored
+		// store, where it fails, before a claims again (needs). (A crash
+		// before the restore does not do it: writes in the network die
+		// with the old store.) Searching the restore too found the bug
+		// only by chance of the search's order: not in 20 s on one CPU.
 		{kind: "store-revision-only", root: fresh, prefix: func(s *script) {
-			s.do("a:poll")
-			s.do("a:lin")
-			s.do("a:deliver-r")
-			s.do("a:deliver-p", "a:claim-sent")
-			s.do("a:giveup")
-			s.do("a:eval", "a:commit")
-			s.do("a:deliver-w", "a:release-sent")
-		}, faults: menu(fCrash, fRestore), F: 2, needs: menu(fRestore), by: "S3"},
+			releaseInFlight(s)
+			s.do("a:store-restore")
+		}, faults: menu(fCrash), F: 1, needs: menu(fCrash), by: "S3"},
+		// Without a restore revisions are never reused, and a's release
+		// left in the network by a crash never lands on a later record.
+		{kind: "store-revision-only", variant: "no-restore", root: fresh, prefix: releaseInFlight,
+			faults: menu(fCrash), F: 1, safe: true},
 	}
 }
 

@@ -381,6 +381,23 @@ func TestModelSweep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if maxLevel >= levelOpAt {
+		// The repetition rule's premises, for every config of the pass,
+		// before any job is refined by it (model_repeat_test.go).
+		n := workers
+		if envInt("SYNHA_MODEL_SWEEP_SCHEDULE", 0) != 0 {
+			n, _ = sweepWorkers(time.Now(), limit)
+		}
+		lines, err := repetitionPrecheck(all, moves, ops, n, key)
+		if err != nil {
+			t.Fatalf("the repetition rule's premises do not hold: %v", err)
+		}
+		_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("repetition-K%dG%d-%s.txt", moves, ops, hash)),
+			[]byte(strings.Join(lines, "\n")+"\n"), 0o644)
+		for _, l := range lines {
+			t.Log(l)
+		}
+	}
 	// tree is every job the pairs ps lead to given the results so far: the
 	// pairs' jobs and the refinements of those that did not complete.
 	incomplete := func(j sweepJob) bool { r := recs[j.key]; return r.hash == hash && r.status != "complete" }
@@ -503,6 +520,18 @@ func coverage(j sweepJob, recs map[string]sweepRecord, hash string, moves, maxLe
 		s, h := coverage(k, recs, hash, moves, maxLevel)
 		st = max(st, s)
 		how = append(how, h...)
+	}
+	if q, _ := repetition(j); q != nil && kids[0].level == levelOpAt {
+		// The repetition rule: j's paths with the first command from its
+		// rest on are covered by its siblings (model_repeat_test.go, P4).
+		var sibs []string
+		for _, sib := range repSiblings(j, q.P) {
+			s, _ := coverage(sib, recs, hash, moves, maxLevel)
+			st = max(st, s)
+			sibs = append(sibs, sib.key+"="+sweepCoverage[s])
+		}
+		how = append(how, fmt.Sprintf("%s (by repetition, quiet period %d from unit %d: needs %s)", j.key, q.P, q.N,
+			strings.Join(sibs, " ")))
 	}
 	return st, how
 }
@@ -775,8 +804,14 @@ func opSplit(j sweepJob) []sweepJob {
 		// The units before N in windows of timeUnits from unit 0 (the
 		// last one ends at N-1), then by unit from N on, and the rest.
 		var out []sweepJob
-		for lo := 0; lo < w0.lo; lo += timeUnits {
-			out = append(out, opJob(j, window{base: 0, lo: lo, hi: min(lo+timeUnits, w0.lo) - 1}))
+		for _, wnd := range opBefore(w0.lo) {
+			out = append(out, opJob(j, wnd))
+		}
+		if q, _ := repetition(j); q != nil {
+			// The repetition rule (model_repeat_test.go): the first
+			// fault's last rest gets no command window from N on; the
+			// jobs first-at=N-P to N-1 beside it cover those (coverage).
+			return out
 		}
 		return append(out, opJobs(j, 0, w0.lo)...)
 	case o0.hi > o0.lo:

@@ -539,6 +539,8 @@ type world struct {
 	danger [2]int
 	// progress through a scenario's milestones
 	prog int
+	// plant: a planted bug's state (config.plant), 0 none.
+	plant uint8
 	// set by the last transition, not part of the state
 	viol string
 	tags []string
@@ -709,6 +711,9 @@ type enc struct {
 	// mirror image exchanges (encodeBoth).
 	mirror bool
 	flips  []int
+	// abs counts the absolute times written (another boot's uptime): the
+	// repetition rule's premise P2 (model_repeat_test.go).
+	abs int
 }
 
 // mcache holds the encodings of the machines and state files an encoder
@@ -917,6 +922,7 @@ func (e *enc) bootT(id string, up time.Duration) {
 		e.name(id)
 		if e.dead == nil || e.dead.uptimes {
 			e.i(int64(up))
+			e.abs++
 		}
 	default:
 		e.relD(e.boot.Up - up)
@@ -1345,6 +1351,9 @@ func (md *model) encodeWorld(e *enc, w *world) {
 	e.i(int64(w.moves))
 	e.i(int64(w.ops))
 	e.i(int64(w.prog))
+	if md.cfg.plant != nil {
+		e.b = append(e.b, w.plant)
+	}
 	order := [2]int{0, 1}
 	if e.swap {
 		order = [2]int{1, 0}

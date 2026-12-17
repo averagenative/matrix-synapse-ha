@@ -91,6 +91,11 @@ type config struct {
 	opWindows []window
 	// onState, when set, sees every new state (the split cross-check).
 	onState func(w *world)
+	// plant, when set, sees every transition (from, to) and may arm a
+	// planted bug in to (world.plant) or report it (to.viol): the
+	// repetition rule's parity mutants (model_repeat_test.go). Nil in every
+	// real search; world.plant is encoded only when it is set.
+	plant func(from, to *world)
 	// reportMismatch: the caller fails the test on the report's mismatch
 	// (searcher.checkKey) itself, as the sweep does; otherwise search panics.
 	reportMismatch bool
@@ -158,6 +163,11 @@ func (md *model) succs(w *world, lab, all bool) []succ {
 		nw.steps = 0
 		nw.tags = append(nw.tags, "advance")
 		out = append(out, succ{nw, fmt.Sprintf("--- T=%d", nw.T)})
+	}
+	if md.cfg.plant != nil {
+		for _, s := range out {
+			md.cfg.plant(w, s.w)
+		}
 	}
 	return out
 }

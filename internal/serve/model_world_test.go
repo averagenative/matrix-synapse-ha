@@ -114,7 +114,25 @@ func (b bounds) W() int { return b.L + b.S }
 //     start is at most a freeze plus a read's delay (9 + 1 = 10) old when it
 //     is stepped (a suspended node's monotonic clock stands still), so one
 //     side is always within 10 of now, and the comparison is the same for
-//     every value of the other past H.
+//     every value of the other past H;
+//     (The confirmation against persistedAt: the difference is at least
+//     H + 1 - (Freeze + Dr), which must reach PersistEvery: H >= Freeze +
+//     Dr + Pe - 1 = 11, which shortHorizon keeps.)
+//   - between two stored times neither of which is a read's start: the
+//     confirmation against the resume (own.resumedAt: resuming is reconfirm
+//     and confirmed < resumedAt, rule 4's exception), read only while the
+//     record is active (WhyNot, and a read of the record; a kept record
+//     never resumes). Both are past H when no read of the record is
+//     answered for longer than H after the resume and the last renewal
+//     (reads that fail or are slow, a frozen agent), and then the two
+//     orders behave apart: a read at another revision gives a resuming
+//     record up and renews one that is not. So the encoding writes their
+//     order (opOrder) when both are past H and the record is active with
+//     reconfirm set, and only then. Only a Resume sets reconfirm (the
+//     model's second operator command), so in every search with G < 2 the
+//     encoding writes the same bytes as before. Found 2026-12-17 (serve.go
+//     07455be1): the check of 837a9de1 predates the resume, and the list
+//     missed it.
 //
 // Without wall steps a stored wall time is as far from now as the same
 // moment on the monotonic or boot clock (a suspend moves wall and boot clock
@@ -128,7 +146,7 @@ func (b bounds) W() int { return b.L + b.S }
 func (b bounds) shortHorizon() int {
 	h := max(b.Hold, b.D, b.W(), b.Rmax, b.L-b.SB+b.TM)
 	for _, f := range b.Freeze {
-		h = max(h, f+b.Dr)
+		h = max(h, f+b.Dr, f+b.Dr+b.Pe-2)
 	}
 	return h + 1
 }
@@ -714,6 +732,8 @@ type enc struct {
 	// abs counts the absolute times written (another boot's uptime): the
 	// repetition rule's premise P2 (model_repeat_test.go).
 	abs int
+	// noOrder: no order bits (opOrder), as config.noOrder says.
+	noOrder bool
 }
 
 // mcache holds the encodings of the machines and state files an encoder
@@ -753,9 +773,10 @@ type encCtx struct {
 	boot         serve.Boot
 	h            time.Duration
 	swap, mirror bool
+	noOrder      bool
 }
 
-func (e *enc) ctx() encCtx { return encCtx{e.mono, e.wall, e.boot, e.h, e.swap, e.mirror} }
+func (e *enc) ctx() encCtx { return encCtx{e.mono, e.wall, e.boot, e.h, e.swap, e.mirror, e.noOrder} }
 
 // encoded is a part of an encoding: its bytes, and where its names are
 // (enc.flips, when mirror).
@@ -963,6 +984,7 @@ const (
 	opBoot
 	opPtr
 	opSlice
+	opOrder
 )
 
 type encOp struct {
@@ -974,12 +996,39 @@ type encOp struct {
 	// its own (diskWait, diskLost), at back bytes into its Persisted.
 	disk uint8
 	back uintptr
+	// opOrder: when the bool at gate is set, the status at live is active
+	// and the mono times at off and other are both older than H (each
+	// "old" on its own), which is earlier.
+	other, gate, live uintptr
 }
 
 const (
 	diskWait = 1 + iota // Persisted.WaitUntil.Wall
 	diskLost            // Persisted.LostAt
 )
+
+// ownType is serve's own record (State.mine). Its confirmation and its
+// resume are compared with each other (resuming: reconfirm and confirmed <
+// resumedAt), with nothing to keep one of them within H of now, so their
+// order is encoded when both are past H while the record is active, the
+// only status in which serve.go reads it (opOrder; shortHorizon).
+var (
+	ownType         = func() reflect.Type { f, _ := reflect.TypeOf(serve.State{}).FieldByName("mine"); return f.Type.Elem() }()
+	ownConfirmedOff = fieldOff(ownType, "confirmed") + fieldOff(reflect.TypeOf(serve.Clock{}), "Mono")
+	ownResumedAtOff = fieldOff(ownType, "resumedAt")
+	ownReconfirmOff = fieldOff(ownType, "reconfirm")
+	ownStatusOff    = func() uintptr {
+		f, _ := ownType.FieldByName("status")
+		if f.Type.Kind() != reflect.Int {
+			panic("model: serve's own status is not an int")
+		}
+		return f.Offset
+	}()
+)
+
+// ownActive is serve's status active (the first of its iota + 1 list);
+// TestModelEncodingSeesResumeOrder checks it on a resumed record.
+const ownActive = 1
 
 var (
 	persistedType = reflect.TypeOf(serve.Persisted{})
@@ -1059,6 +1108,10 @@ func (p *encPlan) compile(t reflect.Type, off uintptr) {
 			}
 			p.compile(f.Type, off+f.Offset)
 		}
+		if t == ownType {
+			p.ops = append(p.ops, encOp{kind: opOrder, off: off + ownConfirmedOff, other: off + ownResumedAtOff,
+				gate: off + ownReconfirmOff, live: off + ownStatusOff})
+		}
 		if t == persistedType {
 			for i := n0; i < len(p.ops); i++ {
 				switch op := &p.ops[i]; {
@@ -1133,6 +1186,14 @@ func (e *enc) run(p *encPlan, base unsafe.Pointer) {
 			e.u(uint64(h.len))
 			for j := range h.len {
 				e.run(op.elem, unsafe.Add(h.data, uintptr(j)*op.size))
+			}
+		case opOrder:
+			if e.noOrder || !*(*bool)(unsafe.Add(base, op.gate)) || *(*int)(unsafe.Add(base, op.live)) != ownActive {
+				continue
+			}
+			x, y := *(*time.Duration)(ptr), *(*time.Duration)(unsafe.Add(base, op.other))
+			if x != 0 && y != 0 && e.mono-x > e.h && e.mono-y > e.h {
+				e.bit(x < y)
 			}
 		}
 	}
@@ -1397,6 +1458,7 @@ func (md *model) encodeNode(e *enc, w *world, i int) {
 		n := &w.n[i]
 		c := w.clock(i)
 		e.mono, e.wall, e.boot = c.Mono, c.Wall, c.Boot
+		e.noOrder = md.cfg.noOrder
 		if e.dead != nil {
 			e.dead.at(md, w, i)
 		}

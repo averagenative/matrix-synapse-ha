@@ -96,6 +96,10 @@ type config struct {
 	// repetition rule's parity mutants (model_repeat_test.go). Nil in every
 	// real search; world.plant is encoded only when it is set.
 	plant func(from, to *world)
+	// noOrder: the encoding without its order bits (opOrder), as it was
+	// before 2026-12-17; only TestModelFindsResumeOrder, to show what they
+	// find.
+	noOrder bool
 	// reportMismatch: the caller fails the test on the report's mismatch
 	// (searcher.checkKey) itself, as the sweep does; otherwise search panics.
 	reportMismatch bool

@@ -1157,8 +1157,13 @@ func runSweepJob(t *testing.T, dir, hash string, j sweepJob, moves, ops, bits, w
 // 2026-12-15). A row without it is of the store that compared the revision
 // only; such rows of pairs that a restore can reach a reused revision in
 // were moved out (superseded-revonly.tsv beside results.tsv), the others
-// stand (they behave the same under both stores).
-const sweepModel = "store-value"
+// stand (they behave the same under both stores). "resume-order": the
+// encoding writes the order of a resumed record's confirmation and resume
+// when both are past H (opOrder, from 2026-12-17). A row without it with
+// G < 2 stands (no Resume, so no record has reconfirm set and the keys are
+// the same bytes); such rows with G >= 2 were moved out
+// (superseded-resumeorder.tsv beside results.tsv).
+const sweepModel = "store-value,resume-order"
 
 // TestModelHorizonCrossCheck checks the shorter horizon (bounds.shortHorizon)
 // against the full one: each planted mutant without wall steps must be found

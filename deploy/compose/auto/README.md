@@ -927,11 +927,16 @@ file every 0.25s: when the lease ends it sends Synapse SIGTERM, and
 stops in time when the container engine does not answer (a host whose disk
 stalls), when the agent is stopped or restarting, and when the agent's guard
 is held up (design D39). A file it cannot read changes nothing: the watcher
-keeps the last lease it read. The container exits with status 78 then, and
-its log says `synha-start: the serving lease ended`. When the agent stops
-Synapse itself (a switchover, a demotion), it marks the lease withdrawn, the
-watcher sends SIGTERM as well, and the log says `synha withdrew the serving
-lease`: exit status 78 is then the normal end of a planned stop. If the watcher itself
+keeps the last lease it read. A container paused, or a host suspended, past
+the lease's end has Synapse killed at once when it runs again. A forward step
+of the host's wall clock past the lease's end (an NTP correction of more than
+about 12s with the defaults) stops Synapse once, as it can the agent's own
+check; the agent then starts Synapse again under its next confirmation, at the
+same epoch. The container exits with status 78 then, and its log says
+`synha-start: the serving lease ended`. When the agent stops Synapse itself
+(a switchover, a demotion), it marks the lease withdrawn, the watcher sends
+SIGTERM as well, and the log says `synha withdrew the serving lease`: exit
+status 78 is then the normal end of a planned stop. If the watcher itself
 dies, every process in the container dies with it: it is PID 1, which is why
 the Synapse service has `init: false`. The agent's `/leader` endpoint answers
 503 from the moment Synapse may not serve, without waiting for the engine, and

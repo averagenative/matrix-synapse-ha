@@ -30,11 +30,12 @@
 # and this script stays the container's main process (PID 1), runs Synapse as
 # its child, and checks the lease every 0.25 s. When the lease has ended on
 # the boot clock or on the wall clock it sends Synapse SIGTERM, and kill_after
-# seconds after the end SIGKILL to every process in the container; after a gap
-# in its checks (the container was paused), on a boot ID other than the
-# lease's, or when it cannot read the clocks, it sends SIGKILL at once. It
-# exits with status 78 then, otherwise with Synapse's own status; stop signals
-# are passed on to Synapse. It enforces the newest valid lease it has read,
+# seconds after the end SIGKILL to every process in the container. It sends
+# SIGKILL at once when the lease ended during a gap of more than 1 s between
+# two of its checks on the boot clock (the container was paused, or the host
+# suspended), on a boot ID other than the lease's, and when it cannot read the
+# clocks. It exits with status 78 then, otherwise with Synapse's own status;
+# stop signals are passed on to Synapse. It enforces the newest valid lease it has read,
 # earlier or later: a file it cannot read or parse changes nothing (the agent
 # renames whole files into place), so a lease can only be lengthened by a
 # valid one. Two exceptions: a lease marked expired (the agent stops Synapse;
@@ -298,7 +299,10 @@ def status_code(st):
 termed = killed = False
 term_lease = None
 why = ""
-last = time.monotonic()
+# The gap between two checks is measured on the boot clock (the uptime), which
+# counts a host suspend as well as a paused container; the monotonic clock
+# stands still while the host is suspended.
+last = uptime
 try:
     while True:
         while True:
@@ -325,12 +329,14 @@ try:
             cur = earliest(cur, l) if l["expired"] else l
         # Once SIGTERM is sent, no later lease postpones the SIGKILL.
         kl = earliest(term_lease, cur) if termed else cur
-        mono = time.monotonic()
-        gap = mono - last > 1.0
-        last = mono
+        gap = u - last > 1.0
+        if gap:
+            idle = u - last
+        last = u
         if not killed and (ended(kl, b, u, w, kl["kill_after"]) or (gap and ended(kl, b, u, w, 0))):
             why = why or what(kl)
-            say("%s %s; killing Synapse (SIGKILL)" % (what(kl), "while this container was paused" if gap and not termed else "and Synapse is still running"))
+            say("%s %s; killing Synapse (SIGKILL)" % (what(kl), "while this container was paused or the host suspended (%.1f s without a check)" % idle
+                                                     if gap and not termed else "and Synapse is still running"))
             kill_all()
             killed = True
         elif not termed and not killed and ended(cur, b, u, w, 0):

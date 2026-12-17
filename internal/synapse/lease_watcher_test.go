@@ -271,10 +271,20 @@ while True:
 			t.Fatalf("exit %d, want 0 (the stand-in's own)", code)
 		}
 	})
+	// nearEnd moves the uptime to just before end and waits for a check:
+	// the watcher measures the time between its checks on the boot clock,
+	// and an uptime that jumps more than a second past the lease's end is a
+	// container paused or a host suspended across it (SIGKILL at once). A
+	// jump before the end changes nothing; steps after it stay below 1 s.
+	nearEnd := func(r *run, end float64) {
+		setUp(r, end-0.3)
+		time.Sleep(400 * time.Millisecond)
+	}
 	t.Run("the lease ends: SIGTERM, exit 78", func(t *testing.T) {
 		r := start(t, opts{up: 1001, anyPID: true, lease: lease(nil)})
 		waitStarted(r)
 		running(r, 600*time.Millisecond)
+		nearEnd(r, 1010)
 		at := time.Now()
 		setUp(r, 1010)
 		if code := waitExit(r, 3*time.Second); code != 78 {
@@ -352,12 +362,15 @@ while True:
 	t.Run("SIGKILL kill_after seconds after the end when SIGTERM is ignored", func(t *testing.T) {
 		r := start(t, opts{mode: "ignore-term", up: 1001, anyPID: true, lease: lease(map[string]any{"kill_after": 1.5})})
 		waitStarted(r)
+		nearEnd(r, 1010)
 		setUp(r, 1010)
 		for end := time.Now().Add(3 * time.Second); !strings.Contains(r.errOut.String(), "SIGTERM"); time.Sleep(20 * time.Millisecond) {
 			if time.Now().After(end) {
 				t.Fatalf("no SIGTERM\nstderr %s", r.errOut.String())
 			}
 		}
+		setUp(r, 1010.7)
+		time.Sleep(400 * time.Millisecond)
 		setUp(r, 1011.4)
 		running(r, time.Second)
 		at := time.Now()
@@ -407,8 +420,11 @@ while True:
 		writeJSON(t, r.leaseF, lease(map[string]any{"boot_until": 1050.0, "boot_written": 1002.0, "kill_after": 1.5, "expired": true}))
 		setUp(r, 1002)
 		running(r, 600*time.Millisecond)
+		nearEnd(r, 1010)
 		setUp(r, 1010)
 		waitTerm(r)
+		setUp(r, 1010.7)
+		time.Sleep(400 * time.Millisecond)
 		setUp(r, 1011.5)
 		if code := waitExit(r, 3*time.Second); code != 78 {
 			t.Fatalf("exit %d, want 78", code)
@@ -417,9 +433,12 @@ while True:
 	t.Run("after SIGTERM a later lease does not postpone the SIGKILL", func(t *testing.T) {
 		r := start(t, opts{mode: "ignore-term", up: 1001, anyPID: true, lease: lease(map[string]any{"kill_after": 1.5})})
 		waitStarted(r)
+		nearEnd(r, 1010)
 		setUp(r, 1010)
 		waitTerm(r)
 		writeJSON(t, r.leaseF, lease(map[string]any{"boot_until": 1100.0, "boot_written": 1010.0, "kill_after": 1.5}))
+		time.Sleep(400 * time.Millisecond)
+		setUp(r, 1010.7)
 		time.Sleep(400 * time.Millisecond)
 		setUp(r, 1011.5)
 		if code := waitExit(r, 3*time.Second); code != 78 {
@@ -449,6 +468,24 @@ while True:
 		}
 		if !strings.Contains(r.errOut.String(), "paused") {
 			t.Fatalf("stderr %q", r.errOut.String())
+		}
+	})
+	t.Run("a host suspended past the end: killed at once on resume", func(t *testing.T) {
+		// The watcher keeps running (its monotonic clock stood still with
+		// the host); only the boot clock shows the suspend.
+		r := start(t, opts{mode: "ignore-term", up: 1001, anyPID: true, lease: lease(map[string]any{"kill_after": 30.0})})
+		waitStarted(r)
+		running(r, 600*time.Millisecond)
+		at := time.Now()
+		setUp(r, 1012)
+		if code := waitExit(r, 3*time.Second); code != 78 {
+			t.Fatalf("exit %d, want 78\nstderr %s", code, r.errOut.String())
+		}
+		if d := r.exitedAt.Sub(at); d > time.Second {
+			t.Fatalf("killed %v after the resume, want at once (kill_after is 30 s)", d)
+		}
+		if !strings.Contains(r.errOut.String(), "suspended") || strings.Contains(r.errOut.String(), "SIGTERM") {
+			t.Fatalf("stderr %q, want a SIGKILL for a suspend and no SIGTERM", r.errOut.String())
 		}
 	})
 	t.Run("a stop signal is passed on to Synapse", func(t *testing.T) {

@@ -62,6 +62,11 @@ type autoWorld struct {
 	// peers, by node, answer that node's agent for its peer; otherwise the
 	// peer is unreachable.
 	peers map[string]PeerClient
+
+	// wallStep, by node, is how far that node's wall clock was stepped
+	// (stepWall); its monotonic and boot clocks were not.
+	wallMu   sync.Mutex
+	wallStep map[string]time.Duration
 }
 
 func (aw *autoWorld) newPeer(id string) func(string, string) PeerClient {
@@ -91,7 +96,33 @@ func newAutoWorld(t *testing.T) *autoWorld {
 		dcs: patroni.DynamicConfig{TTL: 30, LoopWait: 10, RetryTimeout: 10, MaximumLagOnFailover: 16 << 20}}
 	aw.etcd = newFakeEtcd(aw)
 	aw.bootID, aw.bootAt = "boot-1", aw.clock.now().Add(-time.Hour)
+	aw.wallStep = map[string]time.Duration{}
 	return aw
+}
+
+// nowOf is node id's clock: the world clock, with the node's wall-clock step
+// (stepWall) on its wall reading only.
+func (aw *autoWorld) nowOf(id string) func() time.Time {
+	return func() time.Time {
+		now := aw.clock.now()
+		aw.wallMu.Lock()
+		d := aw.wallStep[id]
+		aw.wallMu.Unlock()
+		if d == 0 {
+			return now
+		}
+		return withWallStep(now, d)
+	}
+}
+
+// stepWall steps node id's wall clock by d, as an NTP correction or a
+// `date -s` does; its monotonic and boot clocks go on as before. Only a world
+// whose clock has a monotonic reading (monoClock) can tell that from time
+// passing on every clock.
+func (aw *autoWorld) stepWall(id string, d time.Duration) {
+	aw.wallMu.Lock()
+	aw.wallStep[id] += d
+	aw.wallMu.Unlock()
 }
 
 // bootClock is the agents' boot clock on the world clock.
@@ -285,7 +316,7 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 		HealthFailures: 3,
 		VerifyTimeout:  20 * time.Millisecond,
 		Logger:         log,
-		Now:            aw.clock.now,
+		Now:            aw.nowOf(n.id),
 	})
 	gate := n.gate
 	n.traffic = &recTraffic{Proxy: traffic.NewProxy(func() bool {
@@ -295,7 +326,7 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 	d := Deps{
 		Config:      n.cfg,
 		Logger:      log,
-		Now:         aw.clock.now,
+		Now:         aw.nowOf(n.id),
 		BootClock:   aw.bootClock,
 		Leadership:  n.lead,
 		Engine:      n.eng,

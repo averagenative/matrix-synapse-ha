@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -81,6 +82,11 @@ type Deps struct {
 	// NewSyncer builds the file syncer once the peer is known.
 	NewSyncer   func(PeerInfo) (Syncer, error)
 	Credentials Credentials
+	// ReceiveDir is where the agent keeps the marker that lets the other
+	// node push files to this one (D40): the directory the sidecar sees as
+	// /etc/synha-sshd. Empty: no marker is kept (the witness, and tests that
+	// do not look at it).
+	ReceiveDir string
 	// LingerWarning is shown in status when the engine is rootless Podman
 	// without lingering.
 	LingerWarning string
@@ -116,6 +122,9 @@ type Agent struct {
 	synapseRef  engine.Ref
 	postgresRef engine.Ref
 	warn        *warnings
+	// recvDir and recv: the receive marker (D40, receive.go).
+	recvDir string
+	recv    receiveState
 	// guardWait, when set (tests), is how long the lease guard waits for
 	// the engine in one look; guardWaitFor otherwise.
 	guardWait time.Duration
@@ -308,8 +317,19 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Agent, erro
 			})
 		},
 		Credentials:   creds,
+		ReceiveDir:    receiveDir(cfg, creds.AuthorizedKeysFile),
 		LingerWarning: engine.LingerWarning(eng.Info()),
 	})
+}
+
+// receiveDir is where the receive marker is kept (D40): beside the
+// authorized_keys file the agent writes for the sidecar, which mounts that
+// directory at /etc/synha-sshd. The witness takes no pushes.
+func receiveDir(cfg config.Config, authorizedKeysFile string) string {
+	if cfg.Mode == config.ModeWitness {
+		return ""
+	}
+	return filepath.Dir(authorizedKeysFile)
 }
 
 func knownHostsFile(cfg config.Config) string {
@@ -388,6 +408,7 @@ func NewWithDeps(d Deps) (*Agent, error) {
 		synapseRef:  ref(d.Config.Synapse.ContainerRef),
 		postgresRef: ref(d.Config.Postgres.ContainerRef),
 		warn:        newWarnings(now),
+		recvDir:     d.ReceiveDir,
 		sem:         make(chan struct{}, 1),
 		pg:          d.Postgres,
 		am:          am,

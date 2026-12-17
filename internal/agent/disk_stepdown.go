@@ -134,15 +134,16 @@ func (a *Agent) diskHoldHolds() bool {
 	return a.am.diskHold != nil
 }
 
-// diskHoldSave writes the hold to the state file (nil clears it).
-func (a *Agent) diskHoldSave() error {
+// diskHoldSave writes the hold to the state file (nil clears it), without
+// waiting for the disk.
+func (a *Agent) diskHoldSave() {
 	a.am.mu.Lock()
 	var d *diskHoldDisk
 	if h := a.am.diskHold; h != nil {
 		d = &diskHoldDisk{Killed: h.killed.Round(0), Other: h.other, Why: h.why, KeyDeleted: h.keyDeleted}
 	}
 	a.am.mu.Unlock()
-	return a.autoSave(func(s *autoStateDisk) { s.DiskHold = d })
+	a.autoNote(func(s *autoStateDisk) { s.DiskHold = d })
 }
 
 // diskHoldRestore takes a hold an earlier agent process persisted.
@@ -217,10 +218,7 @@ func (a *Agent) diskGaveUpClear() {
 	if g == nil {
 		return
 	}
-	if err := a.autoSave(func(s *autoStateDisk) { s.DiskGaveUp = nil }); err != nil {
-		a.log.Warn("could not clear the record of the handover for the full data volume in the state file", "error", err)
-		return
-	}
+	a.autoNote(func(s *autoStateDisk) { s.DiskGaveUp = nil })
 	a.log.Info("a test write on the Postgres data volume works again; the handover for the full volume is history",
 		"to", g.To, "at", g.At)
 }
@@ -356,9 +354,8 @@ func (a *Agent) diskKill(ctx context.Context, other, why string) bool {
 	am.mu.Lock()
 	am.diskHold = &diskHoldState{killed: now, other: other, why: why}
 	am.mu.Unlock()
-	if err := a.diskHoldSave(); err != nil {
-		a.log.Error("could not record the hold of the Postgres container; it is kept in this process only", "error", err)
-	}
+	// The record does not wait for the disk (G1): the kill must not.
+	a.diskHoldSave()
 	a.log.Error("KILLING POSTGRES: the data volume is full; the container is kept stopped until "+other+" holds the leader lock",
 		"reason", why)
 	killErr := a.eng.Kill(fctx, ct.ID)
@@ -379,7 +376,7 @@ func (a *Agent) diskKill(ctx context.Context, other, why string) bool {
 		am.mu.Lock()
 		am.diskHold = nil
 		am.mu.Unlock()
-		_ = a.diskHoldSave()
+		a.diskHoldSave()
 		return false
 	}
 	a.warn.set(wAutoDiskHold, a.diskHoldMessage())
@@ -431,7 +428,7 @@ func (a *Agent) diskDeleteLockOn(ctx context.Context, sv storeView) {
 			am.diskHold.keyDeleted = true
 		}
 		am.mu.Unlock()
-		_ = a.diskHoldSave()
+		a.diskHoldSave()
 		a.log.Warn("deleted Patroni's leader key, which named this node, after killing its Postgres: the other node's Patroni "+
 			"takes the lock without waiting for the ttl", "revision", sv.lockRev)
 	}
@@ -504,7 +501,7 @@ func (a *Agent) diskHoldStep(ctx context.Context, sv storeView) {
 		am.mu.Lock()
 		am.diskHold = nil
 		am.mu.Unlock()
-		_ = a.autoSave(func(s *autoStateDisk) { s.DiskHold, s.PostgresHeldDown = nil, true; keep(s) })
+		a.autoNote(func(s *autoStateDisk) { s.DiskHold, s.PostgresHeldDown = nil, true; keep(s) })
 		a.warn.clear(wAutoDiskHold)
 		return
 	}
@@ -516,7 +513,7 @@ func (a *Agent) diskHoldStep(ctx context.Context, sv storeView) {
 		am.mu.Lock()
 		am.diskHold, am.fenceRestartPending = nil, true
 		am.mu.Unlock()
-		_ = a.autoSave(func(s *autoStateDisk) { s.DiskHold, s.PostgresRestartPending = nil, true; keep(s) })
+		a.autoNote(func(s *autoStateDisk) { s.DiskHold, s.PostgresRestartPending = nil, true; keep(s) })
 		a.warn.clear(wAutoDiskHold)
 		return
 	}
@@ -530,9 +527,7 @@ func (a *Agent) diskHoldStep(ctx context.Context, sv storeView) {
 	am.mu.Lock()
 	am.diskHold = nil
 	am.mu.Unlock()
-	if err := a.autoSave(func(s *autoStateDisk) { s.DiskHold = nil; keep(s) }); err != nil {
-		a.log.Warn("could not clear the hold of the Postgres container in the state file", "error", err)
-	}
+	a.autoNote(func(s *autoStateDisk) { s.DiskHold = nil; keep(s) })
 	a.warn.clear(wAutoDiskHold)
 	if gave != nil {
 		a.log.Warn("started the Postgres container again after the hold for the full data volume; Patroni makes it a replica",

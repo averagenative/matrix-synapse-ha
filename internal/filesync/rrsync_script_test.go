@@ -1,0 +1,266 @@
+//go:build unix
+
+package filesync
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// The sidecar's forced command (deploy/images/sync-sshd/synha-rrsync, D40),
+// run with python3 and a stand-in rrsync on PATH: the receiving side decides
+// whether a push runs.
+
+const stubRrsync = `#!/bin/sh
+echo "$$" > "$STUB_DIR/pid"
+echo "$@" > "$STUB_DIR/args"
+case "$STUB_MODE" in
+cat) cat; exit 0 ;;
+exit3) exit 3 ;;
+sleep) exec sleep 60 ;;
+ignore-term) trap '' TERM; while :; do sleep 1; done ;;
+esac
+`
+
+type rrsyncRun struct {
+	t         *testing.T
+	root, dir string
+	stub      string
+}
+
+func newRrsyncRun(t *testing.T) *rrsyncRun {
+	t.Helper()
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 is not installed")
+	}
+	r := &rrsyncRun{t: t, root: t.TempDir(), dir: t.TempDir(), stub: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(r.stub, "rrsync"), []byte(stubRrsync), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.root, ".synha-root"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func (r *rrsyncRun) cmd(mode string, stdin string) (*exec.Cmd, *bytes.Buffer, *bytes.Buffer) {
+	script, err := filepath.Abs(filepath.Join("..", "..", "deploy", "images", "sync-sshd", "synha-rrsync"))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	c := exec.Command("python3", script, r.root, r.dir)
+	c.Env = append(os.Environ(), "PATH="+r.stub+":"+os.Getenv("PATH"), "STUB_DIR="+r.stub, "STUB_MODE="+mode)
+	c.Stdin = strings.NewReader(stdin)
+	var out, errb bytes.Buffer
+	c.Stdout, c.Stderr = &out, &errb
+	// A stand-in left running after the wrapper is killed holds the output
+	// pipes: Wait must not wait for it.
+	c.WaitDelay = 200 * time.Millisecond
+	return c, &out, &errb
+}
+
+// run runs the wrapper to its end and returns its exit code, stdout and
+// stderr.
+func (r *rrsyncRun) run(mode, stdin string) (int, string, string) {
+	c, out, errb := r.cmd(mode, stdin)
+	err := c.Run()
+	var ee *exec.ExitError
+	switch {
+	case err == nil:
+		return 0, out.String(), errb.String()
+	case errors.As(err, &ee):
+		return ee.ExitCode(), out.String(), errb.String()
+	}
+	r.t.Fatal(err)
+	return 0, "", ""
+}
+
+func (r *rrsyncRun) stubRan() bool {
+	_, err := os.Stat(filepath.Join(r.stub, "pid"))
+	return err == nil
+}
+
+// stubPID waits for the stand-in to start and returns its PID.
+func (r *rrsyncRun) stubPID() int {
+	r.t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if b, err := os.ReadFile(filepath.Join(r.stub, "pid")); err == nil && len(bytes.TrimSpace(b)) > 0 {
+			pid, err := strconv.Atoi(string(bytes.TrimSpace(b)))
+			if err == nil {
+				return pid
+			}
+		}
+	}
+	r.t.Fatal("the stand-in rrsync did not start")
+	return 0
+}
+
+func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
+
+func (r *rrsyncRun) open() {
+	r.t.Helper()
+	if err := OpenReceive(r.dir, Receive{Node: "node-b", Epoch: 4, Since: time.Now()}, time.Second); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func TestRrsyncScriptRefuses(t *testing.T) {
+	t.Run("no sentinel", func(t *testing.T) {
+		r := newRrsyncRun(t)
+		r.open()
+		_ = os.Remove(filepath.Join(r.root, ".synha-root"))
+		code, _, stderr := r.run("cat", "")
+		if code != 1 || !strings.Contains(stderr, ".synha-root is missing") || r.stubRan() {
+			t.Fatalf("code %d, ran %v, stderr %q", code, r.stubRan(), stderr)
+		}
+	})
+	t.Run("no lock file: the agent never allowed pushes", func(t *testing.T) {
+		r := newRrsyncRun(t)
+		code, _, stderr := r.run("cat", "")
+		if code != 1 || !strings.Contains(stderr, "does not take pushes") || r.stubRan() {
+			t.Fatalf("code %d, ran %v, stderr %q", code, r.stubRan(), stderr)
+		}
+	})
+	t.Run("lock file but no marker: the node serves", func(t *testing.T) {
+		r := newRrsyncRun(t)
+		r.open()
+		if err := CloseReceive(r.dir, time.Second); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr := r.run("cat", "")
+		if code != 1 || !strings.Contains(stderr, "no valid") || r.stubRan() {
+			t.Fatalf("code %d, ran %v, stderr %q", code, r.stubRan(), stderr)
+		}
+	})
+	t.Run("a marker that does not accept", func(t *testing.T) {
+		r := newRrsyncRun(t)
+		r.open()
+		if err := os.WriteFile(filepath.Join(r.dir, ReceiveMarker), []byte(`{"accept":false}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, _ := r.run("cat", ""); code != 1 || r.stubRan() {
+			t.Fatalf("code %d, ran %v", code, r.stubRan())
+		}
+	})
+	t.Run("the agent holds the lock: about to serve", func(t *testing.T) {
+		r := newRrsyncRun(t)
+		r.open()
+		f, err := os.Open(filepath.Join(r.dir, ReceiveLock))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr := r.run("cat", "")
+		if code != 1 || !strings.Contains(stderr, "about to serve") || r.stubRan() {
+			t.Fatalf("code %d, ran %v, stderr %q", code, r.stubRan(), stderr)
+		}
+	})
+}
+
+func TestRrsyncScriptRunsAPush(t *testing.T) {
+	r := newRrsyncRun(t)
+	r.open()
+	code, out, stderr := r.run("cat", "rsync protocol bytes")
+	if code != 0 || out != "rsync protocol bytes" {
+		t.Fatalf("code %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	if b, _ := os.ReadFile(filepath.Join(r.stub, "args")); strings.TrimSpace(string(b)) != "-wo "+r.root {
+		t.Fatalf("rrsync got %q", b)
+	}
+	// Its exit code is the push's.
+	r2 := newRrsyncRun(t)
+	r2.open()
+	if code, _, _ := r2.run("exit3", ""); code != 3 {
+		t.Fatalf("code %d, want rrsync's 3", code)
+	}
+}
+
+// The agent closes the node while a push runs: the wrapper stops rsync, and
+// CloseReceive returns once it is gone. A changed marker stops it too.
+func TestRrsyncScriptStoppedWhenTheNodeCloses(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		change     func(r *rrsyncRun) error
+		within     time.Duration
+	}{
+		{"marker removed", "sleep", func(r *rrsyncRun) error { return CloseReceive(r.dir, 3*time.Second) }, 1500 * time.Millisecond},
+		{"marker removed, rsync ignores SIGTERM", "ignore-term",
+			func(r *rrsyncRun) error { return CloseReceive(r.dir, 3*time.Second) }, 2500 * time.Millisecond},
+		{"marker rewritten", "sleep", func(r *rrsyncRun) error {
+			return OpenReceive(r.dir, Receive{Node: "node-b", Epoch: 5, Since: time.Now()}, time.Second)
+		}, 1500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRrsyncRun(t)
+			r.open()
+			c, _, stderr := r.cmd(tc.mode, "")
+			if err := c.Start(); err != nil {
+				t.Fatal(err)
+			}
+			pid := r.stubPID()
+			t0 := time.Now()
+			if err := tc.change(r); err != nil {
+				t.Fatalf("closing: %v", err)
+			}
+			err := c.Wait()
+			if took := time.Since(t0); took > tc.within {
+				t.Fatalf("the push ended %v after the change, want within %v", took, tc.within)
+			}
+			var ee *exec.ExitError
+			if !errors.As(err, &ee) || ee.ExitCode() != 1 || !strings.Contains(stderr.String(), "stopped the push") {
+				t.Fatalf("wrapper: %v, stderr %q", err, stderr.String())
+			}
+			if alive(pid) {
+				t.Fatalf("rsync (%d) still runs", pid)
+			}
+		})
+	}
+}
+
+// The wrapper itself is killed while rsync runs on: rsync still holds the
+// lock it inherited, so the agent cannot take it and is told a push runs;
+// once rsync is gone, it can.
+func TestRrsyncScriptLockOutlivesTheWrapper(t *testing.T) {
+	r := newRrsyncRun(t)
+	r.open()
+	c, _, _ := r.cmd("sleep", "")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := r.stubPID()
+	_ = c.Process.Kill()
+	_ = c.Wait()
+	if err := CloseReceive(r.dir, 300*time.Millisecond); !errors.Is(err, ErrPushRunning) {
+		t.Fatalf("CloseReceive with rsync still running: %v, want ErrPushRunning", err)
+	}
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(2 * time.Second); alive(pid) && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+	}
+	if err := CloseReceive(r.dir, time.Second); err != nil {
+		t.Fatalf("CloseReceive once rsync is gone: %v", err)
+	}
+}
+
+// CloseReceive on a directory the agent never opened: nothing to wait for.
+func TestCloseReceiveNeverOpened(t *testing.T) {
+	dir := t.TempDir()
+	if err := CloseReceive(dir, 100*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if ReceiveOpen(dir) {
+		t.Fatal("open")
+	}
+}

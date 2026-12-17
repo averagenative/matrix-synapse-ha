@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -219,10 +218,13 @@ type autoMode struct {
 	// fenceRestartPending is the watchdog's pending restart in memory, for
 	// when the state file cannot be written.
 	fenceRestartPending bool
-	// saveMu serialises changes to the state file; diskDirty is set while
-	// disk holds changes that could not be written.
-	saveMu    sync.Mutex
-	diskDirty bool
+	// pgStoppedNext: when postgresStoppedNote looks at the Postgres
+	// container next.
+	pgStoppedNext time.Time
+	// saveMu serialises changes to disk, in memory only; sw writes them to
+	// the state file (auto_state_writer.go).
+	saveMu sync.Mutex
+	sw     stateWriter
 	// accepting is set while AcceptStore reads the store it acknowledges.
 	accepting bool
 	// seenRevAt is when the read that showed disk.SeenRev ended; zero after
@@ -423,48 +425,7 @@ func (a *Agent) autoClients() (PatroniClient, EtcdClient, error) {
 	return pc, ec, nil
 }
 
-// autoSave applies change to the state file and writes it if it changed.
-// Changes are serialised, so that none is lost to a concurrent one.
-func (a *Agent) autoSave(change func(*autoStateDisk)) error {
-	am := a.am
-	am.saveMu.Lock()
-	defer am.saveMu.Unlock()
-	am.mu.Lock()
-	next, dirty := am.disk, am.diskDirty
-	am.mu.Unlock()
-	before := next
-	change(&next)
-	if !dirty && reflect.DeepEqual(next, before) {
-		return nil
-	}
-	next.Version, next.NodeID, next.UpdatedAt = autoStateSchemaVersion, a.cfg.NodeID, a.now().UTC()
-	data, err := json.MarshalIndent(next, "", "  ")
-	if err == nil {
-		err = writeFileAtomic(am.path, append(data, '\n'), 0o600)
-	}
-	// The memory copy is the truth whatever the write did (m1 of the third
-	// review); a failed write is tried again with the next change.
-	am.mu.Lock()
-	am.disk = next
-	am.diskDirty = err != nil && !errors.Is(err, errNotDurable)
-	if err == nil {
-		am.diskErr = nil
-	}
-	am.mu.Unlock()
-	switch {
-	case errors.Is(err, errNotDurable):
-		// In place, but perhaps not durable (m3): counts as written.
-		a.warn.set(wAutoState, "the auto-mode state file was written, but its directory could not be synced: "+err.Error())
-		return nil
-	case err != nil:
-		a.warn.set(wAutoState, "cannot write the auto-mode state file: "+err.Error())
-		return err
-	}
-	a.warn.clear(wAutoState)
-	return nil
-}
-
 // autoNoteSeen records an epoch read in the store's leader record.
 func (a *Agent) autoNoteSeen(e uint64) {
-	_ = a.autoSave(func(s *autoStateDisk) { s.Seen = max(s.Seen, e) })
+	a.autoNote(func(s *autoStateDisk) { s.Seen = max(s.Seen, e) })
 }

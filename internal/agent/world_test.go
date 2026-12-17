@@ -266,6 +266,16 @@ func (w *world) upload(id, name string) {
 
 // --- node ----------------------------------------------------------------------
 
+// mkRecvDir makes the directory a node's agent keeps the receive marker in.
+func mkRecvDir(t *testing.T, dir string) string {
+	t.Helper()
+	d := filepath.Join(dir, "synha-sshd")
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 type node struct {
 	w    *world
 	id   string
@@ -276,6 +286,9 @@ type node struct {
 	sync *fakeSyncer
 	cred *fakeCreds
 	logs *syncBuffer
+	// recvDir is where the agent keeps the receive marker (D40), as the
+	// sidecar's /etc/synha-sshd.
+	recvDir string
 
 	// unhealthy makes the Synapse health check fail.
 	unhealthy atomic.Bool
@@ -339,7 +352,7 @@ func (w *world) addNode(id string, o nodeOpts) *node {
 		o.configure(&cfg)
 	}
 
-	n := &node{w: w, id: id, cfg: cfg, logs: &syncBuffer{}, ln: ln, newPeer: o.newPeer}
+	n := &node{w: w, id: id, cfg: cfg, logs: &syncBuffer{}, ln: ln, newPeer: o.newPeer, recvDir: mkRecvDir(w.t, dir)}
 	n.fake = enginetest.New(engine.KindDocker)
 	n.fake.Add(engine.Container{Name: "synapse", Running: o.synapseRunning, RestartPolicy: o.restartPolicy})
 	n.fake.Add(engine.Container{Name: "synapse-postgres", Running: o.pgRunning, RestartPolicy: o.pgRestartPolicy})
@@ -432,6 +445,7 @@ func (n *node) startAgent() {
 		NewPeer:           newPeer,
 		NewSyncer:         func(PeerInfo) (Syncer, error) { return n.sync, nil },
 		Credentials:       n.cred,
+		ReceiveDir:        n.recvDir,
 	})
 	if err != nil {
 		n.w.t.Fatal(err)
@@ -1262,10 +1276,26 @@ type fakeSyncer struct {
 
 	// Guarded by w.mu.
 	status filesync.Status
+
+	// hold, when set, makes a cycle wait for it to close, or for its
+	// context, before it does anything; entered is told when it waits.
+	hold    atomic.Pointer[chan struct{}]
+	entered chan struct{}
 }
 
 func (s *fakeSyncer) Cycle(ctx context.Context) error {
 	w := s.n.w
+	if h := s.hold.Load(); h != nil {
+		if s.entered != nil {
+			s.entered <- struct{}{}
+		}
+		select {
+		case <-*h:
+		case <-ctx.Done():
+			w.record(s.n.id, "sync.cancelled")
+			return ctx.Err()
+		}
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.faultLocked(s.n.id, "sync"); err != nil {

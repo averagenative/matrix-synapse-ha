@@ -41,6 +41,7 @@ func (a *Agent) reconcile(ctx context.Context) error {
 		if err := a.lead.LoadError(); err != nil {
 			// Possibly a former member whose state was lost: never serve.
 			a.warn.set(wState, "the state file is unusable, so Synapse is kept down: "+err.Error())
+			a.receiveSet(0, false, 0)
 			a.withdraw(ctx)
 			a.dropStartToken("the state file is unusable")
 			gst, gerr := a.gate.Reconcile(ctx, synapse.Conditions{})
@@ -87,6 +88,8 @@ func (a *Agent) noteState(st leadership.State) {
 func (a *Agent) reconcileLeader(ctx context.Context, st leadership.State) error {
 	var errs []error
 	a.warn.clear(wRole)
+	// D40: a leader takes no pushes (its start guard waits for one to end).
+	a.receiveSet(0, false, 0)
 
 	running, err := a.synapseRunning(ctx)
 	if err != nil {
@@ -329,11 +332,15 @@ func (a *Agent) reconcileStandby(ctx context.Context, st leadership.State) error
 	a.warn.clear(wRole)
 	a.clearLeaderState(ctx)
 	a.dropStartToken("this node is a standby")
+	recvGen := a.receiveGen()
 	gst, gerr := a.gate.Reconcile(ctx, synapse.Conditions{})
 	a.synapseWarnings(gst, gerr)
 	if gerr != nil {
 		errs = append(errs, gerr)
 	}
+	// D40: a standby whose Synapse is known stopped takes the leader's
+	// pushes; a start guard closes them again.
+	a.receiveSet(recvGen, gerr == nil && !gst.Running, st.Epoch)
 	if err := a.adoptHigherEpoch(ctx, st); err != nil {
 		errs = append(errs, err)
 	}
@@ -349,6 +356,7 @@ func (a *Agent) reconcileDemoting(ctx context.Context, st leadership.State) erro
 		"run `synha rejoin` to make it a standby, or `synha promote` to make it leader again")
 	a.clearLeaderState(ctx)
 	a.dropStartToken("this node is demoting")
+	a.receiveSet(0, false, 0)
 	gst, gerr := a.gate.Reconcile(ctx, synapse.Conditions{})
 	a.synapseWarnings(gst, gerr)
 	if gerr != nil {

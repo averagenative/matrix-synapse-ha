@@ -163,12 +163,25 @@ func (a *Agent) lapseBegan(l *lapseState) {
 	if l == nil {
 		return
 	}
-	gone := l.noticed.Sub(l.deadline)
-	a.log.Error("THIS NODE'S LEADER LOCK LAPSED WHILE IT WAS GONE: the agent did not run from before the lock's end until "+
-		gone.Round(100*time.Millisecond).String()+" after it; Postgres is stopped and kept stopped, and nothing is claimed, "+
-		"until the store shows who leads now", "seen_epoch", l.seen, "timeline", l.timeline)
+	a.log.Error("THIS NODE'S LEADER LOCK LAPSED WHILE IT WAS GONE: "+lapseGone(l.noticed, l.deadline)+"; Postgres is stopped "+
+		"and kept stopped, and nothing is claimed, until the store shows who leads now", "seen_epoch", l.seen, "timeline", l.timeline)
 	a.lapseSave()
 	a.warn.set(wAutoLapse, a.lapseMessage())
+}
+
+// lapseGone says how the agent was gone past the deadline. A lapse is noticed
+// when the deadline came on the monotonic or on the wall clock (reached):
+// when only the wall clock passed it, the machine was suspended (Linux's
+// monotonic clock stops then) or its wall clock was stepped forward, and the
+// time on the monotonic clock is not "after" the deadline at all.
+func lapseGone(noticed, deadline time.Time) string {
+	r := func(d time.Duration) string { return d.Round(100 * time.Millisecond).String() }
+	if mono := noticed.Sub(deadline); mono >= 0 {
+		return "the agent did not run from before the lock's end until " + r(mono) + " after it"
+	}
+	return "the wall clock passed the lock's end " + r(noticed.Round(0).Sub(deadline.Round(0))) + " ago while the " +
+		"agent did not run, although its monotonic clock is still " + r(-noticed.Sub(deadline)) + " before it: the " +
+		"machine was suspended, or its wall clock was stepped forward"
 }
 
 // lapseSave writes the lapse to the state file (nil clears it).
@@ -180,7 +193,7 @@ func (a *Agent) lapseSave() {
 			Timeline: l.timeline, Stale: l.stale}
 	}
 	a.am.mu.Unlock()
-	_ = a.autoSave(func(s *autoStateDisk) { s.Lapse = d })
+	a.autoNote(func(s *autoStateDisk) { s.Lapse = d })
 }
 
 // lapseRestore takes a lapse an earlier process persisted: Postgres stays

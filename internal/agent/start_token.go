@@ -233,6 +233,13 @@ func (a *Agent) manualStartGuard(epoch uint64) func(ctx context.Context) (contex
 		if err := a.logSequences(ctx); err != nil {
 			return nil, nil, err
 		}
+		// D40: no push from the other node writes into this node once its
+		// Synapse starts (a former leader whose agent is stuck, or a promote
+		// against a leader that still runs).
+		endRecv, rerr := a.receiveClose()
+		if rerr != nil {
+			return nil, nil, rerr
+		}
 		err := errors.New("the boot clock cannot be read, which the start token needs")
 		if id, up, berr := a.boot(); berr == nil {
 			err = a.writeStartToken(a.now().Add(manualTokenFor), serve.Boot{ID: id, Up: up + manualTokenFor}, epoch, "")
@@ -240,6 +247,7 @@ func (a *Agent) manualStartGuard(epoch uint64) func(ctx context.Context) (contex
 		if err != nil {
 			if gerr == nil && problem == "" {
 				a.warn.set(wStartToken, "Synapse's start token could not be written ("+err.Error()+"), so Synapse is not started")
+				endRecv()
 				return nil, nil, err
 			}
 			a.log.Debug("no start token written for a Synapse container without the start gate", "error", err)
@@ -250,6 +258,7 @@ func (a *Agent) manualStartGuard(epoch uint64) func(ctx context.Context) (contex
 			if err != nil {
 				a.dropStartToken("the start failed")
 			}
+			endRecv()
 		}, nil
 	}
 }

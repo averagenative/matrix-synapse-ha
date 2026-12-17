@@ -110,6 +110,11 @@ func (a *Agent) leaseGuardOnce(ctx context.Context) time.Duration {
 	if !s.NeedStop(now) {
 		return min(guardPoll, s.Next(now))
 	}
+	// A sync cycle in flight ends here, not at the tick (D40): a cycle asks
+	// whether it may push only when it begins, and pushes from a node that
+	// no longer serves overwrite the files of the one that does next. The
+	// receiving node refuses them as well, whatever this node does.
+	a.cancelSync()
 	if s.Starting() && cancelStart != nil {
 		// A start in flight under a lease that has ended returns first.
 		cancelStart()

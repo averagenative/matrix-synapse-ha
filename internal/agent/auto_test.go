@@ -103,6 +103,7 @@ func TestAutoBecomesLockHoldingPrimary(t *testing.T) {
 	if b.synapseRunning() || hasEvent(ev, "b:synapse.start") {
 		t.Fatal("the replica started Synapse")
 	}
+	stateOnDisk(t, a)
 	s, err := loadAutoState(filepath.Join(a.cfg.StateDir, AutoStateFileName), "a")
 	if err != nil || s.Serve.Epoch != 1 || s.Role != autoRoleLeader {
 		t.Fatalf("auto state = %+v, %v", s, err)

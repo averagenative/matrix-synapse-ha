@@ -14,6 +14,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"net"
 	"regexp"
 	"slices"
 	"strings"
@@ -184,6 +185,49 @@ func (c *cluster) bringUp() {
 	}
 	c.room = room
 	c.e.logf("Matrix user %s, room %s", c.mx.userID, c.room)
+	c.pushIntoLeaderRefused()
+}
+
+// pushIntoLeaderRefused checks D40 on the real sidecars: the standby's agent
+// lets pushes in (its receive marker is there), and a push from the standby
+// into the leader, with the standby's own sync key and pinned host key,
+// reaches the leader's forced command and is refused there. The media and
+// config checks (waitMediaOn, assertConfigEqual) are the real pushes that
+// are let in.
+func (c *cluster) pushIntoLeaderRefused() {
+	t := c.t()
+	leader, standby := c.leader, c.a
+	if leader == c.a {
+		standby = c.b
+	}
+	c.e.waitFor(time.Minute, standby.id+": receive marker", func() (bool, string) {
+		ctx, cancel := ctxFor(10 * time.Second)
+		defer cancel()
+		res, err := standby.exec(ctx, svcAgent, "test", "-f", "/etc/synha-sshd/receive")
+		if err != nil {
+			return false, err.Error()
+		}
+		return res.ExitCode == 0, "not there"
+	})
+	target := standby.mustStatus().Node.Sync.Target
+	host, port, err := net.SplitHostPort(target)
+	if err != nil {
+		t.Fatalf("%s: sync target %q: %v", standby, target, err)
+	}
+	ctx, cancel := ctxFor(time.Minute)
+	defer cancel()
+	res, err := standby.exec(ctx, svcAgent, "ssh", "-i", "/etc/synha/sync_ed25519", "-p", port,
+		"-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=/var/lib/synha/sync_known_hosts",
+		"-o", "ConnectTimeout=10", "root@"+host, "rsync", "--server", "-logDtpre.iLsfxCIvu", ".", "./")
+	if err != nil {
+		t.Fatalf("%s: ssh into %s's sidecar: %v", standby, leader, err)
+	}
+	out := res.Stdout + res.Stderr
+	if res.ExitCode == 0 || !containsAll(out, "refusing to write", "design D40") {
+		t.Fatalf("a push from %s into the leader %s was not refused by its forced command (exit %d):\n%s",
+			standby, leader, res.ExitCode, out)
+	}
+	c.e.logf("a push from %s into the leader %s is refused: %s", standby, leader, strings.TrimSpace(out))
 }
 
 // waitPeers waits until each node's status shows the other as reachable,
@@ -606,6 +650,7 @@ func (c *cluster) refusals() {
 	if c.leader != b {
 		t.Fatalf("expected %s to be leader", b)
 	}
+	c.pushIntoLeaderRefused()
 
 	// promote on a streaming standby against a healthy leader: it asks for
 	// confirmation, and with it hands over without a file sync.

@@ -299,3 +299,20 @@ func TestAutoWallStepPastTheStopPointOnly(t *testing.T) {
 	}
 	aw.assertNoViolations(t)
 }
+
+// The lapse's log line after a wall step: the time past the deadline on the
+// wall clock, and how far before it the monotonic clock still is, never a
+// negative "after it".
+func TestAutoLapseGoneMessage(t *testing.T) {
+	deadline := time.Now()
+	if got := lapseGone(deadline.Add(23*time.Second), deadline); !strings.Contains(got, "until 23s after it") {
+		t.Fatalf("on time: %q", got)
+	}
+	noticed := withWallStep(deadline.Add(-2*time.Second), 30*time.Second)
+	checkWallStep(t)
+	got := lapseGone(noticed, deadline)
+	if !strings.Contains(got, "passed the lock's end 28s ago") || !strings.Contains(got, "still 2s before it") ||
+		strings.Contains(got, "-") {
+		t.Fatalf("after a wall step: %q", got)
+	}
+}

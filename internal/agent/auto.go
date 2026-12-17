@@ -440,10 +440,10 @@ func (a *Agent) autoTick(ctx context.Context) error {
 		a.setRole(autoRoleStandby, sv.notHolder(a.cfg.NodeID))
 	case v.leader:
 		a.setRole(autoRoleLeader, "")
-		_ = a.autoSave(func(s *autoStateDisk) { s.Role = autoRoleLeader })
+		a.autoNote(func(s *autoStateDisk) { s.Role = autoRoleLeader })
 	default:
 		a.setRole(v.role, v.why)
-		_ = a.autoSave(func(s *autoStateDisk) { s.Role = v.role })
+		a.autoNote(func(s *autoStateDisk) { s.Role = v.role })
 	}
 	a.autoCheckPatroniConfig(ctx, pc)
 	tr.step("Patroni configuration")

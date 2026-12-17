@@ -1,19 +1,121 @@
-#!/bin/sh
-# Forced command for the sync key: rrsync confined to a root, but only when
-# the root carries the sentinel file. If the standby's data volume failed to
-# mount, the root is the container's own filesystem and has no sentinel, so
-# the push is refused instead of silently landing in the wrong place.
-set -eu
+#!/usr/bin/env python3
+# Forced command for the sync key: synha-rrsync <root> [<receive dir>].
+# rrsync confined to a root, and only into a node that takes pushes:
+#
+# 1. The root must carry the sentinel file. If the standby's data volume
+#    failed to mount, the root is the container's own filesystem and has no
+#    sentinel, so the push is refused instead of silently landing in the
+#    wrong place.
+# 2. The node must take pushes (design D40). Its synha agent writes
+#    <receive dir>/receive (default /etc/synha-sshd, beside authorized_keys)
+#    while the node is a standby, and removes it before the node starts
+#    Synapse. Without it the push is refused, so a former leader whose sync
+#    runs on, or whose agent is stuck, never writes into the node that serves
+#    now: the receiving side decides, not the sender.
+# 3. While the push runs, this holds <receive dir>/receive.lock with a shared
+#    flock, which rsync inherits, so the lock is held as long as any process
+#    of the push lives, even if this wrapper is killed. It reads the marker
+#    every quarter of a second, and once the marker is gone or changed, it
+#    stops rsync (SIGTERM to its process group, SIGKILL a second later):
+#    --delete-after deletes nothing unless the transfer had already ended.
+#    The agent takes the lock exclusively after removing the marker, so it
+#    knows when no push runs any more and none can start.
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
 
-if [ "$#" -ne 1 ]; then
-	echo "synha-rrsync: usage: synha-rrsync <root>" >&2
-	exit 2
-fi
-root=$1
+CHECK = 0.25
+TERM_GRACE = 1.0
 
-if [ ! -f "$root/.synha-root" ]; then
-	echo "synha-rrsync: refusing to write: $root/.synha-root is missing, so the synced volume is probably not mounted here" >&2
-	exit 1
-fi
 
-exec rrsync -wo "$root"
+def say(msg):
+    sys.stderr.write("synha-rrsync: %s\n" % msg)
+    sys.stderr.flush()
+
+
+def refuse(msg):
+    say("refusing to write: " + msg)
+    sys.exit(1)
+
+
+def read(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def accepts(data):
+    try:
+        m = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, AttributeError):
+        return False
+    return isinstance(m, dict) and m.get("accept") is True
+
+
+def stop(child):
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    end = time.monotonic() + TERM_GRACE
+    while child.poll() is None and time.monotonic() < end:
+        time.sleep(0.05)
+    # Whatever is left of the push's process group, the leader included.
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    child.wait()
+
+
+def main():
+    if len(sys.argv) not in (2, 3):
+        say("usage: synha-rrsync <root> [<receive dir>]")
+        sys.exit(2)
+    root = sys.argv[1]
+    rdir = sys.argv[2] if len(sys.argv) == 3 else "/etc/synha-sshd"
+    marker = os.path.join(rdir, "receive")
+    lock = os.path.join(rdir, "receive.lock")
+
+    if not os.path.isfile(os.path.join(root, ".synha-root")):
+        refuse("%s/.synha-root is missing, so the synced volume is probably not mounted here" % root)
+    try:
+        fd = os.open(lock, os.O_RDONLY)
+    except OSError:
+        refuse("this node does not take pushes: %s is missing (its synha agent has not allowed them; design D40)" % lock)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        refuse("this node is about to serve: its synha agent holds %s (design D40)" % lock)
+    first = read(marker)
+    if first is None or not accepts(first):
+        refuse("this node serves, or is about to, or its synha agent has not allowed pushes: no valid %s (design D40)" % marker)
+
+    signals = []
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, lambda sig, _frame: signals.append(sig))
+    # stdin and stdout are the push's channel: rsync has them, this does not
+    # touch them. The lock's descriptor is passed on, so rsync holds it too.
+    child = subprocess.Popen(["rrsync", "-wo", root], pass_fds=(fd,), start_new_session=True)
+    while True:
+        rc = child.poll()
+        if rc is not None:
+            sys.exit(rc if rc >= 0 else 128 - rc)
+        if signals:
+            stop(child)
+            say("stopped by signal %d" % signals[0])
+            sys.exit(1)
+        if read(marker) != first:
+            stop(child)
+            say("stopped the push: this node no longer takes pushes (its synha agent removed or changed %s; design D40)" % marker)
+            sys.exit(1)
+        time.sleep(CHECK)
+
+
+main()

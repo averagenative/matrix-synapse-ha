@@ -90,6 +90,7 @@ func TestAutoStoreSeenRevisionPersisted(t *testing.T) {
 	a := aw.addData("a", autoOpts{leader: true})
 	serving(t, aw, a)
 	want := aw.etcd.snapshot().kv[leaderKey("synha")].mod
+	stateOnDisk(t, a)
 	data, err := os.ReadFile(a.agent().am.path)
 	if err != nil {
 		t.Fatal(err)

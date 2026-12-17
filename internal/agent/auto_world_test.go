@@ -240,6 +240,7 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 	}
 	n.sync = &fakeSyncer{n: n}
 	n.cred = &fakeCreds{n: n}
+	n.recvDir = mkRecvDir(aw.t, dir)
 	if o.manual != nil {
 		st := *o.manual
 		st.NodeID = id
@@ -336,11 +337,17 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 		NewPeer:     aw.newPeer(n.id),
 		NewSyncer:   func(PeerInfo) (Syncer, error) { return n.sync, nil },
 		Credentials: n.cred,
+		ReceiveDir:  n.recvDir,
 	}
 	if load != nil {
 		d.LoadAuto = load
 	} else {
 		d.Patroni, d.Etcd = aw.pat(n.id), aw.etcd.client(n.id)
+	}
+	// The process before this one, if any, has written its state file and
+	// writes no more: two writers must not share the file.
+	if old := n.agentP.Load(); old != nil {
+		old.autoStateClose(true)
 	}
 	a, err := NewWithDeps(d)
 	if err != nil {
@@ -349,6 +356,7 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 	if a.am != nil && a.am.leaseW != nil {
 		aw.t.Cleanup(a.am.leaseW.close)
 	}
+	aw.t.Cleanup(func() { a.autoStateClose(false) })
 	n.agentP.Store(a)
 }
 
@@ -402,6 +410,19 @@ func (aw *autoWorld) lockHolder() string {
 func autoTick(t *testing.T, n *node) error {
 	t.Helper()
 	return n.agent().AutoOnce(context.Background())
+}
+
+// stateOnDisk waits until n's agent has written every change to its state
+// file (auto_state_writer.go).
+func stateOnDisk(t *testing.T, n *node) {
+	t.Helper()
+	a := n.agent()
+	a.am.mu.Lock()
+	seq := a.am.sw.want
+	a.am.mu.Unlock()
+	if err := a.autoFlush(seq, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func mustAutoTick(t *testing.T, n *node) {

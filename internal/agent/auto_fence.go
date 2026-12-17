@@ -441,7 +441,7 @@ func (a *Agent) fencePersistDeadline(d time.Time) {
 			st.Boot = serve.Boot{ID: id, Up: up + d.Sub(a.now())}
 		}
 	}
-	_ = a.autoSave(func(s *autoStateDisk) { s.LockDeadline, s.LockLease, s.LeaderTimeline = st, lease, tl })
+	a.autoNote(func(s *autoStateDisk) { s.LockDeadline, s.LockLease, s.LeaderTimeline = st, lease, tl })
 }
 
 // fenceRestoreDeadline takes a lock deadline an earlier process persisted,
@@ -692,9 +692,11 @@ func (a *Agent) fenceKill(ctx context.Context, id string, d fenceDecision, state
 	a.am.mu.Lock()
 	a.am.fenceRestartPending = true
 	a.am.mu.Unlock()
-	if err := a.autoSave(func(s *autoStateDisk) { s.PostgresRestartPending = true }); err != nil {
-		a.log.Error("could not record the pending restart of Postgres; it is started again in this process", "error", err)
-	}
+	// The record is handed to the state file's writer and the kill does not
+	// wait for it (G1): a disk that does not take writes must not hold the
+	// kill back. A crash before the record is on disk leaves the container
+	// stopped, and nothing starts it again (docs/failure-modes.md).
+	a.autoNote(func(s *autoStateDisk) { s.PostgresRestartPending = true })
 	killErr := a.eng.Kill(ctx, id)
 	down, answered := false, false
 	for deadline := time.Now().Add(5 * time.Second); ; {
@@ -769,7 +771,7 @@ func (a *Agent) fenceRestart(ctx context.Context, id string) {
 		a.am.mu.Lock()
 		a.am.fenceRestartPending = false
 		a.am.mu.Unlock()
-		_ = a.autoSave(func(s *autoStateDisk) { s.PostgresRestartPending, s.PostgresHeldDown = false, true })
+		a.autoNote(func(s *autoStateDisk) { s.PostgresRestartPending, s.PostgresHeldDown = false, true })
 		return
 	}
 	if err := a.eng.Start(ctx, id); err != nil {
@@ -780,9 +782,7 @@ func (a *Agent) fenceRestart(ctx context.Context, id string) {
 	a.am.mu.Lock()
 	a.am.fenceRestartPending = false
 	a.am.mu.Unlock()
-	if err := a.autoSave(func(s *autoStateDisk) { s.PostgresRestartPending = false }); err != nil {
-		a.log.Warn("could not clear the pending restart of Postgres", "error", err)
-	}
+	a.autoNote(func(s *autoStateDisk) { s.PostgresRestartPending = false })
 }
 
 // autoFenceRestartPending finishes a restart that a kill left pending, also
@@ -792,7 +792,11 @@ func (a *Agent) autoFenceRestartPending(ctx context.Context) {
 	am.mu.Lock()
 	pending := am.disk.PostgresRestartPending || am.fenceRestartPending
 	am.mu.Unlock()
-	if !pending || a.storeLostWhy() != "" || a.lapseHolds() || a.diskHoldHolds() {
+	if !pending {
+		a.postgresStoppedNote(ctx)
+		return
+	}
+	if a.storeLostWhy() != "" || a.lapseHolds() || a.diskHoldHolds() {
 		return
 	}
 	am.fenceMu.Lock()
@@ -807,10 +811,54 @@ func (a *Agent) autoFenceRestartPending(ctx context.Context) {
 		am.mu.Lock()
 		am.fenceRestartPending = false
 		am.mu.Unlock()
-		_ = a.autoSave(func(s *autoStateDisk) { s.PostgresRestartPending = false })
+		a.autoNote(func(s *autoStateDisk) { s.PostgresRestartPending = false })
 		return
 	}
 	a.fenceRestart(fctx, ct.ID)
+}
+
+// postgresStoppedEvery is how often postgresStoppedNote looks.
+const postgresStoppedEvery = 30 * time.Second
+
+// postgresStoppedNote says what to do about a Postgres container that is
+// stopped while nothing in the state file says that synha stopped it or
+// keeps it stopped: no restart pending, not held down for a lost store, a
+// full data volume or a lapse. The watchdog's kill leaves exactly this when
+// the agent or the host went down before the kill's record reached the
+// state file (D41); so does an operator's stop or kill. The engine cannot
+// tell these apart (exit code 137 is any SIGKILL, also a stop past its
+// grace period, and the engine records no reason), and starting the
+// container under an operator in the middle of a runbook step could undo
+// it, so synha does not start it: status says how to.
+func (a *Agent) postgresStoppedNote(ctx context.Context) {
+	am := a.am
+	now := a.now()
+	am.mu.Lock()
+	held := am.disk.PostgresHeldDown
+	due := !now.Before(am.pgStoppedNext)
+	if due {
+		am.pgStoppedNext = now.Add(postgresStoppedEvery)
+	}
+	am.mu.Unlock()
+	if !due {
+		return
+	}
+	if held || a.storeLostWhy() != "" || a.lapseHolds() || a.diskHoldHolds() {
+		a.warn.clear(wPostgresStopped)
+		return
+	}
+	fctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ct, err := a.eng.Find(fctx, a.postgresRef)
+	if err != nil || ct.Running || ct.Status == "created" {
+		a.warn.clear(wPostgresStopped)
+		return
+	}
+	a.warn.set(wPostgresStopped, fmt.Sprintf("the Postgres container is stopped (%s, exit code %d) and synha's state file "+
+		"does not say that synha stopped it, so synha does not start it. If the watchdog killed it just before the agent "+
+		"or this host went down (exit code 137 is a kill), or a stop of yours is over, start it with `compose start "+
+		"postgres` in deploy/compose/auto on this node: Patroni then decides its role. Until then this node has no "+
+		"database and does not serve", ct.Status, ct.ExitCode))
 }
 
 // fenceGuardOnce is the watchdog's guard, a goroutine of its own: when the

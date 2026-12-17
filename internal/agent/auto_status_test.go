@@ -194,6 +194,7 @@ func newTestWitness(t *testing.T, aw *autoWorld) *Agent {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { a.autoStateClose(false) })
 	if err := a.AutoOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -231,6 +232,7 @@ func TestWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { w.autoStateClose(false) })
 	for i := 0; i < 3; i++ {
 		if err := w.AutoOnce(ctx); err != nil {
 			t.Fatal(err)
@@ -404,6 +406,7 @@ func TestWitnessRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { w.autoStateClose(false) })
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- w.Run(runCtx) }()

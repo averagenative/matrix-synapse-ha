@@ -35,9 +35,19 @@ const (
 	// wLeaseFile: the serving lease file is slow to write or cannot be
 	// written; wLeaseWatcher: the Synapse container has no lease watcher
 	// (D39).
-	wLeaseFile       = "synapse.lease_file"
-	wLeaseWatcher    = "synapse.lease_watcher"
-	wPostgres        = "postgres"
+	wLeaseFile    = "synapse.lease_file"
+	wLeaseWatcher = "synapse.lease_watcher"
+	// wReceive: a start could not make sure that no file push from the
+	// other node runs into this node; wReceiveOpen: the marker that lets the
+	// other node push could not be written; wReceiveFound: the marker was
+	// found, and removed, while the node may run Synapse (D40).
+	wReceive      = "sync.receive"
+	wReceiveOpen  = "sync.receive.open"
+	wReceiveFound = "sync.receive.found"
+	wPostgres     = "postgres"
+	// wPostgresStopped: the Postgres container is stopped and nothing on
+	// record says synha stopped it (postgresStoppedNote).
+	wPostgresStopped = "postgres.stopped"
 	wPGMisconfigured = "postgres.misconfigured"
 	wAnomaly         = "postgres.anomaly"
 	wReplication     = "replication"

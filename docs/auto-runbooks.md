@@ -1363,6 +1363,21 @@ in the old container: a node whose container was not recreated cannot take
 over. So do both data nodes in one sitting: the standby, then `../synha
 switchover`, then the old leader (now the standby).
 
+When you upgrade to the release in which a node takes file pushes only while
+it is a standby (design D40), rebuild the sync sidecar's image on each data
+node and recreate the sidecar after the node's agent:
+
+```sh
+engine build -t localhost/synha-sync-sshd:latest ../../images/sync-sshd
+compose up -d --force-recreate sync-sshd
+```
+
+The new sidecar refuses every push until its node's agent has written the
+marker that allows them (`/etc/synha-sshd/receive`), so recreate it after the
+agent, not before. Until both run the new release, the leader's sync cycles to
+that node fail, and the leader's `status` shows why: `refusing to write: this
+node does not take pushes`. The old sidecar with the new agent syncs as before.
+
 ### Steps: Postgres minor version and Patroni
 
 1. Rebuild the Patroni image with the new base image on both data nodes:

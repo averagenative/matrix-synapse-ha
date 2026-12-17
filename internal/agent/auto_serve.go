@@ -301,18 +301,32 @@ func (a *Agent) serveRun(ctx context.Context, acts []serve.Action) {
 	}
 	for round := 0; len(acts) > 0 && round < serveRounds; round++ {
 		var next []serve.Action
-		persisted := true
 		for _, act := range acts {
 			switch x := act.(type) {
 			case serve.Persist:
-				persisted = a.servePersist() == nil
+				// Handed to the state file's writer; what depends on it
+				// waits for it below, the guards never do (G1).
+				a.serveNote()
 			case serve.Claim:
+				// The claim's epoch (Highest) goes on disk before the claim,
+				// as before D41, when this wrote the file itself here, but
+				// waiting at most autoSaveWait. A write that fails or does
+				// not return in time does not stop the claim (D23, a loud
+				// warning; the model sends it after a failed Persist too,
+				// fPersistFail): after a restart the record it wrote is
+				// another process's, so the node claims above it and waits
+				// a full W (scenarioRestartDuringTheWait).
+				if err := a.servePersist(); err != nil {
+					a.log.Warn("the claim's epoch is not on disk before the claim; claiming anyway (D23)",
+						"epoch", x.Record.Epoch, "error", err)
+				}
 				next = append(next, write(x.Op, x.Record, x.Rev, true)...)
 			case serve.Release:
-				// The give-up is on disk before the release (rule 4): it was
-				// written in an earlier step, and is written again here when
-				// that write failed (a no-op when the file is current).
-				if persisted && a.servePersist() == nil {
+				// The give-up is on disk before the release (rule 4): this
+				// waits, at most autoSaveWait, until the file holds the
+				// current state, and writes it again when an earlier write
+				// failed.
+				if a.servePersist() == nil {
 					next = append(next, write(x.Op, x.Record, x.Rev, false)...)
 				} else {
 					next = append(next, a.serveApply(serve.Wrote{Op: x.Op, Result: serve.NotSent})...)
@@ -358,7 +372,7 @@ func (a *Agent) serveRun(ctx context.Context, acts []serve.Action) {
 			a.serveApply(a.serveDeleteToken(x.Gen))
 		}
 	}
-	_ = a.servePersist()
+	a.serveNote()
 }
 
 // serveDeleteToken deletes the start token and tells the machine how it went.
@@ -376,6 +390,12 @@ func (a *Agent) serveDeleteToken(gen uint64) serve.TokenDeleted {
 // servePersist writes the machine's current disk state.
 func (a *Agent) servePersist() error {
 	return a.autoSave(func(s *autoStateDisk) { s.Serve = a.serveState().Disk() })
+}
+
+// serveNote hands the machine's current disk state to the state file's
+// writer, without waiting.
+func (a *Agent) serveNote() {
+	a.autoNote(func(s *autoStateDisk) { s.Serve = a.serveState().Disk() })
 }
 
 func (a *Agent) etcdClient() EtcdClient {
@@ -517,6 +537,7 @@ func (a *Agent) serveSynapse(ctx context.Context) (synapse.Status, error) {
 		a.autoWithdraw(ctx)
 		a.warn.clear(wSequences)
 	}
+	recvGen := a.receiveGen()
 	gctx, cancel := context.WithTimeout(ctx, a.gateBudget())
 	gst, gerr := a.gate.Reconcile(gctx, cond)
 	cancel()
@@ -528,6 +549,12 @@ func (a *Agent) serveSynapse(ctx context.Context) (synapse.Status, error) {
 		a.serveStep(ctx, serve.Synapse{Running: gst.Running, Seq: seq})
 	}
 	a.synapseWarnings(gst, gerr)
+	// D40: a node that may not serve and whose Synapse is known stopped
+	// takes the other node's pushes; the start guard closes them again.
+	a.am.mu.Lock()
+	seen := a.am.disk.Seen
+	a.am.mu.Unlock()
+	a.receiveSet(recvGen, !may && gerr == nil && !gst.Running, seen)
 	return gst, gerr
 }
 
@@ -560,6 +587,19 @@ func (a *Agent) autoStartGuard(ctx context.Context) (context.Context, func(error
 	if err := a.logSequences(ctx); err != nil {
 		return nil, nil, err
 	}
+	// D40: no push from the other node writes into this node once its
+	// Synapse starts. Before the answers are made fresh: the wait for a push
+	// to stop can take a second or two.
+	endRecv, err := a.receiveClose()
+	if err != nil {
+		return nil, nil, err
+	}
+	granted := false
+	defer func() {
+		if !granted {
+			endRecv()
+		}
+	}()
 	a.refreshStartAnswers(ctx)
 	var allow *serve.AllowStart
 	for _, act := range a.serveApply(serve.StartRequest{}) {
@@ -595,6 +635,7 @@ func (a *Agent) autoStartGuard(ctx context.Context) (context.Context, func(error
 	a.am.startCancel = cancel
 	a.am.mu.Unlock()
 	var once sync.Once
+	granted = true
 	return sctx, func(err error) {
 		once.Do(func() {
 			cancel()
@@ -602,6 +643,7 @@ func (a *Agent) autoStartGuard(ctx context.Context) (context.Context, func(error
 			a.am.startCancel = nil
 			a.am.mu.Unlock()
 			a.serveStep(context.WithoutCancel(ctx), serve.StartResult{Op: allow.Op, Started: err == nil})
+			endRecv()
 		})
 	}, nil
 }

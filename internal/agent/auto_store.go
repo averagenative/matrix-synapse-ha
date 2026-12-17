@@ -127,9 +127,9 @@ func (a *Agent) storeIdentity(sv *storeView, h etcdgw.Header) {
 	am.mu.Unlock()
 	id := strconv.FormatUint(h.ClusterID, 10)
 	if acc == "" {
-		if err := a.autoSave(func(s *autoStateDisk) { s.EtcdCluster = id }); err == nil {
-			a.log.Info("confirmed the coordination store", "etcd_cluster_id", id)
-		}
+		// Not waited for (G5): the read returns without the disk.
+		a.autoNote(func(s *autoStateDisk) { s.EtcdCluster = id })
+		a.log.Info("confirmed the coordination store", "etcd_cluster_id", id)
 	} else if acc != id {
 		// SetCluster keeps other clusters' answers out; this is a safety net.
 		a.storeLost(fmt.Sprintf("etcd answers as cluster %s, not %s, the cluster this node confirmed", id, acc))
@@ -159,7 +159,7 @@ func (a *Agent) storeIdentity(sv *storeView, h etcdgw.Header) {
 			am.seenRevAt = ended
 		}
 		am.mu.Unlock()
-		_ = a.autoSave(func(s *autoStateDisk) { s.SeenRev = max(s.SeenRev, sv.recRev) })
+		a.autoNote(func(s *autoStateDisk) { s.SeenRev = max(s.SeenRev, sv.recRev) })
 	}
 }
 
@@ -252,7 +252,7 @@ func (a *Agent) holdPostgresDown(ctx context.Context, from string) {
 	}
 	a.log.Error("STOPPING POSTGRES: the coordination store is lost, and a running Patroni would promote this node in the empty "+
 		"store; the container is kept stopped until the new store is acknowledged", "by", from)
-	_ = a.autoSave(func(s *autoStateDisk) { s.PostgresHeldDown, s.PostgresRestartPending = true, false })
+	a.autoNote(func(s *autoStateDisk) { s.PostgresHeldDown, s.PostgresRestartPending = true, false })
 	if err := a.stopContainer(fctx, ct.ID, postgresLostStop); err != nil {
 		a.log.Error("could not stop the Postgres container although the coordination store is lost; trying again", "error", err)
 		a.warn.set(wAutoFence, "the Postgres container could not be stopped although the coordination store is lost: "+err.Error())

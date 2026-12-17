@@ -183,7 +183,11 @@ After a reboot, check with `./synha status`.
   `migrate_config` need no token: Synapse's image only writes configuration in
   those modes. In manual mode the gate is recommended, not required: `status`
   warns when the Synapse container does not have it, and a container without
-  it keeps working. Automatic mode requires it.
+  it keeps working. Automatic mode requires it, and its compose file also
+  makes the gate Synapse's lease watcher (design D39: it stays the main
+  process and stops Synapse when the serving lease ends). Manual mode has no
+  serving lease, so this file does not set `SYNHA_SERVE_LEASE`, and the gate
+  hands the container over to Synapse once it has started it.
 - podman-compose labels every container with
   `PODMAN_SYSTEMD_UNIT=podman-compose@<project>.service`, the unit of its
   optional systemd integration. Do not register (`podman-compose systemd -a

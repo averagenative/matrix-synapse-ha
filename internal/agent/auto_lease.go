@@ -122,11 +122,19 @@ func (a *Agent) leaseGuardOnce(ctx context.Context) time.Duration {
 	am.guardTry = wall
 	am.mu.Unlock()
 	why := s.WhyNot(now)
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.stopBudget()+15*time.Second)
+	// D39: out of the traffic first, without the engine; a start granted
+	// meanwhile is announced again by the tick.
+	a.withdrawAsync(ctx)
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.guardWaitFor())
 	defer cancel()
 	ct, err := a.eng.Find(sctx, a.synapseRef)
 	if err != nil {
-		a.log.Error("Synapse must not run, but its container cannot be found; trying again", "reason", why, "error", err)
+		a.log.Error("Synapse must not run, but its container cannot be looked up; trying again", "reason", why, "error", err)
+		if !errNotFound(err) {
+			a.warn.set(wAutoLease, "Synapse must not run here ("+why+"), but the container engine did not answer the lookup of "+
+				"its container ("+err.Error()+"), so whether it runs is not known; its lease watcher stops it when the serving "+
+				"lease ends (D39), and synha keeps trying")
+		}
 		return guardPoll
 	}
 	// Asked again after the engine's answer: a start granted meanwhile (a new
@@ -146,13 +154,21 @@ func (a *Agent) leaseGuardOnce(ctx context.Context) time.Duration {
 	} else {
 		a.log.Debug("stopping Synapse although it is not running: a start may still be carried out", "reason", why)
 	}
-	a.withdrawAsync(ctx)
 	// A start granted meanwhile (a new lease) is not killed: the stop's
 	// kill fallback asks the machine again first (m4).
 	stillDue := func() bool { return a.serveState().NeedStop(a.serveClock()) }
 	if err := a.stopContainerIf(sctx, ct.ID, a.cfg.Synapse.StopTimeout, stillDue); err != nil {
-		a.log.Error("could not stop Synapse; trying again", "error", err)
-		a.warn.set(wAutoLease, "Synapse could not be stopped although it must not run here: "+err.Error())
+		var running *stillRunningError
+		if errors.As(err, &running) {
+			a.log.Error("could not stop Synapse; trying again", "error", err)
+			a.warn.set(wAutoLease, "Synapse could not be stopped although it must not run here: "+err.Error())
+		} else {
+			// The engine did not say: Synapse may well be down already.
+			a.log.Error("the container engine did not answer the stop of Synapse; trying again", "error", err)
+			a.warn.set(wAutoLease, "Synapse must not run here ("+why+"), but the container engine did not answer its stop ("+
+				err.Error()+"), so whether it is stopped is not known; its lease watcher stops it when the serving lease "+
+				"ends (D39), and synha keeps trying")
+		}
 		return guardPoll
 	}
 	if ct.Running {
@@ -188,6 +204,10 @@ func (a *Agent) stopContainer(ctx context.Context, id string, timeout time.Durat
 
 // stopContainerIf is stopContainer whose kill fallback happens only while
 // due (nil: always) still says so.
+//
+// It returns a *stillRunningError only when the engine answered that the
+// container still runs after the stop and the kill; any other error means
+// the engine did not answer, and the container may be down or not.
 func (a *Agent) stopContainerIf(ctx context.Context, id string, timeout time.Duration, due func() bool) error {
 	stopErr := a.eng.Stop(ctx, id, timeout)
 	if ct, err := a.eng.Inspect(ctx, id); err == nil && !ct.Running {
@@ -207,7 +227,10 @@ func (a *Agent) stopContainerIf(ctx context.Context, id string, timeout time.Dur
 			return nil
 		}
 		if !time.Now().Before(deadline) || ctx.Err() != nil {
-			return fmt.Errorf("still running after stop and kill: %w", errors.Join(stopErr, killErr, err))
+			if err == nil {
+				return &stillRunningError{err: errors.Join(stopErr, killErr)}
+			}
+			return fmt.Errorf("no answer from the container engine after the stop and the kill: %w", errors.Join(stopErr, killErr, err))
 		}
 		select {
 		case <-ctx.Done():
@@ -216,7 +239,29 @@ func (a *Agent) stopContainerIf(ctx context.Context, id string, timeout time.Dur
 	}
 }
 
+// guardWaitFor is how long the guard waits for the engine in one look: the
+// stop with its kill, and 15 s more.
+func (a *Agent) guardWaitFor() time.Duration {
+	if a.guardWait > 0 {
+		return a.guardWait
+	}
+	return a.stopBudget() + 15*time.Second
+}
+
 func errNotFound(err error) bool { return err != nil && errors.Is(err, engine.ErrNotFound) }
+
+// stillRunningError: the engine answered that the container still runs
+// after a stop and a kill.
+type stillRunningError struct{ err error }
+
+func (e *stillRunningError) Error() string {
+	if e.err == nil {
+		return "still running after stop and kill"
+	}
+	return "still running after stop and kill: " + e.err.Error()
+}
+
+func (e *stillRunningError) Unwrap() error { return e.err }
 
 // waitWarning shows the claim's wait in status.
 func (a *Agent) waitWarning(left time.Duration) {

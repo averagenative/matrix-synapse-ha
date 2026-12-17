@@ -116,6 +116,9 @@ type Agent struct {
 	synapseRef  engine.Ref
 	postgresRef engine.Ref
 	warn        *warnings
+	// guardWait, when set (tests), is how long the lease guard waits for
+	// the engine in one look; guardWaitFor otherwise.
+	guardWait time.Duration
 	// am is automatic mode's state; nil in manual mode.
 	am *autoMode
 
@@ -229,7 +232,11 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Agent, erro
 	if err != nil {
 		return nil, err
 	}
-	gate := synapse.NewGate(eng, synapse.HTTPHealth{URL: cfg.Synapse.HealthURL}, synapse.Options{
+	// The agent and the gate see the engine through a watch that reports
+	// one that does not answer (D39). Postgres keeps the engine itself: its
+	// sessions stream, and its queries are not lifecycle calls.
+	weng := newEngineWatch(nil).wrap(eng)
+	gate := synapse.NewGate(weng, synapse.HTTPHealth{URL: cfg.Synapse.HealthURL}, synapse.Options{
 		Ref:            ref(cfg.Synapse.ContainerRef),
 		StopTimeout:    cfg.Synapse.StopTimeout,
 		HealthInterval: cfg.Synapse.HealthInterval,
@@ -276,7 +283,7 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Agent, erro
 		Logger:      log,
 		LoadAuto:    loadAuto,
 		Leadership:  leadership.NewManual(leadership.NewStore(stateDir), cfg.NodeID),
-		Engine:      eng,
+		Engine:      weng,
 		Gate:        gate,
 		Postgres:    newPG(pw),
 		NewPostgres: newPG,
@@ -385,6 +392,20 @@ func NewWithDeps(d Deps) (*Agent, error) {
 		pg:          d.Postgres,
 		am:          am,
 	}
+	// D39: a container engine that does not answer is shown in status.
+	if d.Engine != nil {
+		we, ok := d.Engine.(*watchedEngine)
+		if !ok {
+			we = newEngineWatch(now).wrap(d.Engine)
+		}
+		a.eng = we
+		we.w.setReport(func(msg string) { a.warn.set(wEngine, msg) })
+	}
+	if ms, ok := d.Traffic.(interface{ SetMayServe(func() bool) }); ok && am != nil && !am.witness {
+		// D39: /leader answers 200 only while the serving lease lets
+		// Synapse run, whatever the tick and the guard are waiting for.
+		ms.SetMayServe(func() bool { return a.serveState().MayRun(a.queryClock()) })
+	}
 	a.warn.set(wLinger, d.LingerWarning)
 	if (am == nil || !am.witness) && config.IsWildcardHost(d.Config.Listen.Peer) && d.Config.Listen.Advertise == "" {
 		a.warn.set(wAdvertise, fmt.Sprintf("listen.peer %s binds every interface and listen.advertise is not set, "+
@@ -405,6 +426,9 @@ func NewWithDeps(d Deps) (*Agent, error) {
 	a.peerLoadErr = err
 	a.mu.Unlock()
 	a.setCluster(tok, info)
+	if am != nil && !am.witness && d.Config.Synapse.LeaseDir != "" {
+		am.leaseW = newLeaseWriter(d.Config.Synapse.LeaseDir, func(msg string) { a.warn.set(wLeaseFile, msg) })
+	}
 	if am != nil {
 		a.autoStart()
 	} else if a.lead.Current().Role != leadership.RoleUninitialized {

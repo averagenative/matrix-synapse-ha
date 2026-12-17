@@ -183,6 +183,9 @@ type autoMode struct {
 	// sm is the serving machine (internal/serve, D32): the one record of
 	// whether this node may run Synapse. Stepped under mu only.
 	sm serve.State
+	// leaseW writes the lease sm grants to Synapse's lease watcher (D39);
+	// nil on a witness.
+	leaseW *leaseWriter
 	// rec mirrors the machine's newest read of the leader record with its
 	// exact value, and wcmp is the value the write in flight compares (D34,
 	// auto_serve.go). Changed under mu only, with sm.

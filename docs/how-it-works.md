@@ -60,6 +60,15 @@ existing container through the engine API. It does not create the container
 or edit your Compose file. If you stop the agent, it leaves every container as
 it is.
 
+When the engine does not answer (a call has waited 5 seconds or longer, or
+ended without an answer), `synha status` shows the warning
+`engine.unresponsive` until a later call is answered. The agent cannot start
+or stop containers meanwhile; see
+[The container engine does not answer](runbooks.md#the-container-engine-does-not-answer).
+In automatic mode Synapse's start gate also watches the serving lease and
+stops Synapse when it ends, without the engine (see the automatic-mode
+[node stack README](../deploy/compose/auto/README.md)).
+
 ### Each tick
 
 The agent runs a check every 2 seconds, and again on every change of role. It

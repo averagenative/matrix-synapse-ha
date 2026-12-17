@@ -199,13 +199,22 @@ func startGateMessage(problem string, required bool) string {
 
 // LocalSynapseStartGate inspects the local Synapse container for `auto init`,
 // `auto join` and `auto check`: problem is "" when it runs synha's start gate
-// with the token directory mounted read-only.
-func LocalSynapseStartGate(ctx context.Context, eng engine.Engine, ref engine.Ref, dir string) (string, error) {
+// with the token directory mounted read-only (D33) and, when leaseDir is
+// set, the gate watches the serving lease in leaseDir (D39).
+func LocalSynapseStartGate(ctx context.Context, eng engine.Engine, ref engine.Ref, dir, leaseDir string) (string, error) {
 	ct, err := eng.Find(ctx, ref)
 	if err != nil {
 		return "", err
 	}
-	return startGateProblem(ct, dir), nil
+	if p := startGateProblem(ct, dir); p != "" {
+		return p, nil
+	}
+	if leaseDir != "" {
+		if p := leaseWatcherProblem(ct, leaseDir); p != "" {
+			return "its start gate does not watch the serving lease: " + p, nil
+		}
+	}
+	return "", nil
 }
 
 // --- manual mode -----------------------------------------------------------------

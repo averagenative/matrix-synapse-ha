@@ -236,9 +236,13 @@ func (n *node) prepareAuto() {
 		t.Fatal(err)
 	}
 	e := n.e
+	socket := n.h.socket
+	if n.engineProxy != nil {
+		socket = n.engineProxy.path
+	}
 	vars := []string{
 		"PRIVATE_ADDR=" + n.privateAddr,
-		"ENGINE_SOCKET=" + n.h.socket,
+		"ENGINE_SOCKET=" + socket,
 		"CONTAINER_PREFIX=" + n.prefix,
 		"SYNHA_CONFIG_DIR=" + filepath.Join(n.dir, "config"),
 		fmt.Sprintf("API_PORT=%d", n.portAPI),

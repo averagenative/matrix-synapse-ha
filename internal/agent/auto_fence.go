@@ -696,13 +696,14 @@ func (a *Agent) fenceKill(ctx context.Context, id string, d fenceDecision, state
 		a.log.Error("could not record the pending restart of Postgres; it is started again in this process", "error", err)
 	}
 	killErr := a.eng.Kill(ctx, id)
-	down := false
+	down, answered := false, false
 	for deadline := time.Now().Add(5 * time.Second); ; {
 		ct, err := a.eng.Inspect(ctx, id)
 		if (err == nil && !ct.Running) || errNotFound(err) {
 			down = true
 			break
 		}
+		answered = err == nil
 		if !time.Now().Before(deadline) || ctx.Err() != nil {
 			break
 		}
@@ -726,9 +727,17 @@ func (a *Agent) fenceKill(ctx context.Context, id string, d fenceDecision, state
 	}
 	am.mu.Unlock()
 	if !down {
-		a.log.Error("FENCING POSTGRES FAILED: the Postgres container is still running after the kill", "error", killErr)
-		a.warn.set(wAutoFence, fmt.Sprintf("the Postgres container could not be killed (%v) although %s; "+
-			"stop it by hand if this node's Postgres is still a primary", killErr, why))
+		if answered {
+			a.log.Error("FENCING POSTGRES FAILED: the Postgres container is still running after the kill", "error", killErr)
+			a.warn.set(wAutoFence, fmt.Sprintf("the Postgres container could not be killed (%v) although %s; "+
+				"stop it by hand if this node's Postgres is still a primary", killErr, why))
+		} else {
+			// D39: the engine did not say; Postgres may be down already.
+			a.log.Error("FENCING POSTGRES FAILED: the container engine did not answer the kill", "error", killErr)
+			a.warn.set(wAutoFence, fmt.Sprintf("the Postgres container was to be killed because %s, but the container engine "+
+				"did not answer (%v), so whether it is down is not known; synha tries again. Stop it by hand if the engine "+
+				"stays unanswering and this node's Postgres is still a primary", why, killErr))
+		}
 		return
 	}
 	if a.lapseHolds() {

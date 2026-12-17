@@ -566,6 +566,13 @@ func TestComposeFilesMatchLayout(t *testing.T) {
 		"${ETCD_PEER_PORT:-" + strconv.Itoa(cfg.Auto.Etcd.PeerPort) + "}":            true,
 		"${PATRONI_REST_PORT:-" + strconv.Itoa(cfg.Auto.Patroni.RESTPort) + "}:8008": true,
 		":/etc/synha:z": true,
+		// Synapse's lease watcher (D39): the agent writes synapse.lease_dir,
+		// Synapse mounts it read-only and names the file, on a tmpfs.
+		"synha-lease:" + cfg.Synapse.LeaseDir + "\n":            true,
+		"synha-lease:" + cfg.Synapse.LeaseDir + ":ro,z":         true,
+		"SYNHA_SERVE_LEASE: " + cfg.Synapse.LeaseDir + "/lease": true,
+		"init: false": true,
+		"synha-lease:\n    driver_opts:\n      type: tmpfs\n      device: tmpfs": true,
 	} {
 		if ok && !strings.Contains(data, want) {
 			t.Errorf("the data node compose file lacks %s", want)

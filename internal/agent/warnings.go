@@ -31,7 +31,12 @@ const (
 	wStartTokenDel = "synapse.start_token_delete"
 	// wSequences: Synapse's sequences could not be written to the WAL
 	// before a start (D38).
-	wSequences       = "synapse.sequences"
+	wSequences = "synapse.sequences"
+	// wLeaseFile: the serving lease file is slow to write or cannot be
+	// written; wLeaseWatcher: the Synapse container has no lease watcher
+	// (D39).
+	wLeaseFile       = "synapse.lease_file"
+	wLeaseWatcher    = "synapse.lease_watcher"
 	wPostgres        = "postgres"
 	wPGMisconfigured = "postgres.misconfigured"
 	wAnomaly         = "postgres.anomaly"
@@ -39,10 +44,12 @@ const (
 	wSlot            = "replication.slot"
 	wSync            = "sync"
 	wLinger          = "engine.linger"
-	wPeer            = "peer"
-	wPeerVersion     = "peer.version"
-	wTraffic         = "traffic"
-	wAdvertise       = "listen.advertise"
+	// wEngine: the container engine does not answer (D39).
+	wEngine      = "engine.unresponsive"
+	wPeer        = "peer"
+	wPeerVersion = "peer.version"
+	wTraffic     = "traffic"
+	wAdvertise   = "listen.advertise"
 
 	// Automatic and witness modes.
 	wAutoMaterial  = "auto.material"

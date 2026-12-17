@@ -333,6 +333,7 @@ func (w *world) addNode(id string, o nodeOpts) *node {
 	cfg.Postgres.AdvertiseAddress = "pg-" + id + ":5432"
 	cfg.Sync.AdvertiseAddress = "sync-" + id + ":2222"
 	cfg.Synapse.StartTokenDir = filepath.Join(dir, "synapse-start")
+	cfg.Synapse.LeaseDir = filepath.Join(dir, "synha-lease")
 	cfg.Fencing.PollInterval = 5 * time.Second
 	if o.configure != nil {
 		o.configure(&cfg)
@@ -564,11 +565,27 @@ type recEngine struct {
 	// onFind, when set, runs at the start of every Find with the name looked
 	// for: something that happens while a caller looks.
 	onFind atomic.Pointer[func(name string)]
+	// hang holds the verbs ("find", "inspect", "stop", "kill") whose calls
+	// block until their context ends, as an engine that does not answer
+	// (D39); "stop-done" carries the stop out first and then blocks.
+	hang sync.Map
+}
+
+// hangs blocks until ctx ends when verb hangs, and returns ctx's error.
+func (e *recEngine) hangs(ctx context.Context, verb string) error {
+	if _, ok := e.hang.Load(verb); !ok {
+		return nil
+	}
+	<-ctx.Done()
+	return fmt.Errorf("engine: %s: %w", verb, ctx.Err())
 }
 
 func (e *recEngine) Find(ctx context.Context, ref engine.Ref) (engine.Container, error) {
 	if h := e.onFind.Load(); h != nil {
 		(*h)(ref.Name)
+	}
+	if err := e.hangs(ctx, "find"); err != nil {
+		return engine.Container{}, err
 	}
 	if err := e.n.w.fault(e.n.id, "engine.find"); err != nil {
 		return engine.Container{}, err
@@ -577,6 +594,9 @@ func (e *recEngine) Find(ctx context.Context, ref engine.Ref) (engine.Container,
 }
 
 func (e *recEngine) Inspect(ctx context.Context, id string) (engine.Container, error) {
+	if err := e.hangs(ctx, "inspect"); err != nil {
+		return engine.Container{}, err
+	}
 	if e.n.w.crashedNode(e.n.id) {
 		return engine.Container{}, errCrashed
 	}
@@ -588,10 +608,21 @@ func (e *recEngine) Start(ctx context.Context, id string) error {
 }
 
 func (e *recEngine) Stop(ctx context.Context, id string, d time.Duration) error {
-	return e.lifecycle(id, "stop", func() error { return e.Fake.Stop(ctx, id, d) })
+	if err := e.hangs(ctx, "stop"); err != nil {
+		return err
+	}
+	return e.lifecycle(id, "stop", func() error {
+		if err := e.Fake.Stop(ctx, id, d); err != nil {
+			return err
+		}
+		return e.hangs(ctx, "stop-done")
+	})
 }
 
 func (e *recEngine) Kill(ctx context.Context, id string) error {
+	if err := e.hangs(ctx, "kill"); err != nil {
+		return err
+	}
 	return e.lifecycle(id, "kill", func() error { return e.Fake.Kill(ctx, id) })
 }
 

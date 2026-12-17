@@ -140,6 +140,12 @@ type Synapse struct {
 	// (deploy/compose/synapse-start.sh) starts Synapse only with a valid
 	// token.
 	StartTokenDir string `yaml:"start_token_dir"`
+	// LeaseDir is the directory where the agent writes Synapse's serving
+	// lease in automatic mode (design D39), as the agent sees it. The
+	// Synapse container mounts the same directory, read-only, at the same
+	// path, and its start gate stops Synapse when the lease in the file
+	// lease ends. A tmpfs: see deploy/compose/auto/compose.yaml.
+	LeaseDir string `yaml:"lease_dir"`
 }
 
 // Postgres configures access to the local Postgres container.
@@ -252,6 +258,7 @@ func Default() Config {
 			HealthFailures: 3,
 			StartupGrace:   2 * time.Minute,
 			StartTokenDir:  "/synha-start",
+			LeaseDir:       "/synha-lease",
 		},
 		Postgres: Postgres{
 			ContainerRef:            ContainerRef{Container: "synapse-postgres"},

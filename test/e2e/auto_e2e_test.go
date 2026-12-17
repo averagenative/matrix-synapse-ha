@@ -61,6 +61,7 @@ func TestE2EAutoFailover(t *testing.T) {
 		{"StreamPositionsAfterSwitchback", c.streamPositionsAfterSwitchback},
 		{"AgentBlip", c.agentBlip},
 		{"AgentRestartOnLeader", c.agentRestartOnLeader},
+		{"AgentUpgradeOnLeader", c.agentUpgradeOnLeader},
 		{"PatroniSwitchoverBehindOurBack", c.patroniSwitchoverBehindOurBack},
 		{"LeaderSiteLost", c.leaderSiteLost},
 		{"OldLeaderReturns", c.oldLeaderReturns},

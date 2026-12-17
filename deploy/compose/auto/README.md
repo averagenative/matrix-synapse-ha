@@ -524,6 +524,17 @@ same on the witness only if its `.env` already exists; it has no manual file.
   Synapse then needs its usual start time before it answers (about 15s in
   the test suite). Do it at a quiet moment, and before step 1 wait until the
   `Synapse` line of `../synha status` on L says `running, healthy`.
+
+  Steps 1 (on S) and 4 (on L, in its outage) recreate the Synapse container
+  once more, from this directory's `compose.yaml`. That adds the lease
+  watcher (design D39): the start gate stays the container's main process and
+  stops Synapse when the serving lease the agent renews ends, whatever the
+  container engine does. In automatic mode the agent starts no Synapse
+  container without it, and `auto check` fails a node in automatic mode whose
+  container lacks it (on L, still in manual mode, it only warns until step
+  4). A manual-mode agent writes no lease, so a container with the lease
+  watcher does not start in manual mode: "Going back" recreates it from
+  `../compose.yaml`.
 - If you run the boot helper, stop it on both data nodes for the migration,
   and start it again after step 6:
 
@@ -563,11 +574,14 @@ On S set `mode: auto` in `config.yaml`, then:
 
 ```sh
 ../synha auto init
+compose up --no-start --force-recreate synapse
 compose up -d --force-recreate synha
 compose up -d etcd
 ```
 
-Your cluster token and replication password are kept. S's Postgres keeps
+S's Synapse does not run (S is the standby); the second command recreates its
+container from this directory's file, with the lease watcher, without starting
+it. Your cluster token and replication password are kept. S's Postgres keeps
 running as it is, in the container the manual file created. `auto init`
 notices that this Postgres is a replica, says that this is the standby of a
 migration, and prints the join commands for L and the witness. Copy them; each
@@ -622,13 +636,16 @@ carries over into L's `patroni.yml`, prints them, and designates L in etcd,
 with L's system identifier, for one hour (`--for`). Go on at once.
 
 Set `mode: auto` in L's `config.yaml`. Stop the agent first, so that nothing
-restarts Synapse, then Synapse, then Postgres. Then replace the Postgres
-container with the Patroni one, and the agent with one in automatic mode:
+restarts Synapse, then Synapse, then Postgres. Then recreate the Synapse
+container from this directory's file (with the lease watcher, without starting
+it), replace the Postgres container with the Patroni one, and the agent with
+one in automatic mode:
 
 ```sh
 compose stop synha
 compose stop synapse
 compose stop postgres
+compose up --no-start --force-recreate synapse
 compose up -d --force-recreate postgres synha
 ```
 
@@ -654,12 +671,14 @@ repeat step 4:
 ```sh
 compose stop postgres
 compose -f ../compose.yaml up -d --force-recreate postgres
+compose -f ../compose.yaml up --no-start --force-recreate synapse
 # set mode: manual in config.yaml
 compose -f ../compose.yaml up -d --force-recreate synha
 ../synha status
 ```
 
-The manual agent starts Synapse again.
+The manual agent starts Synapse again, in a container from the manual file:
+one with the lease watcher would refuse to start without a lease.
 
 ### 5. S: convert the standby
 
@@ -708,10 +727,12 @@ engine rm -f synha-etcd
 engine volume rm synha_etcd-data
 ```
 
-On S set `mode: manual` in `config.yaml` and start its agent with the manual
-file again:
+On S set `mode: manual` in `config.yaml`, recreate its Synapse container from
+the manual file (step 1 recreated it with the lease watcher, which refuses to
+start in manual mode), and start its agent with the manual file again:
 
 ```sh
+compose -f ../compose.yaml up --no-start --force-recreate synapse
 compose -f ../compose.yaml up -d --force-recreate synha
 ```
 
@@ -777,10 +798,13 @@ data nodes if you use it. Then, in this order:
      -c "ALTER SYSTEM SET max_slot_wal_keep_size = '8GB'" -c "SELECT pg_reload_conf()"
    ```
 
-   Set `mode: manual` in L's `config.yaml` and start the agent with the
-   manual file:
+   Set `mode: manual` in L's `config.yaml`, recreate the Synapse container
+   from the manual file without starting it (the automatic-mode one has the
+   lease watcher, which refuses to start without a lease), and start the
+   agent with the manual file:
 
    ```sh
+   compose -f ../compose.yaml up --no-start --force-recreate synapse
    compose -f ../compose.yaml up -d --force-recreate synha
    ../synha status
    ```
@@ -798,11 +822,13 @@ data nodes if you use it. Then, in this order:
    Patroni's `pg_hba.conf` stays; it has the replication and client lines
    manual mode needs.
 
-5. On S, set `mode: manual` in `config.yaml`, start the agent with the manual
+5. On S, set `mode: manual` in `config.yaml`, recreate the Synapse container
+   from the manual file without starting it, start the agent with the manual
    file, create the manual Postgres container without starting it, and
    rebuild S from L:
 
    ```sh
+   compose -f ../compose.yaml up --no-start --force-recreate synapse
    compose -f ../compose.yaml up -d --force-recreate synha
    compose -f ../compose.yaml up --no-start --force-recreate postgres
    while ../synha status >/dev/null 2>&1; [ $? -eq 2 ]; do sleep 2; done
@@ -851,7 +877,9 @@ attempt (see "What each file holds"), and with the etcd volumes gone a sealed
 member refuses to start. So:
 
 1. On the witness: `compose up -d synha`.
-2. On S: set `mode: auto` in `config.yaml`, then `compose up -d --force-recreate synha`.
+2. On S: set `mode: auto` in `config.yaml`, then `compose up --no-start
+   --force-recreate synapse` (going back gave it the manual file's container)
+   and `compose up -d --force-recreate synha`.
 3. On all three nodes, with every etcd container removed, reset the etcd
    settings to a new etcd cluster (the cluster token is kept):
 
@@ -888,6 +916,27 @@ ends, whatever else is going on. An explicit "no" stops Synapse at once:
 Patroni says this node does not hold the lock, or etcd shows the lock or the
 record somewhere else. A Patroni that does not answer for a few seconds does
 not restart Synapse.
+
+**Synapse stops on its lease even when nothing else can stop it.** The agent
+writes the lease to the `synha-lease` volume, a tmpfs that Synapse mounts
+read-only, after every decision: until when Synapse may run, on the boot clock
+and on the wall clock, never later than the agent's own stop. Synapse's start
+gate (`synapse-start.sh`) stays the container's main process and watches that
+file every 0.25s: when the lease ends it sends Synapse SIGTERM, and
+`synapse.stop_timeout` later SIGKILL, 2s before the lease runs out. So Synapse
+stops in time when the container engine does not answer (a host whose disk
+stalls), when the agent is stopped or restarting, and when the agent's guard
+is held up (design D39). A file it cannot read changes nothing: the watcher
+keeps the last lease it read. The container exits with status 78 then, and
+its log says `synha-start: the serving lease ended`. When the agent stops
+Synapse itself (a switchover, a demotion), it marks the lease withdrawn, the
+watcher sends SIGTERM as well, and the log says `synha withdrew the serving
+lease`: exit status 78 is then the normal end of a planned stop. If the watcher itself
+dies, every process in the container dies with it: it is PID 1, which is why
+the Synapse service has `init: false`. The agent's `/leader` endpoint answers
+503 from the moment Synapse may not serve, without waiting for the engine, and
+`../synha status` shows `engine.unresponsive` while the engine does not
+answer.
 
 When leadership moves, the new leader's agent writes the record in one etcd
 transaction that also checks that Patroni's lock names it. If the old leader
@@ -1048,10 +1097,22 @@ Commands that help on a running cluster:
   fail, so that the leader stops Synapse although nothing else failed (see
   "Slow links").
 
-- Synapse's start gate (design D33) needs the host's `/proc/uptime` and boot
-  ID inside the Synapse container. Docker and Podman give a container the
-  host's; a runtime that virtualises them (lxcfs) makes the gate refuse every
-  start, so Synapse does not start on such a host.
+- Synapse's start gate (design D33) and its lease watcher (D39) need the
+  host's `/proc/uptime` and boot ID inside the Synapse container. Docker and
+  Podman give a container the host's; a runtime that virtualises them (lxcfs)
+  makes the gate refuse every start, so Synapse does not start on such a host.
+- The lease watcher must be the Synapse container's main process: an engine
+  whose default runs an init process in every container (`init = true` in
+  `containers.conf`, `"init": true` in Docker's `daemon.json`) must leave it
+  off for Synapse. Docker Compose honours the service's `init: false`;
+  podman-compose passes nothing for it, so with Podman's default on, the gate
+  refuses every start and says why.
+- With the container engine hung and Patroni stuck at the same time (it
+  neither renews its lock nor demotes), nothing stops the old primary: the
+  agent kills Postgres through the engine. Synapse is stopped by its lease
+  watcher, so nothing of synha writes there, but whatever else is connected
+  can. Patroni's watchdog (`auto.patroni.watchdog` with `/dev/watchdog`)
+  covers it; see the runbook "The container engine does not answer".
 - etcd has no role-based access control: any certificate the cluster CA
   issued, the witness's included, may read and write every key and change the
   membership. The witness holds no password and cannot enroll as a data node,

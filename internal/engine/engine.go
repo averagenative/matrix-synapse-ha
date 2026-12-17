@@ -58,6 +58,10 @@ type Container struct {
 	Entrypoint []string
 	Cmd        []string
 	Mounts     []Mount
+	// Env holds the container's environment variables whose names begin
+	// with SYNHA_, as NAME=value; the others (which can hold passwords) are
+	// not kept.
+	Env []string
 }
 
 // Mount is one mount of a container.

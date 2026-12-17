@@ -286,6 +286,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		snap        pgSnapshot
 		synFound    bool
 		synRunning  bool
+		synWatch    string
 		clusterName = a.cfg.Auto.Cluster
 	)
 	run := func(f func()) {
@@ -308,6 +309,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		run(func() {
 			if ct, err := a.eng.Find(qctx, a.synapseRef); err == nil {
 				synFound, synRunning = true, ct.Running
+				synWatch = leaseWatcherProblem(ct, a.cfg.Synapse.LeaseDir)
 			}
 		})
 	}
@@ -444,6 +446,14 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		r.Problems = append(r.Problems, "cannot read Postgres status: "+snap.err.Error())
 	}
 	r.Warnings = a.warn.list()
+	if !witness && synRunning && synWatch != "" {
+		// A container from an older compose file: nothing stops this
+		// Synapse when its lease ends while the engine does not answer.
+		r.Warnings = append(r.Warnings, Warning{Key: wLeaseWatcher, Since: r.Time,
+			Message: "Synapse runs here without synha's lease watcher (" + synWatch + "): when its serving lease ends while " +
+				"the container engine does not answer, nothing stops it (D39). Switch over, then recreate the container from " +
+				"this release's compose file (`compose up --no-start --force-recreate synapse`)"})
+	}
 	r.Healthy = len(r.Problems) == 0
 	return r
 }

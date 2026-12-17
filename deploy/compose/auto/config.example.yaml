@@ -121,7 +121,9 @@ synapse:
   # auto.serve_lease (20s above): a leader begins to stop Synapse this long
   # plus 2s before its lease ends. What is left of the lease (here 13s) is
   # how long the agent rides out etcd being unreadable before it stops
-  # Synapse; a shorter stop_timeout or a longer lease leaves more.
+  # Synapse; a shorter stop_timeout or a longer lease leaves more. Synapse's
+  # lease watcher stops it at the same point without the agent or the
+  # container engine, and kills it 2s before the lease ends (design D39).
   stop_timeout: 5s
   health_interval: 10s
   health_failures: 3

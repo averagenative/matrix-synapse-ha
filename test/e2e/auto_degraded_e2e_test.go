@@ -58,6 +58,12 @@ func TestE2EAutoDegraded(t *testing.T) {
 		"replication.max_slot_wal_keep_size":    "32MB",
 		"auto.patroni.parameters.wal_keep_size": "16MB",
 	}
+	// EngineStallOnLeader stalls an agent's engine socket: the data nodes'
+	// agents reach their engine through a proxy for the whole run (made
+	// with the suite's t, so that it outlives each scenario).
+	for _, n := range []*node{e.a, e.b} {
+		n.engineProxy = startStallProxy(t, n.name, n.h.socket)
+	}
 	c := &autoCluster{e: e, a: e.a, b: e.b, w: e.w, excused: map[string]string{}}
 	c.beforeEtcd = c.applyEtcdQuota
 	defer func() {
@@ -82,6 +88,7 @@ func TestE2EAutoDegraded(t *testing.T) {
 		{"FrozenWholeNode", c.frozenWholeNode},
 		{"FrozenStaleLock", c.frozenStaleLock},
 		{"SlowLink", c.slowLink},
+		{"EngineStallOnLeader", c.engineStallOnLeader},
 		{"CertExpiry", c.certExpiry},
 		{"WholeEtcdLost", c.wholeEtcdLost},
 		{"LeaderDiskFullStaysUp", c.leaderDiskFullStaysUp},
@@ -1348,17 +1355,71 @@ func firstSince(t0 time.Time, ts []time.Time) string {
 
 // --- a slow, lossy link ------------------------------------------------------------------
 
-// shaped is one container interface with netem on it.
+// shaped is one container interface with netem on it. The agent may kill
+// and start a container while the link is shaped (it fences Postgres that
+// way): the started container has a new main process and a new network
+// namespace, without the shaping. So every tc and nsenter call reads the
+// container's PID again (livePID), and pid is the PID whose namespace holds
+// the shaping.
 type shaped struct {
 	n        *node
 	svc, dev string
 	pid      string
+	others   []string // the other sites' addresses, which the filters send to netem
 }
 
-func (s shaped) tc(args ...string) (cmdResult, error) {
+// tc runs tc in the network namespace of the process pid.
+func (s *shaped) tc(pid string, args ...string) (cmdResult, error) {
 	ctx, cancel := ctxFor(30 * time.Second)
 	defer cancel()
-	return s.n.cli(ctx, append([]string{"unshare", "nsenter", "-t", s.pid, "-n", "tc"}, args...)...)
+	return s.n.cli(ctx, append([]string{"unshare", "nsenter", "-t", pid, "-n", "tc"}, args...)...)
+}
+
+// install puts the shaping into the network namespace of the process pid
+// (a prio qdisc whose third band has netem with spec, and one u32 filter per
+// address of the other sites), on the container's link interface, and makes
+// that namespace s's.
+func (s *shaped) install(pid string, spec []string) error {
+	s.pid = pid
+	s.dev = s.n.linkDev(s.svc, pid)
+	cmds := [][]string{
+		{"qdisc", "add", "dev", s.dev, "root", "handle", "1:", "prio", "bands", "3", "priomap", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1"},
+		append([]string{"qdisc", "add", "dev", s.dev, "parent", "1:3", "handle", "30:", "netem"}, spec...),
+	}
+	for _, ip := range s.others {
+		cmds = append(cmds, []string{"filter", "add", "dev", s.dev, "parent", "1:0", "protocol", "ip", "prio", "1", "u32",
+			"match", "ip", "dst", ip + "/32", "flowid", "1:3"})
+	}
+	for _, cmd := range cmds {
+		r, err := s.tc(pid, cmd...)
+		if err != nil {
+			return fmt.Errorf("tc %s: %w\n%s", strings.Join(cmd, " "), err, r)
+		}
+		if r.code != 0 {
+			return fmt.Errorf("tc %s: exit %d\n%s", strings.Join(cmd, " "), r.code, r)
+		}
+	}
+	return nil
+}
+
+// livePID is the host PID of the main process of one of the node's
+// containers now. A container that the agent killed is started again within
+// seconds: it waits up to a minute for one that runs.
+func (n *node) livePID(svc string) (string, error) {
+	var last string
+	for end := time.Now().Add(time.Minute); ; time.Sleep(time.Second) {
+		ctx, cancel := ctxFor(30 * time.Second)
+		r, err := n.cli(ctx, "inspect", "--format", "{{.State.Pid}}", n.container(svc))
+		cancel()
+		pid := strings.TrimSpace(r.stdout)
+		if err == nil && r.code == 0 && pid != "" && pid != "0" {
+			return pid, nil
+		}
+		last = fmt.Sprintf("%v %s", err, strings.TrimSpace(r.output()))
+		if time.Now().After(end) {
+			return "", fmt.Errorf("%s: %s does not run (host PID %q): %s", n, svc, pid, last)
+		}
+	}
 }
 
 var (
@@ -1372,10 +1433,19 @@ const pingCount = 4
 // rtt pings dst from the interface's network namespace (the host's ping, as
 // for tc) and returns the shortest round trip, the number of replies and
 // ping's output.
-func (s shaped) rtt(dst string) (time.Duration, int, string) {
+func (s *shaped) rtt(dst string) (time.Duration, int, string) {
+	// The container as it is now: one that restarted since it was shaped
+	// answers fast, and verifyLink says so.
+	pid, err := s.n.livePID(s.svc)
+	if err != nil {
+		return 0, 0, err.Error()
+	}
+	if pid != s.pid {
+		s.n.e.logf("%s: %s restarted since it was shaped (host PID %s, now %s): its network namespace has no netem", s.n, s.svc, s.pid, pid)
+	}
 	ctx, cancel := ctxFor(30 * time.Second)
 	defer cancel()
-	r, err := s.n.cli(ctx, "unshare", "nsenter", "-t", s.pid, "-n",
+	r, err := s.n.cli(ctx, "unshare", "nsenter", "-t", pid, "-n",
 		"ping", "-n", "-q", "-c", strconv.Itoa(pingCount), "-i", "0.5", "-W", "8", dst)
 	out := strings.TrimSpace(r.output())
 	if err != nil {
@@ -1401,10 +1471,10 @@ func (s shaped) rtt(dst string) (time.Duration, int, string) {
 // shaped interfaces, the sender's and the receiver's, so one interface whose
 // netem did not take the setting shows up as a short round trip. It returns
 // the measurements for the report.
-func (c *autoCluster) verifyLink(phase string, ss []shaped, least time.Duration) string {
+func (c *autoCluster) verifyLink(phase string, ss []*shaped, least time.Duration) string {
 	nodes := c.e.nodes()
 	type result struct {
-		s     shaped
+		s     *shaped
 		dst   string
 		short time.Duration
 		got   int
@@ -1467,8 +1537,8 @@ func (n *node) linkDev(svc, pid string) string {
 // whose third band has netem, and one u32 filter per address of the other
 // sites). Each packet between two sites is delayed and dropped once, by its
 // sender. It returns what it shaped.
-func (c *autoCluster) shapeLink(spec ...string) []shaped {
-	var out []shaped
+func (c *autoCluster) shapeLink(spec ...string) []*shaped {
+	var out []*shaped
 	for _, n := range c.e.nodes() {
 		var others []string
 		for _, o := range c.e.nodes() {
@@ -1480,21 +1550,14 @@ func (c *autoCluster) shapeLink(spec ...string) []shaped {
 			}
 		}
 		for _, svc := range n.linked() {
-			s := shaped{n: n, svc: svc, pid: n.hostPID(svc)}
-			s.dev = n.linkDev(svc, s.pid)
-			cmds := [][]string{
-				{"qdisc", "add", "dev", s.dev, "root", "handle", "1:", "prio", "bands", "3", "priomap", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1"},
-				append([]string{"qdisc", "add", "dev", s.dev, "parent", "1:3", "handle", "30:", "netem"}, spec...),
+			s := &shaped{n: n, svc: svc, others: others}
+			pid, err := n.livePID(svc)
+			if err == nil {
+				err = s.install(pid, spec)
 			}
-			for _, ip := range others {
-				cmds = append(cmds, []string{"filter", "add", "dev", s.dev, "parent", "1:0", "protocol", "ip", "prio", "1", "u32",
-					"match", "ip", "dst", ip + "/32", "flowid", "1:3"})
-			}
-			for _, cmd := range cmds {
-				if r, err := s.tc(cmd...); err != nil || r.code != 0 {
-					c.unshapeLink(append(out, s))
-					c.t().Fatalf("%s: tc %s: %v\n%s", n, strings.Join(cmd, " "), err, r)
-				}
+			if err != nil {
+				c.unshapeLink(append(out, s))
+				c.t().Fatalf("%s: shaping %s: %v", n, svc, err)
 			}
 			out = append(out, s)
 		}
@@ -1503,21 +1566,50 @@ func (c *autoCluster) shapeLink(spec ...string) []shaped {
 	return out
 }
 
-// changeLink replaces the netem settings of shapeLink's interfaces.
-func (c *autoCluster) changeLink(ss []shaped, spec ...string) {
+// changeLink replaces the netem settings of shapeLink's interfaces. A
+// container that restarted since it was shaped is shaped again, with spec,
+// in its new network namespace; the report says so.
+func (c *autoCluster) changeLink(ss []*shaped, spec ...string) {
 	for _, s := range ss {
-		if r, err := s.tc(append([]string{"qdisc", "change", "dev", s.dev, "parent", "1:3", "handle", "30:", "netem"}, spec...)...); err != nil || r.code != 0 {
-			c.reportf("SlowLink: tc qdisc change on %s %s failed (the container may have restarted): %v %s", s.n, s.svc, err, r.output())
+		pid, err := s.n.livePID(s.svc)
+		if err != nil {
+			c.reportf("SlowLink: netem %s not set on %s %s: %v", strings.Join(spec, " "), s.n, s.svc, err)
+			continue
+		}
+		if pid != s.pid {
+			old := s.pid
+			if err := s.install(pid, spec); err != nil {
+				c.reportf("SlowLink: %s %s restarted (host PID %s, now %s); shaping it again failed: %v", s.n, s.svc, old, pid, err)
+			} else {
+				c.reportf("SlowLink: %s %s restarted while the link was shaped (host PID %s, now %s): shaped again with %s",
+					s.n, s.svc, old, pid, strings.Join(spec, " "))
+			}
+			continue
+		}
+		if r, err := s.tc(pid, append([]string{"qdisc", "change", "dev", s.dev, "parent", "1:3", "handle", "30:", "netem"}, spec...)...); err != nil || r.code != 0 {
+			c.reportf("SlowLink: tc qdisc change on %s %s failed: %v %s", s.n, s.svc, err, r.output())
 		}
 	}
 	c.e.logf("netem changed to %s", strings.Join(spec, " "))
 }
 
-// unshapeLink removes what shapeLink added. A container that restarted has a
-// new network namespace without it.
-func (c *autoCluster) unshapeLink(ss []shaped) {
+// unshapeLink removes what shapeLink added. A container that restarted since
+// it was shaped has a new network namespace without it: nothing to remove.
+func (c *autoCluster) unshapeLink(ss []*shaped) {
 	for _, s := range ss {
-		if r, err := s.tc("qdisc", "del", "dev", s.dev, "root"); err != nil || r.code != 0 {
+		if s.pid == "" {
+			continue
+		}
+		pid, err := s.n.livePID(s.svc)
+		if err != nil {
+			c.e.logf("%s: %s: %v; its shaping is not removed", s.n, s.svc, err)
+			continue
+		}
+		if pid != s.pid {
+			c.e.logf("%s: %s restarted since it was shaped (host PID %s, now %s): its network namespace has no netem", s.n, s.svc, s.pid, pid)
+			continue
+		}
+		if r, err := s.tc(pid, "qdisc", "del", "dev", s.dev, "root"); err != nil || r.code != 0 {
 			c.e.logf("%s: tc qdisc del on %s: %v %s", s.n, s.svc, err, r.output())
 		}
 	}
@@ -1704,7 +1796,7 @@ func (c *autoCluster) slowLinkLogs(ld *node, failed []wlSend) {
 // loss, for three minutes and requires safety only (see slowLink). It
 // reports whether Patroni demoted itself and how long Synapse was down, and
 // leaves c.leader and c.epoch at the node that serves afterwards.
-func (c *autoCluster) slowLinkEdge(ss []shaped) {
+func (c *autoCluster) slowLinkEdge(ss []*shaped) {
 	t := c.t()
 	ld, sb := c.leader, c.leader.peer
 	epoch := c.epoch
@@ -2921,4 +3013,124 @@ func (c *autoCluster) leaderDiskFullCrashes() {
 
 	c.diskFullRepair(scenario, small)
 	c.assertFullHealth(scenario)
+}
+
+// --- the leader's container engine does not answer (D39) ---------------------------------------
+
+// engineStallOnLeader: the serving leader's agent loses its container engine
+// (every call through its engine socket hangs, as in the Podman API stall
+// of seq-final-deg) and the node is cut off the link. The agent cannot stop
+// Synapse through the engine; Synapse's lease watcher (D39) stops it at the
+// stop point of the last lease the agent wrote, without the engine. The
+// other node takes over, and its Synapse starts only after the old one is
+// down; the monitor samples no overlap. The agent's status says the engine
+// does not answer while it lasts. Afterwards the engine answers again, the
+// link heals, and the old leader is a replica again.
+func (c *autoCluster) engineStallOnLeader() {
+	t := c.t()
+	old, nw := c.leader, c.leader.peer
+	if old.engineProxy == nil {
+		t.Fatalf("%s's agent does not reach its engine through the stall proxy", old)
+	}
+	nw.waitAutoStandby(time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the engine stall")
+	lastSeq, _ := c.lastReplicated(nw)
+	c.e.sealNetworks()
+
+	c.e.mon.note("stall %s's engine socket, then cut %s off the link", old, old)
+	t0 := time.Now()
+	old.engineProxy.stall(true)
+	stalled := true
+	defer func() {
+		if stalled {
+			old.engineProxy.stall(false)
+		}
+	}()
+	old.cutLink()
+	t1 := time.Now()
+	old.assertCutOff(nw, c.w)
+
+	// The agent's status says so while the engine does not answer.
+	warned := ""
+	for deadline := time.Now().Add(time.Minute); time.Now().Before(deadline) && warned == ""; time.Sleep(2 * time.Second) {
+		if r, _, err := old.status(); err == nil && hasWarning(r, "the container engine does not answer") {
+			for _, w := range r.Warnings {
+				if strings.Contains(w.Message, "the container engine does not answer") {
+					warned = w.Key + ": " + truncate(w.Message, 200)
+				}
+			}
+		}
+	}
+	if warned == "" {
+		t.Errorf("EngineStallOnLeader: %s's status did not say that the container engine does not answer", old)
+	}
+
+	st := nw.waitAutoLeader(4*time.Minute, c.epoch+1)
+	c.epoch = st.Node.Epoch
+	c.leader = nw
+	var sb, sa time.Time
+	c.e.waitFor(time.Minute, "the monitor has the old Synapse down and the new one up", func() (bool, string) {
+		var ok1, ok2 bool
+		sb, ok1 = c.e.mon.synapseStoppedAt(old)
+		ok1 = ok1 && !sb.Before(t0)
+		sa, ok2 = first(c.e.mon.synapseStartsSince(nw, t0))
+		return ok1 && ok2, fmt.Sprintf("old Synapse stopped %v, new Synapse started %v", ok1, ok2)
+	})
+	if !sb.Before(sa) {
+		t.Errorf("ORDER BROKEN: %s's Synapse stopped %s, after %s's Synapse started %s", old, since(t0, sb), nw, since(t0, sa))
+	}
+	// The watcher stopped it, not the engine: exit status 78 and its line.
+	ctx, cancel := ctxFor(30 * time.Second)
+	r, _ := old.cli(ctx, "inspect", "--format", "{{.State.ExitCode}}", old.container(svcSynapse))
+	cancel()
+	code := strings.TrimSpace(r.stdout)
+	logs := c.containerLogs(old, svcSynapse, t0)
+	// "withdrew" when the agent's tick wrote the expiry before the
+	// watcher's own clock reached the end: the same end (D39).
+	why := strings.Contains(logs, "the serving lease ended") || strings.Contains(logs, "synha withdrew the serving lease")
+	if code != "78" || !why {
+		t.Errorf("EngineStallOnLeader: %s's Synapse exited %q; want 78 from its lease watcher\n%s", old, code, truncate(logs, 2000))
+	}
+	// The lease it enforced, as the agent last wrote it.
+	ctx, cancel = ctxFor(30 * time.Second)
+	lr, _ := old.cli(ctx, "exec", old.container(svcAgent), "cat", "/synha-lease/lease")
+	cancel()
+	var lease struct {
+		NotAfterUTC string `json:"not_after_utc"`
+	}
+	stopPoint := "unknown"
+	if err := json.Unmarshal([]byte(lr.stdout), &lease); err == nil {
+		if d, err := time.Parse(time.RFC3339Nano, lease.NotAfterUTC); err == nil {
+			stopPoint = fmt.Sprintf("%s (Synapse down %v after it; %s's Synapse started %v after it)", since(t0, d),
+				sb.Sub(d).Round(time.Millisecond), nw, sa.Sub(d).Round(time.Millisecond))
+		}
+	}
+	c.reportf("EngineStallOnLeader: engine of %s stalled and the node cut off the link at %s (cut took %v); the lease's stop point %s; "+
+		"old Synapse down %s (exit %s), %s Synapse started %s, %v later; epoch %d; status: %s",
+		old, c.e.mon.rel(t0), t1.Sub(t0).Round(time.Millisecond), stopPoint, since(t0, sb), code, nw, since(t0, sa),
+		sa.Sub(sb).Round(time.Millisecond), c.epoch, warned)
+	c.noKills("EngineStallOnLeader", t0, nw)
+
+	c.e.mon.note("the engine of %s answers again; heal its link", old)
+	healed := time.Now()
+	old.engineProxy.stall(false)
+	stalled = false
+	old.healLink()
+	old.waitAutoStandby(5*time.Minute, c.epoch)
+	if starts := c.e.mon.synapseStartsSince(old, t0); len(starts) > 0 {
+		t.Errorf("%s started Synapse at %s after its engine stalled", old, c.e.mon.rel(starts[0]))
+	}
+	old.waitStatus(2*time.Minute, "the engine warning gone", func(r agent.StatusReport) (bool, string) {
+		return !hasWarning(r, "the container engine does not answer"), "still warns"
+	})
+	c.assertLeaderEndpoints()
+	// As in LeaderIsolated: what the cut-off old leader acknowledged after
+	// the last message the other node had may be lost.
+	lost := c.verifyServes(nw, "EngineStallOnLeader", func(s wlSend) bool {
+		return s.via == old.id && (s.seq > lastSeq || !s.start.Before(t0))
+	})
+	_, failed := c.wl.window(t0, time.Now())
+	c.reportf("EngineStallOnLeader: after the heal %s is a replica again in %v; %d acknowledged messages lost, all acknowledged by "+
+		"the cut-off %s after the last one %s had before the cut; workload: %s", old, time.Since(healed).Round(time.Second),
+		len(lost), old, nw, outage(failed))
 }

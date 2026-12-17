@@ -26,6 +26,7 @@ Runbooks in this page:
 - [Recover from a failed switchover](#recover-from-a-failed-switchover)
 - [Repair stream positions after a switchover and back](#repair-stream-positions-after-a-switchover-and-back)
 - [Roll back to a single node](#roll-back-to-a-single-node)
+- [The container engine does not answer](#the-container-engine-does-not-answer)
 
 ## Planned switchover
 
@@ -568,3 +569,48 @@ The replication settings that `init` applied to Postgres, such as
 - **You kept the standby's data by mistake.** The standby is behind the leader.
   Do not point users at it unless you accept the loss described in
   [Failure modes](failure-modes.md#data-loss-caveats).
+
+## The container engine does not answer
+
+### When to use it
+
+Use this when the agent cannot reach the container engine: Docker's or
+Podman's API accepts requests but does not answer them, or the socket is gone.
+`synha status` shows the warning `engine.unresponsive`, which names the call
+that waits (`... has waited 5s or longer (since <time> UTC)`) or that ended
+without an answer. While it lasts the agent cannot start, stop or restart
+Synapse or Postgres. Both keep running as they are.
+
+### Before you start
+
+1. Check the engine on the host, as the user that runs the stack:
+   `timeout 10 podman info` or `timeout 10 docker info`.
+2. Look for the cause: `uptime`, free disk space, and the kernel log
+   (`journalctl -k --since -30min`) for a disk or file system that hangs.
+
+### Steps
+
+1. Fix the cause on the host: free the disk, or wait for the storage to
+   recover.
+2. If the engine still does not answer, restart its service:
+   `systemctl --user restart podman.socket` for rootless Podman,
+   `sudo systemctl restart podman.socket` for rootful Podman, or
+   `sudo systemctl restart docker` for Docker. Restarting Docker's daemon
+   stops every container unless `live-restore` is on.
+3. Wait a minute and run `synha status`.
+
+Do not promote the standby because the leader looks stuck. In manual mode
+nothing stops the leader's Synapse without its engine: promoting the standby
+while it runs gives two writers. If you must fail over, power the leader off
+first, then follow [Fail over after losing the leader](#fail-over-after-losing-the-leader).
+
+### Verify
+
+`synha status` no longer shows `engine.unresponsive`.
+
+### What can go wrong
+
+- **The warning stays although the engine answers on the host.** The agent
+  reaches the engine through the socket mounted into its container
+  (`ENGINE_SOCKET`). A restarted engine may have a new socket file: recreate
+  the agent with `compose up -d --force-recreate synha`.

@@ -426,6 +426,9 @@ type node struct {
 	linkIPs     map[string]string
 	addrIPs     map[string]string
 	addrNet     string
+	// engineProxy, when set, stands between the agent and its engine
+	// socket (automatic mode; the degraded suite's data nodes).
+	engineProxy *stallProxy
 }
 
 // Services of a node, by compose service name.

@@ -10,6 +10,7 @@ package e2e
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -192,4 +193,147 @@ func (c *autoCluster) takeoverWaitAgentRestart() {
 	}
 	c.noKills("TakeoverWaitAgentRestart", back, old, nw)
 	c.reportf("TakeoverWaitAgentRestart: %s is a standby again %v after it booted", old, time.Since(back).Round(time.Second))
+}
+
+// leaseSample is the serving lease file as read at a time (D39).
+type leaseSample struct {
+	at        time.Time
+	err       string
+	bootUntil float64
+	notAfter  float64
+}
+
+// leaseSampler is the Python program of sampleLease's reader container: it
+// prints one JSON line per read of the lease file, for at most five minutes.
+const leaseSampler = `import json, time
+end = time.time() + 300
+while time.time() < end:
+    at = time.time()
+    try:
+        with open("/synha-lease/lease") as f:
+            print(json.dumps({"at": at, "lease": json.load(f)}), flush=True)
+    except Exception as e:
+        print(json.dumps({"at": at, "err": repr(e)}), flush=True)
+    time.sleep(0.1)
+`
+
+// sampleLease reads n's serving lease file every 100 ms until stop is
+// closed, in a throwaway container from Synapse's image that mounts the lease
+// volume read-only. One container rather than an exec per read: Podman keeps
+// two conmon helpers alive for five minutes after every exec, so ten execs a
+// second would trip guarded-run.sh's conmon limit, and the reader goes on
+// while Synapse's container is stopped.
+func (n *node) sampleLease(stop <-chan struct{}) <-chan []leaseSample {
+	t := n.e.t
+	t.Helper()
+	vol := n.volumeOf(svcSynapse, "/synha-lease")
+	ctx, cancel := ctxFor(2 * time.Minute)
+	defer cancel()
+	img := strings.TrimSpace(n.cliMust(ctx, "inspect", "--format", "{{.Image}}", n.container(svcSynapse)).stdout)
+	name := n.prefix + "lease-sampler"
+	n.cliMust(ctx, "run", "-d", "--name", name, "--network", "none", "--security-opt", "label=disable",
+		"-v", vol+":/synha-lease:ro", "--entrypoint", "python3", img, "-c", leaseSampler)
+	out := make(chan []leaseSample, 1)
+	go func() {
+		<-stop
+		ctx, cancel := ctxFor(2 * time.Minute)
+		defer cancel()
+		r, err := n.cli(ctx, "logs", name)
+		_, _ = n.cli(ctx, "rm", "-f", name)
+		var ss []leaseSample
+		if err != nil || r.code != 0 {
+			out <- []leaseSample{{at: time.Now(), err: fmt.Sprintf("logs of %s: %v %s", name, err, r.output())}}
+			return
+		}
+		for _, line := range strings.Split(r.stdout, "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var l struct {
+				At    float64 `json:"at"`
+				Err   string  `json:"err"`
+				Lease struct {
+					BootUntil float64 `json:"boot_until"`
+					NotAfter  float64 `json:"not_after"`
+				} `json:"lease"`
+			}
+			if err := json.Unmarshal([]byte(line), &l); err != nil {
+				ss = append(ss, leaseSample{at: time.Now(), err: "sampler output: " + err.Error()})
+				continue
+			}
+			ss = append(ss, leaseSample{at: time.Unix(0, int64(l.At*1e9)), err: l.Err,
+				bootUntil: l.Lease.BootUntil, notAfter: l.Lease.NotAfter})
+		}
+		out <- ss
+	}()
+	return out
+}
+
+// agentUpgradeOnLeader recreates the serving leader's agent container as the
+// rolling-upgrade runbook does (`compose up -d --force-recreate synha`,
+// here with the link attached before the start, as on a real host), and
+// measures how long the serving lease goes unrenewed meanwhile (D39): the
+// longest time between two extensions of its end, and the least time left
+// before its end, when Synapse's lease watcher would stop Synapse. It
+// reports whether Synapse kept running; either way the leader serves again
+// at the same epoch, and nothing is killed.
+func (c *autoCluster) agentUpgradeOnLeader() {
+	t := c.t()
+	ld := c.leader
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the agent upgrade")
+	ld.waitAutoLeader(time.Minute, c.epoch)
+	stop := make(chan struct{})
+	samples := ld.sampleLease(stop)
+	time.Sleep(3 * time.Second)
+	t0 := time.Now()
+	c.e.mon.note("recreate %s's agent container", ld)
+	ld.recreateLinked(svcAgent)
+	recreated := time.Now()
+	ld.waitAgent()
+	st := ld.waitAutoLeader(2*time.Minute, c.epoch)
+	time.Sleep(3 * time.Second)
+	close(stop)
+	ss := <-samples
+
+	// Extensions of the lease's end, and the least time left.
+	var lastExt time.Time
+	var longest time.Duration
+	var longestFrom time.Time
+	least := time.Duration(1 << 62)
+	prev := 0.0
+	reads, failed := 0, 0
+	for _, s := range ss {
+		if s.err != "" {
+			failed++
+			continue
+		}
+		reads++
+		if s.bootUntil > prev+0.05 {
+			if !lastExt.IsZero() && s.at.Sub(lastExt) > longest {
+				longest, longestFrom = s.at.Sub(lastExt), lastExt
+			}
+			lastExt, prev = s.at, s.bootUntil
+		}
+		if left := time.Duration((s.notAfter - float64(s.at.UnixNano())/1e9) * float64(time.Second)); left < least {
+			least = left
+		}
+	}
+	stops := c.e.mon.synapseStopsSince(ld, t0.Add(-3*time.Second))
+	kept := "Synapse kept running"
+	if len(stops) > 0 {
+		kept = "SYNAPSE WAS STOPPED at " + c.e.mon.rel(stops[0])
+	}
+	c.reportf("AgentUpgradeOnLeader: recreating %s's agent took %v; the serving lease's end was not extended for %v (from %s); "+
+		"at its lowest %v were left before the watcher's SIGTERM (%d reads of the lease file, %d failed); %s; leader again at epoch %d",
+		ld, recreated.Sub(t0).Round(time.Millisecond), longest.Round(10*time.Millisecond), since(t0, longestFrom),
+		least.Round(10*time.Millisecond), reads, failed, kept, st.Node.Epoch)
+	if reads == 0 {
+		t.Errorf("AgentUpgradeOnLeader: the lease file could not be read: %v", ss)
+	}
+	if st.Node.Epoch != c.epoch {
+		t.Errorf("AgentUpgradeOnLeader: %s leads at epoch %d after the upgrade, want %d", ld, st.Node.Epoch, c.epoch)
+	}
+	c.noKills("AgentUpgradeOnLeader", t0, ld, ld.peer)
+	c.assertLeaderEndpoints()
+	c.verifyServes(ld, "AgentUpgradeOnLeader", nil)
 }

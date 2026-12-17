@@ -146,6 +146,7 @@ func (a *Agent) serveApplyVal(ev serve.Event, val []byte) []serve.Action {
 	defer am.mu.Unlock()
 	var acts []serve.Action
 	am.sm, acts = serve.Step(am.sm, now, ev)
+	a.publishLease(am.sm, now)
 	switch e := ev.(type) {
 	case serve.Start:
 		am.rec.started = true
@@ -538,14 +539,22 @@ func (a *Agent) serveSynapse(ctx context.Context) (synapse.Status, error) {
 func (a *Agent) autoStartGuard(ctx context.Context) (context.Context, func(error), error) {
 	// D33: only a container that runs the start gate keeps a start that the
 	// engine carries out late, or that another made, from running Synapse.
-	if problem, err := a.synapseStartGate(ctx); err != nil || problem != "" {
-		if err != nil {
-			return nil, nil, fmt.Errorf("the Synapse container's start gate could not be checked: %w", err)
-		}
+	ct, err := a.eng.Find(ctx, a.synapseRef)
+	if err != nil {
+		return nil, nil, fmt.Errorf("the Synapse container's start gate could not be checked: %w", err)
+	}
+	if problem := startGateProblem(ct, a.cfg.Synapse.StartTokenDir); problem != "" {
 		a.warn.set(wStartGate, startGateMessage(problem, true))
 		return nil, nil, errors.New("the Synapse container does not run synha's start gate: " + problem)
 	}
 	a.warn.clear(wStartGate)
+	// D39: only a container whose gate watches the serving lease stops a
+	// Synapse whose lease has ended without the engine.
+	if problem := leaseWatcherProblem(ct, a.cfg.Synapse.LeaseDir); problem != "" {
+		a.warn.set(wLeaseWatcher, leaseWatcherMessage(problem))
+		return nil, nil, errors.New("the Synapse container does not run synha's lease watcher: " + problem)
+	}
+	a.warn.clear(wLeaseWatcher)
 	// D38: the stream positions Synapse will read, in the WAL for the other
 	// node, before the answers are made fresh for the machine's decision.
 	if err := a.logSequences(ctx); err != nil {
@@ -568,7 +577,13 @@ func (a *Agent) autoStartGuard(ctx context.Context) (context.Context, func(error
 		a.serveStep(ctx, serve.StartResult{Op: allow.Op, NotSent: true})
 		return nil, nil, fmt.Errorf("the start could not be recorded in the local state file: %w", err)
 	}
-	// The token last, right before the engine is asked (D33).
+	// The lease the start was granted under in the file before the gate
+	// looks for it (D39), then the token, right before the engine is asked
+	// (D33).
+	if err := a.flushLease(); err != nil {
+		a.serveStep(ctx, serve.StartResult{Op: allow.Op, NotSent: true})
+		return nil, nil, err
+	}
 	if err := a.writeStartToken(allow.NotAfter, allow.BootUntil, allow.Epoch, allow.Nonce); err != nil {
 		a.warn.set(wStartToken, "Synapse's start token could not be written ("+err.Error()+"), so Synapse is not started")
 		a.serveStep(ctx, serve.StartResult{Op: allow.Op, NotSent: true})

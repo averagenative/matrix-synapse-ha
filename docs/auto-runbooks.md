@@ -53,6 +53,7 @@ Runbooks in this page:
 - [Back up and restore the CA key](#back-up-and-restore-the-ca-key)
 - [Restore after losing etcd entirely](#restore-after-losing-etcd-entirely)
 - [A node frozen longer than the lock](#a-node-frozen-longer-than-the-lock)
+- [The container engine does not answer](#the-container-engine-does-not-answer)
 - [Renew certificates](#renew-certificates)
 - [Rolling upgrade](#rolling-upgrade)
 - [Repair stream positions after a switchover and back](#repair-stream-positions-after-a-switchover-and-back)
@@ -1136,6 +1137,83 @@ Only if the other data node cannot come back (its disk or machine is lost):
   nothing of the lapse and starts like a node without history; Patroni's own
   rules decide.
 
+## The container engine does not answer
+
+### When to use it
+
+Use this when the agent cannot reach the container engine: Docker's or
+Podman's API accepts requests but does not answer them (seen on a host whose
+disk stalled for minutes), or the socket is gone. The agent then cannot start,
+stop or kill a container.
+
+Symptoms:
+
+- `../synha status` shows the warning `engine.unresponsive`: `the container
+  engine does not answer: <call> has waited 5s or longer (since <time> UTC)`,
+  or `<call> failed at <time>: <error>` when a call ended without an answer.
+- On the leader, when its serving lease ended meanwhile, the warning
+  `auto.lease` says that Synapse must not run, but that whether it runs or is
+  stopped is not known. When the fence had to kill Postgres, `auto.fence`
+  says the same of Postgres.
+- `podman info` or `docker info` hangs or fails on the host.
+
+What still works without the engine (design D39): the agent's `/leader`
+endpoint answers 503 from the moment Synapse may not serve, and Synapse's
+lease watcher (the start gate, the Synapse container's main process) stops
+Synapse when its lease ends, with SIGTERM and, `synapse.stop_timeout` later,
+SIGKILL, 2s before the lease runs out. The container then exits with status
+78 and its log says `synha-start: the serving lease ended` (or `synha withdrew
+the serving lease`, when the agent's own checks still ran and ended it).
+Patroni demotes a primary that loses its lock by itself.
+
+### Before you start
+
+Run the commands on the affected node in `deploy/compose/auto`.
+
+1. Find out whether the engine answers: `timeout 10 podman info` (or
+   `timeout 10 docker info`). For rootless Podman, as the user that runs the
+   stack.
+2. Look at the host: `uptime`, free disk space, and the kernel log
+   (`journalctl -k --since -30min`) for a disk or file system that hangs.
+
+### Steps
+
+1. Fix the cause on the host first: free the disk, or wait for the storage to
+   recover. Do not reboot the host while it is the leader unless the other
+   node serves (`../synha status` there): a reboot is a failover.
+2. If the engine still does not answer, restart it: `systemctl --user restart
+   podman.socket` for rootless Podman, `sudo systemctl restart podman.socket`
+   for rootful Podman, or `sudo systemctl restart docker` for Docker. Restarting
+   Docker's daemon stops every container unless `live-restore` is on; Podman's
+   socket restart leaves the containers running.
+3. Wait a minute and run `../synha status`. The agent retries every call; the
+   warnings go once the engine answers again.
+
+Never run `synha promote --confirm-old-leader-down` or the like on the other
+node because this one looks stuck: the agent there takes over by itself once
+the lock moves, and only after this node's Synapse lease has ended.
+
+### Verify
+
+- `../synha status` no longer shows `engine.unresponsive`, `auto.lease` or
+  `auto.fence`.
+- On the node that led before: if its Synapse was stopped by the lease watcher,
+  `compose ps synapse` shows it exited (status 78), and the other node leads.
+  It stays a standby; nothing needs doing.
+
+### What can go wrong
+
+- **Patroni is stuck as well** (its REST API does not answer and it does not
+  demote). The agent's fence kills the Postgres container through the engine,
+  which does not answer, so the old primary keeps accepting writes from
+  anything still connected to it after the other node promotes. Synapse is not
+  connected any more: its lease watcher stopped it. Restore the engine (above)
+  and the fence acts at once. A kernel watchdog (`auto.patroni.watchdog` with
+  `/dev/watchdog` or `softdog` in the Postgres container) covers this without
+  the engine: the kernel resets the node when Patroni stops feeding it.
+- **The engine comes back and the stopped Synapse container starts again.** It
+  cannot: its start gate refuses a start without a valid start token and lease.
+
 ## Renew certificates
 
 ### When to use it
@@ -1241,23 +1319,49 @@ must pick up a new image uses `compose up -d --force-recreate <service>`.
 ### Steps: the synha agent
 
 Every node must run the same version. Upgrade the witness, then the standby,
-then the leader.
+then the leader, and switch over before the leader's agent:
 
 1. Load or build the new agent image on the node.
-2. Recreate only the agent:
+2. On the leader only: run `../synha switchover`, so that the node is the
+   standby when its agent restarts. Wait until `../synha status` shows it as a
+   streaming standby.
+3. Recreate only the agent:
 
    ```sh
    compose up -d --force-recreate synha
    ```
 
-   Synapse keeps running. Never run `compose pull && compose up -d` without
-   service names: it would start Synapse.
-3. Run `../synha auto check` on the node. It checks the versions on all
+   Never run `compose pull && compose up -d` without service names: it would
+   start Synapse.
+4. Run `../synha auto check` on the node. It checks the versions on all
    nodes. Wait until the `synha versions` row shows the new version for this
    node. It warns until all three agents run the same version.
 
-On the leader, the agent restarts. It adopts a running Synapse only when it
-reads a record that confirms its lease. Synapse may restart.
+Why the switchover: while the agent is away, nothing renews the leader's
+serving lease, and Synapse's lease watcher stops Synapse when the lease ends
+(design D39). A new agent that comes back and claims again within the lease
+keeps Synapse running (D32 rule 5): the restarted agent counts from the last
+confirmation it saved, at most 5s old, so it has about 7s to 12s with the
+defaults. In the end-to-end tests the recreate took about 1s and the new agent
+renewed the lease with 11s to spare, so Synapse kept running. A recreate that
+takes longer, for example while the new image is still being pulled or
+loaded, stops Synapse, and the new agent starts it again after its claim: a
+restart of Synapse, not a failover. Load the image first (step 1), and the
+switchover avoids even that.
+
+When you upgrade to the release that adds the lease watcher (D39), recreate
+the Synapse container from this release's compose file as well, on each data
+node while it is the standby, after its agent:
+
+```sh
+compose up --no-start --force-recreate synapse
+```
+
+Until then `status` warns that Synapse runs without its lease watcher, `auto
+check` FAILs its `synapse start gate` row, and the agent does not start Synapse
+in the old container: a node whose container was not recreated cannot take
+over. So do both data nodes in one sitting: the standby, then `../synha
+switchover`, then the old leader (now the standby).
 
 ### Steps: Postgres minor version and Patroni
 
@@ -1337,6 +1441,10 @@ members.
   [A replica cannot catch up](#a-replica-cannot-catch-up).
 - **The switchover is refused.** The standby is not caught up, or etcd has no
   quorum. Read the message, and wait for the lag to drop.
+- **Synapse stopped during the agent's recreate** (its container exited with
+  status 78, `synha-start: the serving lease ended`). The recreate took longer
+  than the lease; the new agent starts Synapse again once it has claimed. Use
+  the switchover above next time.
 - **You started Synapse on the standby by mistake.** synha's start gate
   refuses it: the container prints `synha did not authorise this start of
   Synapse` and exits with status 77 before Synapse runs (design D33). If it

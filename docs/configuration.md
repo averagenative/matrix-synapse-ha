@@ -88,6 +88,7 @@ apply.
 | `synapse.health_failures` | `3` | The number of failed checks in a row after which the agent restarts Synapse in place. Must be at least 1. |
 | `synapse.startup_grace` | `2m` | How long Synapse can take to become healthy after a start before failed checks count. |
 | `synapse.start_token_dir` | `/synha-start` | Where the agent writes Synapse's start token, as the agent sees it. The Synapse container mounts the same directory read-only at the same path, and its entrypoint (`deploy/compose/synapse-start.sh`) starts Synapse only with a valid token (design D33). |
+| `synapse.lease_dir` | `/synha-lease` | Automatic mode: where the agent writes Synapse's serving lease, as the agent sees it, on a tmpfs volume. The Synapse container mounts the same directory read-only at the same path and names the file in `SYNHA_SERVE_LEASE`; its entrypoint stays the main process and stops Synapse when the lease ends, without the container engine (design D39). Must be an absolute path. Manual mode does not use it. |
 
 ## `postgres`
 

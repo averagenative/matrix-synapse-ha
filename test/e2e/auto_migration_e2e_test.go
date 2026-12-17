@@ -170,6 +170,18 @@ func (n *node) migUp(file string, force bool, svcs ...string) {
 
 func (n *node) configPath() string { return filepath.Join(n.dir, "config", "config.yaml") }
 
+// wantLeaseWatcher checks whether n's Synapse container was made from the
+// automatic-mode file, with the lease watcher (D39), or from the manual one.
+func (n *node) wantLeaseWatcher(want bool, when string) {
+	n.e.t.Helper()
+	ctx, cancel := ctxFor(30 * time.Second)
+	defer cancel()
+	env := n.cliMust(ctx, "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", n.container(svcSynapse)).stdout
+	if got := strings.Contains(env, "SYNHA_SERVE_LEASE=/synha-lease/lease"); got != want {
+		n.e.t.Fatalf("%s: Synapse's container %s: SYNHA_SERVE_LEASE set %v, want %v (made from the wrong compose file)", n, when, got, want)
+	}
+}
+
 // editConfig changes the node's config.yaml in place, keeping the rest of the
 // file as it was, and checks the result: it must parse as it is (mode manual
 // or auto) and, with its mode set to auto, as the commands of the migration
@@ -656,6 +668,13 @@ func (m *migrationRun) step1() {
 	if tokenAfter != tokenBefore || replAfter != replBefore || strings.Contains(r.stdout, tokenBefore) {
 		t.Fatalf("auto init on %s must keep the cluster token and the replication password and not print the token:\n%s", s, r)
 	}
+	// "compose up --no-start --force-recreate synapse": S's Synapse
+	// container from this directory's file, with the lease watcher (D39).
+	s.composeIn(autoComposeData, "up", "--no-start", "--force-recreate", svcSynapse)
+	s.wantLeaseWatcher(true, "after the recreate in step 1")
+	if s.running(svcSynapse) {
+		t.Fatalf("%s: Synapse runs on the standby after the recreate in step 1", s)
+	}
 	s.migUp(autoComposeData, true, svcAgent)
 	s.migUp(autoComposeData, false, svcEtcd)
 	s.waitAgent()
@@ -759,8 +778,12 @@ func (m *migrationRun) step4() {
 	healthy := make(chan time.Time, 1)
 	go func() { healthy <- <-l.watchHealthy(hctx) }()
 	l.composeMust("stop", svcPostgres)
-	// "Then replace the Postgres container with the Patroni one, and the
-	// agent with one in automatic mode."
+	// "Then recreate the Synapse container from this directory's file (with
+	// the lease watcher, without starting it), replace the Postgres
+	// container with the Patroni one, and the agent with one in automatic
+	// mode."
+	l.composeIn(autoComposeData, "up", "--no-start", "--force-recreate", svcSynapse)
+	l.wantLeaseWatcher(true, "after the recreate in step 4")
 	l.migUp(autoComposeData, true, svcPostgres, svcAgent)
 
 	// "Watch it": `compose logs postgres | grep -E 'starting Patroni|Patroni
@@ -991,6 +1014,10 @@ func (m *migrationRun) goingBack() {
 		t.Fatalf("%s: max_slot_wal_keep_size is %q (%v) after the ALTER SYSTEM, want %s", ln, got, err, keep)
 	}
 	ln.setMode("manual")
+	// The Synapse container from the manual file (D39: the automatic-mode
+	// one refuses to start without a lease).
+	ln.composeIn(manualCompose, "up", "--no-start", "--force-recreate", svcSynapse)
+	ln.wantLeaseWatcher(false, "after the recreate from the manual file, going back")
 	ln.migUp(manualCompose, true, svcAgent)
 	ln.synha("status")
 	st := m.manualLeaderUp(ln)
@@ -1008,6 +1035,8 @@ func (m *migrationRun) goingBack() {
 	// 5. On S, set mode: manual, start the agent with the manual file, create
 	// the manual Postgres container without starting it, and rebuild S from L.
 	sn.setMode("manual")
+	sn.composeIn(manualCompose, "up", "--no-start", "--force-recreate", svcSynapse)
+	sn.wantLeaseWatcher(false, "after the recreate from the manual file, going back")
 	sn.migUp(manualCompose, true, svcAgent)
 	sn.composeIn(manualCompose, "up", "--no-start", "--force-recreate", svcPostgres)
 	// harness: the container is attached to the link before `rejoin` starts it.

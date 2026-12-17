@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -365,6 +366,10 @@ func (c Config) validateAuto(add func(format string, args ...any)) {
 	// The serving lease (D20): a leader begins to stop Synapse the stop
 	// timeout plus two seconds before its lease ends, and that point has to
 	// leave at least two seconds after the confirmation that began the lease.
+	if c.Mode == ModeAuto && (c.Synapse.LeaseDir == "" || !path.IsAbs(c.Synapse.LeaseDir)) {
+		add("synapse.lease_dir (%q) must be an absolute path: in automatic mode the agent writes Synapse's serving lease there "+
+			"for the lease watcher in the Synapse container (design D39)", c.Synapse.LeaseDir)
+	}
 	if c.Mode == ModeAuto && c.SynapseStopBudget()+2*time.Second >= a.ServeLease {
 		add("synapse.stop_timeout (%s, %s as the engine applies it) + 4s must be shorter than auto.serve_lease (%s): "+
 			"a leader that cannot confirm its leadership has to stop Synapse before its lease ends. "+

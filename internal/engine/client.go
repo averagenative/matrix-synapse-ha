@@ -324,6 +324,7 @@ func (c *Client) Inspect(ctx context.Context, id string) (Container, error) {
 			Labels     map[string]string `json:"Labels"`
 			Entrypoint json.RawMessage   `json:"Entrypoint"`
 			Cmd        json.RawMessage   `json:"Cmd"`
+			Env        []string          `json:"Env"`
 		} `json:"Config"`
 		Mounts []struct {
 			Type        string `json:"Type"`
@@ -372,6 +373,11 @@ func (c *Client) Inspect(ctx context.Context, id string) (Container, error) {
 	ct.Entrypoint, ct.Cmd = stringList(raw.Config.Entrypoint), stringList(raw.Config.Cmd)
 	for _, m := range raw.Mounts {
 		ct.Mounts = append(ct.Mounts, Mount{Type: m.Type, Name: m.Name, Source: m.Source, Destination: m.Destination, RW: m.RW})
+	}
+	for _, e := range raw.Config.Env {
+		if strings.HasPrefix(e, "SYNHA_") {
+			ct.Env = append(ct.Env, e)
+		}
 	}
 	return ct, nil
 }

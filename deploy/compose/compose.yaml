@@ -17,6 +17,9 @@ services:
     # bare `compose up`, an engine carrying out a failed start late) exits
     # with status 77 before Synapse runs. `compose run --rm synapse generate`
     # and `migrate_config` work without a token; see synapse-start.sh.
+    # Manual mode has no serving lease, so SYNHA_SERVE_LEASE is not set here
+    # and the gate hands the container over to Synapse once it has started
+    # it; automatic mode's file adds the lease watcher (D39).
     entrypoint: ["/bin/sh", "/synha/synapse-start.sh"]
     environment:
       # Used only by the README's one-shot config steps; Synapse ignores them.

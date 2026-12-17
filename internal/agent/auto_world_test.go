@@ -150,6 +150,7 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 	cfg.Postgres.AdvertiseAddress = "pg-" + id + ":5432"
 	cfg.Sync.AdvertiseAddress = "sync-" + id + ":2222"
 	cfg.Synapse.StartTokenDir = filepath.Join(dir, "synapse-start")
+	cfg.Synapse.LeaseDir = filepath.Join(dir, "synha-lease")
 	autoConfig(&cfg, config.ModeAuto)
 	if o.configure != nil {
 		o.configure(&cfg)
@@ -157,10 +158,13 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 
 	n := &node{w: aw.world, id: id, cfg: cfg, logs: &syncBuffer{}}
 	n.fake = enginetest.New(engine.KindDocker)
-	// Synapse runs synha's start gate (D33).
+	// Synapse runs synha's start gate (D33), which watches the serving
+	// lease (D39).
 	n.fake.Add(engine.Container{Name: "synapse", Running: o.synapseRunning,
 		Entrypoint: []string{"/bin/sh", "/synha/" + startGateScript},
-		Mounts:     []engine.Mount{{Type: "volume", Name: "synapse-start", Destination: cfg.Synapse.StartTokenDir}}})
+		Mounts: []engine.Mount{{Type: "volume", Name: "synapse-start", Destination: cfg.Synapse.StartTokenDir},
+			{Type: "volume", Name: "synha-lease", Destination: cfg.Synapse.LeaseDir}},
+		Env: []string{leaseEnv + "=" + filepath.Join(cfg.Synapse.LeaseDir, leaseFileName)}})
 	n.fake.Add(engine.Container{Name: "synapse-postgres", Running: true, RestartPolicy: "unless-stopped"})
 	n.eng = &recEngine{Fake: n.fake, n: n}
 	n.pg = &fakePG{w: aw.world, id: id, addr: cfg.Postgres.AdvertiseAddress, running: true, primary: o.leader,
@@ -310,6 +314,9 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 	a, err := NewWithDeps(d)
 	if err != nil {
 		aw.t.Fatal(err)
+	}
+	if a.am != nil && a.am.leaseW != nil {
+		aw.t.Cleanup(a.am.leaseW.close)
 	}
 	n.agentP.Store(a)
 }

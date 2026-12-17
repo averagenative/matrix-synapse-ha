@@ -388,12 +388,18 @@ func TestModelSweep(t *testing.T) {
 		if envInt("SYNHA_MODEL_SWEEP_SCHEDULE", 0) != 0 {
 			n, _ = sweepWorkers(time.Now(), limit)
 		}
-		lines, err := repetitionPrecheck(all, moves, ops, n, key)
+		// An earlier check of the same pass by the same test binary is
+		// trusted (cachedPrecheck); the log names its file.
+		bin, berr := testBinarySHA256()
+		if berr != nil {
+			t.Logf("the test binary cannot be read (%v): no earlier precheck is trusted", berr)
+		}
+		file := filepath.Join(dir, fmt.Sprintf("repetition-K%dG%d-%s.txt", moves, ops, hash))
+		lines, note, err := cachedPrecheck(file, bin, all, moves, ops, n, key, repetitionPrecheck)
 		if err != nil {
 			t.Fatalf("the repetition rule's premises do not hold: %v", err)
 		}
-		_ = os.WriteFile(filepath.Join(dir, fmt.Sprintf("repetition-K%dG%d-%s.txt", moves, ops, hash)),
-			[]byte(strings.Join(lines, "\n")+"\n"), 0o644)
+		t.Log(note)
 		for _, l := range lines {
 			t.Log(l)
 		}

@@ -31,7 +31,9 @@ package serve_test
 // caps, order, masks; windows aside) and finds the smallest such P and its
 // N. TestModelSweep runs it for every config a job of the pass can have
 // (repetitionPrecheck) before the rule is used, and fails the pass if it
-// does not hold; repetition requires it for the job. Beyond 2L+timeUnits by
+// does not hold, unless an earlier check of the same pass by the same test
+// binary passed (cachedPrecheck); repetition requires it for the job, and
+// computes it for the job's config either way. Beyond 2L+timeUnits by
 // induction: Q(T+1) is what the quiet transitions make of Q(T), and those
 // depend on the encoding alone (P2, P3).
 //
@@ -106,9 +108,13 @@ package serve_test
 // seen only with the first fault at an even or an odd unit.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"hash/maphash"
+	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -477,17 +483,7 @@ func repetitionPrecheck(ps [][2]fault, moves, ops, workers int, key func([2]faul
 	if ops == 0 || moves != 0 {
 		return []string{fmt.Sprintf("the repetition rule does not apply in a pass with K%d, G%d", moves, ops)}, nil
 	}
-	var jobs []sweepJob
-	for _, p := range ps {
-		if menu(p[0], p[1])&absTimeKinds != 0 {
-			continue
-		}
-		pj := []sweepJob{pairJob(p, key(p))}
-		for i := 0; i < len(pj); i++ {
-			pj = append(pj, refine(pj[i], moves, levelWallH)...)
-		}
-		jobs = append(jobs, pj...)
-	}
+	jobs := precheckJobs(ps, moves, key)
 	start := time.Now()
 	qs := make([]*quietResult, len(jobs))
 	var wg sync.WaitGroup
@@ -522,6 +518,117 @@ func repetitionPrecheck(ps [][2]fault, moves, ops, workers int, key func([2]faul
 	}
 	slices.Sort(lines[1:])
 	return lines, nil
+}
+
+// precheckJobs: the jobs whose configs repetitionPrecheck checks: each of
+// the pairs ps without a kind in absTimeKinds, its jobs to level 5.
+func precheckJobs(ps [][2]fault, moves int, key func([2]fault) string) []sweepJob {
+	var jobs []sweepJob
+	for _, p := range ps {
+		if menu(p[0], p[1])&absTimeKinds != 0 {
+			continue
+		}
+		pj := []sweepJob{pairJob(p, key(p))}
+		for i := 0; i < len(pj); i++ {
+			pj = append(pj, refine(pj[i], moves, levelWallH)...)
+		}
+		jobs = append(jobs, pj...)
+	}
+	return jobs
+}
+
+// precheckFunc is repetitionPrecheck's signature (the tests plant others).
+type precheckFunc func(ps [][2]fault, moves, ops, workers int, key func([2]fault) string) ([]string, error)
+
+// precheckCacheTag begins the first line of a precheck file written with
+// its key (cachedPrecheck).
+const precheckCacheTag = "repetition-precheck-key"
+
+// precheckCacheKey is what an earlier precheck must match to be trusted:
+// the test binary's SHA-256 (serve.go, the model and the check, all of the
+// code), the pass (K, G), the pairs' keys in order, the fingerprints of the
+// configs the check would compute (quietFingerprint: anything outside the
+// code that shapes them), and the value-compare assert switch (asserts
+// panic in the check). desc says it in short.
+func precheckCacheKey(bin string, ps [][2]fault, moves, ops int, key func([2]fault) string) (k, desc string) {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\nbinary %s\nK%d G%d\nassert %q\n", precheckCacheTag, bin, moves, ops, os.Getenv("SYNHA_MODEL_VALUECMP_ASSERT"))
+	for _, p := range ps {
+		fmt.Fprintf(h, "pair %s\n", key(p))
+	}
+	jobs := precheckJobs(ps, moves, key)
+	for _, j := range jobs {
+		fmt.Fprintf(h, "config %s\n", quietFingerprint(j.config(moves, ops)))
+	}
+	b := bin
+	if len(b) > 16 {
+		b = b[:16]
+	}
+	return hex.EncodeToString(h.Sum(nil)), fmt.Sprintf("test binary sha256 %s, K%d G%d, %d pairs, %d configs", b, moves, ops, len(ps), len(jobs))
+}
+
+// testBinarySHA256: the SHA-256 of the running test binary.
+func testBinarySHA256() (string, error) {
+	p, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// cachedPrecheck is check (repetitionPrecheck) for the pass, unless file
+// holds an earlier check's lines under the same key (precheckCacheKey: the
+// same test binary, pass, pairs and configs; its first line): then those
+// lines, not checked again, and a note that names the file trusted. A check
+// that fails returns its error and writes nothing; one that passes writes
+// file (key first, then its lines; written whole, then renamed). bin ""
+// (the binary could not be read) checks, and writes a file no later pass
+// trusts. The rule never takes its period from the file: repetition
+// computes the job's own (quietFor).
+func cachedPrecheck(file, bin string, ps [][2]fault, moves, ops, workers int, key func([2]fault) string,
+	check precheckFunc) (lines []string, note string, err error) {
+	k, desc := precheckCacheKey(bin, ps, moves, ops, key)
+	why := "the test binary could not be read"
+	if bin != "" {
+		b, rerr := os.ReadFile(file)
+		switch ls := strings.Split(strings.TrimSuffix(string(b), "\n"), "\n"); {
+		case rerr != nil:
+			why = "no earlier check (" + filepath.Base(file) + " cannot be read)"
+		case !strings.HasPrefix(ls[0], "# "+precheckCacheTag+" "):
+			why = "the earlier check's file has no key"
+		case len(strings.Fields(ls[0])) < 3 || strings.Fields(ls[0])[2] != k:
+			why = "the earlier check's key is another"
+		case len(ls) < 2:
+			why = "the earlier check's file has no lines after its key"
+		default:
+			return ls[1:], fmt.Sprintf("the repetition rule's premises: trusted %s, an earlier check under the same key "+
+				"(%s...: %s), not checked again", file, k[:16], strings.TrimPrefix(ls[0], "# "+precheckCacheTag+" "+k+" ")), nil
+		}
+	}
+	if lines, err = check(ps, moves, ops, workers, key); err != nil {
+		return nil, "", err
+	}
+	head := fmt.Sprintf("# not trusted later: %s", why)
+	if bin != "" {
+		head = fmt.Sprintf("# %s %s %s, written %s", precheckCacheTag, k, desc, time.Now().UTC().Format(time.RFC3339))
+	}
+	note = fmt.Sprintf("the repetition rule's premises: checked (%s); written to %s", why, file)
+	tmp := file + ".tmp"
+	if werr := os.WriteFile(tmp, []byte(head+"\n"+strings.Join(lines, "\n")+"\n"), 0o644); werr != nil {
+		note += fmt.Sprintf(" failed (%v)", werr)
+	} else if werr := os.Rename(tmp, file); werr != nil {
+		note += fmt.Sprintf(" failed (%v)", werr)
+	}
+	return lines, note, nil
 }
 
 // --- planted bugs the rule's checks must see -----------------------------------------
@@ -1135,4 +1242,127 @@ func TestRepetitionPrecheck(t *testing.T) {
 	if lines, err := repetitionPrecheck(ps, 1, 0, 2, key); err != nil || len(lines) != 1 || !strings.Contains(lines[0], "does not apply") {
 		t.Errorf("K1G0: %v %v", lines, err)
 	}
+}
+
+// TestRepetitionPrecheckCache: cachedPrecheck checks once, then trusts its
+// file and names it; another test binary, pass (K, G), pair list, pair
+// order or pair key, the value-compare assert switch, a file without a key
+// (as before the cache) or with a cut one, and a binary that cannot be read
+// all check again; a failed check returns its error and writes nothing. And
+// with the real check, on one pair: the trusted lines are the checked ones.
+func TestRepetitionPrecheckCache(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "repetition-K0G1-x.txt")
+	calls, fail := 0, false
+	check := func(ps [][2]fault, moves, ops, workers int, key func([2]fault) string) ([]string, error) {
+		calls++
+		if fail {
+			return nil, fmt.Errorf("planted: a premise does not hold")
+		}
+		return []string{fmt.Sprintf("check %d: %d pairs, K%d G%d", calls, len(ps), moves, ops), "quiet period 1 from unit 2"}, nil
+	}
+	ps := [][2]fault{{fPatNo, fRestore}, {fCrash, fPatNo}}
+	key := func(p [2]fault) string { return pairName(p) + "/K0/G1" }
+	run := func(what, bin string, ps [][2]fault, moves, ops int, key func([2]fault) string, wantCheck bool, want string) []string {
+		t.Helper()
+		before := calls
+		lines, note, err := cachedPrecheck(file, bin, ps, moves, ops, 2, key, check)
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		if checked := calls > before; checked != wantCheck {
+			t.Errorf("%s: checked %v, want %v (%s)", what, checked, wantCheck, note)
+		}
+		if !strings.Contains(note, want) {
+			t.Errorf("%s: the note %q does not say %q", what, note, want)
+		}
+		t.Logf("%s: %s", what, note)
+		return lines
+	}
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	l1 := run("first", a, ps, 0, 1, key, true, "no earlier check")
+	l2 := run("again", a, ps, 0, 1, key, false, "trusted "+file)
+	if !slices.Equal(l1, l2) {
+		t.Errorf("the trusted lines %q are not the checked ones %q", l2, l1)
+	}
+	run("another test binary", b, ps, 0, 1, key, true, "key is another")
+	run("the first binary again", a, ps, 0, 1, key, true, "key is another")
+	run("again", a, ps, 0, 1, key, false, "trusted")
+	run("a pair fewer", a, ps[:1], 0, 1, key, true, "key is another")
+	run("both pairs", a, ps, 0, 1, key, true, "key is another")
+	run("the pairs in another order", a, [][2]fault{ps[1], ps[0]}, 0, 1, key, true, "key is another")
+	run("both pairs", a, ps, 0, 1, key, true, "key is another")
+	run("another pair key", a, ps, 0, 1, func(p [2]fault) string { return pairName(p) + "/K0/G1/x" }, true, "key is another")
+	run("K0 G2", a, ps, 0, 2, key, true, "key is another")
+	run("K0 G1", a, ps, 0, 1, key, true, "key is another")
+	t.Setenv("SYNHA_MODEL_VALUECMP_ASSERT", "1")
+	run("value-compare asserts on", a, ps, 0, 1, key, true, "key is another")
+	t.Setenv("SYNHA_MODEL_VALUECMP_ASSERT", "")
+	run("asserts off", a, ps, 0, 1, key, true, "key is another")
+	run("again", a, ps, 0, 1, key, false, "trusted")
+	for _, c := range []struct{ body, want string }{
+		{"the repetition rule's premises hold for the 11 configs of 2 pairs\n", "has no key"},
+		{"# " + precheckCacheTag + "\nquiet period 1 from unit 2\n", "has no key"},
+		{"# " + precheckCacheTag + " \nquiet period 1 from unit 2\n", "key is another"},
+		{"# " + precheckCacheTag + " " + strings.Repeat("0", 64) + "\n", "key is another"},
+		{"", "has no key"},
+		{"# " + precheckCacheTag + " " + func() string { k, _ := precheckCacheKey(a, ps, 0, 1, key); return k }() + " cut\n", "no lines after its key"},
+	} {
+		if err := os.WriteFile(file, []byte(c.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		run(fmt.Sprintf("a file %q", c.body), a, ps, 0, 1, key, true, c.want)
+	}
+	run("the binary cannot be read", "", ps, 0, 1, key, true, "could not be read")
+	run("readable again", a, ps, 0, 1, key, true, "has no key")
+	run("again", a, ps, 0, 1, key, false, "trusted")
+	// A failed check: its error, and the file as it was.
+	was, _ := os.ReadFile(file)
+	fail = true
+	if _, _, err := cachedPrecheck(file, b, ps, 0, 1, 2, key, check); err == nil || !strings.Contains(err.Error(), "planted") {
+		t.Errorf("a failed check: error %v", err)
+	}
+	if now, _ := os.ReadFile(file); string(now) != string(was) {
+		t.Errorf("a failed check changed the file:\n%s", now)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := cachedPrecheck(file, a, ps, 0, 1, 2, key, check); err == nil {
+		t.Errorf("a failed check without a file: no error")
+	}
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Errorf("a failed check wrote %s (%v)", file, err)
+	}
+	fail = false
+	if ls, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(ls) != 0 {
+		t.Errorf("left behind: %v", ls)
+	}
+
+	// The test binary's hash, and the real check on one pair.
+	h1, err1 := testBinarySHA256()
+	h2, err2 := testBinarySHA256()
+	if err1 != nil || err2 != nil || len(h1) != 64 || h1 != h2 {
+		t.Fatalf("the test binary's sha256: %q %v, %q %v", h1, err1, h2, err2)
+	}
+	t.Logf("the test binary's sha256: %s", h1)
+	if testing.Short() {
+		return
+	}
+	file = filepath.Join(dir, "repetition-real.txt")
+	ps = ps[:1]
+	start := time.Now()
+	l1, n1, err := cachedPrecheck(file, h1, ps, 0, 1, 2, key, repetitionPrecheck)
+	t1 := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start = time.Now()
+	l2, n2, err := cachedPrecheck(file, h1, ps, 0, 1, 2, key, repetitionPrecheck)
+	t2 := time.Since(start)
+	if err != nil || !slices.Equal(l1, l2) || !strings.Contains(n2, "trusted "+file) || !strings.Contains(l1[0], "11 configs of 1 pairs") {
+		t.Errorf("the real check: %v\n  checked %q: %q\n  trusted %q: %q", err, n1, l1, n2, l2)
+	}
+	t.Logf("the real check on %s: checked in %s, trusted in %s:\n  %s\n  %s", pairName(ps[0]), t1.Round(time.Millisecond),
+		t2.Round(time.Millisecond), n2, strings.Join(l2, "\n  "))
 }

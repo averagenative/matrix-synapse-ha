@@ -114,10 +114,10 @@ func (b bounds) W() int { return b.L + b.S }
 //     start is at most a freeze plus a read's delay (9 + 1 = 10) old when it
 //     is stepped (a suspended node's monotonic clock stands still), so one
 //     side is always within 10 of now, and the comparison is the same for
-//     every value of the other past H;
-//     (The confirmation against persistedAt: the difference is at least
-//     H + 1 - (Freeze + Dr), which must reach PersistEvery: H >= Freeze +
-//     Dr + Pe - 1 = 11, which shortHorizon keeps.)
+//     every value of the other past H (the confirmation against
+//     persistedAt: the difference is at least H + 1 - (Freeze + Dr), which
+//     must reach PersistEvery: H >= Freeze + Dr + Pe - 1 = 11, which
+//     shortHorizon keeps; tight at Pe = 2);
 //   - between two stored times neither of which is a read's start: the
 //     confirmation against the resume (own.resumedAt: resuming is reconfirm
 //     and confirmed < resumedAt, rule 4's exception), read only while the
@@ -133,6 +133,36 @@ func (b bounds) W() int { return b.L + b.S }
 //     encoding writes the same bytes as before. Found 2026-12-17 (serve.go
 //     07455be1): the check of 837a9de1 predates the resume, and the list
 //     missed it.
+//
+// Field by field (checked against serve.go 07455be1 on 2026-12-17: could
+// two states that differ in a field share a key once their times pass H,
+// and then behave apart?):
+//   - the flags are written as they are: the machine's (started, starting,
+//     down, haveRead, needRead, pgNo), the own record's (status, kept,
+//     resumable, resume, reconfirm) and the token's (live, valid, dead,
+//     asked); the reasons (why, givenUp, the store held as lost) as empty
+//     or not, which only WhyNot's text tells apart. resumable and resume
+//     are read with the status, the release in flight or in doubt and the
+//     lost store only (the resume), with no time; reconfirm with the
+//     confirmation against the resume, the one comparison not exact
+//     before opOrder (above);
+//   - needReadAfter, seenAt, the last read's start, the confirmation and
+//     the resume against a read's start (at most 10 old), the
+//     confirmation against persistedAt (PersistEvery): exact, as above;
+//   - the hold, the wait and its carry, the lease's stop on its three
+//     clocks, the Patroni answers' times (Fresh), the token's boot
+//     deadline and its delete retry: against now only, at most Hold = 10
+//     ahead;
+//   - the state file: its confirmation by rule 5's age and sign, its
+//     wait's end by sign (wallHorizon); LostAt is never compared; Highest
+//     is an epoch;
+//   - a write's sent time becomes the confirmation at its ack, at most Dw
+//     plus a freeze old;
+//   - the world's: gaveUp is a bit with no time; the excuses (a node's
+//     lease stop capped to [-1, H], its dead end capped to [-1, St+1],
+//     erasedTo, danger) are compared with now only, at most W ahead;
+//     missed is a bit; reads, writes, starts and stops in flight are
+//     written as their exact age (at most D, Dr or Dw).
 //
 // Without wall steps a stored wall time is as far from now as the same
 // moment on the monotonic or boot clock (a suspend moves wall and boot clock

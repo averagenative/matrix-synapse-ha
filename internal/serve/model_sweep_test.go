@@ -90,6 +90,8 @@ package serve_test
 //	                                  SKIPPED, with 0 states, and it is refined like an INCOMPLETE job
 //	SYNHA_MODEL_SWEEP_FIRST           fault kinds whose pairs run first (comma separated)
 //	SYNHA_MODEL_SWEEP_DEFER           fault kinds whose pairs run last
+//	SYNHA_MODEL_SWEEP_LAST            pairs (kind+kind, comma separated) that run after all the others,
+//	                                  whatever their kinds (FIRST and DEFER order the rest)
 //	SYNHA_MODEL_SWEEP_PAUSE           a pause file: while it exists no job starts, and a job running when
 //	                                  it appears stops within about a second and is not recorded (it
 //	                                  runs again); the test then ends with "sweep paused", and the
@@ -361,13 +363,6 @@ func TestModelSweep(t *testing.T) {
 		}
 		return true
 	}
-	// The groups, in order: pairs of the kinds named first (to rerun what a
-	// change touched), the dangerous kinds against each other, the rest;
-	// then, in the same order, the pairs with a deferred kind. Each group's
-	// pairs run, then the refinements of those that did not complete, level
-	// by level.
-	firstKinds := faultMenu(os.Getenv("SYNHA_MODEL_SWEEP_FIRST"))
-	deferKinds := faultMenu(os.Getenv("SYNHA_MODEL_SWEEP_DEFER"))
 	has := func(m uint32, p [2]fault) bool { return m&(1<<p[0]|1<<p[1]) != 0 }
 	danger := func(p [2]fault) bool { return slices.Contains(sweepDanger, p[0]) && slices.Contains(sweepDanger, p[1]) }
 	set := os.Getenv("SYNHA_MODEL_SWEEP_SET")
@@ -381,20 +376,10 @@ func TestModelSweep(t *testing.T) {
 			all = append(all, p)
 		}
 	}
-	var groups [5][][2]fault
-	for _, p := range all {
-		g := 2
-		switch {
-		case has(firstKinds, p):
-			g = 0
-		case has(deferKinds, p) && danger(p):
-			g = 3
-		case has(deferKinds, p):
-			g = 4
-		case danger(p):
-			g = 1
-		}
-		groups[g] = append(groups[g], p)
+	groups, err := sweepGroups(all, os.Getenv("SYNHA_MODEL_SWEEP_FIRST"), os.Getenv("SYNHA_MODEL_SWEEP_DEFER"),
+		os.Getenv("SYNHA_MODEL_SWEEP_LAST"))
+	if err != nil {
+		t.Fatal(err)
 	}
 	// tree is every job the pairs ps lead to given the results so far: the
 	// pairs' jobs and the refinements of those that did not complete.
@@ -541,6 +526,53 @@ func writeCoverage(t *testing.T, dir, pass, hash string, ps [][2]fault, recs map
 			n[sweepDeferred], maxLevel)
 	}
 	_ = os.WriteFile(filepath.Join(dir, "coverage-"+pass+"-"+hash+".txt"), []byte(head+b.String()), 0o644)
+}
+
+// sweepGroups orders the pairs ps of a pass into its groups, which run in
+// order: the pairs of the kinds named first (to rerun what a change
+// touched), the dangerous kinds against each other, the rest; then, in the
+// same order, the pairs with a deferred kind; then the pairs named last
+// (kind+kind, either order), whatever their kinds. Each group's pairs run,
+// then the refinements of those that did not complete, level by level; so a
+// pair named last runs after every job of the others, refinements included.
+// A name in last that is no pair is an error.
+func sweepGroups(ps [][2]fault, first, deferred, last string) ([6][][2]fault, error) {
+	var groups [6][][2]fault
+	firstKinds, deferKinds := faultMenu(first), faultMenu(deferred)
+	lastPairs := map[string]bool{}
+	for _, name := range strings.Split(last, ",") {
+		if name = strings.TrimSpace(name); name == "" {
+			continue
+		}
+		found := false
+		for _, p := range sweepPairs() {
+			if name == pairName(p) || name == pairName([2]fault{p[1], p[0]}) {
+				lastPairs[pairName(p)], found = true, true
+			}
+		}
+		if !found {
+			return groups, fmt.Errorf("SYNHA_MODEL_SWEEP_LAST: %q is no pair of fault kinds", name)
+		}
+	}
+	has := func(m uint32, p [2]fault) bool { return m&(1<<p[0]|1<<p[1]) != 0 }
+	danger := func(p [2]fault) bool { return slices.Contains(sweepDanger, p[0]) && slices.Contains(sweepDanger, p[1]) }
+	for _, p := range ps {
+		g := 2
+		switch {
+		case lastPairs[pairName(p)]:
+			g = 5
+		case has(firstKinds, p):
+			g = 0
+		case has(deferKinds, p) && danger(p):
+			g = 3
+		case has(deferKinds, p):
+			g = 4
+		case danger(p):
+			g = 1
+		}
+		groups[g] = append(groups[g], p)
+	}
+	return groups, nil
 }
 
 // sweepJob is one search of the sweep: a pair of fault kinds and the
@@ -1189,6 +1221,61 @@ func TestModelHorizonCrossCheck(t *testing.T) {
 		if complete && verdicts[0] != verdicts[1] {
 			t.Errorf("pair %s: %s at H=%d, %s at H=%d", name, verdicts[0], hs[0], verdicts[1], hs[1])
 		}
+	}
+}
+
+// TestSweepGroups checks the order of a pass's pairs: a pair named last
+// (SYNHA_MODEL_SWEEP_LAST) runs after all the others even when one of its
+// kinds is named first, and only that pair moves.
+func TestSweepGroups(t *testing.T) {
+	var dangerous [][2]fault
+	for _, p := range sweepPairs() {
+		if slices.Contains(sweepDanger, p[0]) && slices.Contains(sweepDanger, p[1]) {
+			dangerous = append(dangerous, p)
+		}
+	}
+	names := func(ps [][2]fault) []string {
+		var out []string
+		for _, p := range ps {
+			out = append(out, pairName(p))
+		}
+		return out
+	}
+	base, err := sweepGroups(dangerous, "wall-step,store-restore", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, last := range []string{"patroni-no+store-restore", " store-restore+patroni-no "} {
+		g, err := sweepGroups(dangerous, "wall-step,store-restore", "", last)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := names(g[5]); !slices.Equal(got, []string{"patroni-no+store-restore"}) {
+			t.Errorf("last %q: last group %v, want patroni-no+store-restore alone", last, got)
+		}
+		want := slices.DeleteFunc(slices.Clone(base[0]), func(p [2]fault) bool { return pairName(p) == "patroni-no+store-restore" })
+		if !slices.Equal(g[0], want) || !slices.Equal(g[1], base[1]) || len(g[2])+len(g[3])+len(g[4]) != 0 {
+			t.Errorf("last %q: the other pairs moved: first %v, dangerous %v", last, names(g[0]), names(g[1]))
+		}
+		n := 0
+		for _, ps := range g {
+			n += len(ps)
+		}
+		if n != 66 {
+			t.Errorf("last %q: %d pairs in the groups, want 66", last, n)
+		}
+	}
+	if len(base[0]) != 21 || len(base[1]) != 45 {
+		t.Errorf("first wall-step,store-restore: %d first and %d dangerous, want 21 and 45", len(base[0]), len(base[1]))
+	}
+	if _, err := sweepGroups(dangerous, "", "", "patroni-no+no-such-kind"); err == nil {
+		t.Error("an unknown pair in SYNHA_MODEL_SWEEP_LAST is no error")
+	}
+	// Kind-level defer (what a driver can do without LAST): every pair with
+	// patroni-no but those with a first kind runs after the others.
+	g, _ := sweepGroups(dangerous, "wall-step", "patroni-no", "")
+	if len(g[0]) != 11 || len(g[3]) != 10 || len(g[1]) != 45 {
+		t.Errorf("first wall-step, defer patroni-no: groups %d/%d/%d, want 11 first, 45 dangerous, 10 deferred", len(g[0]), len(g[1]), len(g[3]))
 	}
 }
 

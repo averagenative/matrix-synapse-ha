@@ -4,7 +4,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 LDFLAGS := -s -w -X $(PKG)/internal/version.Version=$(VERSION) -X $(PKG)/internal/version.Commit=$(COMMIT)
 
-.PHONY: build test integration e2e e2e-auto e2e-auto-degraded e2e-auto-migration lint vet fmt clean image image-sshd image-patroni
+.PHONY: build test integration e2e e2e-auto e2e-auto-degraded e2e-auto-migration e2e-upgrade lint vet fmt clean image image-sshd image-patroni
 
 # Container engine: whichever of podman or docker is installed (override with
 # ENGINE=docker). -f is explicit because Docker does not look for Containerfile.
@@ -62,6 +62,18 @@ e2e-auto-degraded: image image-sshd image-patroni
 E2E_AUTO_MIGRATION_TIMEOUT ?= 60m
 e2e-auto-migration: image image-sshd image-patroni
 	SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_AUTO_MIGRATION_TIMEOUT) -v -run E2EAutoMigration ./test/e2e/
+
+# The rehearsal of a manual-mode upgrade of live nodes from UPGRADE_FROM to
+# UPGRADE_TO (test/e2e/upgrade_e2e_test.go), on the compose file the live
+# nodes run. The images are built from `git archive` of each commit, so
+# uncommitted changes are not in them; run it through test/tools/guarded-run.sh.
+UPGRADE_FROM ?= 2342a78
+UPGRADE_TO   ?= HEAD
+E2E_UPGRADE_TIMEOUT ?= 70m
+e2e-upgrade:
+	set -e; vars=$$(test/e2e/testdata/upgrade/build-images.sh $(ENGINE) $(UPGRADE_FROM) $(UPGRADE_TO)); \
+	echo "$$vars"; \
+	env $$vars SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_UPGRADE_TIMEOUT) -v -run E2EUpgradeRehearsal ./test/e2e/
 
 vet:
 	go vet -tags "integration e2e" ./...

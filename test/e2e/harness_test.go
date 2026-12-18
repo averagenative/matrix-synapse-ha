@@ -146,6 +146,14 @@ type env struct {
 	// an automatic-mode suite sets on every member.
 	clusterConfig map[string]any
 
+	// pollEvery is how often waitFor looks (0: every half second), and
+	// beforePoll, when set, runs before each look; the time it takes is
+	// added to the wait's timeout. The upgrade rehearsal sets both: its
+	// waits last a sync interval of 30 s, and on Podman every exec leaves
+	// helper processes behind for five minutes (test/tools/guarded-run.sh).
+	pollEvery  time.Duration
+	beforePoll func()
+
 	transcriptMu sync.Mutex
 	transcript   bytes.Buffer
 }
@@ -984,8 +992,17 @@ func (n *node) waitAgent() {
 func (e *env) waitFor(timeout time.Duration, what string, cond func() (bool, string)) {
 	e.t.Helper()
 	deadline := time.Now().Add(timeout)
+	every := e.pollEvery
+	if every == 0 {
+		every = 500 * time.Millisecond
+	}
 	var detail string
 	for {
+		if e.beforePoll != nil {
+			t0 := time.Now()
+			e.beforePoll()
+			deadline = deadline.Add(time.Since(t0))
+		}
 		var ok bool
 		ok, detail = cond()
 		if ok {
@@ -994,7 +1011,7 @@ func (e *env) waitFor(timeout time.Duration, what string, cond func() (bool, str
 		if time.Now().After(deadline) {
 			e.t.Fatalf("timed out after %v waiting for %s; last: %s", timeout, what, detail)
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(every)
 	}
 }
 

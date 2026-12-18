@@ -3,9 +3,11 @@ package filesync
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -137,6 +139,12 @@ func TestNewValidation(t *testing.T) {
 		{"no key", func(o *Options) { o.KeyFile = "" }, "not set"},
 		{"negative max delete", func(o *Options) { o.MaxDelete = -1 }, "negative"},
 		{"dotdot inside stays inside", func(o *Options) { o.MediaPath = root + "/a/../media" }, ""},
+		// D42: the rescue dir is never pushed.
+		{"media is the rescue dir", func(o *Options) { o.MediaPath = root + "/" + RescueDirName }, "rescue dir"},
+		{"config in the rescue dir", func(o *Options) {
+			o.ConfigPaths = []string{root + "/" + RescueDirName + "/20261218T101757Z.1/homeserver.yaml"}
+		}, "rescue dir"},
+		{"a name that only starts like it", func(o *Options) { o.MediaPath = root + "/" + RescueDirName + "x" }, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -177,10 +185,15 @@ func TestArguments(t *testing.T) {
 		if c.name != "rsync" || c.dir != e.root {
 			t.Errorf("call %d: %s in %s", i, c.name, c.dir)
 		}
-		for _, want := range []string{"-a", "-H", "--numeric-ids", "--relative", "--partial", "--timeout=60", "--delete-after", "--max-delete=50", "--"} {
+		for _, want := range []string{"-a", "-H", "--numeric-ids", "--relative", "--partial", "--timeout=60", "--delete-after",
+			"--max-delete=50", "--exclude=/" + RescueDirName, "--"} {
 			if !contains(c.args, want) {
 				t.Errorf("call %d missing %s: %v", i, want, c.args)
 			}
+		}
+		// The dry run names what the transfer deletes; the transfer does not.
+		if contains(c.args, "--info=del") != isDry(c) {
+			t.Errorf("call %d: --info=del %v, dry run %v", i, contains(c.args, "--info=del"), isDry(c))
 		}
 		if got := c.args[len(c.args)-1]; got != "root@10.0.0.2:./" {
 			t.Errorf("call %d destination = %q", i, got)
@@ -348,6 +361,51 @@ func TestMaxDeleteExitCode(t *testing.T) {
 		}
 	})
 }
+
+// The files the dry run says the transfer deletes are logged, with their
+// count, before the transfer.
+func TestDeletionsAreLogged(t *testing.T) {
+	var logs strings.Builder
+	var mu sync.Mutex
+	e := newEnv(t, func(o *Options) {
+		o.Logger = slog.New(slog.NewTextHandler(writerFunc(func(p []byte) (int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return logs.Write(p)
+		}), nil))
+	})
+	var dry string
+	for i := range maxDeletionsLogged + 3 {
+		dry += "deleting media_store/local_content/ab/cd/f" + strconv.Itoa(i) + "\n"
+	}
+	dry += "deleting media_store/local_content/ab/cd/\nsynha-rrsync: something else\n"
+	e.f.reply = func(c call, _ int) (int, string, error) {
+		if isDry(c) && contains(sources(c), "media_store") {
+			return 0, dry, nil
+		}
+		return 0, "", nil
+	}
+	must(t, e.s.Cycle(context.Background()))
+	mu.Lock()
+	out := logs.String()
+	mu.Unlock()
+	if strings.Count(out, "this push deletes files on the other node") != 1 {
+		t.Fatalf("want one deletion line, for media only:\n%s", out)
+	}
+	for _, want := range []string{"set=media", "count=54", "not_shown=4", "media_store/local_content/ab/cd/f0 ",
+		"media_store/local_content/ab/cd/f49\""} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the log lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "f50") || strings.Contains(out, "something else") {
+		t.Errorf("the log shows more than it should:\n%s", out)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 func TestVanishedFilesAreNotAnError(t *testing.T) {
 	e := newEnv(t, nil)

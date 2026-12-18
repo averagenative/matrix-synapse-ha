@@ -44,7 +44,16 @@ const (
 	wReceive      = "sync.receive"
 	wReceiveOpen  = "sync.receive.open"
 	wReceiveFound = "sync.receive.found"
-	wPostgres     = "postgres"
+	// The rescue window (D42): wRescued, what the rescue dir holds;
+	// wRescueSave, its record could not be saved; wRescueDir, the dir is
+	// not usable; wRescueScan, it could not be pruned or counted;
+	// wRescueCap, the window ended early at sync.rescue_max.
+	wRescued    = "sync.rescued"
+	wRescueSave = "sync.rescue.save"
+	wRescueDir  = "sync.rescue.dir"
+	wRescueScan = "sync.rescue.scan"
+	wRescueCap  = "sync.rescue.cap"
+	wPostgres   = "postgres"
 	// wPostgresStopped: the Postgres container is stopped and nothing on
 	// record says synha stopped it (postgresStoppedNote).
 	wPostgresStopped = "postgres.stopped"

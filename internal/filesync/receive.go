@@ -38,14 +38,25 @@ const (
 var ErrPushRunning = errors.New("a push from the other node is still running into this node")
 
 // Receive is the marker's content. The forced command takes pushes only when
-// Accept is true; the rest says who wrote it, for people.
+// Accept is true; the rest says who wrote it, for people, except
+// RescueUntil.
 type Receive struct {
 	Accept bool      `json:"accept"`
 	Node   string    `json:"node"`
 	Epoch  uint64    `json:"epoch"`
 	Since  time.Time `json:"since"`
 	Nonce  string    `json:"nonce"`
+	// RescueUntil is when the rescue window ends, in Unix seconds (D42):
+	// until then the forced command keeps what a push deletes or replaces
+	// in RescueDirName. Zero (left out): no window. The forced command
+	// ignores a value that is not an integer, and does not stop a push
+	// when only this field changes.
+	RescueUntil int64 `json:"rescue_until,omitempty"`
 }
+
+// ErrReceiveClosed is UpdateReceiveRescue's answer when the marker is not in
+// place: it never writes one.
+var ErrReceiveClosed = errors.New("the receive marker is not in place")
 
 // OpenReceive lets the node take pushes: it makes sure the lock file exists,
 // then writes the marker (replacing it whole, so the forced command never
@@ -72,6 +83,36 @@ func (rc *receiver) openReceive(dir string, r Receive) error {
 		return fmt.Errorf("create the receive lock: %w", err)
 	}
 	_ = f.Close()
+	return rc.writeMarker(dir, r)
+}
+
+// UpdateReceiveRescue sets the rescue window's end in the marker that is in
+// place (D42), keeping the rest of it, its nonce included, so that a push
+// that runs goes on. It never writes a marker that is not there
+// (ErrReceiveClosed): only OpenReceive lets the node take pushes.
+func UpdateReceiveRescue(dir string, until int64, wait time.Duration) error {
+	rc := receiverFor(dir)
+	return rc.do(wait, "update the receive marker", func() error {
+		rc.step("read")
+		data, err := os.ReadFile(filepath.Join(dir, ReceiveMarker)) // #nosec G304 -- the agent's own marker
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrReceiveClosed
+		}
+		if err != nil {
+			return fmt.Errorf("read the receive marker: %w", err)
+		}
+		var r Receive
+		if err := json.Unmarshal(data, &r); err != nil || !r.Accept {
+			return fmt.Errorf("the receive marker in place is not one this agent wrote: %q", data)
+		}
+		r.RescueUntil = until
+		return rc.writeMarker(dir, r)
+	})
+}
+
+// writeMarker replaces the marker whole, so the forced command never reads
+// half a file.
+func (rc *receiver) writeMarker(dir string, r Receive) error {
 	data, err := json.Marshal(r)
 	if err != nil {
 		return err
@@ -170,8 +211,9 @@ func receiverFor(dir string) *receiver {
 }
 
 // SetReceiveHook makes each file operation on the marker in dir call hook
-// first, with its step: "lock", "write" and "rename" (OpenReceive), "remove"
-// (CloseReceive), "stat" (ReceivePresent). For tests: a hook that blocks
+// first, with its step: "lock", "write" and "rename" (OpenReceive), "read",
+// "write" and "rename" (UpdateReceiveRescue), "remove" (CloseReceive),
+// "stat" (ReceivePresent). For tests: a hook that blocks
 // stands in for a file system that does not answer. nil removes it.
 func SetReceiveHook(dir string, hook func(step string)) {
 	rc := receiverFor(dir)
@@ -246,4 +288,15 @@ func (rc *receiver) closeReceive(dir string, deadline time.Time) error {
 func ReceiveOpen(dir string) bool {
 	_, err := os.Stat(filepath.Join(dir, ReceiveMarker))
 	return err == nil
+}
+
+// ReadReceive returns the marker in place (for status and tests).
+func ReadReceive(dir string) (Receive, error) {
+	var r Receive
+	data, err := os.ReadFile(filepath.Join(dir, ReceiveMarker)) // #nosec G304 -- the agent's own marker
+	if err != nil {
+		return r, err
+	}
+	err = json.Unmarshal(data, &r)
+	return r, err
 }

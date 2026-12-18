@@ -84,6 +84,13 @@ sync:
     - /data/example.org.log.config
   media_path: /data/media_store
   max_delete: 1000
+  # For rescue_window after a node that served takes pushes again, what pushes
+  # delete or replace on it is kept in /data/.synha-rescue (0s turns it off).
+  # Kept files are removed rescue_keep after their push; the window ends early
+  # once the directory holds rescue_max.
+  rescue_window: 24h
+  rescue_keep: 336h
+  rescue_max: 2GiB
   # Where the peer reaches this node's sync-sshd sidecar: this node's
   # PRIVATE_ADDR:SSHD_PORT. It is given to the peer at join. Derived from
   # private_address (port 2222) when not set.

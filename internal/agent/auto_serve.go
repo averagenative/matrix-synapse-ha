@@ -536,6 +536,9 @@ func (a *Agent) serveSynapse(ctx context.Context) (synapse.Status, error) {
 		a.cancelSync()
 		a.autoWithdraw(ctx)
 		a.warn.clear(wSequences)
+	} else {
+		// D42: once it takes pushes again, it keeps what they delete.
+		a.rescueServed(true)
 	}
 	recvGen := a.receiveGen()
 	gctx, cancel := context.WithTimeout(ctx, a.gateBudget())

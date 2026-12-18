@@ -126,7 +126,10 @@ File replication from the leader to the standby.
 | `sync.root` | `/data` | The sync root. Every synced path must be inside it. The standby's sidecar mounts the same volume at the same path. Must be absolute. |
 | `sync.config_paths` | none | Files and directories that sync first in each cycle: `homeserver.yaml`, the signing key, the log config, and appservice registration files. Paths are literal, with no wildcards, and must be inside `sync.root`. Required for file sync. |
 | `sync.media_path` | none | The media store directory. Required for file sync. |
-| `sync.max_delete` | `1000` | A cycle that would delete more files than this stops before it deletes any. Must not be negative. |
+| `sync.max_delete` | `1000` | A cycle that would delete more files than this stops before it deletes any. Must not be negative. The leader logs the files that each push deletes. |
+| `sync.rescue_window` | `24h` | For this long after a node that served starts taking pushes again, it keeps what a push deletes or replaces on it, in `.synha-rescue` under `sync.root`, instead of removing it. This keeps the media that only the old leader had after an unplanned failover. It also keeps the new leader's own deletions. See [Deletions on the new leader stay on the old leader for a while](failure-modes.md#deletions-on-the-new-leader-stay-on-the-old-leader-for-a-while). `0s` turns it off. Must not be negative. |
+| `sync.rescue_keep` | `336h` (14 days) | The agent removes the files that a push kept this long after the push. Must be positive while `sync.rescue_window` is set. |
+| `sync.rescue_max` | `2GiB` | When the rescue directory holds this much, the window ends early, and later pushes delete without keeping. Kept files stay until `sync.rescue_keep`. A whole number of bytes, or a whole number followed by `KiB`, `MiB`, `GiB` or `TiB`. Must be positive while `sync.rescue_window` is set. |
 | `sync.warn_after` | `10m` | `status` warns when no cycle has succeeded for this long. |
 | `sync.target` | empty | The peer's sync endpoint as `host:port`. Empty means use the value learned at `join`. Set it only to override. |
 | `sync.advertise_address` | empty | The `host:port` where the peer reaches this node's sync sidecar. Empty means `private_address` with port `2222`, or, without it, the host of this node's API address with port `2222`. It must name a specific host. |

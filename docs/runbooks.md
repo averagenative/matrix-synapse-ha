@@ -22,6 +22,7 @@ Runbooks in this page:
 - [Planned switchover](#planned-switchover)
 - [Fail over after losing the leader](#fail-over-after-losing-the-leader)
 - [Bring the old leader back with rejoin](#bring-the-old-leader-back-with-rejoin)
+- [Restore media that a push deleted](#restore-media-that-a-push-deleted)
 - [Start a leader that waits for confirmation](#start-a-leader-that-waits-for-confirmation)
 - [Recover from a failed switchover](#recover-from-a-failed-switchover)
 - [Repair stream positions after a switchover and back](#repair-stream-positions-after-a-switchover-and-back)
@@ -186,7 +187,7 @@ If the leader is still reachable and you want to move leadership, use a
 3. Tell your users that some clients can need to re-sync or log in again.
    See [stream positions and one-time keys](failure-modes.md#asynchronous-failover-can-lose-the-last-seconds-of-writes).
 4. Check for missing media. Files uploaded after the last sync are not on
-   the new leader.
+   the new leader. After you rejoin the old leader, it keeps the files that the first pushes delete. See [Restore media that a push deleted](#restore-media-that-a-push-deleted).
 
 You now have no standby. Until the old leader is back and rejoined, you have
 no failover target. The new leader keeps WAL for the old leader's slot, up to
@@ -259,6 +260,7 @@ changes, back up this node's Postgres volume and media first.
    epoch, `healthy`, Synapse `stopped`, and Postgres `replica, streaming`.
 2. On the leader, run `synha status`. Expect the rejoined node as a `standby`
    under `Peer`, and a `replica` line with state `streaming`.
+3. If the rejoined node was the leader before, its `synha status` shows the warning `sync.rescued` once a push from the leader has deleted or replaced files on it. The node keeps those files for `sync.rescue_keep`. After an unplanned failover, see [Restore media that a push deleted](#restore-media-that-a-push-deleted).
 
 ### What can go wrong
 
@@ -272,6 +274,68 @@ changes, back up this node's Postgres volume and media first.
 - **Streaming does not start.** The command reports a timeout after 2 minutes.
   Check the Postgres logs and that the leader's Postgres port is reachable on
   the private link.
+
+## Restore media that a push deleted
+
+### When to use it
+
+Use this after an unplanned failover, once the old leader is rejoined, when media uploaded in the last seconds before the failover does not load. The new leader's database has those uploads, but their files were only on the old leader. The new leader's first pushes deleted them there, and the old leader kept them in its rescue directory: `.synha-rescue` under `sync.root`. Its `synha status` shows the warning `sync.rescued` with the number of kept files and the directory.
+
+The commands use `docker`. With Podman, use `podman` (or `sudo podman`) instead. They assume `sync.root` is `/data`.
+
+### Steps
+
+1. On the rejoined node, list the media files it kept:
+
+   ```sh
+   docker exec synha-agent find /data/.synha-rescue -path '*/media_store/local_content/*' -type f
+   ```
+
+   Each path ends in `local_content/<2 characters>/<2 characters>/<rest>`. The media ID is the three parts joined: `local_content/ab/cd/efghij` is `abcdefghij`. The directory after `.synha-rescue/` is the push that kept the file, named by its UTC time. The leader's agent log also names the files that each push deleted, in lines that start with `this push deletes files on the other node`.
+
+2. On the leader, check which of these media IDs its database has:
+
+   ```sh
+   docker exec synapse-postgres psql -U synapse -d synapse -c "SELECT media_id FROM local_media_repository WHERE media_id IN ('abcdefghij', 'klmnopqrst')"
+   ```
+
+   Restore only the media IDs that the query returns. A kept file whose media ID the leader does not have was deleted there on purpose, or its upload never reached the leader's database.
+
+3. On the rejoined node, pack the files to restore, with their thumbnails. Replace `<stamp>` with the push's directory from step 1, and leave out a `local_thumbnails` path that does not exist:
+
+   ```sh
+   docker exec synha-agent tar -C /data/.synha-rescue/<stamp> -cf - media_store/local_content/ab/cd/efghij media_store/local_thumbnails/ab/cd/efghij > restore.tar
+   ```
+
+4. Copy `restore.tar` to the leader, for example with `scp`.
+
+5. On the leader, unpack it into the sync root:
+
+   ```sh
+   docker exec -i synha-agent tar -C /data -xf - < restore.tar
+   ```
+
+6. On the leader, give the restored files, and the directories that `tar` created for them, the owner of the media store. `tar` creates a directory that the leader did not have with the owner `root`, and Synapse cannot add media to a directory it does not own. Leave out a `local_thumbnails` path that does not exist:
+
+   ```sh
+   docker exec synha-agent sh -c 'chown -R "$(stat -c %u:%g /data/media_store)" /data/media_store/local_content/ab /data/media_store/local_thumbnails/ab'
+   docker exec synha-agent ls -lnR /data/media_store/local_content/ab
+   ```
+
+   Expect the restored files, and the directories, with the same owner as `/data/media_store`. The next push copies them to the standby.
+
+7. On the rejoined node, remove the kept files you do not need, or leave them: the agent removes each push's kept files `sync.rescue_keep` after the push. See [Deletions on the new leader stay on the old leader for a while](failure-modes.md#deletions-on-the-new-leader-stay-on-the-old-leader-for-a-while).
+
+### Verify
+
+1. In a client, open a message whose media did not load. Expect the media to load.
+2. On the standby, run `docker exec synha-agent ls -ln /data/media_store/local_content/ab/cd` after the next sync cycle. Expect the restored files.
+
+### What can go wrong
+
+- **The rescue directory does not have the file.** The rescue window may have ended early at `sync.rescue_max` (`status` shows `sync.rescue.cap`), the old leader's sidecar or agent may predate the rescue window, or the file may never have been written before the failover. Nothing can be restored from this node.
+- **`tar` reports a missing path.** Leave that path out. Some uploads have no thumbnails.
+- **The media still does not load.** Check that the leader's Synapse can read the file: its owner and mode must match the other media files.
 
 ## Start a leader that waits for confirmation
 

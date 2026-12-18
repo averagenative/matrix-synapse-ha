@@ -19,17 +19,32 @@
 #    stops rsync (SIGTERM to its process group, SIGKILL a second later):
 #    --delete-after deletes nothing unless the transfer had already ended.
 #    The agent takes the lock exclusively after removing the marker, so it
-#    knows when no push runs any more and none can start.
+#    knows when no push runs any more and none can start. Its rescue_until
+#    field is not part of that comparison (4).
+# 4. While the marker's rescue_until (Unix seconds) is in the future, what
+#    the push deletes or replaces is kept, not removed (design D42): this
+#    adds --backup-dir=.synha-rescue/<stamp> to the command rrsync checks,
+#    so rsync moves each such file there, under its path in the root. The
+#    stamp is the UTC time and this process's PID, one directory per push;
+#    an empty one is removed when the push ends (rrsync makes it before
+#    rsync runs, dry runs included). .synha-rescue is made owner-only if it
+#    is missing; if it is not a directory (a symbolic link, say), nothing is
+#    kept. A rescue_until that is missing, past, or not a whole number means
+#    no rescue, and changes nothing else: the push is taken or refused as
+#    the accept field says.
 import fcntl
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import time
 
 CHECK = 0.25
 TERM_GRACE = 1.0
+RESCUE_DIR = ".synha-rescue"
+SERVER = "rsync --server "
 
 
 def say(msg):
@@ -50,12 +65,58 @@ def read(path):
         return None
 
 
-def accepts(data):
+def fields(data):
     try:
         m = json.loads(data.decode("utf-8"))
     except (ValueError, UnicodeDecodeError, AttributeError):
-        return False
-    return isinstance(m, dict) and m.get("accept") is True
+        return None
+    return m if isinstance(m, dict) else None
+
+
+def accepts(data):
+    m = fields(data)
+    return m is not None and m.get("accept") is True
+
+
+def ident(data):
+    # What a running push depends on: the marker without its rescue window,
+    # which the agent may end while a push runs (D42).
+    m = fields(data)
+    if m is None:
+        return data
+    m = dict(m)
+    m.pop("rescue_until", None)
+    return m
+
+
+def rescue_until(data, marker):
+    v = (fields(data) or {}).get("rescue_until")
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, int):
+        say("not keeping what this push deletes: rescue_until in %s is not a whole number of seconds: %r" % (marker, v))
+        return None
+    return v
+
+
+def rescue_dir(root):
+    path = os.path.join(root, RESCUE_DIR)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    except OSError as e:
+        say("not keeping what this push deletes: cannot create %s: %s" % (path, e.strerror))
+        return None
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        say("not keeping what this push deletes: %s: %s" % (path, e.strerror))
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        say("not keeping what this push deletes: %s is not a directory" % path)
+        return None
+    return path
 
 
 def stop(child):
@@ -97,24 +158,45 @@ def main():
     if first is None or not accepts(first):
         refuse("this node serves, or is about to, or its synha agent has not allowed pushes: no valid %s (design D40)" % marker)
 
+    env = dict(os.environ)
+    stamp = None
+    until = rescue_until(first, marker)
+    cmd = env.get("SSH_ORIGINAL_COMMAND", "")
+    if until is not None and until > time.time() and cmd.startswith(SERVER):
+        rdir = rescue_dir(root)
+        if rdir is not None:
+            stamp = os.path.join(rdir, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "." + str(os.getpid()))
+            env["SSH_ORIGINAL_COMMAND"] = "%s--backup-dir=%s/%s %s" % (
+                SERVER, RESCUE_DIR, os.path.basename(stamp), cmd[len(SERVER):])
+
+    def finish(code):
+        if stamp is not None:
+            try:
+                os.rmdir(stamp)  # only if the push kept nothing
+            except OSError:
+                pass
+        sys.exit(code)
+
     signals = []
     for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(s, lambda sig, _frame: signals.append(sig))
     # stdin and stdout are the push's channel: rsync has them, this does not
     # touch them. The lock's descriptor is passed on, so rsync holds it too.
-    child = subprocess.Popen(["rrsync", "-wo", root], pass_fds=(fd,), start_new_session=True)
+    child = subprocess.Popen(["rrsync", "-wo", root], pass_fds=(fd,), start_new_session=True, env=env)
+    want = ident(first)
     while True:
         rc = child.poll()
         if rc is not None:
-            sys.exit(rc if rc >= 0 else 128 - rc)
+            finish(rc if rc >= 0 else 128 - rc)
         if signals:
             stop(child)
             say("stopped by signal %d" % signals[0])
-            sys.exit(1)
-        if read(marker) != first:
+            finish(1)
+        now = read(marker)
+        if now is None or ident(now) != want:
             stop(child)
             say("stopped the push: this node no longer takes pushes (its synha agent removed or changed %s; design D40)" % marker)
-            sys.exit(1)
+            finish(1)
         time.sleep(CHECK)
 
 

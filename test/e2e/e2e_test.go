@@ -35,6 +35,7 @@ func TestE2EFailover(t *testing.T) {
 		{"Switchover", c.switchover},
 		{"StreamPositionsAfterSwitchback", c.streamPositionsAfterSwitchback},
 		{"FailoverAndReturn", c.failoverAndReturn},
+		{"RescueAfterFailover", c.rescueAfterFailover},
 		{"PartitionForcedPromoteHeal", c.partition},
 		{"Refusals", c.refusals},
 	}
@@ -186,6 +187,7 @@ func (c *cluster) bringUp() {
 	c.room = room
 	c.e.logf("Matrix user %s, room %s", c.mx.userID, c.room)
 	c.pushIntoLeaderRefused()
+	c.freshStandbyKeepsNothing()
 }
 
 // pushIntoLeaderRefused checks D40 on the real sidecars: the standby's agent
@@ -391,6 +393,7 @@ func (c *cluster) assertConfigEqual() {
 func (c *cluster) switchover() {
 	c.switchoverWithTraffic()
 	c.switchoverWithTraffic()
+	c.switchoversKeepNothing()
 }
 
 // switchoverWithTraffic writes messages and media on the leader, waits for

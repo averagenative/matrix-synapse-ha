@@ -292,3 +292,67 @@ func TestComposeExampleMatchesComposeMounts(t *testing.T) {
 		}
 	}
 }
+
+// D42: the rescue window's keys.
+func TestSyncRescue(t *testing.T) {
+	cfg, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Sync.RescueWindow != 24*time.Hour || cfg.Sync.RescueKeep != 14*24*time.Hour || cfg.Sync.RescueMax != 2<<30 {
+		t.Fatalf("defaults: %v %v %v", cfg.Sync.RescueWindow, cfg.Sync.RescueKeep, cfg.Sync.RescueMax)
+	}
+	cfg, err = Parse([]byte(minimal + "sync:\n  rescue_window: 6h\n  rescue_keep: 72h\n  rescue_max: 512MiB\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Sync.RescueWindow != 6*time.Hour || cfg.Sync.RescueKeep != 72*time.Hour || cfg.Sync.RescueMax != 512<<20 {
+		t.Fatalf("parsed: %v %v %v", cfg.Sync.RescueWindow, cfg.Sync.RescueKeep, cfg.Sync.RescueMax)
+	}
+	if _, err := Parse([]byte(minimal + "sync:\n  rescue_window: 0s\n  rescue_keep: 0s\n  rescue_max: 0\n")); err != nil {
+		t.Fatalf("rescue off: %v", err)
+	}
+	out, err := cfg.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "rescue_max: 512MiB") {
+		t.Fatalf("marshalled:\n%s", out)
+	}
+	if again, err := Parse(out); err != nil || again.Sync.RescueMax != cfg.Sync.RescueMax {
+		t.Fatalf("round trip: %v %v", again.Sync.RescueMax, err)
+	}
+	for _, tt := range []struct{ yaml, want string }{
+		{"sync:\n  rescue_window: -1h\n", "sync.rescue_window"},
+		{"sync:\n  rescue_keep: 0s\n", "sync.rescue_keep"},
+		{"sync:\n  rescue_max: 0\n", "sync.rescue_max"},
+		{"sync:\n  rescue_max: 2GB\n", "KiB, MiB, GiB or TiB"},
+		{"sync:\n  rescue_max: -5\n", "whole number"},
+		{"sync:\n  rescue_max: [1]\n", "a size"},
+	} {
+		if _, err := Parse([]byte(minimal + tt.yaml)); err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%q: %v, want %q", tt.yaml, err, tt.want)
+		}
+	}
+}
+
+func TestParseByteSize(t *testing.T) {
+	for in, want := range map[string]ByteSize{"0": 0, "1": 1, "1024": 1024, "1KiB": 1024, "2 GiB": 2 << 30, "3TiB": 3 << 40} {
+		if got, err := ParseByteSize(in); err != nil || got != want {
+			t.Errorf("%q: %v %v, want %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "x", "1.5GiB", "1GB", "1 gib", "-1", "9999999999TiB"} {
+		if _, err := ParseByteSize(in); err == nil {
+			t.Errorf("%q parsed", in)
+		}
+	}
+	for b, want := range map[ByteSize]string{2 << 30: "2GiB", 1536: "1536", 3 << 20: "3MiB", 0: "0"} {
+		if b.String() != want {
+			t.Errorf("%d: %q, want %q", int64(b), b.String(), want)
+		}
+	}
+	if got := ByteSize(1536 << 20).Human(); got != "1.5 GiB" {
+		t.Errorf("Human: %q", got)
+	}
+}

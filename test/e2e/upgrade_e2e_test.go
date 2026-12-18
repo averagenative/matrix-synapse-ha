@@ -1041,7 +1041,8 @@ func (r *rehearsal) uncleanPromote() {
 // took in the sync interval before its death followed throughout: where they
 // are after the promote, before the rejoin, after it and after the switch
 // back, checked every rehearsalPoll in between, and the old leader's sidecar
-// log for the interval in which one disappeared there.
+// log for the interval in which one disappeared there. Where each file ends
+// up is reported: in place, or kept in a node's rescue dir (D42).
 func (r *rehearsal) failoverObserved(t0 time.Time) {
 	t := r.t()
 	a, b := r.a, r.b
@@ -1151,9 +1152,14 @@ func (r *rehearsal) failoverObserved(t0 time.Time) {
 	r.verifyThrough(a)
 	r.waitPeers()
 	check("after the switch back")
+	end := fw.now()
 	changes := fw.stop()
 	r.reportf("at-risk files, every change seen (checked every %v from the kill):\n    %s", watchEvery,
 		strings.Join(changes.lines, "\n    "))
+	// D42: a file the new leader's first push deleted on the old leader is
+	// kept under the old leader's .synha-rescue; status counts it.
+	r.reportf("where the at-risk files end up (in place in /data, kept in /data/.synha-rescue/<stamp>, or absent): %s", end)
+	r.warnings(a, "after the switch back (sync.rescued counts what it keeps)")
 	for _, gone := range changes.goneOnA {
 		ctx, cancel := ctxFor(30 * time.Second)
 		lg, _ := a.cli(ctx, "logs", "-t", "--since", gone.from.Add(-2*time.Second).Format(time.RFC3339),
@@ -1211,20 +1217,41 @@ func startFileWatch(nodes []*node, files []string) *fileWatch {
 	return fw
 }
 
-// look returns, for each file, whether n has it.
-func (fw *fileWatch) look(n *node) (map[string]bool, error) {
+// look returns, for each file n has, where: "present" in its place, "kept
+// in .synha-rescue/<stamp>" when a push deleted or replaced it and n kept it
+// (D42), or both. Files it has in neither are not in the map.
+func (fw *fileWatch) look(n *node) (map[string]string, error) {
 	ctx, cancel := ctxFor(20 * time.Second)
 	defer cancel()
-	res, err := n.exec(ctx, svcAgent, append([]string{"sh", "-c", `for f; do [ -f "$f" ] && echo "$f"; done; true`, "sh"}, fw.files...)...)
+	script := `for f; do
+	[ -f "$f" ] && echo "present $f"
+	for k in /data/.synha-rescue/*/"${f#/data/}"; do [ -f "$k" ] && echo "kept $f $k"; done
+done; true`
+	res, err := n.exec(ctx, svcAgent, append([]string{"sh", "-c", script, "sh"}, fw.files...)...)
 	if err != nil {
 		return nil, err
 	}
-	have := map[string]bool{}
-	for _, l := range strings.Fields(res.Stdout) {
-		have[l] = true
+	have := map[string]string{}
+	add := func(f, where string) {
+		if have[f] != "" {
+			where = have[f] + ", " + where
+		}
+		have[f] = where
+	}
+	for _, l := range strings.Split(res.Stdout, "\n") {
+		switch p := strings.Fields(l); {
+		case len(p) == 2 && p[0] == "present":
+			add(p[1], "present")
+		case len(p) == 3 && p[0] == "kept":
+			stamp, _, _ := strings.Cut(strings.TrimPrefix(p[2], "/data/.synha-rescue/"), "/")
+			add(p[1], "kept in .synha-rescue/"+stamp)
+		}
 	}
 	return have, nil
 }
+
+// inPlace reports whether a fileWatch state has the file in its place.
+func inPlace(st string) bool { return st == "present" || strings.HasPrefix(st, "present,") }
 
 func (fw *fileWatch) sample() {
 	if len(fw.files) == 0 {
@@ -1239,19 +1266,19 @@ func (fw *fileWatch) sample() {
 			switch {
 			case err != nil:
 				st = "unknown (" + err.Error() + ")"
-			case have[f]:
-				st = "present"
+			case have[f] != "":
+				st = have[f]
 			}
 			key := n.id + " " + f
 			prev, ok := fw.last[key]
 			if !ok || prev != st {
 				fw.lines = append(fw.lines, fmt.Sprintf("%s %s %s: %s", at.Format("15:04:05.000"), n.id, f, st))
-				if n == fw.nodes[0] && prev == "present" && st == "absent" {
+				if n == fw.nodes[0] && inPlace(prev) && !inPlace(st) && !strings.HasPrefix(st, "unknown") {
 					fw.gone = append(fw.gone, goneFile{file: f, from: fw.seen[key], to: at})
 				}
 			}
 			fw.last[key] = st
-			if st == "present" {
+			if inPlace(st) {
 				fw.seen[key] = at
 			}
 		}

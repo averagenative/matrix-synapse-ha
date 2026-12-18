@@ -16,7 +16,9 @@
 // unmounted volume cannot empty the standby. And a deletion limit is checked
 // with an rsync dry run before the real transfer, so a cycle that would
 // delete too much deletes nothing at all (rsync alone would delete up to the
-// limit before stopping).
+// limit before stopping). The dry run also names the files the transfer
+// will delete, and they are logged. For a while after a node that served
+// starts taking pushes again, it keeps what they delete (rescue.go, D42).
 package filesync
 
 import (
@@ -253,6 +255,12 @@ func relUnder(root, p string) (string, error) {
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("%q is outside the sync root %s", p, root)
 	}
+	// D42: the rescue dir is never pushed (and so never deleted or backed
+	// up into by a push). Its only parent in the root is the root itself,
+	// refused above.
+	if first, _, _ := strings.Cut(rel, string(filepath.Separator)); first == RescueDirName {
+		return "", fmt.Errorf("%q is in the rescue dir %s, which is never synced", p, filepath.Join(root, RescueDirName))
+	}
 	// A colon would make rsync read the source as a remote host.
 	if strings.Contains(rel, ":") {
 		return "", fmt.Errorf("%q contains a colon", p)
@@ -308,7 +316,7 @@ func (s *Syncer) setRunning(d int) {
 func (s *Syncer) syncConfig(ctx context.Context) error {
 	err := s.checkSources(s.config, false)
 	if err == nil {
-		err = s.push(ctx, s.config)
+		err = s.push(ctx, "config", s.config)
 	}
 	s.record(&s.cfgOK, &s.cfgErr, err)
 	if err != nil {
@@ -320,7 +328,7 @@ func (s *Syncer) syncConfig(ctx context.Context) error {
 func (s *Syncer) syncMedia(ctx context.Context) error {
 	err := s.checkSources([]string{s.media}, true)
 	if err == nil {
-		err = s.push(ctx, []string{s.media})
+		err = s.push(ctx, "media", []string{s.media})
 	}
 	s.record(&s.mediaOK, &s.mediaErr, err)
 	if err != nil {
@@ -365,37 +373,64 @@ func (s *Syncer) checkSources(rel []string, wantDir bool) error {
 	return nil
 }
 
-// push runs the deletion-limit dry run, then the real transfer.
-func (s *Syncer) push(ctx context.Context, sources []string) error {
-	if err := s.rsync(ctx, sources, true); err != nil {
+// push runs the deletion-limit dry run, then the real transfer. The files
+// the dry run says the transfer deletes on the other node are logged.
+func (s *Syncer) push(ctx context.Context, set string, sources []string) error {
+	out, err := s.rsync(ctx, sources, true)
+	if err != nil {
 		return err
 	}
-	return s.rsync(ctx, sources, false)
+	if del := deletions(out); len(del) > 0 {
+		shown := del
+		if len(shown) > maxDeletionsLogged {
+			shown = shown[:maxDeletionsLogged]
+		}
+		s.log.Info("this push deletes files on the other node", "set", set, "count", len(del),
+			"files", strings.Join(shown, " "), "not_shown", len(del)-len(shown))
+	}
+	_, err = s.rsync(ctx, sources, false)
+	return err
 }
 
-func (s *Syncer) rsync(ctx context.Context, sources []string, dry bool) error {
+// maxDeletionsLogged bounds the names one push's deletion log carries.
+const maxDeletionsLogged = 50
+
+// deletions returns the names rsync's --info=del lines report deleted
+// ("deleting NAME"; a directory's name ends in a slash).
+func deletions(out string) []string {
+	var del []string
+	for _, line := range strings.Split(out, "\n") {
+		if name, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), "deleting "); ok && name != "" {
+			del = append(del, name)
+		}
+	}
+	return del
+}
+
+// rsync runs one transfer and returns its output.
+func (s *Syncer) rsync(ctx context.Context, sources []string, dry bool) (string, error) {
 	args := s.args(sources, dry)
 	code, out, err := s.run(ctx, s.root, "rsync", args...)
 	if err != nil {
 		if ctx.Err() != nil {
-			return fmt.Errorf("rsync stopped: %w", ctx.Err())
+			return out, fmt.Errorf("rsync stopped: %w", ctx.Err())
 		}
-		return fmt.Errorf("run rsync: %w", err)
+		return out, fmt.Errorf("run rsync: %w", err)
 	}
 	switch code {
 	case 0:
-		return nil
+		return out, nil
 	case exitVanished:
 		s.log.Debug("rsync: some source files vanished during transfer")
-		return nil
+		return out, nil
 	case exitMaxDelete:
 		if dry {
-			return fmt.Errorf("more than %d files would be deleted on the standby; nothing was deleted: %w",
+			return out, fmt.Errorf("more than %d files would be deleted on the standby; nothing was deleted: %w",
 				s.maxDelete, ErrMaxDelete)
 		}
-		return fmt.Errorf("stopped deleting at the limit of %d files: %w", s.maxDelete, ErrMaxDelete)
+		return out, fmt.Errorf("stopped deleting at the limit of %d files: %w", s.maxDelete, ErrMaxDelete)
 	}
-	return fmt.Errorf("rsync exited with code %d: %s", code, tail(out))
+	return out, fmt.Errorf("rsync exited with code %d: %s", code, tail(out))
 }
 
 func tail(out string) string {
@@ -421,10 +456,16 @@ func (s *Syncer) args(sources []string, dry bool) []string {
 		"-a", "-H", "--numeric-ids", "--relative", "--partial",
 		"--timeout=" + strconv.Itoa(rsyncTimeoutSeconds),
 		"--delete-after", "--max-delete=" + strconv.Itoa(s.maxDelete),
+		// D42: anchored at the root of the transfer, so it matches the
+		// rescue dir only. The pushed paths never include it (relUnder);
+		// this keeps even a push of the whole root from sending it, and so
+		// from deleting it or backing up into it on the other node.
+		"--exclude=/" + RescueDirName,
 		"-e", ssh,
 	}
 	if dry {
-		a = append(a, "--dry-run")
+		// The dry run names what the transfer deletes (push logs it).
+		a = append(a, "--dry-run", "--info=del")
 	}
 	a = append(a, "--")
 	a = append(a, sources...)

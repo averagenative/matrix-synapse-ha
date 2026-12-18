@@ -32,6 +32,7 @@ This table is for manual mode.
 | Postgres crashes on the standby | The agent starts Postgres again as a replica, if its last state was a replica. Replication resumes. | Check `synha status`. If `status` says the standby is stopped and was last a primary, run `synha rejoin` on it. |
 | The standby falls far behind, or the slot is invalidated | `status` on the leader warns when the slot nears its limit (`unreserved`), and again when Postgres invalidates it (`lost`). An invalidated slot cannot catch up. | Run `synha rejoin` on the standby. It rebuilds the database with a base backup. A larger `replication.max_slot_wal_keep_size` gives a standby that is offline longer more room, at the cost of disk on the leader. |
 | File sync fails | The leader keeps serving. The standby's media and configuration grow stale. After `sync.warn_after` (10 minutes by default) without a successful cycle, `status` warns that file sync is behind. | Find the cause. See [File sync fails](#file-sync-fails). Files uploaded since the last successful sync are missing after an unplanned failover. |
+| The first pushes into a node that served delete files that only it has (the media of the last seconds before an unplanned failover) | For `sync.rescue_window` (24 hours) after the node starts taking pushes again, it keeps what a push deletes or replaces in `.synha-rescue` under `sync.root`, for `sync.rescue_keep` (14 days). `status` on that node shows `sync.rescued`. The leader logs the files each push deletes (`this push deletes files on the other node`). The new leader's own deletions stay there too. | Copy back the media the leader is missing. See [Restore media that a push deleted](runbooks.md#restore-media-that-a-push-deleted) and [Deletions on the new leader stay on the old leader for a while](#deletions-on-the-new-leader-stay-on-the-old-leader-for-a-while). |
 | The old leader's file sync still runs when the other node takes over (a promote over a leader that runs, or a stuck agent on it) | The new leader stops the push before its Synapse starts, and takes no other push until it is a standby again with Synapse stopped. Its agent removes the marker that lets pushes in, and the sync sidecar stops a push within about a second once the marker is gone. Files the push completed before that are in place, and it deletes nothing unless its transfer had ended; all of it lands before the new leader's Synapse starts. A push that does not stop within 3 seconds holds the start back, and `status` shows the warning `sync.receive`. | Nothing if the start follows. If `sync.receive` stays, look for a hung disk on that node. |
 | The container engine does not answer | The agent cannot start, stop or restart any container. Synapse and Postgres keep running as they are. `status` shows the warning `engine.unresponsive`, which names the call that waits or failed. Health restarts, fencing stops and the start of a promoted node wait for the engine. | Find and fix the cause on the host (a stalled disk, a hung engine), then restart the engine's service if it still does not answer. See [The container engine does not answer](runbooks.md#the-container-engine-does-not-answer). Do not promote the standby because the leader looks stuck: its Synapse may still serve. |
 | The agent container stops | Synapse and Postgres keep running as they are, because stopping the agent leaves every container alone. Nothing supervises them: no health restarts, no fencing, no sync. | Restart the agent. The engine restarts it if its restart policy is `unless-stopped`, as in the reference stack. |
@@ -288,18 +289,30 @@ warns when synchronous replication is on and the standby is not in sync.
 
 ### Media since the last sync is missing after an unplanned failover
 
-The leader pushes files every `sync.interval`, 30 seconds by default. Media
-uploaded since the last successful cycle exists only on the lost leader. After
-an unplanned failover, the new leader's database can reference files that it
-does not have. Those downloads fail.
+The leader pushes files every `sync.interval`, 30 seconds by default. Media uploaded since the last successful cycle exists only on the lost leader. Postgres replicates continuously, so after an unplanned failover the new leader's database usually has the upload and the message that refers to it, but not the file. Those downloads fail.
 
-`synha promote` runs no final file sync, because the old leader is
-not available. The prompt shows the time of the last successful media sync.
+`synha promote` runs no final file sync, because the old leader is not available. The prompt shows the time of the last successful media sync.
+
+When the old leader comes back and you rejoin it, the new leader's next push deletes the files that only the old leader has. For `sync.rescue_window` (24 hours by default) after a node that served starts taking pushes again, it keeps what a push deletes or replaces instead: rsync moves each such file to `.synha-rescue/<stamp>/` under `sync.root`, at its path from the root, with its owner, mode and times. `status` on that node shows the warning `sync.rescued` with the number of kept files, their size and the directory. To copy the missing files to the leader, see [Restore media that a push deleted](runbooks.md#restore-media-that-a-push-deleted). The agent removes each push's kept files `sync.rescue_keep` (14 days by default) after the push. If the rescue directory reaches `sync.rescue_max` (2 GiB by default), the window ends early, `status` shows `sync.rescue.cap`, and later pushes delete without keeping.
 
 A planned switchover runs a final sync first.
 
-For very large media stores, consider storing media in S3-compatible storage
-with `synapse-s3-storage-provider` instead. `synha` does not manage this.
+For very large media stores, consider storing media in S3-compatible storage with `synapse-s3-storage-provider` instead. `synha` does not manage this.
+
+### Deletions on the new leader stay on the old leader for a while
+
+The rescue window keeps everything a push deletes or replaces, because the old leader cannot tell a file the new leader lacks from a file the new leader deleted. So, for `sync.rescue_window` after a node that served starts taking pushes again, these stay on its disk, in `.synha-rescue` under `sync.root`, for up to `sync.rescue_keep` (14 days by default):
+
+- Media that a user deletes on the new leader, and media that an admin purges or that a retention policy removes there.
+- The old versions of config files that you change on the new leader, such as `homeserver.yaml`.
+
+This happens after every switchover, planned or not, on the node that served before it. If such a file must not stay (for example, after a purge for legal reasons), remove it at once on that node. To remove all kept files, run this on the node that keeps them:
+
+```sh
+docker exec synha-agent sh -c 'rm -rf /data/.synha-rescue/2*'
+```
+
+With Podman, use `podman` (or `sudo podman`) instead of `docker`. Replace `/data` if your `sync.root` is different. The command removes only stamp directories, whose names start with the year. A push that runs at that moment can fail to keep a file; that push fails and the next cycle repeats it. To keep nothing in the next windows, set `sync.rescue_window: 0s` and restart the agent. The restarted agent writes its marker without a window.
 
 ### Federation follows only after remote caches expire
 

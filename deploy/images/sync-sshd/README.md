@@ -27,6 +27,7 @@ path and ownership on the standby.
   serves now. The agent and this container must both run a version with
   D40: an older agent writes no marker, and this container then refuses
   every push.
+- For a while after this node served, what a push deletes or replaces is kept, not removed (design D42). While the marker's `rescue_until` is in the future, `synha-rrsync` adds `--backup-dir=.synha-rescue/<stamp>` to the rsync command, so rsync moves each such file to `/data/.synha-rescue/<UTC time>.<PID>/` at its path under `/data`. It makes `/data/.synha-rescue` owner-only if it is missing, keeps nothing if it is not a directory, and removes an empty stamp after the push. The agent removes kept files after `sync.rescue_keep`. A change of `rescue_until` alone does not stop a push that runs.
 - The container's host keys are created on first start and kept in
   `/etc/synha-sshd`, so the leader can pin them in `known_hosts`.
 

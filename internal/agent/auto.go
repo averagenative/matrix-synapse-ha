@@ -146,6 +146,8 @@ func (a *Agent) runAuto(ctx context.Context) error {
 	if !witness {
 		wg.Add(1)
 		go func() { defer wg.Done(); a.syncLoop(ctx) }()
+		wg.Add(1)
+		go func() { defer wg.Done(); a.rescueLoop(ctx) }()
 	}
 
 	var err error

@@ -90,6 +90,8 @@ func (a *Agent) reconcileLeader(ctx context.Context, st leadership.State) error 
 	a.warn.clear(wRole)
 	// D40: a leader takes no pushes (its start guard waits for one to end).
 	a.receiveSet(0, false, 0)
+	// D42: once it takes pushes again, it keeps what they delete.
+	a.rescueServed(true)
 
 	running, err := a.synapseRunning(ctx)
 	if err != nil {
@@ -357,6 +359,7 @@ func (a *Agent) reconcileDemoting(ctx context.Context, st leadership.State) erro
 	a.clearLeaderState(ctx)
 	a.dropStartToken("this node is demoting")
 	a.receiveSet(0, false, 0)
+	a.rescueServed(true) // D42: it was leader
 	gst, gerr := a.gate.Reconcile(ctx, synapse.Conditions{})
 	a.synapseWarnings(gst, gerr)
 	if gerr != nil {

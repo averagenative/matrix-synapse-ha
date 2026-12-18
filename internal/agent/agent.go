@@ -87,6 +87,10 @@ type Deps struct {
 	// /etc/synha-sshd. Empty: no marker is kept (the witness, and tests that
 	// do not look at it).
 	ReceiveDir string
+	// RescueDir is where pushes keep what they delete during a rescue
+	// window (D42): .synha-rescue under the sync root. Empty: no rescue
+	// (the witness, and tests that do not look at it).
+	RescueDir string
 	// LingerWarning is shown in status when the engine is rootless Podman
 	// without lingering.
 	LingerWarning string
@@ -125,6 +129,9 @@ type Agent struct {
 	// recvDir and recv: the receive marker (D40, receive.go).
 	recvDir string
 	recv    receiveState
+	// rescueDir and rescue: the rescue window (D42, rescue.go).
+	rescueDir string
+	rescue    rescueState
 	// guardWait, when set (tests), is how long the lease guard waits for
 	// the engine in one look; guardWaitFor otherwise.
 	guardWait time.Duration
@@ -318,6 +325,7 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Agent, erro
 		},
 		Credentials:   creds,
 		ReceiveDir:    receiveDir(cfg, creds.AuthorizedKeysFile),
+		RescueDir:     rescueDir(cfg),
 		LingerWarning: engine.LingerWarning(eng.Info()),
 	})
 }
@@ -330,6 +338,15 @@ func receiveDir(cfg config.Config, authorizedKeysFile string) string {
 		return ""
 	}
 	return filepath.Dir(authorizedKeysFile)
+}
+
+// rescueDir is where pushes keep what they delete during a rescue window
+// (D42). The witness takes no pushes.
+func rescueDir(cfg config.Config) string {
+	if cfg.Mode == config.ModeWitness {
+		return ""
+	}
+	return filepath.Join(cfg.Sync.Root, filesync.RescueDirName)
 }
 
 func knownHostsFile(cfg config.Config) string {
@@ -409,10 +426,14 @@ func NewWithDeps(d Deps) (*Agent, error) {
 		postgresRef: ref(d.Config.Postgres.ContainerRef),
 		warn:        newWarnings(now),
 		recvDir:     d.ReceiveDir,
+		rescueDir:   d.RescueDir,
+		rescue:      rescueState{kick: make(chan struct{}, 1)},
 		sem:         make(chan struct{}, 1),
 		pg:          d.Postgres,
 		am:          am,
 	}
+	// D42: the rescue window's record, read now rather than by a tick.
+	a.rescueLoad()
 	// D39: a container engine that does not answer is shown in status.
 	if d.Engine != nil {
 		we, ok := d.Engine.(*watchedEngine)
@@ -609,10 +630,11 @@ func (a *Agent) Run(ctx context.Context) error {
 		serve("traffic endpoint", func() error { return s.Serve(ctx, a.cfg.Traffic.Proxy.Listen) })
 	}
 
-	wg.Add(3)
+	wg.Add(4)
 	go func() { defer wg.Done(); a.reconcileLoop(ctx) }()
 	go func() { defer wg.Done(); a.syncLoop(ctx) }()
 	go func() { defer wg.Done(); a.diskLoop(ctx) }()
+	go func() { defer wg.Done(); a.rescueLoop(ctx) }()
 
 	var err error
 	select {

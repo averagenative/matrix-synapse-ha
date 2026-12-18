@@ -4,6 +4,7 @@ package agent
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,7 +21,8 @@ import (
 
 // fakePush is a push into a node as the forced command runs one: it holds
 // the receive lock shared while it runs and ends once the marker is gone or
-// changed; a stubborn one only once release is closed as well.
+// changed, other than in its rescue window (D42); a stubborn one only once
+// release is closed as well.
 type fakePush struct {
 	release chan struct{}
 	done    chan struct{}
@@ -51,7 +53,7 @@ func startPush(t *testing.T, w *world, n *node, stubborn bool) *fakePush {
 		defer close(p.done)
 		for {
 			b, err := os.ReadFile(filepath.Join(n.recvDir, filesync.ReceiveMarker))
-			if err != nil || !bytes.Equal(b, first) {
+			if err != nil || !bytes.Equal(markerIdent(b), markerIdent(first)) {
 				<-p.release
 				w.record(n.id, "push.stopped")
 				_ = f.Close()
@@ -69,6 +71,21 @@ func startPush(t *testing.T, w *world, n *node, stubborn bool) *fakePush {
 		<-p.done
 	})
 	return p
+}
+
+// markerIdent is the marker as the forced command compares it while a push
+// runs: without rescue_until.
+func markerIdent(b []byte) []byte {
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		return b
+	}
+	delete(m, "rescue_until")
+	out, err := json.Marshal(m)
+	if err != nil {
+		return b
+	}
+	return out
 }
 
 func takesPushes(n *node) bool { return filesync.ReceiveOpen(n.recvDir) }

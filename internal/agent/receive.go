@@ -90,7 +90,10 @@ func (a *Agent) receiveSet(gen uint64, standby bool, epoch uint64) {
 		if r.open == receiveIsOpen {
 			return
 		}
-		err := filesync.OpenReceive(a.recvDir, filesync.Receive{Node: a.cfg.NodeID, Epoch: epoch, Since: now}, receiveIOTimeout)
+		// D42: a node that served keeps what pushes delete, for a while.
+		until := a.rescueOpening(now)
+		err := filesync.OpenReceive(a.recvDir, filesync.Receive{Node: a.cfg.NodeID, Epoch: epoch, Since: now,
+			RescueUntil: until}, receiveIOTimeout)
 		if err != nil {
 			r.open = receiveUnknown
 			r.retryAt = now.Add(receiveRetry)
@@ -103,6 +106,12 @@ func (a *Agent) receiveSet(gen uint64, standby bool, epoch uint64) {
 		a.warn.clear(wReceiveOpen)
 		a.warn.clear(wReceiveFound)
 		r.open = receiveIsOpen
+		a.rescueMarked(until)
+		if until != 0 {
+			a.log.Info("this node takes file pushes from the other node, and keeps what they delete or replace",
+				"until", time.Unix(until, 0).UTC().Format(time.RFC3339), "dir", a.rescueDir)
+			return
+		}
 		a.log.Info("this node takes file pushes from the other node")
 		return
 	}
@@ -154,6 +163,7 @@ func (a *Agent) receiveClose() (func(), error) {
 	if a.recvDir == "" {
 		return func() {}, nil
 	}
+	a.rescueServed(false) // D42: the node is about to serve; no wait on the start's path
 	r := &a.recv
 	r.mu.Lock()
 	r.gen++

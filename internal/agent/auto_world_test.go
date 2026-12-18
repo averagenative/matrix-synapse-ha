@@ -19,6 +19,7 @@ import (
 	"github.com/averagenative/matrix-synapse-ha/internal/engine"
 	"github.com/averagenative/matrix-synapse-ha/internal/engine/enginetest"
 	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
+	"github.com/averagenative/matrix-synapse-ha/internal/filesync"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
 	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
 	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
@@ -166,6 +167,8 @@ type autoOpts struct {
 	token  string
 	// load replaces the injected Patroni and etcd with a loader.
 	load func() (PatroniClient, EtcdClient, error)
+	// rescue turns the rescue window on (D42), in a sync root of its own.
+	rescue bool
 }
 
 func (aw *autoWorld) addData(id string, o autoOpts) *node {
@@ -241,6 +244,12 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 	n.sync = &fakeSyncer{n: n}
 	n.cred = &fakeCreds{n: n}
 	n.recvDir = mkRecvDir(aw.t, dir)
+	if o.rescue {
+		if err := os.MkdirAll(filepath.Join(dir, "data"), 0o755); err != nil {
+			aw.t.Fatal(err)
+		}
+		n.rescueDir = filepath.Join(dir, "data", filesync.RescueDirName)
+	}
 	if o.manual != nil {
 		st := *o.manual
 		st.NodeID = id
@@ -338,6 +347,7 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 		NewSyncer:   func(PeerInfo) (Syncer, error) { return n.sync, nil },
 		Credentials: n.cred,
 		ReceiveDir:  n.recvDir,
+		RescueDir:   n.rescueDir,
 	}
 	if load != nil {
 		d.LoadAuto = load

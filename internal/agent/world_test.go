@@ -289,6 +289,8 @@ type node struct {
 	// recvDir is where the agent keeps the receive marker (D40), as the
 	// sidecar's /etc/synha-sshd.
 	recvDir string
+	// rescueDir is the rescue dir (D42) when nodeOpts.rescue is set.
+	rescueDir string
 
 	// unhealthy makes the Synapse health check fail.
 	unhealthy atomic.Bool
@@ -320,6 +322,8 @@ type nodeOpts struct {
 	state *leadership.State
 	peer  *PeerInfo
 	token string
+	// rescue turns the rescue window on (D42), in a sync root of its own.
+	rescue bool
 }
 
 // existingServer is a working single-node deployment: Synapse and a primary
@@ -353,6 +357,12 @@ func (w *world) addNode(id string, o nodeOpts) *node {
 	}
 
 	n := &node{w: w, id: id, cfg: cfg, logs: &syncBuffer{}, ln: ln, newPeer: o.newPeer, recvDir: mkRecvDir(w.t, dir)}
+	if o.rescue {
+		if err := os.MkdirAll(filepath.Join(dir, "data"), 0o755); err != nil {
+			w.t.Fatal(err)
+		}
+		n.rescueDir = filepath.Join(dir, "data", filesync.RescueDirName)
+	}
 	n.fake = enginetest.New(engine.KindDocker)
 	n.fake.Add(engine.Container{Name: "synapse", Running: o.synapseRunning, RestartPolicy: o.restartPolicy})
 	n.fake.Add(engine.Container{Name: "synapse-postgres", Running: o.pgRunning, RestartPolicy: o.pgRestartPolicy})
@@ -446,6 +456,7 @@ func (n *node) startAgent() {
 		NewSyncer:         func(PeerInfo) (Syncer, error) { return n.sync, nil },
 		Credentials:       n.cred,
 		ReceiveDir:        n.recvDir,
+		RescueDir:         n.rescueDir,
 	})
 	if err != nil {
 		n.w.t.Fatal(err)

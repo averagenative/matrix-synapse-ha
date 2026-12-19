@@ -316,6 +316,10 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		wg.Add(1)
 		go func() { defer wg.Done(); f() }()
 	}
+	var certs []etcdgw.ServerCert
+	if cp, ok := ec.(certProber); ok {
+		run(func() { certs = cp.ServerCerts(qctx) })
+	}
 	if ec != nil {
 		run(func() { eps = ec.Status(qctx) })
 		run(func() { rec, _, recFound, recErr = readLeaderRecord(qctx, ec, leaderKey(clusterName)) })
@@ -458,6 +462,11 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		as.StoreLost = why
 		r.Problems = append([]string{storeLostMessage(why)}, r.Problems...)
 	}
+	if ec != nil {
+		if p := etcdLeaderCertProblem(eps, as.Etcd, certs, a.now()); p != "" {
+			r.Problems = append(r.Problems, p)
+		}
+	}
 	if ls := a.lapseStatus(); ls != nil && !witness {
 		as.Lapse = ls
 	}
@@ -585,6 +594,76 @@ func (a *Agent) etcdMembers(eps []etcdgw.EndpointStatus) []EtcdMemberStatus {
 		out = append(out, m)
 	}
 	return out
+}
+
+// certProber is the store client's certificate probe
+// (etcdgw.Client.ServerCerts).
+type certProber interface {
+	ServerCerts(ctx context.Context) []etcdgw.ServerCert
+}
+
+// etcdLeaderCertProblem is a problem when the member that leads etcd
+// presents a server certificate that has expired (D43), "" otherwise. The
+// leader is the one the members at the highest term agree on; one that does
+// not answer this node (an expired certificate refuses this node's
+// connections) is told by elimination, as the only member that did not
+// answer. members names the endpoints (etcdMembers, in eps's order).
+func etcdLeaderCertProblem(eps []etcdgw.EndpointStatus, members []EtcdMemberStatus, certs []etcdgw.ServerCert, now time.Time) string {
+	var term uint64
+	for _, e := range eps {
+		if e.Reachable && e.RaftTerm > term {
+			term = e.RaftTerm
+		}
+	}
+	leaderID := ""
+	for _, e := range eps {
+		if !e.Reachable || e.RaftTerm != term || e.LeaderID == "" || e.LeaderID == "0" {
+			continue
+		}
+		if leaderID != "" && leaderID != e.LeaderID {
+			return "" // no agreement on who leads
+		}
+		leaderID = e.LeaderID
+	}
+	if leaderID == "" {
+		return ""
+	}
+	at := -1
+	var silent []int
+	for i, e := range eps {
+		switch {
+		case e.Reachable && e.MemberID == leaderID:
+			at = i
+		case !e.Reachable:
+			silent = append(silent, i)
+		}
+	}
+	if at < 0 && len(silent) == 1 {
+		at = silent[0]
+	}
+	if at < 0 {
+		return ""
+	}
+	ep := strings.TrimRight(eps[at].Endpoint, "/")
+	var notAfter time.Time
+	for _, c := range certs {
+		if strings.TrimRight(c.Endpoint, "/") == ep && c.Expired(now) {
+			notAfter = c.NotAfter
+		}
+	}
+	if notAfter.IsZero() {
+		return ""
+	}
+	who := ep
+	if at < len(members) && members[at].Member != "" {
+		who = members[at].Member
+	}
+	return fmt.Sprintf("etcd's leader is %[1]s's member, whose certificate expired at %[2]s: no client and no other member can "+
+		"open a new connection to it, so the lease renewals the other members pass to it fail (Patroni's leader lock may lapse), "+
+		"and a member whose link to it breaks stays cut off. Renew %[1]s's certificate (`synha auto renew`; see Renew "+
+		"certificates in the README; etcd takes the new file without a restart), or, if that cannot be done now, stop %[1]s's "+
+		"etcd (`compose stop etcd` on %[1]s) so that the other two members elect a leader, and start it again once it is renewed. "+
+		"The serving node's agent moves leadership off it by itself when it can (D43)", who, notAfter.UTC().Format(time.RFC3339))
 }
 
 // quorumWarning warns when the store survives no further failure.

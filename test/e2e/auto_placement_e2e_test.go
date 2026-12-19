@@ -18,12 +18,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/agent"
+	"github.com/averagenative/matrix-synapse-ha/internal/auto"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
 )
 
@@ -162,7 +164,9 @@ type placementSeen struct {
 	from, to *node
 	at       time.Time // when it was first seen in place
 	waited   time.Duration
-	// moved is the serving agent's log line of the move, if it logged one.
+	// moving and moved are the serving agent's log lines of the move, if it
+	// logged one: the reason is on moving's, the time it took on moved's.
+	moving  string
 	moved   string
 	failed  []wlSend
 	sends   int
@@ -198,7 +202,10 @@ func (c *autoCluster) waitPlacement(scenario string, want *node, timeout time.Du
 	if s.from != nil {
 		time.Sleep(5 * time.Second)
 		for _, l := range strings.Split(c.leader.logsSince(svcAgent, start), "\n") {
-			if strings.Contains(l, "etcd leadership moved") {
+			switch {
+			case strings.Contains(l, "moving etcd leadership"):
+				s.moving = truncate(l, 600)
+			case strings.Contains(l, "etcd leadership moved"):
 				s.moved = truncate(l, 300)
 			}
 		}
@@ -510,4 +517,223 @@ func firstOf(lines []string) string {
 		return ""
 	}
 	return " (" + lines[0] + ")"
+}
+
+// --- planned stops and certificates (D43) ------------------------------------------
+
+// etcdStopLines returns the lines of n's etcd log since t (with podman's
+// timestamps) that show its shutdown and a leadership transfer.
+func (c *autoCluster) etcdStopLines(n *node, t time.Time) []string {
+	ctx, cancel := ctxFor(30 * time.Second)
+	r, _ := n.cli(ctx, "logs", "-t", "--since", t.Format(time.RFC3339Nano), n.container(svcEtcd))
+	cancel()
+	var out []string
+	for _, l := range strings.Split(r.output(), "\n") {
+		for _, k := range []string{"received signal", "closing etcd server", "leadership transfer", "skipped leadership transfer",
+			"closed etcd server", "stopping serving"} {
+			if strings.Contains(l, k) {
+				out = append(out, n.id+": "+truncate(l, 260))
+				break
+			}
+		}
+	}
+	return out
+}
+
+// exitCode is the exit code of n's svc container, "?" when not known.
+func (n *node) exitCode(svc string) string {
+	ctx, cancel := ctxFor(30 * time.Second)
+	defer cancel()
+	r, err := n.cli(ctx, "inspect", "--format", "{{.State.ExitCode}}", n.container(svc))
+	if err != nil || r.code != 0 {
+		return "?"
+	}
+	return strings.TrimSpace(r.stdout)
+}
+
+func anyContains(lines []string, s string) bool {
+	for _, l := range lines {
+		if strings.Contains(l, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// etcdLeaderRestart measures a planned restart (`compose stop`, then
+// `compose start`) of the standby's etcd while its member leads etcd, as the
+// standby placement (D43) leaves it, with a valid certificate: whether etcd's
+// graceful stop hands leadership over before it ends, how long the stop
+// takes and when another member leads, and whether the serving node's
+// Patroni demotes. etcd's stop first waits for its clients' open requests,
+// for up to its request timeout (5 s plus two election timeouts), and only
+// then transfers leadership; the engine kills a container that has not
+// stopped within its grace period (10 s unless compose sets one). A
+// measurement: only a cluster that does not come back fails it.
+func (c *autoCluster) etcdLeaderRestart() {
+	ld, sb := c.leader, c.leader.peer
+	sb.waitAutoStandby(time.Minute, c.epoch)
+	c.waitPlacement("EtcdLeaderRestart", sb, 3*time.Minute)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the restart")
+	epoch0, term0 := c.epoch, c.raftTermOn(ld)
+
+	c.e.mon.note("EtcdLeaderRestart: stop %s's etcd while its member leads", sb)
+	stopAt := time.Now()
+	sb.composeMust("stop", svcEtcd)
+	stopTook := time.Since(stopAt)
+	exit := sb.exitCode(svcEtcd)
+	var after *node
+	c.e.waitFor(time.Minute, "an etcd leader once the stop returned", func() (bool, string) {
+		l, _, err := c.e.etcdLeader()
+		if err != nil {
+			return false, err.Error()
+		}
+		after = l
+		return true, ""
+	})
+	lines := c.etcdStopLines(sb, stopAt.Add(-time.Second))
+	elections := c.electionLines(stopAt, ld, c.w)
+	elected := firstElected(elections)
+
+	c.e.mon.note("EtcdLeaderRestart: start %s's etcd", sb)
+	sb.composeMust("start", svcEtcd)
+	for _, n := range c.e.nodes() {
+		n.waitQuorum(2*time.Minute, 3)
+	}
+	l := c.waitAnyLeader(3 * time.Minute)
+	c.wl.waitAcked(2*time.Minute, time.Now(), 10, "the workload runs after the restart")
+	ok, failed := c.wl.window(stopAt.Add(-2*time.Second), time.Time{})
+	demoted := c.demotionsSince(stopAt, c.e.dataNodes()...)
+	term1 := c.raftTermOn(l)
+
+	handover := "none logged"
+	switch {
+	case anyContains(lines, "leadership transfer finished"):
+		handover = "transferred"
+	case anyContains(lines, "leadership transfer failed"):
+		handover = "transfer failed"
+	case anyContains(lines, "skipped leadership transfer"):
+		handover = "skipped"
+	}
+	leaderAfter := "?"
+	if after != nil {
+		leaderAfter = after.id
+	}
+	electedAt := "not seen"
+	if !elected.IsZero() {
+		electedAt = elected.Sub(stopAt).Round(10*time.Millisecond).String() + " after the stop began"
+	}
+	c.reportf("EtcdLeaderRestart: MEASURE `compose stop etcd` on %s took %v (exit code %s); hand-over: %s; then %s's member led, "+
+		"first elected %s; raft term %d to %d; Patroni demotions: %d%s; epoch %d to %d, leader %s; workload %d sends, %s",
+		sb, stopTook.Round(10*time.Millisecond), exit, handover, leaderAfter, electedAt, term0, term1, len(demoted), firstOf(demoted),
+		epoch0, c.epoch, l, ok, outage(failed))
+	for _, s := range append(lines, elections...) {
+		c.e.logf("EtcdLeaderRestart: %s", s)
+	}
+	c.waitPlacement("EtcdLeaderRestart", c.leader.peer, 3*time.Minute)
+}
+
+// expiredEtcdLeader puts an expired certificate on the standby while its
+// member leads etcd (no 20-day step first, so that the placement meets the
+// expired leader): this node's connections refuse that member, and the
+// serving node's agent moves leadership to its own member over a connection
+// that accepts the expired certificate (MoveLeaderPastExpiry), before the
+// lease renewals that the members pass to the leader fail long enough for
+// Patroni to demote. The standby's etcd keeps the connections it had and is
+// not restarted; its original certificate is put back at the end.
+func (c *autoCluster) expiredEtcdLeader() {
+	t := c.t()
+	issuer := c.a
+	if !issuer.fileExists("/etc/synha/auto/" + auto.FileCAKey) {
+		t.Fatalf("ExpiredEtcdLeader: %s has no %s", issuer, auto.FileCAKey)
+	}
+	ld, sb := c.leader, c.leader.peer
+	sb.waitAutoStandby(time.Minute, c.epoch)
+	c.waitPlacement("ExpiredEtcdLeader", sb, 3*time.Minute)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the certificate expires")
+	restore := c.saveCerts(sb)
+	restored := false
+	defer func() {
+		if !restored {
+			restore()
+		}
+	}()
+	epoch0, term0 := c.epoch, c.raftTermOn(ld)
+
+	c.e.mon.note("ExpiredEtcdLeader: %s's certificate has expired while its etcd member leads", sb)
+	at := time.Now()
+	c.issueCert(issuer, sb, at.Add(-48*time.Hour), at.Add(-time.Hour))
+	s := c.waitPlacement("ExpiredEtcdLeader", ld, time.Minute)
+	took := s.at.Sub(at)
+	logs := ld.logsSince(svcAgent, at.Add(-time.Second))
+	past := false
+	for _, l := range strings.Split(logs, "\n") {
+		if strings.Contains(l, "etcd leadership moved") && (strings.Contains(l, "past_expiry=true") || strings.Contains(l, `"past_expiry":true`)) {
+			past = true
+		}
+	}
+	if !past {
+		t.Errorf("ExpiredEtcdLeader: %s's agent logged no move past expiry; its etcd leadership lines:\n%s", ld,
+			strings.Join(grepLines(logs, "etcd leadership"), "\n"))
+	}
+	term1 := c.raftTermOn(ld)
+	demoted := c.demotionsSince(at, c.e.dataNodes()...)
+	ok, failed := c.wl.window(at.Add(-2*time.Second), time.Now().Add(5*time.Second))
+	c.reportf("ExpiredEtcdLeader: MEASURE leadership left %s's member %v after its certificate expired (agent: %s); raft term %d to %d; "+
+		"Patroni demotions: %d%s; workload %d sends, %s", sb, took.Round(100*time.Millisecond), orNone(s.moved), term0, term1,
+		len(demoted), firstOf(demoted), ok, outage(failed))
+	if len(demoted) > 0 || c.leaderEpoch(ld) != epoch0 {
+		t.Errorf("ExpiredEtcdLeader: the expired leader cost a demotion or the epoch (%d to %d):\n%s", epoch0, c.leaderEpoch(ld),
+			strings.Join(demoted, "\n"))
+	}
+
+	c.e.mon.note("ExpiredEtcdLeader: %s's original certificate back", sb)
+	restore()
+	restored = true
+	for _, n := range c.e.nodes() {
+		n.waitQuorum(2*time.Minute, 3)
+	}
+	c.waitPlacement("ExpiredEtcdLeader", sb, 3*time.Minute).check(c)
+	c.noKills("ExpiredEtcdLeader", at, ld)
+}
+
+// leaderEpoch is n's epoch as its status reports it.
+func (c *autoCluster) leaderEpoch(n *node) uint64 { return n.mustStatus().Node.Epoch }
+
+// grepLines returns the lines of s that contain sub.
+func grepLines(s, sub string) []string {
+	var out []string
+	for _, l := range strings.Split(s, "\n") {
+		if strings.Contains(l, sub) {
+			out = append(out, truncate(l, 300))
+		}
+	}
+	return out
+}
+
+// saveCerts keeps n's certificate files as they are (node.crt and its etcd
+// and Patroni copies) and returns the function that puts them back, renamed
+// into place as synha writes them.
+func (c *autoCluster) saveCerts(n *node) (restore func()) {
+	t := c.t()
+	dir := filepath.Join(n.dir, "config", "auto")
+	saved := map[string][]byte{}
+	for _, p := range []string{auto.FileCert, filepath.Join(auto.DirEtcd, auto.FileCert), filepath.Join(auto.DirPatroni, auto.DirPatroniTLS, auto.FileCert)} {
+		path := filepath.Join(dir, p)
+		if b, err := os.ReadFile(path); err == nil {
+			saved[path] = b
+		}
+	}
+	return func() {
+		for path, b := range saved {
+			tmp := path + ".e2e"
+			if err := os.WriteFile(tmp, b, 0o644); err != nil {
+				t.Errorf("%s: put back %s: %v", n, path, err)
+				continue
+			}
+			if err := os.Rename(tmp, path); err != nil {
+				t.Errorf("%s: put back %s: %v", n, path, err)
+			}
+		}
+	}
 }

@@ -68,6 +68,10 @@ type Client struct {
 	endpoints []string
 	timeout   time.Duration
 	hc        *http.Client
+	// tls is the configuration New was given (nil for plain HTTP); the
+	// certificate probe and the transfer to a leader whose certificate has
+	// expired build their own from it (certs.go).
+	tls *tls.Config
 	// cur is the index of the endpoint that last worked.
 	cur atomic.Int64
 	// failed[i] is when endpoint i last failed, as nanoseconds since base
@@ -135,6 +139,7 @@ func New(endpoints []string, tlsConfig *tls.Config, timeout time.Duration) *Clie
 		endpoints: eps,
 		timeout:   timeout,
 		hc:        &http.Client{Transport: tr},
+		tls:       tlsConfig,
 		failed:    make([]atomic.Int64, len(eps)),
 		base:      time.Now(),
 	}
@@ -325,6 +330,11 @@ func (c *Client) attemptTimeout(ctx context.Context, split bool) time.Duration {
 // postWithin is post with its own request timeout, and, when connectBy is
 // not zero, a time by which it must have its connection.
 func (c *Client) postWithin(ctx context.Context, timeout, connectBy time.Duration, endpoint, path string, body []byte) (resp []byte, retry bool, kind attemptKind, err error) {
+	return postVia(ctx, c.hc, timeout, connectBy, endpoint, path, body)
+}
+
+// postVia is postWithin over the HTTP client hc.
+func postVia(ctx context.Context, hc *http.Client, timeout, connectBy time.Duration, endpoint, path string, body []byte) (resp []byte, retry bool, kind attemptKind, err error) {
 	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// A request that never had a connection (the dial was refused or timed
@@ -351,7 +361,7 @@ func (c *Client) postWithin(ctx context.Context, timeout, connectBy time.Duratio
 		return nil, false, notSent, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	res, err := c.hc.Do(req)
+	res, err := hc.Do(req)
 	if err != nil {
 		if !connected.Load() {
 			return nil, true, notSent, err

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/averagenative/matrix-synapse-ha/internal/auto"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
 	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 )
@@ -55,6 +56,25 @@ import (
 // of its own (see placeState.losses). A file named PlacementHoldFile in the
 // state dir holds it for placeHoldMax from the file's modification time, for
 // tests and for maintenance that places leadership by hand.
+//
+// Certificates. A member whose server certificate has expired keeps the
+// connections it has (raft's streams among them) but gets no new one: no
+// client and no other member can open a connection to it, and it cannot
+// open one to them, so lease renewals that followers pass to it fail and a
+// member whose link to it breaks stays cut off. Each round therefore also
+// opens a new connection to every member and reads the certificate it
+// presents (etcdgw.Client.ServerCerts). Leadership is never given to a
+// member whose certificate expires within placeCertMargin, and it is moved
+// off such a member at once: neither placeMinGap nor the back-off holds
+// that move back, only a failed one of its own (placeMinGap until the next
+// try). When no data node's member can take it, it stays, unless the
+// leader's certificate has expired: then any member with a valid
+// certificate that can otherwise lead is better than staying, the data
+// nodes' first and the witness's last. A transfer must be sent to the
+// leader, whose expired certificate this node's connections refuse; that
+// one request goes over a connection of its own that accepts it
+// (etcdgw.Client.MoveLeaderPastExpiry), for etcdgw.PastExpiryLimit after the
+// expiry. Later, the placer sends none and says what to do instead.
 
 const (
 	// placeEvery is how often the serving agent looks at the leadership.
@@ -88,6 +108,16 @@ const (
 	// placeHoldMax is how long PlacementHoldFile holds the agent after its
 	// modification time.
 	placeHoldMax = time.Hour
+	// placeCertMargin is how long a member's certificate must stay valid for
+	// the member to be given leadership. It is the validity below which
+	// `synha auto check` fails and asks for a renewal now
+	// (auto.MinCertValidity): from that point the placement stops relying on
+	// the member, at a quiet time and days before the certificate ends, with
+	// room for an agent that is down, a failover in between and clocks that
+	// differ. What it costs while the certificate is not renewed is the
+	// other placement (leadership on the serving node's member, or on the
+	// standby's with place_leader serving).
+	placeCertMargin = auto.MinCertValidity
 )
 
 // PlacementHoldFile is the file in the state dir that holds the placement
@@ -95,10 +125,14 @@ const (
 const PlacementHoldFile = "etcd_leader_hold"
 
 // etcdMaintenance is what the placement needs of the store: every member's
-// own status, and a transfer of leadership sent to the leader.
+// own status and server certificate, and a transfer of leadership sent to
+// the leader (over a connection that accepts its expired certificate, when
+// it has one).
 type etcdMaintenance interface {
 	StatusDetails(ctx context.Context) []etcdgw.StatusDetail
+	ServerCerts(ctx context.Context) []etcdgw.ServerCert
 	MoveLeader(ctx context.Context, endpoint string, targetID uint64) error
+	MoveLeaderPastExpiry(ctx context.Context, endpoint string, targetID uint64) error
 }
 
 var _ etcdMaintenance = (*etcdgw.Client)(nil)
@@ -118,9 +152,40 @@ type placeMember struct {
 	st   etcdgw.StatusDetail
 	// answered: the endpoint answered status in this round.
 	answered bool
+	// cert is the NotAfter of the server certificate the member presented
+	// to this round's probe, its chain and name verified; zero when not
+	// known.
+	cert time.Time
 }
 
 func (m *placeMember) name() string { return fmt.Sprintf("%s member (%s)", m.role, m.node) }
+
+// certExpired reports whether the member's certificate had expired at now.
+func (m *placeMember) certExpired(now time.Time) bool { return !m.cert.IsZero() && now.After(m.cert) }
+
+// certShort reports whether the member's certificate has expired, or
+// expires within placeCertMargin, at now.
+func (m *placeMember) certShort(now time.Time) bool {
+	return !m.cert.IsZero() && m.cert.Sub(now) < placeCertMargin
+}
+
+// certText says how the member's certificate falls short at now.
+func (m *placeMember) certText(now time.Time) string {
+	at := m.cert.UTC().Format(time.RFC3339)
+	if m.certExpired(now) {
+		return "has a certificate that expired at " + at
+	}
+	return fmt.Sprintf("has a certificate that expires at %s, in %s, less than the %d days leadership needs (renew it: `synha auto renew`)",
+		at, timeLeft(m.cert.Sub(now)), int(placeCertMargin.Hours()/24))
+}
+
+// timeLeft is d in days, or as a duration below two days.
+func timeLeft(d time.Duration) string {
+	if d >= 48*time.Hour {
+		return fmt.Sprintf("%d days", int(d.Hours()/24))
+	}
+	return d.Round(time.Minute).String()
+}
 
 // placeRound is one round's view: who leads, and where leadership belongs.
 type placeRound struct {
@@ -136,6 +201,12 @@ type placeRound struct {
 	// can lead; why says why.
 	target *placeMember
 	why    string
+	// rescue, without a target, is where leadership goes off a leader whose
+	// certificate has expired: a member with a valid certificate that can
+	// otherwise lead, nil when there is none.
+	rescue *placeMember
+	// now is the time the round's certificates are judged at.
+	now time.Time
 }
 
 // memberEndpoint is m's etcd client URL as config.EtcdEndpoints lists it.
@@ -143,22 +214,27 @@ func memberEndpoint(cfg config.Config, m config.Member) string {
 	return "https://" + net.JoinHostPort(m.Address, strconv.Itoa(cfg.Auto.Etcd.ClientPort))
 }
 
-// evalPlacement maps one round of status answers to the members of cfg and
-// decides where leadership belongs.
-func evalPlacement(cfg config.Config, details []etcdgw.StatusDetail) placeRound {
-	var r placeRound
+// evalPlacement maps one round of status answers and server certificates
+// to the members of cfg and decides where leadership belongs, judging the
+// certificates at now.
+func evalPlacement(cfg config.Config, details []etcdgw.StatusDetail, certs []etcdgw.ServerCert, now time.Time) placeRound {
+	r := placeRound{now: now}
 	byEP := map[string]etcdgw.StatusDetail{}
 	for _, d := range details {
 		byEP[strings.TrimRight(d.Endpoint, "/")] = d
 	}
-	var self, standby *placeMember
+	certOf := map[string]time.Time{}
+	for _, c := range certs {
+		certOf[strings.TrimRight(c.Endpoint, "/")] = c.NotAfter
+	}
+	var self, standby, witness *placeMember
 	for _, m := range cfg.Auto.Members {
 		pm := &placeMember{node: m.NodeID, ep: memberEndpoint(cfg, m)}
 		switch {
 		case m.NodeID == cfg.NodeID:
 			pm.role, self = placeSelf, pm
 		case m.Role == config.RoleWitness:
-			pm.role = placeWitness
+			pm.role, witness = placeWitness, pm
 		default:
 			pm.role, standby = placeStandby, pm
 		}
@@ -167,6 +243,7 @@ func evalPlacement(cfg config.Config, details []etcdgw.StatusDetail) placeRound 
 		} else {
 			pm.st = etcdgw.StatusDetail{EndpointStatus: etcdgw.EndpointStatus{Endpoint: pm.ep, Err: "not asked"}}
 		}
+		pm.cert = certOf[pm.ep]
 		r.members = append(r.members, pm)
 	}
 
@@ -234,14 +311,50 @@ func evalPlacement(cfg config.Config, details []etcdgw.StatusDetail) placeRound 
 	default:
 		r.why = fmt.Sprintf("neither data node's member can lead: %s member %s; %s member %s", firstRole, firstWhy, secondRole, secondWhy)
 	}
+	if r.target != nil || r.leader == nil || !r.leader.certShort(now) {
+		return r
+	}
+	if !r.leader.certExpired(now) {
+		r.why += "; leadership stays where it is while the leader's certificate is valid"
+		if r.leader.role != placeWitness {
+			r.why += " (the witness's member is not given it)"
+		}
+		return r
+	}
+	// No member can open a new connection to a leader whose certificate has
+	// expired: any member with a valid certificate that can otherwise lead
+	// is better, the witness's last, as long as a data node's member can
+	// still connect to it. With both data nodes' certificates expired, no
+	// move helps them.
+	if self != nil && standby != nil && self.certExpired(now) && standby.certExpired(now) {
+		r.why += "; both data nodes' members have certificates that have expired, so no move of leadership helps: renew them"
+		return r
+	}
+	for _, m := range []*placeMember{first, second, witness} {
+		if m != nil && m != r.leader && r.unfit(m, false) == "" {
+			r.rescue = m
+			r.why += fmt.Sprintf("; the leader, %s, %s, so leadership goes to %s, whose certificate is valid", r.leader.name(),
+				r.leader.certText(now), m.name())
+			return r
+		}
+	}
+	r.why += fmt.Sprintf("; the leader, %s, %s, and no member with a valid certificate can lead", r.leader.name(), r.leader.certText(now))
 	return r
 }
 
 // cannotLead says why m may not be given leadership, "" when it may.
-func (r placeRound) cannotLead(m *placeMember) string {
+func (r placeRound) cannotLead(m *placeMember) string { return r.unfit(m, true) }
+
+// unfit says why m may not lead, "" when it may; margin: a certificate that
+// expires within placeCertMargin is unfit too, else only an expired one.
+func (r placeRound) unfit(m *placeMember, margin bool) string {
 	switch {
+	case !m.answered && m.certExpired(r.now):
+		return "does not answer this node: it " + m.certText(r.now)
 	case !m.answered:
 		return "does not answer this node (" + orNone(m.st.Err) + ")"
+	case margin && m.certShort(r.now), m.certExpired(r.now):
+		return m.certText(r.now)
 	case m.st.IsLearner:
 		return "is a learner"
 	case len(m.st.Errors) > 0:
@@ -333,6 +446,9 @@ type placeState struct {
 	// starts again.
 	losses       int
 	backoffUntil time.Time
+	// certRetryAt: a move off a leader whose certificate falls short
+	// failed, and the next is not tried before it.
+	certRetryAt time.Time
 	// awaySince is when leadership was last found away from where the placer
 	// wants it after being where it wants it; zero while it is there.
 	awaySince time.Time
@@ -372,7 +488,8 @@ func (p *placer) once(ctx context.Context) {
 	why, serving := p.gate()
 	if !serving {
 		p.mu.Lock()
-		p.st = placeState{at: now, state: placeNotServ, why: why, lastMove: p.st.lastMove, backoffUntil: p.st.backoffUntil}
+		p.st = placeState{at: now, state: placeNotServ, why: why, lastMove: p.st.lastMove, backoffUntil: p.st.backoffUntil,
+			certRetryAt: p.st.certRetryAt}
 		p.mu.Unlock()
 		p.warn("")
 		return
@@ -386,8 +503,16 @@ func (p *placer) once(ctx context.Context) {
 		return
 	}
 	sctx, cancel := context.WithTimeout(ctx, placeStatusTimeout)
-	r := evalPlacement(p.cfg, m.StatusDetails(sctx))
+	var certs []etcdgw.ServerCert
+	probed := make(chan struct{})
+	go func() {
+		defer close(probed)
+		certs = m.ServerCerts(sctx)
+	}()
+	details := m.StatusDetails(sctx)
+	<-probed
 	cancel()
+	r := evalPlacement(p.cfg, details, certs, now)
 	held, holdWhy := p.held(now)
 
 	p.mu.Lock()
@@ -407,6 +532,16 @@ func (p *placer) once(ctx context.Context) {
 		p.trackLocked(now, r)
 	}
 	where := r.leader != nil && r.target != nil && r.leader.node == r.target.node
+	// A leader whose certificate falls short is moved off at once, to the
+	// target or, when its certificate has expired, to the rescue.
+	mv := placeMove{to: r.target, why: r.why}
+	if r.leader != nil && r.leader.certShort(now) {
+		mv.urgent, mv.lax = true, r.leader.certExpired(now)
+		mv.why = r.leader.name() + " " + r.leader.certText(now)
+		if mv.to == nil && r.rescue != nil {
+			mv.to, mv.why = r.rescue, r.why
+		}
+	}
 	move := false
 	switch {
 	case held:
@@ -415,22 +550,32 @@ func (p *placer) once(ctx context.Context) {
 		s.state, s.why = placePlaced, r.why
 	case r.leaderID == "":
 		s.state, s.why = placeCannot, r.why
-	case r.target == nil:
+	case mv.to == nil:
 		s.state, s.why = placeCannot, r.why
+	case mv.lax && now.Sub(r.leader.cert) > etcdgw.PastExpiryLimit:
+		s.state = placeCannot
+		s.why = fmt.Sprintf("the leader, %s %s, more than %d days ago, and no transfer is sent to a member whose certificate "+
+			"expired that long ago: stop its etcd (`compose stop etcd` on %s) so that the other two members elect a leader, "+
+			"and renew its certificate (wanted: %s)", r.leader.name(), r.leader.certText(now),
+			int(etcdgw.PastExpiryLimit.Hours()/24), r.leader.node, mv.to.name())
 	case why != "":
 		s.state, s.why = placePaused, why
-	case now.Before(s.backoffUntil):
+	case mv.urgent && now.Before(s.certRetryAt):
+		s.state = placeWaiting
+		s.why = fmt.Sprintf("the leader, %s; the last move off it failed, and the next is tried at %s (wanted: %s)",
+			mv.why, s.certRetryAt.UTC().Format(time.RFC3339), mv.to.name())
+	case !mv.urgent && now.Before(s.backoffUntil):
 		s.state = placeBackingOf
 		s.why = fmt.Sprintf("leadership left the member it was kept on %d times in a row; moving again after %s",
 			placeLossLimit, s.backoffUntil.UTC().Format(time.RFC3339))
-	case r.leader == nil || !r.leader.answered:
+	case r.leader == nil || (!r.leader.answered && !mv.lax):
 		s.state = placeCannot
 		s.why = fmt.Sprintf("the leader, %s, does not answer this node, and only the leader can hand leadership over (wanted: %s, as %s)",
-			r.leaderName(), r.target.name(), r.why)
-	case !s.lastMove.IsZero() && now.Sub(s.lastMove) < placeMinGap:
+			r.leaderName(), mv.to.name(), mv.why)
+	case !mv.urgent && !s.lastMove.IsZero() && now.Sub(s.lastMove) < placeMinGap:
 		s.state = placeWaiting
 		s.why = fmt.Sprintf("the last move was %s ago; the next may be %s after it (wanted: %s, as %s)",
-			now.Sub(s.lastMove).Round(time.Second), placeMinGap, r.target.name(), r.why)
+			now.Sub(s.lastMove).Round(time.Second), placeMinGap, mv.to.name(), mv.why)
 	default:
 		move = true
 	}
@@ -443,8 +588,20 @@ func (p *placer) once(ctx context.Context) {
 	p.warn(msg)
 
 	if move {
-		p.move(ctx, m, r)
+		p.move(ctx, m, r, mv)
 	}
+}
+
+// placeMove is a move a round decided on.
+type placeMove struct {
+	to  *placeMember
+	why string
+	// urgent: off a leader whose certificate falls short, which neither
+	// placeMinGap nor the back-off holds back.
+	urgent bool
+	// lax: the leader's certificate has expired, and the transfer goes over
+	// a connection that accepts it (MoveLeaderPastExpiry).
+	lax bool
 }
 
 // trackLocked counts the placements that lost leadership (see
@@ -508,8 +665,8 @@ func (p *placer) warningLocked(now time.Time, r placeRound) string {
 // answers once the leader it asked sees the target lead; a transfer that it
 // did not confirm in time (or whose answer was lost) is checked afterwards
 // by reading who leads, outside the exclusion.
-func (p *placer) move(ctx context.Context, m etcdMaintenance, r placeRound) {
-	took, sent, err := p.sendMove(ctx, m, r)
+func (p *placer) move(ctx context.Context, m etcdMaintenance, r placeRound, mv placeMove) {
+	took, sent, err := p.sendMove(ctx, m, r, mv)
 	if !sent {
 		return
 	}
@@ -522,10 +679,10 @@ func (p *placer) move(ctx context.Context, m etcdMaintenance, r placeRound) {
 		// by someone else, an election) is never seen, and the request runs
 		// to its deadline although the transfer happened.
 		sctx, cancel := context.WithTimeout(ctx, placeStatusTimeout)
-		cur := evalPlacement(p.cfg, m.StatusDetails(sctx))
+		cur := evalPlacement(p.cfg, m.StatusDetails(sctx), nil, p.now())
 		cancel()
 		switch {
-		case cur.leader != nil && cur.leader.node == r.target.node:
+		case cur.leader != nil && cur.leader.node == mv.to.node:
 			confirmed, term = true, cur.term
 			after = fmt.Sprintf("etcd did not confirm it (%v), but %s leads at term %d", err, cur.leader.name(), cur.term)
 		case cur.leaderID == "":
@@ -540,37 +697,43 @@ func (p *placer) move(ctx context.Context, m etcdMaintenance, r placeRound) {
 	s := &p.st
 	if !refused {
 		s.lastMove = now
+		if mv.urgent && !confirmed {
+			// A transfer that may have started holds the leader's writes for
+			// up to an election timeout: not again at every round.
+			s.certRetryAt = now.Add(placeMinGap)
+		}
 	}
 	if !confirmed {
 		s.state, s.lastErr = placeFailed, err.Error()
-		s.why = fmt.Sprintf("moving leadership from %s to %s failed after %s: %v%s", r.leader.name(), r.target.name(),
+		s.why = fmt.Sprintf("moving leadership from %s to %s failed after %s: %v%s", r.leader.name(), mv.to.name(),
 			took.Round(time.Millisecond), err, prefixedWith("; ", after))
 		p.mu.Unlock()
-		p.log.Warn("could not move etcd leadership", "from", r.leader.name(), "to", r.target.name(),
-			"took", took.Round(time.Millisecond), "error", err, "after", after)
+		p.log.Warn("could not move etcd leadership", "from", r.leader.name(), "to", mv.to.name(),
+			"took", took.Round(time.Millisecond), "error", err, "after", after, "past_expiry", mv.lax)
 		return
 	}
 	// Leadership is where it belongs, and the placement is the target's from
 	// now: a loss before the next round (the member dies right after the
 	// move) counts (placeState.losses). A transfer elects the target in the
 	// next term.
-	s.state, s.lastErr, s.awaySince = placeMoved, "", time.Time{}
-	s.placed, s.placedTerm, s.placedAt = r.target.node, term, now
-	s.why = fmt.Sprintf("moved from %s to %s in %s, as %s%s", r.leader.name(), r.target.name(), took.Round(time.Millisecond), r.why,
+	s.state, s.lastErr, s.awaySince, s.certRetryAt = placeMoved, "", time.Time{}, time.Time{}
+	s.placed, s.placedTerm, s.placedAt = mv.to.node, term, now
+	s.why = fmt.Sprintf("moved from %s to %s in %s, as %s%s", r.leader.name(), mv.to.name(), took.Round(time.Millisecond), mv.why,
 		prefixedWith("; ", after))
 	p.mu.Unlock()
 	p.warn("")
 	if after != "" {
-		p.log.Info("etcd leadership moved", "from", r.leader.name(), "to", r.target.name(), "took", took.Round(time.Millisecond),
-			"confirmed", after)
+		p.log.Info("etcd leadership moved", "from", r.leader.name(), "to", mv.to.name(), "took", took.Round(time.Millisecond),
+			"past_expiry", mv.lax, "confirmed", after)
 		return
 	}
-	p.log.Info("etcd leadership moved", "from", r.leader.name(), "to", r.target.name(), "took", took.Round(time.Millisecond))
+	p.log.Info("etcd leadership moved", "from", r.leader.name(), "to", mv.to.name(), "took", took.Round(time.Millisecond),
+		"past_expiry", mv.lax)
 }
 
 // sendMove sends the transfer under the exclusion that operations wait for,
 // after checking the gate and the hold again; sent is false when it did not.
-func (p *placer) sendMove(ctx context.Context, m etcdMaintenance, r placeRound) (took time.Duration, sent bool, err error) {
+func (p *placer) sendMove(ctx context.Context, m etcdMaintenance, r placeRound, mv placeMove) (took time.Duration, sent bool, err error) {
 	p.excl.Lock()
 	defer p.excl.Unlock()
 	// Again, under the exclusion that operations wait for.
@@ -586,10 +749,10 @@ func (p *placer) sendMove(ctx context.Context, m etcdMaintenance, r placeRound) 
 		p.mu.Unlock()
 		return 0, false, nil
 	}
-	id, perr := strconv.ParseUint(r.target.st.MemberID, 10, 64)
+	id, perr := strconv.ParseUint(mv.to.st.MemberID, 10, 64)
 	if perr != nil || id == 0 {
 		p.mu.Lock()
-		p.st.state, p.st.why = placeCannot, fmt.Sprintf("%s has no usable member ID (%q)", r.target.name(), r.target.st.MemberID)
+		p.st.state, p.st.why = placeCannot, fmt.Sprintf("%s has no usable member ID (%q)", mv.to.name(), mv.to.st.MemberID)
 		p.mu.Unlock()
 		return 0, false, nil
 	}
@@ -597,11 +760,16 @@ func (p *placer) sendMove(ctx context.Context, m etcdMaintenance, r placeRound) 
 	// A move of the placer's own is not a loss.
 	p.st.placed = ""
 	p.mu.Unlock()
-	p.log.Info("moving etcd leadership", "from", r.leader.name(), "to", r.target.name(), "term", r.term, "why", r.why)
+	p.log.Info("moving etcd leadership", "from", r.leader.name(), "to", mv.to.name(), "term", r.term, "why", mv.why,
+		"past_expiry", mv.lax)
 	mctx, cancel := context.WithTimeout(ctx, placeMoveTimeout)
 	defer cancel()
 	start := time.Now()
-	err = m.MoveLeader(mctx, r.leader.st.Endpoint, id)
+	if mv.lax {
+		err = m.MoveLeaderPastExpiry(mctx, r.leader.ep, id)
+	} else {
+		err = m.MoveLeader(mctx, r.leader.ep, id)
+	}
 	return time.Since(start), true, err
 }
 

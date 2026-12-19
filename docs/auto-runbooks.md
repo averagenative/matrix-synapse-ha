@@ -1229,8 +1229,9 @@ the lock moves, and only after this node's Synapse lease has ended.
 ### When to use it
 
 Use this before certificates expire. `auto check` and `status` warn 90 days
-before expiry and FAIL within 30 days. Every leaf certificate expires with the
-CA, 10 years after `auto init`.
+before expiry and FAIL within 30 days. From 30 days, the serving node's agent
+also keeps etcd's leadership off that node's etcd member (design D43). Every
+leaf certificate expires with the CA, 10 years after `auto init`.
 
 ### Before you start
 
@@ -1295,6 +1296,16 @@ nodes only.
   Mint a new one.
 - **The settings differ at enrolment.** The member's `config.yaml` has another
   cluster-wide value. Enrolment refuses and lists the keys.
+- **A certificate expired before the renewal.** That member keeps the
+  connections it had but gets no new one. If its etcd member leads etcd,
+  `status` on every node exits 1 with the problem `etcd's leader is <node>'s
+  member, whose certificate expired at ...`, and Patroni's leader lock may
+  lapse. The serving node's agent moves leadership off it when it can, for up
+  to 7 days after the expiry. Renew the certificate as above; etcd takes the new file without a restart. If you
+  cannot renew it now, stop that member's etcd (`compose stop etcd` on that
+  node) so that the other two members elect a leader, and start it again after
+  the renewal. Do not restart that etcd with the expired certificate: it then
+  cannot rejoin.
 - **An old certificate keeps working.** synha has no revocation list. A
   re-issued certificate does not revoke the old one. If a key leaked, you need
   [Start over](#start-over).

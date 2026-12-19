@@ -815,6 +815,9 @@ type fakeEtcd struct {
 	memberCluster map[string]uint64
 	answers       map[string]uint64
 	expect        map[string]uint64
+	// certs is the NotAfter of each member's server certificate as a new
+	// connection shows it; absent: not known.
+	certs map[string]time.Time
 }
 
 // recreate is etcd coming back empty as a new cluster with ID id.
@@ -1203,6 +1206,23 @@ func (e *fakeEtcd) txnLocked(node, key string, value []byte, compares ...etcdgw.
 		}
 	}
 	return true
+}
+
+// ServerCerts reports the members' certificates (fakeEtcd.certs).
+func (c etcdFor) ServerCerts(context.Context) []etcdgw.ServerCert {
+	c.e.mu.Lock()
+	defer c.e.mu.Unlock()
+	var out []etcdgw.ServerCert
+	for _, m := range autoMembers {
+		sc := etcdgw.ServerCert{Endpoint: "https://" + m.Address + ":2379"}
+		if na, ok := c.e.certs[m.NodeID]; ok && !c.e.memberDown[m.NodeID] {
+			sc.NotAfter = na
+		} else {
+			sc.Err = "not known"
+		}
+		out = append(out, sc)
+	}
+	return out
 }
 
 // Status reports every member's endpoint; members that are down do not

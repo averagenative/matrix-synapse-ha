@@ -170,7 +170,7 @@ comments in
 | --- | --- | --- |
 | `auto.etcd.client_port` | `2379` | The port on which every member's etcd takes client connections, on its address in `auto.members`. |
 | `auto.etcd.peer_port` | `2380` | The port on which every member's etcd talks to the other members. |
-| `auto.etcd.place_leader` | `standby` | Where the serving node's agent keeps etcd's raft leadership: `standby` keeps it on the standby's etcd member, `serving` on the serving node's own member, and `off` leaves it where etcd's elections put it. With `standby` or `serving`, the agent uses the other data node's member when the chosen one is not healthy or not caught up, and never the witness's member while a data node's member can lead. It moves leadership at most once a minute, and never during a switchover or a takeover wait. `status` shows where leadership is and why, and warns when the agent cannot place it for 3 minutes. An agent from before this key refuses a configuration that names it. See [Choose where etcd's leadership stays](#choose-where-etcds-leadership-stays). |
+| `auto.etcd.place_leader` | `standby` | Where the serving node's agent keeps etcd's raft leadership: `standby` keeps it on the standby's etcd member, `serving` on the serving node's own member, and `off` leaves it where etcd's elections put it. With `standby` or `serving`, the agent uses the other data node's member when the chosen one is not healthy or not caught up, and never the witness's member while a data node's member can lead. It never gives leadership to a member whose certificate expires within 30 days, and moves it off such a member at once; when that member's certificate has expired and no data node's member can take over, the witness's member takes it. It moves leadership at most once a minute otherwise, and never during a switchover or a takeover wait. `status` shows where leadership is and why, and warns when the agent cannot place it for 3 minutes. An agent from before this key refuses a configuration that names it. See [Choose where etcd's leadership stays](#choose-where-etcds-leadership-stays). |
 
 ### Choose where etcd's leadership stays
 
@@ -202,6 +202,13 @@ VPS, and every etcd request from the VPS crosses the home connection.
 node dies. Leadership follows the serving node, so with `serving` a home
 server that serves keeps leadership on its own member, and the loss of it
 takes the longer path.
+
+Whatever the choice, the agent keeps leadership off a member whose
+certificate expires within 30 days, the point where `synha auto check` fails
+and asks for a renewal, because no member can connect to a leader whose
+certificate has expired. Until you renew that certificate, the cluster runs
+with the other placement. See
+[Renew certificates](auto-runbooks.md#renew-certificates).
 
 ## Command-line flags
 

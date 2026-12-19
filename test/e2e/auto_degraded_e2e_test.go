@@ -105,6 +105,8 @@ func TestE2EAutoDegraded(t *testing.T) {
 		{"SlowLink", c.slowLink},
 		{"EngineStallOnLeader", c.engineStallOnLeader},
 		{"CertExpiry", c.certExpiry},
+		{"EtcdLeaderRestart", c.etcdLeaderRestart},
+		{"ExpiredEtcdLeader", c.expiredEtcdLeader},
 		{"WholeEtcdLost", c.wholeEtcdLost},
 		{"LeaderDiskFullStaysUp", c.leaderDiskFullStaysUp},
 		{"LeaderDiskFullCrashes", c.leaderDiskFullCrashes},
@@ -2334,6 +2336,22 @@ func (c *autoCluster) issueCert(issuer, n *node, notBefore, notAfter time.Time) 
 	return cert
 }
 
+// etcdLeaderStatusIs is a waitStatus condition: etcd's leadership is placed
+// on ld's member for a reason that contains why, and no problem names etcd's
+// leader.
+func etcdLeaderStatusIs(r agent.StatusReport, ld *node, why string) (bool, string) {
+	if r.Auto == nil || r.Auto.EtcdLeader == nil {
+		return false, "no etcd leader in status"
+	}
+	for _, p := range r.Problems {
+		if strings.Contains(p, "etcd's leader is") {
+			return false, "problem: " + p
+		}
+	}
+	l := r.Auto.EtcdLeader
+	return l.Member == ld.id && l.Placement == "placed" && strings.Contains(l.Why, why), fmt.Sprintf("%+v", *l)
+}
+
 // etcdServingSerial opens a fresh TLS connection to n's etcd client port,
 // with the issuing node's client certificate, and returns the serial of the
 // certificate etcd presents.
@@ -2357,7 +2375,12 @@ func (c *autoCluster) etcdServingSerial(issuer, n *node) (*big.Int, error) {
 
 // certExpiry puts a certificate on the standby that expires in 60 days, then
 // in 20, then one that has expired, checks what the cluster reports, and
-// renews every certificate as the runbook "Renew certificates" says.
+// renews every certificate as the runbook "Renew certificates" says. etcd's
+// leadership (D43): with 60 days left it stays on the standby's member; with
+// 20, less than placeCertMargin, the serving node's agent moves it to its own
+// member at once, so that the restart of the standby's etcd with the expired
+// certificate costs no election and the epoch does not move; once renewed,
+// it goes back to the standby's.
 func (c *autoCluster) certExpiry() {
 	t := c.t()
 	issuer := c.a
@@ -2389,6 +2412,9 @@ func (c *autoCluster) certExpiry() {
 	if !hasWarning(rep, "certificate: node.crt expires") {
 		t.Errorf("CertExpiry: with 60 days left `synha status` on %s does not warn:\n%s", sb, st)
 	}
+	// More than the 30 days placement needs: leadership stays on (or goes
+	// to) the standby's member.
+	c.waitPlacement("CertExpiry/60d", sb, 2*time.Minute).check(c)
 
 	// 20 days: check FAILs, status warns, the cluster works.
 	c.issueCert(issuer, sb, now.Add(-time.Hour), now.Add(20*24*time.Hour))
@@ -2400,6 +2426,21 @@ func (c *autoCluster) certExpiry() {
 		t.Errorf("CertExpiry: with 20 days left `synha status` on %s does not warn: %v", sb, rep.Warnings)
 	}
 	sb.waitAutoStandby(time.Minute, c.epoch)
+	// Less than 30 days: the serving node's agent moves leadership off the
+	// standby's member within a round or two (placeEvery), not held back by
+	// its minute between moves, and keeps it on its own.
+	moved := c.waitPlacement("CertExpiry/20d", ld, 45*time.Second).check(c)
+	if moved.from == sb && !strings.Contains(moved.moving, "has a certificate that expires at") {
+		t.Errorf("CertExpiry: %s's agent moved leadership off %s's member without naming the certificate: %q", ld, sb, moved.moving)
+	}
+	ld.waitStatus(time.Minute, "status says why leadership is not on the standby's member", func(r agent.StatusReport) (bool, string) {
+		if r.Auto == nil || r.Auto.EtcdLeader == nil {
+			return false, "no etcd leader in status"
+		}
+		l := r.Auto.EtcdLeader
+		return l.Member == ld.id && l.Target == ld.id && l.Placement == "placed" &&
+			strings.Contains(l.Why, "has a certificate that expires at"), fmt.Sprintf("%+v", *l)
+	})
 
 	// Expired.
 	c.e.mon.note("CertExpiry: %s's certificate has expired", sb)
@@ -2408,13 +2449,36 @@ func (c *autoCluster) certExpiry() {
 	q := quorumOf(ld.mustStatus())
 	c.reportf("CertExpiry: 20s after %s's certificate (and etcd's copy) expired, without a restart, %s sees %d of %d etcd members healthy",
 		sb, ld, q.Healthy, q.Total)
+	// Its member still completes new handshakes, with the expired
+	// certificate: the serving node's probe reads it.
+	ld.waitStatus(time.Minute, "status names the expired certificate, and no problem with etcd's leader", func(r agent.StatusReport) (bool, string) {
+		return etcdLeaderStatusIs(r, ld, "has a certificate that expired at")
+	})
 	// Long-lived connections keep working; a restarted member must present
-	// the expired certificate to everyone, as after a reboot.
+	// the expired certificate to everyone, as after a reboot. Its member
+	// does not lead, so the restart costs no election.
+	if l, _, err := c.e.etcdLeader(); err != nil || l != ld {
+		t.Errorf("CertExpiry: before the restart of %s's etcd, %v's member leads etcd (%v), not %s's", sb, l, err, ld)
+	}
+	term0, restarted := c.raftTermOn(ld), time.Now()
 	c.e.mon.note("CertExpiry: restart %s's etcd with the expired certificate", sb)
 	sb.composeMust("restart", svcEtcd)
 	ld.waitStatus(2*time.Minute, sb.id+"'s etcd member lost", func(r agent.StatusReport) (bool, string) {
 		q := quorumOf(r)
 		return q.HasQuorum && q.Healthy == 2, fmt.Sprintf("quorum %+v", q)
+	})
+	if term1, el := c.raftTermOn(ld), c.electionLines(restarted, ld, c.w); term1 != term0 || len(el) > 0 {
+		t.Errorf("CertExpiry: the restart of %s's etcd cost an election (raft term %d to %d):\n%s", sb, term0, term1, strings.Join(el, "\n"))
+	}
+	if d := c.demotionsSince(restarted, ld); len(d) > 0 {
+		t.Errorf("CertExpiry: Patroni on %s demoted after the restart of %s's etcd:\n%s", ld, sb, strings.Join(d, "\n"))
+	}
+	// A member that has not become ready completes no TLS handshake on its
+	// client port (etcd serves it only once ready), and it cannot become
+	// ready while the others refuse its certificate: the probe gets no
+	// certificate, and status says it does not answer.
+	ld.waitStatus(time.Minute, "status says the restarted member does not answer, and no problem with etcd's leader", func(r agent.StatusReport) (bool, string) {
+		return etcdLeaderStatusIs(r, ld, "does not answer this node")
 	})
 	for _, n := range []*node{sb, ld} {
 		_, check, _ := c.degradedReport("CertExpiry/expired", n)
@@ -2472,6 +2536,8 @@ func (c *autoCluster) certExpiry() {
 	c.reportf("CertExpiry: after `auto renew` on %s, `allow-enroll` and the join on %s and %s and an agent restart on each, every etcd member "+
 		"presents its new certificate to a fresh connection without an etcd restart, and 3 of 3 members are healthy (%v)",
 		issuer, c.b, c.w, time.Since(renewed).Round(time.Second))
+	// Renewed: leadership goes back to the standby's member.
+	c.waitPlacement("CertExpiry/renewed", sb, 3*time.Minute).check(c)
 	if s := c.e.mon.synapseStopsSince(ld, t0); len(s) > 0 {
 		t.Errorf("CertExpiry: Synapse on the leader %s stopped at %s before the planned switchover", ld, c.e.mon.rel(s[0]))
 	}

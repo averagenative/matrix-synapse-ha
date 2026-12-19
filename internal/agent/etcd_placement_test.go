@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,11 +40,33 @@ type fakeMaint struct {
 	statusHook func()
 	moves      []string // "from->to"
 	statuses   int
+	// certs is the NotAfter of each member's server certificate, absent
+	// when the probe learns nothing; now is the clock it is judged by. A
+	// member whose certificate has expired answers neither status nor a
+	// transfer, only one past expiry (laxMoves counts them; laxErr, when
+	// set, is their answer, and nothing moves).
+	certs    map[string]time.Time
+	now      func() time.Time
+	laxErr   error
+	laxMoves int
+	probes   int
+	// pooled: the member still answers status on a connection made before
+	// its certificate expired.
+	pooled map[string]bool
+}
+
+const errCertExpired = "tls: failed to verify certificate: x509: certificate has expired or is not yet valid"
+
+// expiredLocked reports whether node's certificate has expired (f.mu held).
+func (f *fakeMaint) expiredLocked(node string) bool {
+	na, ok := f.certs[node]
+	return ok && f.now != nil && f.now().After(na)
 }
 
 func newFakeMaint(cfg config.Config, leader string) *fakeMaint {
 	f := &fakeMaint{eps: map[string]string{}, ids: map[string]uint64{}, leader: leader, term: 5, index: 1000,
-		down: map[string]bool{}, learner: map[string]bool{}, alarms: map[string][]string{}, lag: map[string]uint64{}}
+		down: map[string]bool{}, learner: map[string]bool{}, alarms: map[string][]string{}, lag: map[string]uint64{},
+		certs: map[string]time.Time{}, pooled: map[string]bool{}}
 	for i, m := range cfg.Auto.Members {
 		f.eps[m.NodeID] = memberEndpoint(cfg, m)
 		f.ids[m.NodeID] = uint64(0x1000 + i)
@@ -87,6 +110,11 @@ func (f *fakeMaint) StatusDetails(context.Context) []etcdgw.StatusDetail {
 			out = append(out, d)
 			continue
 		}
+		if f.expiredLocked(node) && !f.pooled[node] {
+			d.Err = errCertExpired
+			out = append(out, d)
+			continue
+		}
 		lead := "0"
 		if f.leader != "" {
 			lead = strconv.FormatUint(f.ids[f.leader], 10)
@@ -100,9 +128,56 @@ func (f *fakeMaint) StatusDetails(context.Context) []etcdgw.StatusDetail {
 	return out
 }
 
+func (f *fakeMaint) ServerCerts(context.Context) []etcdgw.ServerCert {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.probes++
+	var out []etcdgw.ServerCert
+	for node, ep := range f.eps {
+		c := etcdgw.ServerCert{Endpoint: ep}
+		na, ok := f.certs[node]
+		switch {
+		case f.down[node]:
+			c.Err = "dial tcp: connection refused"
+		case !ok:
+			c.Err = "not a TLS endpoint"
+		default:
+			c.NotAfter = na
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
 func (f *fakeMaint) MoveLeader(ctx context.Context, endpoint string, targetID uint64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	for node, ep := range f.eps {
+		if ep == endpoint && f.expiredLocked(node) {
+			return fmt.Errorf("etcd %s: %s", endpoint, errCertExpired)
+		}
+	}
+	return f.moveLocked(ctx, endpoint, targetID)
+}
+
+func (f *fakeMaint) MoveLeaderPastExpiry(ctx context.Context, endpoint string, targetID uint64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.laxMoves++
+	if f.laxErr != nil {
+		return f.laxErr
+	}
+	for node, ep := range f.eps {
+		// As etcdgw refuses it, before anything is sent.
+		if na, ok := f.certs[node]; ok && ep == endpoint && f.now != nil && f.now().Sub(na) > etcdgw.PastExpiryLimit {
+			return fmt.Errorf("etcd %s: the certificate expired more than %v ago", endpoint, etcdgw.PastExpiryLimit)
+		}
+	}
+	return f.moveLocked(ctx, endpoint, targetID)
+}
+
+// moveLocked is a transfer that reached endpoint (f.mu held).
+func (f *fakeMaint) moveLocked(ctx context.Context, endpoint string, targetID uint64) error {
 	if f.moveErr != nil {
 		return f.moveErr
 	}
@@ -155,6 +230,7 @@ func newPlaceTestChoice(t *testing.T, choice, leader string) *placeTest {
 	autoConfig(&cfg, config.ModeAuto)
 	cfg.Auto.Etcd.PlaceLeader = choice
 	pt := &placeTest{t: t, f: newFakeMaint(cfg, leader), now: time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC), logs: &syncBuffer{}}
+	pt.f.now = func() time.Time { return pt.now }
 	pt.gate = func() (string, bool) { return "", true }
 	pt.p = &placer{
 		cfg: cfg, log: slog.New(slog.NewTextHandler(pt.logs, nil)), now: func() time.Time { return pt.now },
@@ -583,13 +659,13 @@ func TestEvalPlacementLeaderByElimination(t *testing.T) {
 	autoConfig(&cfg, config.ModeAuto)
 	f := newFakeMaint(cfg, "w")
 	f.down["w"] = true
-	r := evalPlacement(cfg, f.StatusDetails(context.Background()))
+	r := evalPlacement(cfg, f.StatusDetails(context.Background()), nil, time.Time{})
 	if r.leader == nil || r.leader.node != "w" || r.leader.answered || r.target == nil || r.target.node != "b" {
 		t.Fatalf("round %+v", r)
 	}
 	// Two members silent: the leader cannot be told apart.
 	f.down["b"] = true
-	r = evalPlacement(cfg, f.StatusDetails(context.Background()))
+	r = evalPlacement(cfg, f.StatusDetails(context.Background()), nil, time.Time{})
 	if r.leader != nil || r.leaderID == "" {
 		t.Fatalf("round %+v", r)
 	}
@@ -601,7 +677,7 @@ func TestEvalPlacementLeaderByElimination(t *testing.T) {
 			d[i].RaftTerm, d[i].LeaderID = 3, strconv.FormatUint(f.ids["w"], 10)
 		}
 	}
-	r = evalPlacement(cfg, d)
+	r = evalPlacement(cfg, d, nil, time.Time{})
 	if r.leader == nil || r.leader.node != "b" || r.term != 5 {
 		t.Fatalf("round %+v", r)
 	}
@@ -811,5 +887,420 @@ func TestPlacementUnconfirmedMove(t *testing.T) {
 	pt.round(placeEvery)
 	if n := pt.f.statuses; n != 1 {
 		t.Fatalf("%d status rounds for one round with a refused move", n)
+	}
+}
+
+// --- certificates (D43) -----------------------------------------------------------
+
+// decade is a certificate's usual validity.
+const decade = 10 * 365 * 24 * time.Hour
+
+// certsLeft sets the members' certificates to end left from now (the
+// others: a decade from now).
+func (pt *placeTest) certsLeft(left map[string]time.Duration) {
+	pt.f.set(func(f *fakeMaint) {
+		for node := range f.eps {
+			f.certs[node] = pt.now.Add(decade)
+		}
+		for node, d := range left {
+			f.certs[node] = pt.now.Add(d)
+		}
+	})
+}
+
+func (pt *placeTest) laxMoves() int {
+	pt.f.mu.Lock()
+	defer pt.f.mu.Unlock()
+	return pt.f.laxMoves
+}
+
+// A member whose certificate expires within placeCertMargin is not given
+// leadership, and leadership is moved off it at once; once it is renewed it
+// is the target again.
+func TestPlacementCertificateMargin(t *testing.T) {
+	for _, c := range placeChoices {
+		t.Run(c.choice, func(t *testing.T) {
+			pt := newPlaceTestChoice(t, c.choice, "w")
+			pt.certsLeft(map[string]time.Duration{c.target: placeCertMargin + time.Minute})
+			pt.round(placeEvery)
+			pt.wantLeader(c.target)
+
+			// Within the margin: moved off at once, though the last move was
+			// a round ago.
+			pt.certsLeft(map[string]time.Duration{c.target: placeCertMargin - time.Minute})
+			st := pt.round(placeEvery)
+			pt.wantLeader(c.other)
+			if st.state != placeMoved || !strings.Contains(st.why, "has a certificate that expires at") ||
+				!strings.Contains(st.why, "less than the 30 days leadership needs") {
+				t.Fatalf("state %q: %s", st.state, st.why)
+			}
+			if pt.laxMoves() != 0 {
+				t.Fatalf("a certificate that is still valid was moved off past expiry")
+			}
+			for range 3 {
+				if st = pt.round(placeMinGap); st.state != placePlaced || st.target != c.other {
+					t.Fatalf("state %q target %q: %s", st.state, st.target, st.why)
+				}
+			}
+			pt.wantLeader(c.other)
+
+			// Renewed: back where it belongs.
+			pt.certsLeft(nil)
+			pt.round(placeEvery)
+			pt.wantLeader(c.target)
+			if m := pt.f.movesNow(); len(m) != 3 {
+				t.Fatalf("moves %v", m)
+			}
+		})
+	}
+}
+
+// The move off a member whose certificate falls short is not held back by
+// placeMinGap or the back-off; an ordinary move is, and so are a hold and an
+// operation.
+func TestPlacementCertificateMoveIsNotHeldBack(t *testing.T) {
+	for _, c := range placeChoices {
+		t.Run(c.choice, func(t *testing.T) {
+			pt := newPlaceTestChoice(t, c.choice, c.target)
+			pt.certsLeft(nil)
+			pt.round(placeEvery)
+			pt.p.mu.Lock()
+			pt.p.st.lastMove, pt.p.st.backoffUntil = pt.now, pt.now.Add(placeBackoff)
+			pt.p.mu.Unlock()
+
+			// An operation, and a hold: nothing moves.
+			pt.certsLeft(map[string]time.Duration{c.target: 20 * 24 * time.Hour})
+			pt.gate = func() (string, bool) { return "this node is busy with switchover", true }
+			if st := pt.round(placeEvery); st.state != placePaused {
+				t.Fatalf("during an operation: state %q: %s", st.state, st.why)
+			}
+			pt.gate = func() (string, bool) { return "", true }
+			hold := filepath.Join(pt.p.cfg.StateDir, PlacementHoldFile)
+			if err := os.WriteFile(hold, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(hold, pt.now, pt.now); err != nil {
+				t.Fatal(err)
+			}
+			if st := pt.round(placeEvery); st.state != placeHeld {
+				t.Fatalf("held: state %q: %s", st.state, st.why)
+			}
+			if err := os.Remove(hold); err != nil {
+				t.Fatal(err)
+			}
+			pt.wantLeader(c.target)
+
+			st := pt.round(placeEvery)
+			pt.wantLeader(c.other)
+			if st.state != placeMoved {
+				t.Fatalf("state %q: %s", st.state, st.why)
+			}
+
+			// An ordinary move away from a short certificate on a member
+			// that does not lead waits for the gap.
+			pt = newPlaceTestChoice(t, c.choice, "w")
+			pt.certsLeft(map[string]time.Duration{c.target: 20 * 24 * time.Hour})
+			pt.p.mu.Lock()
+			pt.p.st.lastMove = pt.now
+			pt.p.mu.Unlock()
+			if st := pt.round(placeEvery); st.state != placeWaiting || st.target != c.other {
+				t.Fatalf("state %q target %q: %s", st.state, st.target, st.why)
+			}
+			pt.round(placeMinGap)
+			pt.wantLeader(c.other)
+		})
+	}
+}
+
+// Both data nodes' certificates fall short: nothing moves, the witness's
+// member never gets leadership, and status says why.
+func TestPlacementBothDataCertificatesShort(t *testing.T) {
+	for _, c := range placeChoices {
+		t.Run(c.choice, func(t *testing.T) {
+			for _, leader := range []string{c.target, "w"} {
+				pt := newPlaceTestChoice(t, c.choice, leader)
+				pt.certsLeft(map[string]time.Duration{"a": 20 * 24 * time.Hour, "b": 25 * 24 * time.Hour})
+				for range 3 {
+					st := pt.round(placeMinGap)
+					if st.state != placeCannot || st.target != "" || !strings.Contains(st.why, "neither data node's member can lead") ||
+						strings.Count(st.why, "has a certificate that expires at") != 2 {
+						t.Fatalf("leader %s: state %q target %q: %s", leader, st.state, st.target, st.why)
+					}
+					if leader != "w" && !strings.Contains(st.why, "while the leader's certificate is valid (the witness's member is not given it)") {
+						t.Fatalf("leader %s: %s", leader, st.why)
+					}
+				}
+				pt.wantLeader(leader)
+				if m := pt.f.movesNow(); len(m) != 0 || pt.laxMoves() != 0 {
+					t.Fatalf("leader %s: moves %v, %d past expiry", leader, m, pt.laxMoves())
+				}
+			}
+		})
+	}
+}
+
+// A leader whose certificate has expired answers neither this node's status
+// nor its transfers: it is told by elimination, and the transfer goes past
+// expiry.
+func TestPlacementExpiredLeader(t *testing.T) {
+	for _, c := range placeChoices {
+		t.Run(c.choice, func(t *testing.T) {
+			pt := newPlaceTestChoice(t, c.choice, c.target)
+			pt.certsLeft(map[string]time.Duration{c.target: -time.Hour})
+			st := pt.round(placeEvery)
+			pt.wantLeader(c.other)
+			if st.state != placeMoved || !strings.Contains(st.why, "has a certificate that expired at") || pt.laxMoves() != 1 {
+				t.Fatalf("state %q, %d past expiry: %s", st.state, pt.laxMoves(), st.why)
+			}
+			if !strings.Contains(pt.logs.String(), "past_expiry=true") {
+				t.Fatalf("log:\n%s", pt.logs)
+			}
+			if st = pt.round(placeEvery); st.state != placePlaced || st.target != c.other {
+				t.Fatalf("state %q target %q: %s", st.state, st.target, st.why)
+			}
+
+			// The leader still answers status on a connection made before its
+			// certificate expired; a transfer needs a new one.
+			pt = newPlaceTestChoice(t, c.choice, c.target)
+			pt.certsLeft(map[string]time.Duration{c.target: -time.Hour})
+			pt.f.set(func(f *fakeMaint) { f.pooled[c.target] = true })
+			if st := pt.round(placeEvery); st.state != placeMoved || pt.laxMoves() != 1 {
+				t.Fatalf("leader answering on an old connection: state %q, %d past expiry: %s", st.state, pt.laxMoves(), st.why)
+			}
+			pt.wantLeader(c.other)
+
+			// A transfer that timed out: tried again after placeMinGap, not
+			// at every round.
+			pt = newPlaceTestChoice(t, c.choice, c.target)
+			pt.certsLeft(map[string]time.Duration{c.target: -time.Hour})
+			pt.f.set(func(f *fakeMaint) { f.laxErr = context.DeadlineExceeded })
+			if st := pt.round(placeEvery); st.state != placeFailed || !strings.Contains(st.why, "afterwards "+placeRoleOf(c.target)+" member") {
+				t.Fatalf("state %q: %s", st.state, st.why)
+			}
+			for range 5 {
+				if st := pt.round(placeEvery); st.state != placeWaiting || !strings.Contains(st.why, "the last move off it failed") {
+					t.Fatalf("state %q: %s", st.state, st.why)
+				}
+			}
+			if pt.laxMoves() != 1 {
+				t.Fatalf("%d tries within the gap", pt.laxMoves())
+			}
+			pt.f.set(func(f *fakeMaint) { f.laxErr = nil })
+			pt.round(placeEvery)
+			pt.wantLeader(c.other)
+			if pt.laxMoves() != 2 {
+				t.Fatalf("%d tries", pt.laxMoves())
+			}
+
+			// A refusal started nothing: tried again at the next round.
+			pt = newPlaceTestChoice(t, c.choice, c.target)
+			pt.certsLeft(map[string]time.Duration{c.target: -time.Hour})
+			pt.f.set(func(f *fakeMaint) { f.laxErr = fmt.Errorf("etcd x: %w", etcdgw.ErrNotLeader) })
+			pt.round(placeEvery)
+			pt.f.set(func(f *fakeMaint) { f.laxErr = nil })
+			pt.round(placeEvery)
+			pt.wantLeader(c.other)
+		})
+	}
+}
+
+// A leader whose certificate expired more than etcdgw.PastExpiryLimit ago
+// gets no transfer; status says what to do instead. Just within the limit,
+// it is moved.
+func TestPlacementExpiredLeaderPastTheLimit(t *testing.T) {
+	for _, c := range placeChoices {
+		t.Run(c.choice, func(t *testing.T) {
+			pt := newPlaceTestChoice(t, c.choice, c.target)
+			pt.certsLeft(map[string]time.Duration{c.target: -etcdgw.PastExpiryLimit - time.Minute})
+			pt.f.set(func(f *fakeMaint) { f.pooled[c.target] = true })
+			for range 3 {
+				st := pt.round(placeMinGap)
+				if st.state != placeCannot || !strings.Contains(st.why, "has a certificate that expired at") ||
+					!strings.Contains(st.why, "more than 7 days ago") || !strings.Contains(st.why, "`compose stop etcd` on "+c.target) {
+					t.Fatalf("state %q: %s", st.state, st.why)
+				}
+			}
+			if pt.laxMoves() != 0 || len(pt.f.movesNow()) != 0 {
+				t.Fatalf("%d past expiry, moves %v", pt.laxMoves(), pt.f.movesNow())
+			}
+			pt.wantLeader(c.target)
+
+			pt = newPlaceTestChoice(t, c.choice, c.target)
+			pt.certsLeft(map[string]time.Duration{c.target: -etcdgw.PastExpiryLimit + time.Minute})
+			if st := pt.round(placeEvery); st.state != placeMoved || pt.laxMoves() != 1 {
+				t.Fatalf("within the limit: state %q, %d past expiry: %s", st.state, pt.laxMoves(), st.why)
+			}
+			pt.wantLeader(c.other)
+		})
+	}
+}
+
+// placeRoleOf is the role node a's placer gives node.
+func placeRoleOf(node string) string {
+	switch node {
+	case "a":
+		return placeSelf
+	case "w":
+		return placeWitness
+	}
+	return placeStandby
+}
+
+// An expired leader with no data node's member to take over: any member
+// with a valid certificate that can lead is better, the witness's last;
+// none when both data nodes' certificates have expired, and none while the
+// leader's certificate is still valid.
+func TestPlacementExpiredLeaderRescue(t *testing.T) {
+	type tc struct {
+		name   string
+		left   map[string]time.Duration
+		fault  func(*fakeMaint)
+		to     string // "": nothing moves
+		reason string
+	}
+	cases := []tc{
+		{"to the witness", map[string]time.Duration{"b": -time.Hour}, func(f *fakeMaint) { f.lag["a"] = placeMaxLag + 1 }, "w",
+			"so leadership goes to the witness's member (w), whose certificate is valid"},
+		{"to a data member within the margin", map[string]time.Duration{"b": -time.Hour, "a": 20 * 24 * time.Hour}, nil, "a",
+			"so leadership goes to this node's member (a), whose certificate is valid"},
+		{"both data certificates expired", map[string]time.Duration{"b": -time.Hour, "a": -time.Minute},
+			func(f *fakeMaint) { f.pooled["a"] = true }, "", "both data nodes' members have certificates that have expired"},
+		{"both data certificates expired, neither answers", map[string]time.Duration{"b": -time.Hour, "a": -time.Minute}, nil, "",
+			"this node's member does not answer this node: it has a certificate that expired at"},
+		{"no member can lead", map[string]time.Duration{"b": -time.Hour},
+			func(f *fakeMaint) { f.alarms["a"], f.learner["w"] = []string{"NOSPACE"}, true }, "", "no member with a valid certificate can lead"},
+		{"the leader's certificate is still valid", map[string]time.Duration{"b": time.Hour}, func(f *fakeMaint) { f.down["a"] = true }, "",
+			"leadership stays where it is while the leader's certificate is valid (the witness's member is not given it)"},
+	}
+	for _, k := range cases {
+		t.Run(k.name, func(t *testing.T) {
+			pt := newPlaceTest(t, "b")
+			pt.certsLeft(k.left)
+			if k.fault != nil {
+				pt.f.set(k.fault)
+			}
+			st := pt.round(placeEvery)
+			if !strings.Contains(st.why, k.reason) {
+				t.Fatalf("state %q: %s", st.state, st.why)
+			}
+			if k.to == "" {
+				for range 3 {
+					if st = pt.round(placeMinGap); st.state != placeCannot {
+						t.Fatalf("state %q: %s", st.state, st.why)
+					}
+				}
+				pt.wantLeader("b")
+				if m := pt.f.movesNow(); len(m) != 0 || pt.laxMoves() != 0 {
+					t.Fatalf("moves %v, %d past expiry", m, pt.laxMoves())
+				}
+				return
+			}
+			pt.wantLeader(k.to)
+			if st.state != placeMoved || pt.laxMoves() != 1 {
+				t.Fatalf("state %q, %d past expiry: %s", st.state, pt.laxMoves(), st.why)
+			}
+			// It stays there: nothing better to move it to.
+			for range 3 {
+				if st = pt.round(placeMinGap); st.state != placeCannot && st.state != placePlaced {
+					t.Fatalf("state %q: %s", st.state, st.why)
+				}
+			}
+			pt.wantLeader(k.to)
+		})
+	}
+	// Not told apart (two members silent): nothing moves.
+	pt := newPlaceTest(t, "b")
+	pt.certsLeft(map[string]time.Duration{"b": -time.Hour})
+	pt.f.set(func(f *fakeMaint) { f.down["w"] = true })
+	if st := pt.round(placeEvery); st.state != placeCannot || pt.laxMoves() != 0 {
+		t.Fatalf("state %q, %d past expiry: %s", st.state, pt.laxMoves(), st.why)
+	}
+	pt.wantLeader("b")
+}
+
+func TestEtcdLeaderCertProblem(t *testing.T) {
+	now := time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC)
+	eps := func(leader string, silent ...string) []etcdgw.EndpointStatus {
+		var out []etcdgw.EndpointStatus
+		for i, n := range []string{"a", "b", "w"} {
+			e := etcdgw.EndpointStatus{Endpoint: "https://" + n + ":2379"}
+			if slices.Contains(silent, n) {
+				e.Err = errCertExpired
+			} else {
+				e.Reachable, e.MemberID, e.LeaderID, e.RaftTerm = true, strconv.Itoa(i+1), leader, 7
+				e.IsLeader = e.MemberID == leader
+			}
+			out = append(out, e)
+		}
+		return out
+	}
+	members := []EtcdMemberStatus{{Member: "a"}, {Member: "b"}, {Member: "w"}}
+	certs := func(left map[string]time.Duration) []etcdgw.ServerCert {
+		var out []etcdgw.ServerCert
+		for _, n := range []string{"a", "b", "w"} {
+			c := etcdgw.ServerCert{Endpoint: "https://" + n + ":2379/"}
+			if d, ok := left[n]; ok {
+				c.NotAfter = now.Add(d)
+			} else {
+				c.Err = "not known"
+			}
+			out = append(out, c)
+		}
+		return out
+	}
+	cases := []struct {
+		name  string
+		eps   []etcdgw.EndpointStatus
+		certs []etcdgw.ServerCert
+		who   string // "": no problem
+	}{
+		{"leader answers on an old connection", eps("2"), certs(map[string]time.Duration{"b": -time.Hour}), "b"},
+		{"leader told by elimination", eps("2", "b"), certs(map[string]time.Duration{"b": -time.Hour}), "b"},
+		{"not told apart", eps("2", "b", "w"), certs(map[string]time.Duration{"b": -time.Hour}), ""},
+		{"within the margin only", eps("2"), certs(map[string]time.Duration{"b": time.Hour}), ""},
+		{"a follower's certificate expired", eps("1", "b"), certs(map[string]time.Duration{"b": -time.Hour}), ""},
+		{"certificate not known", eps("2", "b"), certs(nil), ""},
+		{"no leader", eps("0"), certs(map[string]time.Duration{"b": -time.Hour}), ""},
+	}
+	for _, k := range cases {
+		got := etcdLeaderCertProblem(k.eps, members, k.certs, now)
+		switch {
+		case k.who == "" && got != "":
+			t.Errorf("%s: problem %q", k.name, got)
+		case k.who != "" && (!strings.Contains(got, "etcd's leader is "+k.who+"'s member, whose certificate expired at 2026-12-19T02:00:00Z") ||
+			!strings.Contains(got, "Renew "+k.who+"'s certificate (`synha auto renew`") ||
+			!strings.Contains(got, "stop "+k.who+"'s etcd (`compose stop etcd` on "+k.who+")")):
+			t.Errorf("%s: problem %q", k.name, got)
+		}
+	}
+	// Disagreement on who leads.
+	e := eps("2")
+	e[2].LeaderID = "1"
+	if got := etcdLeaderCertProblem(e, members, certs(map[string]time.Duration{"b": -time.Hour, "a": -time.Hour}), now); got != "" {
+		t.Errorf("disagreement: %q", got)
+	}
+}
+
+// Status makes the expired leader a problem on every node, the witness too.
+func TestStatusExpiredEtcdLeaderIsAProblem(t *testing.T) {
+	aw := newAutoWorld(t)
+	a := aw.addData("a", autoOpts{leader: true})
+	serving(t, aw, a)
+	ag := a.agent()
+	if r := ag.Status(context.Background()); !r.Healthy {
+		t.Fatalf("not healthy before: %v", r.Problems)
+	}
+	aw.etcd.mu.Lock()
+	aw.etcd.certs = map[string]time.Time{"a": aw.clock.now().Add(-time.Minute), "b": aw.clock.now().Add(decade)}
+	aw.etcd.mu.Unlock()
+	r := ag.Status(context.Background())
+	if r.Healthy || len(r.Problems) != 1 || !strings.Contains(r.Problems[0], "etcd's leader is a's member, whose certificate expired") {
+		t.Fatalf("problems %q", r.Problems)
+	}
+	aw.etcd.mu.Lock()
+	aw.etcd.certs["a"] = aw.clock.now().Add(time.Hour)
+	aw.etcd.mu.Unlock()
+	if r := ag.Status(context.Background()); !r.Healthy {
+		t.Fatalf("problems with a valid certificate: %q", r.Problems)
 	}
 }

@@ -151,13 +151,17 @@ var (
 // The call is bounded by the time left until ctx's deadline, or by the
 // client's timeout when ctx has none.
 func (c *Client) MoveLeader(ctx context.Context, endpoint string, targetID uint64) error {
-	endpoint = strings.TrimRight(endpoint, "/")
+	return c.moveLeaderVia(ctx, c.hc, strings.TrimRight(endpoint, "/"), targetID)
+}
+
+// moveLeaderVia is MoveLeader over the HTTP client hc.
+func (c *Client) moveLeaderVia(ctx context.Context, hc *http.Client, endpoint string, targetID uint64) error {
 	timeout := c.timeout
 	if dl, ok := ctx.Deadline(); ok {
 		timeout = time.Until(dl)
 	}
 	body := []byte(`{"targetID":"` + strconv.FormatUint(targetID, 10) + `"}`)
-	_, _, _, err := c.postWithin(ctx, timeout, 0, endpoint, "/v3/maintenance/transfer-leadership", body)
+	_, _, _, err := postVia(ctx, hc, timeout, 0, endpoint, "/v3/maintenance/transfer-leadership", body)
 	if err == nil {
 		return nil
 	}

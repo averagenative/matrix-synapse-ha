@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-const etcdImage = "quay.io/coreos/etcd:v3.5.21"
+const etcdImage = "quay.io/coreos/etcd:v3.5.37"
 
 // runEngine runs the container CLI with a bound on its runtime.
 func runEngine(t *testing.T, engine string, timeout time.Duration, args ...string) (string, error) {

@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	etcdImage    = "quay.io/coreos/etcd:v3.5.21"
+	etcdImage    = "quay.io/coreos/etcd:v3.5.37"
 	testPrefix   = "synha-auto-test-"
 	etcdWaitFor  = 60 * time.Second
 	engineCmdMax = 60 * time.Second

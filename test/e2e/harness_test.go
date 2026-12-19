@@ -414,7 +414,9 @@ type node struct {
 	envFile string
 	envVars []string
 	h       *engineHandle
-	peer    *node
+	// poweredOff is when powerCut last killed the node's containers.
+	poweredOff time.Time
+	peer       *node
 	// composeFile is the shipped compose file the node is made from,
 	// relative to the repository root.
 	composeFile string

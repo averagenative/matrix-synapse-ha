@@ -263,8 +263,10 @@ func (n *node) prepareAuto() {
 		"SYNHA_E2E_AGENT_IMAGE":   "SYNHA_IMAGE",
 		"SYNHA_E2E_SSHD_IMAGE":    "SYNHA_SSHD_IMAGE",
 		"SYNHA_E2E_PATRONI_IMAGE": "SYNHA_PATRONI_IMAGE",
+		// Every node runs etcd; unset, the compose files' default.
+		"SYNHA_E2E_ETCD_IMAGE": "SYNHA_ETCD_IMAGE",
 	} {
-		if val := os.Getenv(env); val != "" && (n.data || v == "SYNHA_IMAGE") {
+		if val := os.Getenv(env); val != "" && (n.data || v == "SYNHA_IMAGE" || v == "SYNHA_ETCD_IMAGE") {
 			vars = append(vars, v+"="+val)
 		}
 	}
@@ -621,6 +623,7 @@ func (n *node) powerCut() time.Time {
 		}
 	}
 	at := time.Now()
+	n.poweredOff = at
 	n.cliMust(context.Background(), append([]string{"kill"}, names...)...)
 	n.e.waitFor(time.Minute, n.id+": every container down", func() (bool, string) {
 		for _, s := range n.services {

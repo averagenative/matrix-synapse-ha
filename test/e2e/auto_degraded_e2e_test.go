@@ -1791,6 +1791,7 @@ func (c *autoCluster) slowLink() {
 	lost := c.verifyServes(leader, "SlowLink", func(s wlSend) bool { return leader != ld && s.via == ld.id && !s.start.Before(t1) })
 	c.reportf("SlowLink: after the link was restored %s leads at epoch %d (%v later); %d acknowledged messages lost",
 		leader, c.epoch, time.Since(healed).Round(time.Second), len(lost))
+	c.peerSummary("SlowLink", t0, healed)
 	c.assertFullHealth("SlowLink")
 }
 

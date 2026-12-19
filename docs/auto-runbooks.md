@@ -1477,11 +1477,39 @@ Do one member at a time, the witness first.
 Never recreate two etcd members at once. With two members down the cluster
 has no quorum, and no failover can happen.
 
+#### Move to etcd v3.5.37
+
+The compose files default to `quay.io/coreos/etcd:v3.5.37` (design D44).
+Earlier 3.5 releases leave a peer connection open over a link that drops
+packets without a reset, so a member that was cut off can take up to two
+minutes after the link is back to hear its leader again. Move an existing
+deployment with the steps above, one member at a time, the witness first:
+
+1. Set `SYNHA_ETCD_IMAGE=quay.io/coreos/etcd:v3.5.37` in `.env` on the node.
+   This release's compose files have the same default, but a line left in
+   `.env` from an earlier upgrade would keep the old image.
+2. Recreate etcd with `compose up -d --force-recreate etcd`.
+3. Wait until `auto check` shows `3 of 3 members` and no FAIL, as in step 3
+   above. Then do the next node.
+
+Until all three members run v3.5.37, `auto check` warns in the `etcd
+versions` row. The cluster works normally meanwhile: patch releases of etcd
+3.5 share the data format and the peer protocol. Each member gets the fix for
+its own connections, so a member still on v3.5.21 can still take minutes to
+come back after a silent outage of its link.
+
+After you copy this release's compose files to a node, recreate etcd only
+as in these steps. A `compose up -d` that names etcd, or names no service,
+recreates it with the new image at once.
+
+To go back, follow the same steps with `quay.io/coreos/etcd:v3.5.21`.
+
 ### Verify
 
 `../synha auto check --patroni` on both data nodes, and `../../synha auto check`
 on the witness, show one version in each of the `postgres versions`, `patroni
-versions`, `synha versions` and `etcd versions` rows, and no FAIL. `../synha status` shows a leader, a streaming standby and three etcd
+versions` and `synha versions` rows, no `etcd versions` row (it appears only
+while the members run different etcd versions), and no FAIL. `../synha status` shows a leader, a streaming standby and three etcd
 members.
 
 ### What can go wrong

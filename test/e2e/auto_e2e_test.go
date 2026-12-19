@@ -77,6 +77,7 @@ func TestE2EAutoFailover(t *testing.T) {
 		{"PatroniFrozen", c.patroniFrozen},
 		{"LeaderPaused", c.leaderPaused},
 		{"NoQuorum", c.noQuorumWatched},
+		{"EtcdRollingUpgrade", c.etcdRollingUpgrade},
 	}
 	selected := scenarioSelector()
 	for _, s := range scenarios {
@@ -670,6 +671,7 @@ func (c *autoCluster) leaderSiteLost() {
 func (c *autoCluster) oldLeaderReturns() {
 	t := c.t()
 	old := c.leader.peer
+	leader := c.etcdLeaderVia(c.leader)
 	back := time.Now()
 	c.e.mon.note("%s boots", old)
 	old.boot()
@@ -706,6 +708,7 @@ func (c *autoCluster) oldLeaderReturns() {
 	c.noKills("OldLeaderReturns", back, old, c.leader)
 	c.reportf("OldLeaderReturns: %s is a streaming replica %v after it booted, never started Synapse, and receives files again",
 		old, time.Since(back).Round(time.Second))
+	c.peerReturn("OldLeaderReturns", old, leader, old.poweredOff, back, false)
 	// The serving node's agent moves etcd's leadership from its own member
 	// to the returned standby's (D43), with no failed send.
 	c.waitPlacement("OldLeaderReturns", old, 3*time.Minute).check(c)
@@ -759,6 +762,7 @@ func (c *autoCluster) standbySiteLost() {
 	// own member.
 	c.waitPlacement("StandbySiteLost", ld, 2*time.Minute)
 
+	leader := c.etcdLeaderVia(ld)
 	c.e.mon.note("%s boots", sb)
 	back := time.Now()
 	sb.boot()
@@ -766,6 +770,7 @@ func (c *autoCluster) standbySiteLost() {
 	if starts := c.e.mon.synapseStartsSince(sb, back); len(starts) > 0 {
 		t.Fatalf("the returned standby %s started Synapse", sb)
 	}
+	c.peerReturn("StandbySiteLost", sb, leader, killed, back, false)
 	c.waitPlacement("StandbySiteLost", sb, 3*time.Minute).check(c)
 	c.verifyServes(ld, "StandbySiteLost", nil)
 	c.noKills("StandbySiteLost", back, ld, sb)
@@ -816,13 +821,16 @@ func (c *autoCluster) witnessLost() {
 	c.reportf("WitnessLost: %s kept serving at epoch %d for %v without the witness; %d sends, none failed; raft term %d before and after",
 		ld, st.Node.Epoch, time.Since(killed).Round(time.Second), ok, term1)
 
+	leader := c.etcdLeaderVia(ld)
 	c.e.mon.note("%s boots", w)
+	booted := time.Now()
 	w.boot()
 	w.waitQuorum(2*time.Minute, 3)
 	ld.waitStatus(time.Minute, "tolerance back to 1", func(r agent.StatusReport) (bool, string) {
 		q := quorumOf(r)
 		return q.Healthy == 3 && q.Tolerates == 1 && !hasWarning(r, "tolerates no further failure"), fmt.Sprintf("quorum %+v", q)
 	})
+	c.peerReturn("WitnessLost", w, leader, killed, booted, false)
 	ok, failed = c.wl.window(from, time.Time{})
 	if len(failed) > 0 {
 		t.Fatalf("the workload failed while the witness was down or returning (%d succeeded):\n%s", ok, describeSends(failed, 20))
@@ -960,6 +968,9 @@ func (c *autoCluster) leaderIsolated() {
 	}
 	c.assertLeaderEndpoints()
 	c.reportf("LeaderIsolated: after the heal %s is a streaming replica again in %v and never served", old, time.Since(healed).Round(time.Second))
+	// The returning member and its leader over a link that was silent for
+	// the cut (D44).
+	c.peerReturn("LeaderIsolated", old, etcdLeader, t0, healed, true)
 }
 
 // --- quorum is lost ---------------------------------------------------------------------------

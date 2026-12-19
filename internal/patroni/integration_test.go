@@ -18,7 +18,7 @@ import (
 
 const (
 	testBaseImage = "docker.io/library/postgres:17-alpine"
-	testEtcdImage = "quay.io/coreos/etcd:v3.5.21"
+	testEtcdImage = "quay.io/coreos/etcd:v3.5.37"
 )
 
 // engine runs the container engine CLI. Only the CLI is used (never the engine API) so no exec

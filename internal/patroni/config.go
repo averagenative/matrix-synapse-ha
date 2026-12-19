@@ -461,6 +461,13 @@ func Render(c Config) ([]byte, error) {
 			"pgpass", str("/tmp/pgpass"),
 			"use_pg_rewind", boolean(true),
 			"use_slots", boolean(true),
+			// A clone (a replica with an empty data directory, `synha
+			// rejoin`) asks the leader for an immediate checkpoint, as
+			// manual mode's pg_basebackup does; with pg_basebackup's
+			// default it waits for the leader's spread checkpoint, which
+			// takes up to checkpoint_timeout times
+			// checkpoint_completion_target (minutes) before any data moves.
+			"basebackup", mapNode("checkpoint", str("fast")),
 			"authentication", mapNode(
 				"superuser", mapNode("username", str(c.Superuser)),
 				"replication", mapNode("username", str(c.ReplicationUser), "password", str(c.ReplicationPassword)),

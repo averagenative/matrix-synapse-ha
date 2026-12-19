@@ -688,6 +688,11 @@ func (n *node) compose(ctx context.Context, args ...string) (cmdResult, error) {
 		}
 	}
 	full = append(full, args...)
+	if len(args) > 0 && args[0] == "exec" {
+		if svc, cmd := execTarget(args[1:]); svc != "" {
+			noteExec(n.container(svc), "test", cmd)
+		}
+	}
 	env := n.processEnv()
 	if len(n.envVars) == 0 {
 		// Teardown of a project from an earlier run: compose needs the
@@ -715,6 +720,11 @@ func (n *node) cli(ctx context.Context, args ...string) (cmdResult, error) {
 	env := os.Environ()
 	if n.h.logConf != "" {
 		env = append(env, "CONTAINERS_CONF_OVERRIDE="+n.h.logConf)
+	}
+	if len(args) > 0 && args[0] == "exec" {
+		if ct, cmd := execTarget(args[1:]); ct != "" {
+			noteExec(ct, "test", cmd)
+		}
 	}
 	return run(ctx, env, n.h.cli, args...)
 }
@@ -844,6 +854,7 @@ func (n *node) exec(ctx context.Context, svc string, cmd ...string) (engine.Resu
 	if !ct.Running {
 		return engine.Result{}, fmt.Errorf("%s is not running", ct.Name)
 	}
+	noteExec(ct.Name, "test", cmd)
 	return n.h.eng.Exec(ctx, ct.ID, engine.ExecOptions{Cmd: cmd})
 }
 

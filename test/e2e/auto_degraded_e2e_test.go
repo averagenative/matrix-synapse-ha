@@ -125,6 +125,8 @@ func TestE2EAutoDegraded(t *testing.T) {
 			defer restore()
 			e.mon.note("scenario %s begins", s.name)
 			start := time.Now()
+			// Also after a failure: the agents' execs into Postgres.
+			defer func() { c.reportExecs(s.name, start, time.Now()) }()
 			s.run()
 			e.mon.check(t, s.name)
 			c.reportf("%s passed in %v", s.name, time.Since(start).Round(time.Second))

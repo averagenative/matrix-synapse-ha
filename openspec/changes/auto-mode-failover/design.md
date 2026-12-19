@@ -93,7 +93,7 @@ Postgres is the real fence: Patroni demotes it when it cannot renew the lock, be
 ### D16. Operations in auto mode
 - `switchover`: stop Synapse, run a final file sync, ask Patroni for a switchover to the other data node; if Patroni refuses, the loop restarts Synapse here.
 - `promote`: ask Patroni for a failover to this node, after confirmation; for when Patroni withheld promotion (lag over the limit).
-- `rejoin`: ask Patroni to reinitialise this node's database from the leader.
+- `rejoin`: ask Patroni to reinitialise this node's database from the leader. Every clone (this one, and a replica that starts with an empty data directory) asks the leader for an immediate checkpoint (`postgresql.basebackup: {checkpoint: fast}` in `patroni.yml`, as manual mode's `pg_basebackup --checkpoint=fast`). With pg_basebackup's default the copy first waits for the leader's spread checkpoint: up to `checkpoint_timeout` times `checkpoint_completion_target` (4.5 minutes with Postgres's defaults; 42 s in the degraded suite's run d43-deg4). `patroni.yml` is copied when the Postgres container starts, so on a running cluster the setting applies after `synha auto render` and that container's next start.
 - `init` and `join` refuse in auto mode and point to the `auto` commands.
 - `status`: adds the etcd members and quorum, the lock holder, Patroni's view of both data nodes with lag, and the watchdog state.
 

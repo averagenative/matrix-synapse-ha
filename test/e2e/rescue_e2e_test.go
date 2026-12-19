@@ -490,6 +490,8 @@ func (c *cluster) restoreKept(from, to *node, stamp, rel string) {
 	}
 	ctx, cancel := ctxFor(time.Minute)
 	defer cancel()
+	noteExec(from.container(svcAgent), "test", []string{"tar", "-c"})
+	noteExec(to.container(svcAgent), "test", []string{"tar", "-x"})
 	pack := exec.CommandContext(ctx, from.h.cli, append([]string{"exec", from.container(svcAgent),
 		"tar", "-C", rescueDir + "/" + stamp, "-cf", "-"}, paths...)...)
 	var perr bytes.Buffer

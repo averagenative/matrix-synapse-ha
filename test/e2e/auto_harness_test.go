@@ -670,6 +670,7 @@ func (n *node) cliExecStdin(timeout time.Duration, stdin, svc string, cmd ...str
 	ctx, cancel := ctxFor(timeout)
 	defer cancel()
 	args := append([]string{"exec", "-i", n.container(svc)}, cmd...)
+	noteExec(n.container(svc), "test", cmd)
 	c := exec.CommandContext(ctx, n.h.cli, args...)
 	c.WaitDelay = 5 * time.Second
 	c.Stdin = strings.NewReader(stdin)

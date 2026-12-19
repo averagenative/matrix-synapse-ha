@@ -1341,6 +1341,8 @@ func (r *rehearsal) backups() {
 	t := r.t()
 	for _, n := range []*node{r.a, r.b} {
 		ctx, cancel := ctxFor(5 * time.Minute)
+		noteExec(n.container(svcPostgres), "test", []string{"pg_dump"})
+		noteExec(n.container(svcAgent), "test", []string{"tar", "-czf"})
 		dump, derr := exec.CommandContext(ctx, n.h.cli, "exec", n.container(svcPostgres), "pg_dump", "-U", "synapse", "-d", "synapse").Output()
 		archive, terr := exec.CommandContext(ctx, n.h.cli, "exec", n.container(svcAgent), "tar", "-czf", "-", "-C", "/",
 			"etc/synha", "var/lib/synha").Output()

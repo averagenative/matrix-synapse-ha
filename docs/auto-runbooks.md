@@ -208,8 +208,9 @@ witness in `deploy/compose/auto/witness`, with `../../synha`.
 
     The start guard in the Patroni image finds the cluster in etcd and an
     empty data directory. It starts Patroni, which clones the database from
-    `Y`. The clone takes as long as it takes to copy the database. Follow it
-    with `compose logs -f postgres`.
+    `Y`. The clone asks `Y` for an immediate checkpoint and then takes as
+    long as it takes to copy the database. Follow it with `compose logs -f
+    postgres`.
 
 ### Verify
 
@@ -535,7 +536,11 @@ Run the commands on a data node in `deploy/compose/auto`.
 - **The command refuses.** It needs a leader and etcd quorum. Read the
   message.
 - **The copy takes long.** It copies the whole database. The leader keeps
-  serving. Do not interrupt it.
+  serving. Do not interrupt it. If nothing is copied for minutes at the start,
+  the node's `patroni/patroni.yml` predates the immediate checkpoint
+  (`basebackup` with `checkpoint: "fast"`), and the copy waits for the
+  leader's next checkpoint: let it finish, then see [Rolling
+  upgrade](#rolling-upgrade).
 
 ## etcd is out of space
 
@@ -1383,6 +1388,17 @@ check` FAILs its `synapse start gate` row, and the agent does not start Synapse
 in the old container: a node whose container was not recreated cannot take
 over. So do both data nodes in one sitting: the standby, then `../synha
 switchover`, then the old leader (now the standby).
+
+When you upgrade to the release in which a clone asks the leader for an
+immediate checkpoint (`basebackup` with `checkpoint: "fast"` in
+`patroni/patroni.yml`; design D16), run `../synha auto render` on each data
+node after its agent. It changes only `patroni.yml`; until then `auto check`
+warns that the generated files differ. Patroni's container copies
+`patroni.yml` when it starts, so the setting applies from that container's
+next start: run `compose restart postgres` on the standby, and on the other
+node once a switchover has made it the standby. Until then a clone onto that node (a new
+replica, `../synha rejoin`) waits for the leader's next checkpoint before it
+copies anything, as before: slower, not unsafe.
 
 When you upgrade to the release in which a node takes file pushes only while
 it is a standby (design D40), rebuild the sync sidecar's image on each data

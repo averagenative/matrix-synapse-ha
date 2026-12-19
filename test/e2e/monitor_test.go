@@ -147,6 +147,13 @@ type monitor struct {
 	// engine reported stopped): the database became writable after that.
 	notBefore map[string][]time.Time
 	pgRunning map[string]bool
+	// answering holds the intervals in which a node's Postgres answered
+	// the monitor's query (primary or replica), and pgStopped those in
+	// which its container was stopped (from a die event to a start):
+	// reportExecs tells an agent's execs while Postgres is up from those
+	// while it is down.
+	answering map[string]*track
+	pgStopped map[string]*track
 	starts    map[string][]time.Time // container name -> start events
 	dies      map[string][]time.Time // container name -> die events
 	refused   map[string][]time.Time // container name -> starts the gate refused
@@ -163,11 +170,13 @@ func newMonitor(e *env) *monitor {
 		e: e, start: time.Now(),
 		synapse: map[string]*track{}, writable: map[string]*track{}, notBefore: map[string][]time.Time{},
 		pgRunning: map[string]bool{}, starts: map[string][]time.Time{}, dies: map[string][]time.Time{}, reported: map[string]bool{},
-		refused: map[string][]time.Time{},
+		refused: map[string][]time.Time{}, answering: map[string]*track{}, pgStopped: map[string]*track{},
 	}
 	for _, n := range e.dataNodes() {
 		m.synapse[n.name] = &track{}
 		m.writable[n.name] = &track{}
+		m.answering[n.name] = &track{}
+		m.pgStopped[n.name] = &track{}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
@@ -259,6 +268,10 @@ func (m *monitor) follow(ctx context.Context, events <-chan engine.Event, errs <
 			if ev.Action == "die" {
 				// A stopped Postgres is not writable, as of the event.
 				m.writable[n.name].endExact(ev.Time)
+				m.answering[n.name].endExact(ev.Time)
+				m.pgStopped[n.name].begin(ev.Time)
+			} else {
+				m.pgStopped[n.name].end(ev.Time)
 			}
 		}
 		if ev.Action == "start" {
@@ -290,7 +303,7 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 			sess.Close()
 		}
 	}()
-	writable := false
+	writable, answering := false, false
 	var lastNot time.Time
 	for {
 		select {
@@ -302,7 +315,7 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 		running, known := m.pgRunning[n.name]
 		m.mu.Unlock()
 		began := time.Now()
-		w := false
+		w, answered := false, false
 		certain := known && !running
 		if !known || running {
 			if id == "" {
@@ -319,7 +332,7 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 					if !ok {
 						panic("e2e monitor: the engine cannot stream exec")
 					}
-					sess = postgres.NewSession(st, "synapse", "postgres")
+					sess = postgres.NewSession(countingStreamer{st, n.container(svcPostgres)}, "synapse", "postgres")
 					// The monitor keeps the short ceiling it was designed
 					// with (the agent's default is 30 s): a Postgres that
 					// comes up writable is seen at most 5 s late.
@@ -336,7 +349,7 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 					// not held read-only.
 					f := strings.FieldsFunc(strings.TrimSpace(out), func(r rune) bool { return r == '\x1f' || r == '|' })
 					w = len(f) == 2 && f[0] == "f" && f[1] == "off"
-					certain = true
+					certain, answered = true, true
 				} else {
 					// The container may have been recreated; look it up again.
 					id = ""
@@ -344,6 +357,16 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 			}
 		}
 		ended := time.Now()
+		if answered != answering {
+			answering = answered
+			m.mu.Lock()
+			if answered {
+				m.answering[n.name].begin(began)
+			} else {
+				m.answering[n.name].end(ended)
+			}
+			m.mu.Unlock()
+		}
 		if !w && certain {
 			lastNot = began
 		}
@@ -611,6 +634,33 @@ func (m *monitor) writableBeganSince(n *node, since time.Time) []writableBegan {
 		out = append(out, writableBegan{from: iv.from, notBefore: nb[i]})
 	}
 	return out
+}
+
+// pgStates returns, for the node's Postgres between from and to, the
+// intervals in which it answered the monitor and those in which its
+// container was stopped, clipped to the window.
+func (m *monitor) pgStates(n *node, from, to time.Time) (answering, stopped []interval) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clip := func(tr *track) []interval {
+		if tr == nil {
+			return nil
+		}
+		var out []interval
+		for _, iv := range tr.all(to) {
+			if iv.from.Before(from) {
+				iv.from = from
+			}
+			if iv.to.After(to) {
+				iv.to = to
+			}
+			if iv.from.Before(iv.to) {
+				out = append(out, iv)
+			}
+		}
+		return out
+	}
+	return clip(m.answering[n.name]), clip(m.pgStopped[n.name])
 }
 
 // writableEndedAt returns when the node's Postgres last stopped being

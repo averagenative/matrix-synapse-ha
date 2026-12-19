@@ -31,6 +31,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -149,8 +150,10 @@ func (n *node) setImages(im images) {
 	}
 }
 
-// liveConfig sets the live nodes' timing in the generated config (the other
-// keys are the example's, which 2342a78 and HEAD share).
+// liveConfig sets the live nodes' timing in the generated config. The other
+// keys are the example's, without those the old version does not know
+// (oldUnknownKeys): the live nodes' config.yaml predates them, and the old
+// agent refuses a config with a key it does not know.
 func (n *node) liveConfig() {
 	t := n.e.t
 	p := filepath.Join(n.dir, "config", "config.yaml")
@@ -167,12 +170,31 @@ func (n *node) liveConfig() {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg = withoutKeys(cfg, oldUnknownKeys...)
 	if _, err := config.Parse(cfg); err != nil {
 		t.Fatalf("%s: the live-shaped config does not validate: %v", n, err)
 	}
 	if err := os.WriteFile(p, cfg, 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// oldUnknownKeys are the keys of the example that 2342a78 does not know: the
+// rescue window's (D42, a59b231). Without them the new agent uses the same
+// values (24h, 336h, 2GiB) by default.
+var oldUnknownKeys = []string{"rescue_window", "rescue_keep", "rescue_max"}
+
+// withoutKeys drops the lines that set any of the keys, at any depth.
+func withoutKeys(cfg []byte, keys ...string) []byte {
+	var out []string
+	for _, l := range strings.Split(string(cfg), "\n") {
+		k, _, found := strings.Cut(strings.TrimSpace(l), ":")
+		if found && slices.Contains(keys, k) {
+			continue
+		}
+		out = append(out, l)
+	}
+	return []byte(strings.Join(out, "\n"))
 }
 
 // createNode makes a node as the README says, with the old images.

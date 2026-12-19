@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -195,6 +196,11 @@ func (c *autoCluster) watchConmonLimit(scenario string, limit int) func() {
 	}
 	start := count()
 	peak := start
+	// The helpers at the peak, by container and command: taken at a new
+	// peak, at most every 10 s unless the count grew by 10 since the last.
+	var atPeak []conmonGroup
+	var atPeakN int
+	var atPeakT time.Time
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -207,6 +213,10 @@ func (c *autoCluster) watchConmonLimit(scenario string, limit int) func() {
 			}
 			if n := count(); n > peak {
 				peak = n
+				if time.Since(atPeakT) >= 10*time.Second || n-atPeakN >= 10 {
+					atPeakN, atPeak = conmonHelpers()
+					atPeakT = time.Now()
+				}
 			}
 		}
 	}()
@@ -215,11 +225,115 @@ func (c *autoCluster) watchConmonLimit(scenario string, limit int) func() {
 		<-done
 		end := count()
 		c.reportf("%s: conmon helper processes: %d at the start, peak %d, %d at the end (limit +%d)", scenario, start, peak, end, limit)
+		if atPeak != nil {
+			c.reportf("%s: conmon helpers near the peak (%d at %s): %s", scenario, atPeakN, atPeakT.Format("15:04:05"),
+				describeConmon(atPeak, 12))
+		}
 		if peak-start > limit {
+			n, now := conmonHelpers()
+			c.reportf("%s: conmon helpers at the end (%d): %s", scenario, n, describeConmon(now, 12))
 			c.t().Errorf("%s: %d more conmon helper processes than at the start (%d to %d); something execs into containers in a loop",
 				scenario, peak-start, start, peak)
 		}
 	}
+}
+
+// conmonGroup counts the conmon helpers of one container that run one
+// thing, and their ages.
+type conmonGroup struct {
+	container, what string
+	n               int
+	minAge, maxAge  int // seconds
+}
+
+// conmonHelpers reads every conmon process of the host (one ps), and groups
+// them by the container they serve (conmon's -n) and what they run: "the
+// container" for a container's own helper, else the command of the exec
+// session, from its process spec (--exec-process-spec) or, once that file is
+// gone, from the helper's child; "exec, command gone" when neither is left.
+// The groups come largest first.
+func conmonHelpers() (int, []conmonGroup) {
+	out, err := exec.Command("ps", "-e", "-o", "pid=,ppid=,etimes=,args=").Output()
+	if err != nil {
+		return 0, []conmonGroup{{container: "?", what: "ps failed: " + err.Error(), n: 0}}
+	}
+	return groupConmon(string(out), os.ReadFile)
+}
+
+// groupConmon is conmonHelpers on the output of
+// `ps -e -o pid=,ppid=,etimes=,args=`, reading process specs with read.
+func groupConmon(out string, read func(string) ([]byte, error)) (int, []conmonGroup) {
+	type proc struct {
+		pid, age int
+		args     []string
+	}
+	var helpers []proc
+	child := map[int][]string{}
+	for _, l := range strings.Split(out, "\n") {
+		f := strings.Fields(l)
+		if len(f) < 4 {
+			continue
+		}
+		pid, _ := strconv.Atoi(f[0])
+		ppid, _ := strconv.Atoi(f[1])
+		age, _ := strconv.Atoi(f[2])
+		if filepath.Base(f[3]) == "conmon" {
+			helpers = append(helpers, proc{pid, age, f[3:]})
+		} else if _, seen := child[ppid]; !seen {
+			child[ppid] = f[3:]
+		}
+	}
+	argAfter := func(args []string, flag string) string {
+		if i := slices.Index(args, flag); i >= 0 && i+1 < len(args) {
+			return args[i+1]
+		}
+		return ""
+	}
+	at := map[[2]string]int{}
+	var groups []conmonGroup
+	for _, h := range helpers {
+		what := "the container"
+		if slices.Contains(h.args, "-e") || slices.Contains(h.args, "--exec") {
+			what = "exec, command gone"
+			var spec struct {
+				Args []string `json:"args"`
+			}
+			if b, err := read(argAfter(h.args, "--exec-process-spec")); err == nil && json.Unmarshal(b, &spec) == nil && len(spec.Args) > 0 {
+				what = "exec: " + truncate(strings.Join(spec.Args, " "), 90)
+			} else if k, ok := child[h.pid]; ok {
+				what = "exec, running: " + truncate(strings.Join(k, " "), 90)
+			}
+		}
+		key := [2]string{argAfter(h.args, "-n"), what}
+		i, ok := at[key]
+		if !ok {
+			i = len(groups)
+			at[key] = i
+			groups = append(groups, conmonGroup{container: key[0], what: what, minAge: h.age, maxAge: h.age})
+		}
+		g := &groups[i]
+		g.n++
+		g.minAge, g.maxAge = min(g.minAge, h.age), max(g.maxAge, h.age)
+	}
+	slices.SortStableFunc(groups, func(a, b conmonGroup) int { return b.n - a.n })
+	return len(helpers), groups
+}
+
+// describeConmon is the first most groups in one line.
+func describeConmon(groups []conmonGroup, most int) string {
+	var parts []string
+	for i, g := range groups {
+		if i == most {
+			rest := 0
+			for _, r := range groups[i:] {
+				rest += r.n
+			}
+			parts = append(parts, fmt.Sprintf("and %d more in %d groups", rest, len(groups)-i))
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%d x %s %s (age %d-%ds)", g.n, orNone(g.container), g.what, g.minAge, g.maxAge))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // noQuorumWatched is noQuorum with the conmon count watched: the leader's

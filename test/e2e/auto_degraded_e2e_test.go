@@ -2767,6 +2767,13 @@ func (c *autoCluster) diskFullRepair(scenario string, small *node) {
 	c.reportf("%s: with the space freed %s streams again %s, %v later", scenario, small, how, time.Since(freed).Round(time.Second))
 }
 
+// conmonDiskFullLimit is the conmon allowance of the two disk-full
+// scenarios: conmonGrowthLimit, 50 for the clone onto the tmpfs volume and
+// the clone after the step-down, and 25 for the spread of the second clone
+// (the leader's checkpoint it waits for, and a top-up of this test's that
+// can hold it back; see leaderDiskFullStaysUp).
+const conmonDiskFullLimit = conmonGrowthLimit + 75
+
 // diskFullStaysUpBound is the longest the workload may fail from the fill to
 // the other node serving: three probes of 10 s, the standby's catch-up (up to
 // 30 s), the kill, the other node's promotion and Synapse's start.
@@ -2804,10 +2811,15 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 	t := c.t()
 	// The standby's Postgres is down inside its running container while
 	// Patroni clones it onto the tmpfs volume (about a minute), and again
-	// after the step-down while Patroni restarts it: at the monitor's
-	// documented 0.4 helpers a second that is about 50 more than the usual
-	// allowance.
-	stopConmon := c.watchConmonLimit(scenario, conmonGrowthLimit+50)
+	// after the step-down: the killed container's tmpfs volume loses its
+	// content, so Patroni clones a second time. That clone waits for a spread
+	// checkpoint on the new leader (42 s in run d43-deg4, 4 s in d43-deg5),
+	// and a top-up file of this test's that lands on the new volume before
+	// Patroni looks at it holds the clone back until the repair removes it
+	// (9 s in d43-deg4). At the monitor's documented 0.4 helpers a second,
+	// two such periods of about a minute are about 50, and the
+	// conmonDiskFullLimit leaves 25 more for the second one's spread.
+	stopConmon := c.watchConmonLimit(scenario, conmonDiskFullLimit)
 	defer stopConmon()
 	small, other, lastSeq := c.diskFullLeader(scenario)
 	c.preallocateWAL(scenario, small)
@@ -3008,7 +3020,8 @@ const diskFullCrashBound = 120 * time.Second
 func (c *autoCluster) leaderDiskFullCrashes() {
 	const scenario = "LeaderDiskFullCrashes"
 	t := c.t()
-	stopConmon := c.watchConmonLimit(scenario, conmonGrowthLimit+50)
+	// The same two clones as in LeaderDiskFullStaysUp (see there).
+	stopConmon := c.watchConmonLimit(scenario, conmonDiskFullLimit)
 	defer stopConmon()
 	small, other, lastSeq := c.diskFullLeader(scenario)
 	epoch := c.epoch

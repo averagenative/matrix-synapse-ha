@@ -1341,7 +1341,10 @@ func (n *node) statusWithin(timeout time.Duration) (agent.StatusReport, int, err
 	ctx, cancel := ctxFor(timeout)
 	defer cancel()
 	env := append(os.Environ(), "SYNHA_CONTAINER="+n.container(svcAgent), "SYNHA_ENGINE="+n.h.cli)
+	noteExec(n.container(svcAgent), "test", []string{"synha", "status"})
+	began := time.Now()
 	r, err := run(ctx, env, filepath.Join(n.e.root, "deploy/compose/synha"), "status", "--json")
+	noteSynha(n.container(svcAgent), began, time.Now())
 	var rep agent.StatusReport
 	if err != nil {
 		return rep, r.code, err
@@ -1957,7 +1960,7 @@ func (c *autoCluster) wholeEtcdLost() {
 	// guards wait (up to a minute here), and Patroni restarts it while it
 	// demotes: at the monitor's documented 0.4 helpers a second per node
 	// that is about 50 more than the usual allowance of 40.
-	stopConmon := c.watchConmonLimit("WholeEtcdLost", conmonGrowthLimit+50)
+	stopConmon := c.watchConmon("WholeEtcdLost")
 	defer stopConmon()
 	t := c.t()
 	ld, sb := c.leader, c.leader.peer
@@ -2769,13 +2772,6 @@ func (c *autoCluster) diskFullRepair(scenario string, small *node) {
 	c.reportf("%s: with the space freed %s streams again %s, %v later", scenario, small, how, time.Since(freed).Round(time.Second))
 }
 
-// conmonDiskFullLimit is the conmon allowance of the two disk-full
-// scenarios: conmonGrowthLimit, 50 for the clone onto the tmpfs volume and
-// the clone after the step-down, and 25 for the spread of the second clone
-// (the leader's checkpoint it waits for, and a top-up of this test's that
-// can hold it back; see leaderDiskFullStaysUp).
-const conmonDiskFullLimit = conmonGrowthLimit + 75
-
 // diskFullStaysUpBound is the longest the workload may fail from the fill to
 // the other node serving: three probes of 10 s, the standby's catch-up (up to
 // 30 s), the kill, the other node's promotion and Synapse's start.
@@ -2812,16 +2808,13 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 	const scenario = "LeaderDiskFullStaysUp"
 	t := c.t()
 	// The standby's Postgres is down inside its running container while
-	// Patroni clones it onto the tmpfs volume (about a minute), and again
-	// after the step-down: the killed container's tmpfs volume loses its
-	// content, so Patroni clones a second time. That clone waits for a spread
-	// checkpoint on the new leader (42 s in run d43-deg4, 4 s in d43-deg5),
-	// and a top-up file of this test's that lands on the new volume before
-	// Patroni looks at it holds the clone back until the repair removes it
-	// (9 s in d43-deg4). At the monitor's documented 0.4 helpers a second,
-	// two such periods of about a minute are about 50, and the
-	// conmonDiskFullLimit leaves 25 more for the second one's spread.
-	stopConmon := c.watchConmonLimit(scenario, conmonDiskFullLimit)
+	// Patroni clones it onto the tmpfs volume, and again after the
+	// step-down: the killed container's tmpfs volume loses its content, so
+	// Patroni clones a second time, and a top-up file of this test's that
+	// lands on the new volume before Patroni looks at it holds that clone
+	// back until the repair removes it (9 s in run d43-deg4). The monitor
+	// retries meanwhile; its bound is in conmonLimits.
+	stopConmon := c.watchConmon(scenario)
 	defer stopConmon()
 	small, other, lastSeq := c.diskFullLeader(scenario)
 	c.preallocateWAL(scenario, small)
@@ -3023,7 +3016,7 @@ func (c *autoCluster) leaderDiskFullCrashes() {
 	const scenario = "LeaderDiskFullCrashes"
 	t := c.t()
 	// The same two clones as in LeaderDiskFullStaysUp (see there).
-	stopConmon := c.watchConmonLimit(scenario, conmonDiskFullLimit)
+	stopConmon := c.watchConmon(scenario)
 	defer stopConmon()
 	small, other, lastSeq := c.diskFullLeader(scenario)
 	epoch := c.epoch

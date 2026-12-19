@@ -4,6 +4,7 @@ package e2e
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func TestConmonGrouping(t *testing.T) {
 		}
 		return nil, errors.New("gone")
 	}
-	n, groups := groupConmon(ps, read)
+	n, groups := groupConmon(ps, read, -1)
 	if n != 5 {
 		t.Fatalf("%d helpers, want 5: %+v", n, groups)
 	}
@@ -49,6 +50,121 @@ func TestConmonGrouping(t *testing.T) {
 	}
 	if d := describeConmon(groups, 2); !strings.HasSuffix(d, "and 2 more in 2 groups") {
 		t.Errorf("bounded: %s", d)
+	}
+	// Only the exec helpers at most 40 s old: the two of ages 20 and 40.
+	if n, groups := groupConmon(ps, read, 40); n != 2 || len(groups) != 2 {
+		t.Errorf("maxAge 40: %d helpers in %+v, want 2 in 2 groups", n, groups)
+	}
+	if n, all := countConmon(ps, 40); n != 2 || all != 5 {
+		t.Errorf("countConmon(40) = %d, %d; want 2, 5", n, all)
+	}
+}
+
+// conmonListing is a ps listing at second t of a scenario: every
+// container's own helper, the exec helpers of earlier scenarios (one pair
+// per second of the five minutes before the start), and two helpers per
+// exec the scenario made at the given seconds, while they live (five
+// minutes).
+func conmonListing(t float64, execs []float64) string {
+	var b strings.Builder
+	pid := 1000
+	line := func(age float64, exec bool) {
+		pid++
+		flags := "-n synha-e2e-a-synapse-postgres --exit-dir /x"
+		if exec {
+			flags = "-n synha-e2e-a-synapse-postgres -e --exec-attach --exec-process-spec /gone"
+		}
+		fmt.Fprintf(&b, "%d 1 %d /usr/bin/conmon --api-version 1 -c c -u u %s\n", pid, int(age), flags)
+	}
+	for range 13 {
+		line(10000, false)
+	}
+	for before := 1.5; before < 300; before++ {
+		if age := t + before; age < 300 {
+			line(age, true)
+			line(age, true)
+		}
+	}
+	for _, at := range execs {
+		if age := t - at; age >= 0 && age < 300 {
+			line(age, true)
+			line(age, true)
+		}
+	}
+	return b.String()
+}
+
+// watchPeak runs a conmonWatch over a scenario of secs seconds, sampled
+// every two seconds and at the end, as watchConmon does.
+func watchPeak(secs int, execs []float64) *conmonWatch {
+	start := time.Date(2026, 12, 19, 21, 0, 0, 0, time.UTC)
+	w := &conmonWatch{start: start}
+	for t := 0; t < secs; t += 2 {
+		w.sample(conmonListing(float64(t), execs), start.Add(time.Duration(t)*time.Second))
+	}
+	w.sample(conmonListing(float64(secs), execs), start.Add(time.Duration(secs)*time.Second))
+	return w
+}
+
+// spread is n execs evenly over secs seconds.
+func spread(n, secs int) []float64 {
+	var out []float64
+	for k := range n {
+		out = append(out, (float64(k)+0.5)*float64(secs)/float64(n))
+	}
+	return out
+}
+
+// TestConmonWatchCatchesLoop drives the watch with listings: the helpers of
+// earlier scenarios do not count however many there are, each scenario's
+// measured figures (conmonLimits) pass its bound, and a loop of one exec a
+// second for a minute (for the whole scenario if it is shorter) on top of
+// the least it measured fails it.
+func TestConmonWatchCatchesLoop(t *testing.T) {
+	// secs: about how long the scenario ran; least and most: the fewest and
+	// the most exec helpers created during it alive at once in the runs
+	// conmonLimits names (two per exec), where most is under today's
+	// conditions (clones are fast).
+	for _, p := range []struct {
+		name              string
+		secs, least, most int
+	}{
+		{"EtcdMemberLosesData", 109, 36, 36},
+		{"ReplicaTooFarBehind", 197, 64, 102},
+		{"WholeEtcdLost", 194, 84, 86},
+		{"LeaderDiskFullStaysUp", 139, 130, 152},
+		{"LeaderDiskFullCrashes", 45, 56, 58},
+		{"EngineStallWithPatroniFrozen", 133, 40, 40},
+		{"SlowDiskOnLeader", 272, 10, 60},
+		{"AgentDiskStallWithPatroniFrozen", 130, 0, 40},
+		{"PatroniFrozen", 48, 16, 18},
+		{"NoQuorum", 34, 18, 20},
+	} {
+		limit, ok := conmonLimits[p.name]
+		if !ok {
+			t.Errorf("%s: no bound in conmonLimits", p.name)
+			continue
+		}
+		if w := watchPeak(p.secs, spread(p.most/2, p.secs)); w.peak != p.most || w.peak > limit {
+			t.Errorf("%s: measured %d counts as %d, bound %d", p.name, p.most, w.peak, limit)
+		}
+		loop := min(60, p.secs)
+		execs := spread(p.least/2, p.secs)
+		for s := range loop {
+			execs = append(execs, float64(s)+0.25)
+		}
+		if w := watchPeak(p.secs, execs); w.peak <= limit {
+			t.Errorf("%s: a loop of one exec a second for %d s on top of %d helpers counts %d, not above the bound %d",
+				p.name, loop, p.least, w.peak, limit)
+		} else {
+			t.Logf("%s: bound %d; measured %d to %d; with the loop %d", p.name, limit, p.least, p.most, w.peak)
+		}
+	}
+	// The earlier scenarios' helpers alone: 2 per second of the last five
+	// minutes, none counted; all conmon processes are.
+	w := watchPeak(60, nil)
+	if w.peak != 0 || w.allStart < 500 {
+		t.Errorf("leftovers: peak %d (want 0), all at the start %d", w.peak, w.allStart)
 	}
 }
 
@@ -99,5 +215,17 @@ func TestExecTallyHelpers(t *testing.T) {
 	}
 	if s := topCounts(map[string]int{"psql": 3, "sh": 5, "dd": 1, "ip": 1}, 2); s != "sh x 5, psql x 3, 2 more" {
 		t.Errorf("topCounts = %q", s)
+	}
+	// An exec during a `synha` command on the same node counts as the
+	// command's; on the other node, or after it, it does not.
+	noteSynha("unit-a-synha-agent", at(100), at(103))
+	for _, c := range []struct {
+		agent string
+		s     int
+		want  bool
+	}{{"unit-a-synha-agent", 101, true}, {"unit-a-synha-agent", 103, true}, {"unit-a-synha-agent", 104, false}, {"unit-b-synha-agent", 101, false}} {
+		if got := synhaRunning(c.agent, at(c.s)); got != c.want {
+			t.Errorf("synhaRunning(%s, %ds) = %v", c.agent, c.s, got)
+		}
 	}
 }

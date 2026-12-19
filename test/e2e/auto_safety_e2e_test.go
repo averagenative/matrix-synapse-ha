@@ -166,38 +166,152 @@ func (c *autoCluster) postgresKilledSince(n *node, t time.Time) []time.Time {
 	return c.e.mon.diesSince(n.container(svcPostgres), t)
 }
 
-// conmonGrowthLimit bounds how many more of Podman's conmon helper processes
-// may exist during a scenario than at its start. While Postgres is down
-// inside a running Patroni container, an agent whose psql session retried
-// every few seconds added two per attempt, each living five minutes; that is
-// how a runaway once exhausted the machine. The agent now holds its queries
-// while Patroni reports Postgres down and backs off to 30 s otherwise.
-const conmonGrowthLimit = 40
-
-// watchConmon samples `pgrep -xc conmon` every two seconds until the returned
-// function is called, which reports the start, the peak and the end, and
-// fails the scenario when the peak exceeds the start by more than
-// conmonGrowthLimit. Only on Podman; elsewhere it does nothing.
-func (c *autoCluster) watchConmon(scenario string) func() {
-	return c.watchConmonLimit(scenario, conmonGrowthLimit)
+// The conmon watch (watchConmon) guards against an exec loop: every exec
+// into a Postgres container leaves two of Podman's conmon helpers alive for
+// about five minutes after it ends, so an agent whose psql session retried
+// every few seconds while Postgres was down inside its running container
+// once exhausted the machine. The agent now holds its queries while Patroni
+// reports Postgres down and backs off to 30 s otherwise.
+//
+// The watch counts the exec helpers created during the scenario (by their
+// age) that are alive at once, not the growth of all conmon processes: the
+// growth also subtracts the helpers of earlier scenarios that expire, so the
+// same scenario measured +19 after a slow clone in BringUp and +58 after a
+// fast one (runs d43-deg4 and d43-deg6, peak 139 and 140).
+//
+// conmonLimits holds each scenario's bound. The figures are the most such
+// helpers alive at once in earlier runs, from the engine's exec events (two
+// helpers per exec into a Postgres container, which is how they grew where
+// nothing expired: EtcdMemberLosesData, 18 execs and +36 in four runs). Runs:
+// d43-deg, d43-deg2 to 6, d43-abc, d43-abc2, d43-b (degraded suite),
+// d43-auto, d43-auto3, d43-auto4 (automatic suite). Every bound still fails
+// a loop of one exec a second for a minute (120 helpers) on top of the least
+// the scenario measured (TestConmonWatchCatchesLoop). The old limits were on
+// the growth, which in effect allowed the new figure's excess over the
+// growth on top (up to the helpers of the previous scenarios still alive);
+// where a bound below is above the old number, its comment says why.
+var conmonLimits = map[string]int{
+	// 36 in all four runs: nine `synha auto check` calls, two execs each.
+	// Old: +40 on the growth, which was also 36; the room above 36 is
+	// for one or two more checks (four helpers each) if the repair takes
+	// longer.
+	"EtcdMemberLosesData": 50,
+	// 102 in three runs with the old slow clone for `synha rejoin` (41 s
+	// to streaming), 64 with the fast one (d43-deg6: the test's psql 15,
+	// the monitor's 10, the rest the power cut's restart and the CLI's
+	// checks). Old: +40 on the growth, which those runs passed only while
+	// BringUp's slow clone had left helpers to expire (in effect about
+	// 120 in d43-deg4); d43-deg6, after a fast BringUp, measured +58.
+	// The bound passes the slow clone too.
+	"ReplicaTooFarBehind": 110,
+	// 84 to 86 in three runs. Old: +90 on the growth (+0 to +68).
+	"WholeEtcdLost": 110,
+	// 130 to 152 in four runs with both clones slow (the first onto the
+	// tmpfs volume took 66 s to 73 s, nearly all the leader's spread
+	// checkpoint); clones are fast now. Old: +115 on the growth, which in
+	// d43-deg5 (142 created, +86) allowed about 170 in effect.
+	"LeaderDiskFullStaysUp": 160,
+	// 56 to 58 in three runs. Old: +115 on the growth.
+	"LeaderDiskFullCrashes": 80,
+	// 40 in all four runs (d43-deg3, d43-deg5, d43-abc, d43-b). Old: +40
+	// on the growth (+0 to +28), in effect 52 to 80.
+	"EngineStallWithPatroniFrozen": 55,
+	// 10, 38 and 60 in three runs (it runs longest at 272 s). Old: +40 on
+	// the growth (+0 to +28), in effect 70 to 100.
+	"SlowDiskOnLeader": 80,
+	// Not measured yet: as EngineStallWithPatroniFrozen, whose frozen
+	// Patroni it shares.
+	"AgentDiskStallWithPatroniFrozen": 55,
+	// 16 to 18 in three runs. Old: +40 on the growth.
+	"PatroniFrozen": 30,
+	// 18 to 20 in three runs. Old: +40 on the growth.
+	"NoQuorum": 30,
 }
 
-// watchConmonLimit is watchConmon with another limit, for a scenario that
-// keeps Postgres down inside both data nodes' running containers, where the
-// monitor's own retries add helpers at the rate monitor_test.go documents.
+// conmonDefaultLimit is the bound of a scenario conmonLimits does not name.
+const conmonDefaultLimit = 40
+
+// watchConmon samples the conmon processes every two seconds until the
+// returned function is called, which reports the most exec helpers created
+// during the scenario that were alive at once, with the scenario's bound
+// (conmonLimits), and all conmon processes at the start, peak and end; it
+// fails the scenario above the bound. Only on Podman; elsewhere it does
+// nothing.
+func (c *autoCluster) watchConmon(scenario string) func() {
+	limit, ok := conmonLimits[scenario]
+	if !ok {
+		limit = conmonDefaultLimit
+	}
+	return c.watchConmonLimit(scenario, limit)
+}
+
+// conmonPS is one listing of every process, as countConmon and groupConmon
+// read it.
+func conmonPS() string {
+	out, _ := exec.Command("ps", "-e", "-o", "pid=,ppid=,etimes=,args=").Output()
+	return string(out)
+}
+
+// isConmonExec reports whether a conmon command line serves an exec
+// session rather than a container.
+func isConmonExec(args []string) bool {
+	return slices.Contains(args, "-e") || slices.Contains(args, "--exec")
+}
+
+// countConmon counts, in a `ps -e -o pid=,ppid=,etimes=,args=` listing, the
+// conmon helpers of exec sessions at most maxAge seconds old, and all conmon
+// processes.
+func countConmon(out string, maxAge int) (newExec, all int) {
+	for _, l := range strings.Split(out, "\n") {
+		f := strings.Fields(l)
+		if len(f) < 4 || filepath.Base(f[3]) != "conmon" {
+			continue
+		}
+		all++
+		if age, err := strconv.Atoi(f[2]); err == nil && age <= maxAge && isConmonExec(f[3:]) {
+			newExec++
+		}
+	}
+	return newExec, all
+}
+
+// conmonWatch is one scenario's watch, fed one listing per sample.
+type conmonWatch struct {
+	start                  time.Time
+	allStart, allPeak, all int
+	peak                   int // exec helpers created since start, alive at once
+	peakAt                 time.Time
+	samples                int
+}
+
+// sample takes one listing made at now and reports whether it set a new
+// peak. A helper counts as created during the scenario when its age in whole
+// seconds is at most the time since the start, rounded up.
+func (w *conmonWatch) sample(out string, now time.Time) bool {
+	elapsed := int((now.Sub(w.start) + time.Second - 1) / time.Second)
+	n, all := countConmon(out, elapsed)
+	if w.samples == 0 {
+		w.allStart, w.allPeak = all, all
+	}
+	w.samples++
+	w.all, w.allPeak = all, max(w.allPeak, all)
+	if n > w.peak {
+		w.peak, w.peakAt = n, now
+		return true
+	}
+	return false
+}
+
+// watchConmonLimit is watchConmon with the bound given.
 func (c *autoCluster) watchConmonLimit(scenario string, limit int) func() {
 	if c.e.a.h.cli != "podman" {
 		return func() {}
 	}
-	count := func() int {
-		out, _ := exec.Command("pgrep", "-xc", "conmon").Output()
-		n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
-		return n
-	}
-	start := count()
-	peak := start
-	// The helpers at the peak, by container and command: taken at a new
-	// peak, at most every 10 s unless the count grew by 10 since the last.
+	w := &conmonWatch{start: time.Now()}
+	w.sample(conmonPS(), w.start)
+	// The new helpers at the peak, by container and command: taken at a
+	// new peak, at most every 10 s unless the count grew by 10 since the
+	// last.
 	var atPeak []conmonGroup
 	var atPeakN int
 	var atPeakT time.Time
@@ -211,29 +325,33 @@ func (c *autoCluster) watchConmonLimit(scenario string, limit int) func() {
 				return
 			case <-time.After(2 * time.Second):
 			}
-			if n := count(); n > peak {
-				peak = n
-				if time.Since(atPeakT) >= 10*time.Second || n-atPeakN >= 10 {
-					atPeakN, atPeak = conmonHelpers()
-					atPeakT = time.Now()
-				}
+			out, now := conmonPS(), time.Now()
+			if w.sample(out, now) && (now.Sub(atPeakT) >= 10*time.Second || w.peak-atPeakN >= 10) {
+				atPeakN, atPeak = groupConmon(out, os.ReadFile, int(now.Sub(w.start).Seconds())+1)
+				atPeakT = now
 			}
 		}
 	}()
 	return func() {
 		close(stop)
 		<-done
-		end := count()
-		c.reportf("%s: conmon helper processes: %d at the start, peak %d, %d at the end (limit +%d)", scenario, start, peak, end, limit)
+		out, now := conmonPS(), time.Now()
+		w.sample(out, now)
+		at := "-"
+		if !w.peakAt.IsZero() {
+			at = "+" + w.peakAt.Sub(w.start).Round(time.Second).String()
+		}
+		c.reportf("%s: conmon exec helpers created during the scenario: at most %d alive at once (%s; limit %d); all conmon processes: %d at the start, peak %d, %d at the end",
+			scenario, w.peak, at, limit, w.allStart, w.allPeak, w.all)
 		if atPeak != nil {
-			c.reportf("%s: conmon helpers near the peak (%d at %s): %s", scenario, atPeakN, atPeakT.Format("15:04:05"),
+			c.reportf("%s: those helpers near the peak (%d at %s): %s", scenario, atPeakN, atPeakT.Format("15:04:05"),
 				describeConmon(atPeak, 12))
 		}
-		if peak-start > limit {
-			n, now := conmonHelpers()
-			c.reportf("%s: conmon helpers at the end (%d): %s", scenario, n, describeConmon(now, 12))
-			c.t().Errorf("%s: %d more conmon helper processes than at the start (%d to %d); something execs into containers in a loop",
-				scenario, peak-start, start, peak)
+		if w.peak > limit {
+			n, groups := groupConmon(out, os.ReadFile, int(now.Sub(w.start).Seconds())+1)
+			c.reportf("%s: the scenario's exec helpers at the end (%d): %s", scenario, n, describeConmon(groups, 12))
+			c.t().Errorf("%s: %d conmon exec helpers created during the scenario were alive at once, more than %d; something execs into containers in a loop",
+				scenario, w.peak, limit)
 		}
 	}
 }
@@ -246,23 +364,15 @@ type conmonGroup struct {
 	minAge, maxAge  int // seconds
 }
 
-// conmonHelpers reads every conmon process of the host (one ps), and groups
-// them by the container they serve (conmon's -n) and what they run: "the
-// container" for a container's own helper, else the command of the exec
-// session, from its process spec (--exec-process-spec) or, once that file is
-// gone, from the helper's child; "exec, command gone" when neither is left.
-// The groups come largest first.
-func conmonHelpers() (int, []conmonGroup) {
-	out, err := exec.Command("ps", "-e", "-o", "pid=,ppid=,etimes=,args=").Output()
-	if err != nil {
-		return 0, []conmonGroup{{container: "?", what: "ps failed: " + err.Error(), n: 0}}
-	}
-	return groupConmon(string(out), os.ReadFile)
-}
-
-// groupConmon is conmonHelpers on the output of
-// `ps -e -o pid=,ppid=,etimes=,args=`, reading process specs with read.
-func groupConmon(out string, read func(string) ([]byte, error)) (int, []conmonGroup) {
+// groupConmon groups the conmon processes of a listing of
+// `ps -e -o pid=,ppid=,etimes=,args=` by the container they serve (conmon's
+// -n) and what they run: "the container" for a container's own helper, else
+// the command of the exec session, from its process spec
+// (--exec-process-spec, read with read) or, once that file is gone, from the
+// helper's child; "exec, command gone" when neither is left. With maxAge 0 or
+// more it takes only the exec helpers at most that many seconds old. The
+// groups come largest first.
+func groupConmon(out string, read func(string) ([]byte, error), maxAge int) (int, []conmonGroup) {
 	type proc struct {
 		pid, age int
 		args     []string
@@ -278,7 +388,9 @@ func groupConmon(out string, read func(string) ([]byte, error)) (int, []conmonGr
 		ppid, _ := strconv.Atoi(f[1])
 		age, _ := strconv.Atoi(f[2])
 		if filepath.Base(f[3]) == "conmon" {
-			helpers = append(helpers, proc{pid, age, f[3:]})
+			if maxAge < 0 || (age <= maxAge && isConmonExec(f[3:])) {
+				helpers = append(helpers, proc{pid, age, f[3:]})
+			}
 		} else if _, seen := child[ppid]; !seen {
 			child[ppid] = f[3:]
 		}
@@ -293,7 +405,7 @@ func groupConmon(out string, read func(string) ([]byte, error)) (int, []conmonGr
 	var groups []conmonGroup
 	for _, h := range helpers {
 		what := "the container"
-		if slices.Contains(h.args, "-e") || slices.Contains(h.args, "--exec") {
+		if isConmonExec(h.args) {
 			what = "exec, command gone"
 			var spec struct {
 				Args []string `json:"args"`

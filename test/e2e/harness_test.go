@@ -777,7 +777,11 @@ func (n *node) synhaLog(log bool, args ...string) cmdResult {
 	ctx, cancel := ctxFor(10 * time.Minute)
 	defer cancel()
 	env := append(os.Environ(), "SYNHA_CONTAINER="+n.container(svcAgent), "SYNHA_ENGINE="+n.h.cli)
+	// The wrapper execs into the agent container.
+	noteExec(n.container(svcAgent), "test", append([]string{"synha"}, args...))
+	began := time.Now()
 	r, err := run(ctx, env, filepath.Join(n.e.root, "deploy/compose/synha"), args...)
+	noteSynha(n.container(svcAgent), began, time.Now())
 	if err != nil {
 		n.e.t.Fatalf("%s: synha %s: %v\n%s", n, strings.Join(args, " "), err, r)
 	}

@@ -30,8 +30,34 @@ type execRec struct {
 }
 
 var harnessExecs struct {
-	mu   sync.Mutex
-	recs []execRec
+	mu    sync.Mutex
+	recs  []execRec
+	synha []synhaCall
+}
+
+// synhaCall is a `synha` command the test ran through the shipped wrapper
+// (an exec into the agent container), from its start to its end. Execs into
+// the node's Postgres while one runs are counted as the command's, though
+// the daemon may make one at the same time.
+type synhaCall struct {
+	agent    string // the agent container
+	from, to time.Time
+}
+
+// noteSynha records a `synha` command the test ran in agentContainer.
+func noteSynha(agentContainer string, from, to time.Time) {
+	harnessExecs.mu.Lock()
+	harnessExecs.synha = append(harnessExecs.synha, synhaCall{agentContainer, from, to})
+	harnessExecs.mu.Unlock()
+}
+
+// synhaRunning reports whether a `synha` command ran in agentContainer at.
+func synhaRunning(agentContainer string, at time.Time) bool {
+	harnessExecs.mu.Lock()
+	defer harnessExecs.mu.Unlock()
+	return slices.ContainsFunc(harnessExecs.synha, func(c synhaCall) bool {
+		return c.agent == agentContainer && !at.Before(c.from) && !at.After(c.to)
+	})
 }
 
 // noteExec records an exec the test or the monitor is about to make.
@@ -203,9 +229,11 @@ func topCounts(m map[string]int, k int) string {
 
 // reportExecs reports the execs into each data node's Postgres container
 // between from and to, split by Postgres's state: the engine's count, the
-// test's and the monitor's, and the rest, which are the agents' (a `synha`
-// command the test runs in an agent container asks the agent, which answers
-// from its own state). One line for the other containers.
+// test's and the monitor's, and the rest, the agents'. Those are split again
+// into the daemon's and those made while a `synha` command of the test ran
+// on that node (`auto check` opens its own psql and disk sessions; `status`
+// asks the daemon, which answers from its state). One line for the other
+// containers, where the test's count includes its `synha` commands.
 func (c *autoCluster) reportExecs(scenario string, from, to time.Time) {
 	evs, err := engineExecs(c.e, from, to)
 	if err != nil {
@@ -215,36 +243,48 @@ func (c *autoCluster) reportExecs(scenario string, from, to time.Time) {
 	recs := harnessExecsBetween(from, to)
 	pgNames := map[string]bool{}
 	for _, n := range []*node{c.a, c.b} {
-		ct := n.container(svcPostgres)
+		ct, agent := n.container(svcPostgres), n.container(svcAgent)
 		pgNames[ct] = true
 		ans, stopped := c.e.mon.pgStates(n, from, to)
-		var eng, test, mon [3]int
+		// By Postgres's state, and by whether a `synha` command ran (1).
+		var eng, test, mon [3][2]int
+		in := func(at time.Time) int {
+			if synhaRunning(agent, at) {
+				return 1
+			}
+			return 0
+		}
 		testCmds := map[string]int{}
 		for _, ev := range evs {
 			if ev.container == ct {
-				eng[pgStateAt(ev.at, ans, stopped)]++
+				eng[pgStateAt(ev.at, ans, stopped)][in(ev.at)]++
 			}
 		}
 		for _, r := range recs {
 			if r.container != ct {
 				continue
 			}
-			st := pgStateAt(r.at, ans, stopped)
+			st, i := pgStateAt(r.at, ans, stopped), in(r.at)
 			if r.who == "monitor" {
-				mon[st]++
+				mon[st][i]++
 			} else {
-				test[st]++
+				test[st][i]++
 				testCmds[r.what]++
 			}
 		}
 		up, st := spanOf(ans), spanOf(stopped)
 		down := max(to.Sub(from)-up-st, 0)
-		others := func(i int) int { return eng[i] - test[i] - mon[i] }
-		c.reportf("%s: execs into %s: Postgres up %v: %d (test %d, monitor %d, agents %d: %s); down in a running container %v: %d (test %d, monitor %d, agents %d: %s); container stopped %v: %d; the test's: %s",
+		sum := func(a [2]int) int { return a[0] + a[1] }
+		agents := func(s int, d time.Duration) string {
+			daemon := eng[s][0] - test[s][0] - mon[s][0]
+			cli := eng[s][1] - test[s][1] - mon[s][1]
+			return fmt.Sprintf("agents %d: the daemon %d (%s), during the test's synha commands %d", daemon+cli, daemon, oneEvery(daemon, d), cli)
+		}
+		c.reportf("%s: execs into %s: Postgres up %v: %d (test %d, monitor %d, %s); down in a running container %v: %d (test %d, monitor %d, %s); container stopped %v: %d; the test's: %s",
 			scenario, ct,
-			up.Round(time.Second), eng[pgUp], test[pgUp], mon[pgUp], others(pgUp), oneEvery(others(pgUp), up),
-			down.Round(time.Second), eng[pgDown], test[pgDown], mon[pgDown], others(pgDown), oneEvery(others(pgDown), down),
-			st.Round(time.Second), eng[pgStopped], topCounts(testCmds, 5))
+			up.Round(time.Second), sum(eng[pgUp]), sum(test[pgUp]), sum(mon[pgUp]), agents(pgUp, up),
+			down.Round(time.Second), sum(eng[pgDown]), sum(test[pgDown]), sum(mon[pgDown]), agents(pgDown, down),
+			st.Round(time.Second), sum(eng[pgStopped]), topCounts(testCmds, 5))
 	}
 	// The other containers: the engine's count and the test's.
 	engOther, testOther := map[string]int{}, map[string]int{}

@@ -3,11 +3,14 @@
 package e2e
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/averagenative/matrix-synapse-ha/internal/engine"
 )
 
 // groupConmon on a ps listing: a container's helper, exec helpers whose
@@ -138,7 +141,7 @@ func TestConmonWatchCatchesLoop(t *testing.T) {
 		{"SlowDiskOnLeader", 272, 10, 60},
 		{"AgentDiskStallWithPatroniFrozen", 130, 0, 40},
 		{"PatroniFrozen", 48, 16, 18},
-		{"NoQuorum", 34, 18, 20},
+		{"NoQuorum", 43, 24, 30},
 	} {
 		limit, ok := conmonLimits[p.name]
 		if !ok {
@@ -227,5 +230,45 @@ func TestExecTallyHelpers(t *testing.T) {
 		if got := synhaRunning(c.agent, at(c.s)); got != c.want {
 			t.Errorf("synhaRunning(%s, %ds) = %v", c.agent, c.s, got)
 		}
+	}
+}
+
+// fakeStreamer refuses execs while paused, as the engine does for a paused
+// container, and starts them otherwise.
+type fakeStreamer struct{ paused *bool }
+
+func (f fakeStreamer) ExecStream(context.Context, string, engine.ExecOptions) (engine.StreamSession, error) {
+	if *f.paused {
+		return nil, errors.New("create exec: can only create exec sessions on running containers: container state improper")
+	}
+	return nil, nil
+}
+
+// The monitor's execs count only when the engine started them: one refused
+// has no exec event to match.
+func TestCountingStreamerCountsStarted(t *testing.T) {
+	const ct = "unit-counting-synapse-postgres"
+	paused := false
+	s := countingStreamer{fakeStreamer{&paused}, ct}
+	from := time.Now()
+	cmd := engine.ExecOptions{Cmd: []string{"psql", "-X"}}
+	for i := range 6 {
+		paused = i%3 == 1 // the 2nd and the 5th are refused
+		_, err := s.ExecStream(context.Background(), ct, cmd)
+		if (err != nil) != paused {
+			t.Fatalf("exec %d: err %v, paused %v", i, err, paused)
+		}
+	}
+	n := 0
+	for _, r := range harnessExecsBetween(from, time.Now()) {
+		if r.container == ct {
+			n++
+			if r.who != "monitor" || r.what != "psql" {
+				t.Errorf("record %+v", r)
+			}
+		}
+	}
+	if n != 4 {
+		t.Errorf("%d execs counted, want the 4 started", n)
 	}
 }

@@ -224,8 +224,15 @@ var conmonLimits = map[string]int{
 	"AgentDiskStallWithPatroniFrozen": 55,
 	// 16 to 18 in three runs. Old: +40 on the growth.
 	"PatroniFrozen": 30,
-	// 18 to 20 in three runs. Old: +40 on the growth.
-	"NoQuorum": 30,
+	// 25 by this watch in d43-auto5 (at +41 s of 43 s); the engine's
+	// events over the whole scenario show 14 and 15 execs into Postgres
+	// (28 and 30 helpers) in d43-auto5 and d43-auto4. The 18 to 20 the
+	// first bound (30) was set from counted only the first 36 s: the last
+	// scenario's window ended at the timeline's last line. Old: +40 on the
+	// growth (+25 in d43-auto4). The bound is above the old figure to
+	// leave room for a status wait that runs a few checks longer; a loop of
+	// one exec a second through the 43 s scenario adds 86 and still fails.
+	"NoQuorum": 45,
 }
 
 // conmonDefaultLimit is the bound of a scenario conmonLimits does not name.

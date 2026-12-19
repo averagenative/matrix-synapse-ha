@@ -32,6 +32,10 @@ import (
 // placementHoldPath is agent.PlacementHoldFile in the agents' state dir.
 const placementHoldPath = "/var/lib/synha/" + agent.PlacementHoldFile
 
+// placeMinGap is the agent's least time between two placement moves
+// (placeMinGap in internal/agent/etcd_placement.go).
+const placeMinGap = time.Minute
+
 // holdPlacement holds both data nodes' agents from moving etcd's leadership
 // until the returned function runs (or an hour after the hold was written).
 func (c *autoCluster) holdPlacement(scenario string) (release func()) {
@@ -275,7 +279,7 @@ func (c *autoCluster) etcdLeaderPlacement() {
 	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs")
 	c.waitPlacement("EtcdLeaderPlacement", sb, 3*time.Minute).check(c)
 
-	ld.waitStatus(time.Minute, "status shows the placement", func(r agent.StatusReport) (bool, string) {
+	placed := ld.waitStatus(time.Minute, "status shows the placement", func(r agent.StatusReport) (bool, string) {
 		if r.Auto == nil || r.Auto.EtcdLeader == nil {
 			return false, "no etcd leader in status"
 		}
@@ -289,8 +293,20 @@ func (c *autoCluster) etcdLeaderPlacement() {
 		t.Fatalf("status on the standby does not say the serving node places etcd's leadership:\n%s", r)
 	}
 
-	// Moved to the witness by hand: the serving node's agent moves it back,
-	// at most a minute after its last move.
+	// Moved to the witness by hand: the serving node's agent moves it back.
+	// The agent moves at most once per placeMinGap, so the hand move waits
+	// until that has passed since the agent's last move (status's last_move,
+	// to the second), and the figure is the agent's reaction (its next look,
+	// every 10 s, and the transfer: 9.1 s in d43-auto4), not the rest of
+	// the gap: in d43-auto5 the agent's first move fell inside the fast
+	// bring-up, 23 s before the hand move, and the move back took 46.1 s.
+	if last, err := time.Parse(time.RFC3339, placed.Auto.EtcdLeader.LastMove); err == nil {
+		if d := time.Until(last.Add(placeMinGap + time.Second)); d > 0 {
+			c.e.mon.note("EtcdLeaderPlacement: wait %v: the agent's last move was at %s, and it moves at most once per %v",
+				d.Round(100*time.Millisecond), last.Local().Format("15:04:05"), placeMinGap)
+			time.Sleep(d)
+		}
+	}
 	c.e.mon.note("etcd leadership moved to %s by hand", c.w)
 	c.e.moveEtcdLeader(c.w)
 	s := c.waitPlacement("EtcdLeaderPlacement", sb, 2*time.Minute).check(c)

@@ -62,12 +62,18 @@ func synhaRunning(agentContainer string, at time.Time) bool {
 
 // noteExec records an exec the test or the monitor is about to make.
 func noteExec(container, who string, cmd []string) {
+	noteExecAt(time.Now(), container, who, cmd)
+}
+
+// noteExecAt records an exec made at (asked for at; the engine's event
+// follows).
+func noteExecAt(at time.Time, container, who string, cmd []string) {
 	what := "?"
 	if len(cmd) > 0 {
 		what = filepath.Base(cmd[0])
 	}
 	harnessExecs.mu.Lock()
-	harnessExecs.recs = append(harnessExecs.recs, execRec{time.Now(), container, who, what})
+	harnessExecs.recs = append(harnessExecs.recs, execRec{at, container, who, what})
 	harnessExecs.mu.Unlock()
 }
 
@@ -100,15 +106,24 @@ func execTarget(args []string) (string, []string) {
 	return "", nil
 }
 
-// countingStreamer notes every exec session the monitor's psql opens.
+// countingStreamer notes every exec session the monitor's psql opens that
+// the engine started. One it refused has no exec event: into a paused
+// container (FrozenWholeNode, FrozenStaleLock) the monitor's attempts failed
+// at the create, and counting them made the agents' share negative (-18 and
+// -20 in d43-deg7). The note keeps the time the session was asked for, which
+// is before the engine's event, as the test's own notes are.
 type countingStreamer struct {
 	engine.Streamer
 	container string
 }
 
 func (s countingStreamer) ExecStream(ctx context.Context, id string, opts engine.ExecOptions) (engine.StreamSession, error) {
-	noteExec(s.container, "monitor", opts.Cmd)
-	return s.Streamer.ExecStream(ctx, id, opts)
+	at := time.Now()
+	sess, err := s.Streamer.ExecStream(ctx, id, opts)
+	if err == nil {
+		noteExecAt(at, s.container, "monitor", opts.Cmd)
+	}
+	return sess, err
 }
 
 type execEvent struct {

@@ -111,6 +111,10 @@ func (a *Agent) runAuto(ctx context.Context) error {
 	witness := a.am.witness
 	a.log.Info("agent starting", "version", version.Version, "mode", a.cfg.Mode, "cluster", a.cfg.Auto.Cluster,
 		"epoch", a.lead.Current().Epoch)
+	if !witness && a.cfg.Auto.Etcd.PlaceLeader != config.PlaceOff {
+		// Before any goroutine that may read it (status).
+		a.am.place = a.newPlacer()
+	}
 
 	var wg sync.WaitGroup
 	errc := make(chan error, 3)
@@ -148,6 +152,10 @@ func (a *Agent) runAuto(ctx context.Context) error {
 		go func() { defer wg.Done(); a.syncLoop(ctx) }()
 		wg.Add(1)
 		go func() { defer wg.Done(); a.rescueLoop(ctx) }()
+		if p := a.am.place; p != nil {
+			wg.Add(1)
+			go func() { defer wg.Done(); p.run(ctx) }()
+		}
 	}
 
 	var err error

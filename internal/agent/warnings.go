@@ -100,6 +100,9 @@ const (
 	wAutoStoreOther = "auto.store_other"
 	// wAutoStoreSlow: reads of the store take half their budget or more.
 	wAutoStoreSlow = "auto.store_slow"
+	// wAutoEtcdLeader: etcd's leadership has been away from where the
+	// serving node keeps it for a while (D43).
+	wAutoEtcdLeader = "auto.etcd_leader"
 )
 
 // warnings is the registry that feeds status.
@@ -142,6 +145,15 @@ func (w *warnings) clear(key string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.m, key)
+}
+
+// clearIf clears the warning under key only while its message is msg.
+func (w *warnings) clearIf(key, msg string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if v, ok := w.m[key]; ok && v.Message == msg {
+		delete(w.m, key)
+	}
 }
 
 // list returns the active warnings sorted by key.

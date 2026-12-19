@@ -3,8 +3,10 @@ package etcdgw
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -21,7 +23,7 @@ func decodeBody(t *testing.T, s string) map[string]any {
 func TestStatusDetails(t *testing.T) {
 	f := newFake(t, func(w http.ResponseWriter, _ string, _ []byte) {
 		w.Header().Set("Date", "Mon, 02 Jan 2006 15:04:05 GMT")
-		_, _ = w.Write([]byte(`{"header":{"cluster_id":"111","member_id":"7","raft_term":"4"},"version":"3.5.21","dbSize":"20480","leader":"7","raftTerm":"4","errors":["NOSPACE"],"dbSizeInUse":16384}`))
+		_, _ = w.Write([]byte(`{"header":{"cluster_id":"111","member_id":"7","raft_term":"4"},"version":"3.5.21","dbSize":"20480","leader":"7","raftTerm":"4","errors":["NOSPACE"],"dbSizeInUse":16384,"raftIndex":"90","raftAppliedIndex":"88","isLearner":true}`))
 	})
 	dead := deadURL(t)
 	c := New([]string{f.URL, dead}, nil, time.Second)
@@ -32,6 +34,7 @@ func TestStatusDetails(t *testing.T) {
 	d := got[0]
 	if !d.Reachable || d.Endpoint != f.URL || d.ClusterID != "111" || d.MemberID != "7" || !d.IsLeader ||
 		d.RaftTerm != 4 || d.Version != "3.5.21" || d.DBSize != 20480 || d.DBSizeInUse != 16384 ||
+		d.RaftIndex != 90 || d.RaftAppliedIndex != 88 || !d.IsLearner ||
 		!reflect.DeepEqual(d.Errors, []string{"NOSPACE"}) {
 		t.Errorf("detail = %+v", d)
 	}
@@ -43,6 +46,110 @@ func TestStatusDetails(t *testing.T) {
 	}
 	if got[1].Reachable || got[1].Err == "" || got[1].Endpoint != dead {
 		t.Errorf("dead = %+v", got[1])
+	}
+}
+
+func TestStatusDetailsSnakeCase(t *testing.T) {
+	f := newFake(t, fixed(200, `{"header":{"member_id":"7"},"leader":"7","raft_index":"123","raft_applied_index":"120","is_learner":true}`))
+	d := New([]string{f.URL}, nil, time.Second).StatusDetails(context.Background())[0]
+	if !d.Reachable || d.RaftIndex != 123 || d.RaftAppliedIndex != 120 || !d.IsLearner {
+		t.Errorf("detail = %+v", d)
+	}
+}
+
+func TestMoveLeaderRequest(t *testing.T) {
+	f := newFake(t, func(w http.ResponseWriter, _ string, _ []byte) { _, _ = w.Write([]byte(`{"header":{}}`)) })
+	c := New([]string{f.URL}, nil, time.Second)
+	// A trailing slash is trimmed; the ID is above 2^53 to prove it stays exact.
+	if err := c.MoveLeader(context.Background(), f.URL+"/", 18446744073709551615); err != nil {
+		t.Fatal(err)
+	}
+	if f.count() != 1 || f.hits[0] != "/v3/maintenance/transfer-leadership" {
+		t.Errorf("hits = %v", f.hits)
+	}
+	// The fake fails the test on any method but POST.
+	if got := decodeBody(t, f.lastBody()); len(got) != 1 || got["targetID"] != "18446744073709551615" {
+		t.Errorf("body = %s", f.lastBody())
+	}
+}
+
+func TestMoveLeaderSentinels(t *testing.T) {
+	sentinels := []error{ErrNotLeader, ErrBadTransferee, ErrTransferTimedOut}
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{"not leader", 400, `{"error":"etcdserver: not leader","code":9,"message":"etcdserver: not leader"}`, ErrNotLeader},
+		{"bad transferee", 400, `{"error":"etcdserver: bad leader transferee","code":9,"message":"etcdserver: bad leader transferee"}`, ErrBadTransferee},
+		{"timed out", 503, `{"error":"etcdserver: request timed out, leader transfer took too long","code":14,"message":"etcdserver: request timed out, leader transfer took too long"}`, ErrTransferTimedOut},
+		{"gateway prefix", 400, `{"code":9,"message":"rpc error: code = FailedPrecondition desc = etcdserver: not leader"}`, ErrNotLeader},
+		{"other 500", 500, `{"error":"boom","code":2,"message":"boom"}`, nil},
+		{"other 400", 400, `{"error":"etcdserver: some other failure","code":9,"message":"etcdserver: some other failure"}`, nil},
+		{"not json", 502, `bad gateway`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t, fixed(tc.status, tc.body))
+			err := New([]string{f.URL}, nil, time.Second).MoveLeader(context.Background(), f.URL, 5)
+			if err == nil {
+				t.Fatal("no error")
+			}
+			if !strings.Contains(err.Error(), f.URL) {
+				t.Errorf("error %q lacks the endpoint", err)
+			}
+			for _, s := range sentinels {
+				if got, want := errors.Is(err, s), tc.want != nil && errors.Is(tc.want, s); got != want {
+					t.Errorf("errors.Is(%q, %v) = %v, want %v", err, s, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestMoveLeaderDeadline(t *testing.T) {
+	release := make(chan struct{})
+	f := newFake(t, func(w http.ResponseWriter, _ string, _ []byte) {
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	// Runs before the server's Close (cleanups are last in, first out), so
+	// the sleeping handler does not hold Close up.
+	t.Cleanup(func() { close(release) })
+	// The client's own timeout is long; only the context's deadline is short.
+	c := New([]string{f.URL}, nil, 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := c.MoveLeader(ctx, f.URL, 5)
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("took %v, want about the 200ms deadline", took)
+	}
+}
+
+func TestMoveLeaderOnlyGivenEndpoint(t *testing.T) {
+	a := newFake(t, fixed(200, `{"header":{}}`))
+	b := newFake(t, fixed(200, `{"header":{}}`))
+	c := New([]string{a.URL, b.URL}, nil, time.Second)
+	// Neither a success nor a failure on the given endpoint may touch the other.
+	if err := c.MoveLeader(context.Background(), b.URL, 5); err != nil {
+		t.Fatal(err)
+	}
+	if a.count() != 0 || b.count() != 1 {
+		t.Errorf("hits: a=%d b=%d, want 0 and 1", a.count(), b.count())
+	}
+	bad := newFake(t, fixed(500, `{"message":"boom"}`))
+	c = New([]string{bad.URL, b.URL}, nil, time.Second)
+	if err := c.MoveLeader(context.Background(), bad.URL, 5); err == nil {
+		t.Fatal("no error")
+	}
+	if bad.count() != 1 || b.count() != 1 {
+		t.Errorf("hits: bad=%d b=%d, want 1 and 1", bad.count(), b.count())
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,12 @@ type StatusDetail struct {
 	Date        time.Time     // the HTTP Date header of the reply, zero if absent or unparsable
 	SentAt      time.Time     // local wall-clock time just before the request was sent
 	RTT         time.Duration // time from sending to receiving the reply headers
+	// RaftIndex is the member's committed raft index, RaftAppliedIndex the
+	// index it has applied to its store; the gap shows a member that is
+	// behind. IsLearner is true for a non-voting member.
+	RaftIndex        uint64
+	RaftAppliedIndex uint64
+	IsLearner        bool
 }
 
 // StatusDetails asks every endpoint, in parallel, for its status. It never
@@ -89,6 +96,14 @@ func (c *Client) statusDetail(ctx context.Context, ep string) StatusDetail {
 		RaftTerm    juint    `json:"raftTerm"`
 		RaftTerm2   juint    `json:"raft_term"`
 		Errors      []string `json:"errors"`
+		// The gateway uses camelCase; the snake_case spellings are accepted
+		// too, as for raft_term.
+		RaftIndex         juint `json:"raftIndex"`
+		RaftIndex2        juint `json:"raft_index"`
+		RaftAppliedIndex  juint `json:"raftAppliedIndex"`
+		RaftAppliedIndex2 juint `json:"raft_applied_index"`
+		IsLearner         bool  `json:"isLearner"`
+		IsLearner2        bool  `json:"is_learner"`
 	}
 	if err := json.Unmarshal(data, &r); err != nil {
 		d.Err = fmt.Sprintf("bad status response: %v", err)
@@ -106,7 +121,59 @@ func (c *Client) statusDetail(ctx context.Context, ep string) StatusDetail {
 	d.DBSize = int64(r.DBSize)
 	d.DBSizeInUse = int64(r.DBSizeInUse)
 	d.Errors = r.Errors
+	d.RaftIndex = uint64(max(r.RaftIndex, r.RaftIndex2))
+	d.RaftAppliedIndex = uint64(max(r.RaftAppliedIndex, r.RaftAppliedIndex2))
+	d.IsLearner = r.IsLearner || r.IsLearner2
 	return d
+}
+
+// The errors etcd gives for a refused or failed leader transfer. MoveLeader
+// wraps them so a caller can tell them apart with errors.Is.
+var (
+	// ErrNotLeader means the member asked is not the leader.
+	ErrNotLeader = errors.New("etcd member is not the leader")
+	// ErrBadTransferee means the target member is unknown or a learner.
+	ErrBadTransferee = errors.New("etcd leader transferee is unknown or a learner")
+	// ErrTransferTimedOut means the transfer took too long and was given up.
+	ErrTransferTimedOut = errors.New("etcd leader transfer timed out")
+)
+
+// MoveLeader asks the member at endpoint to hand its leadership to the member
+// with ID targetID. It must be sent to the leader's own client URL, which the
+// caller finds from StatusDetails (the endpoint whose MemberID equals its
+// LeaderID): etcd answers only on the current leader and every other member
+// refuses it, so MoveLeader never tries another endpoint. etcd returns once
+// the target leads or the transfer timed out; raft aborts a transfer the
+// target has not completed within one election timeout. A refusal or failure
+// that etcd names is returned wrapping ErrNotLeader, ErrBadTransferee or
+// ErrTransferTimedOut.
+//
+// The call is bounded by the time left until ctx's deadline, or by the
+// client's timeout when ctx has none.
+func (c *Client) MoveLeader(ctx context.Context, endpoint string, targetID uint64) error {
+	endpoint = strings.TrimRight(endpoint, "/")
+	timeout := c.timeout
+	if dl, ok := ctx.Deadline(); ok {
+		timeout = time.Until(dl)
+	}
+	body := []byte(`{"targetID":"` + strconv.FormatUint(targetID, 10) + `"}`)
+	_, _, _, err := c.postWithin(ctx, timeout, 0, endpoint, "/v3/maintenance/transfer-leadership", body)
+	if err == nil {
+		return nil
+	}
+	// Match on the message so a gateway prefix does not matter.
+	var ae *apiError
+	if errors.As(err, &ae) {
+		switch {
+		case strings.Contains(ae.msg, "etcdserver: not leader"):
+			return fmt.Errorf("etcd %s: %w (%s)", endpoint, ErrNotLeader, ae.msg)
+		case strings.Contains(ae.msg, "etcdserver: bad leader transferee"):
+			return fmt.Errorf("etcd %s: %w (%s)", endpoint, ErrBadTransferee, ae.msg)
+		case strings.Contains(ae.msg, "etcdserver: request timed out, leader transfer took too long"):
+			return fmt.Errorf("etcd %s: %w (%s)", endpoint, ErrTransferTimedOut, ae.msg)
+		}
+	}
+	return fmt.Errorf("etcd %s: moving leader to %d: %w", endpoint, targetID, err)
 }
 
 // Alarm is one active etcd alarm.

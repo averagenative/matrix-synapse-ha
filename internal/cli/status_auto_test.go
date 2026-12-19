@@ -136,3 +136,25 @@ func TestStoreReadsLine(t *testing.T) {
 		t.Fatalf("got  %q\nwant %q", got, want)
 	}
 }
+
+func TestEtcdLeaderLine(t *testing.T) {
+	for _, c := range []struct {
+		l    agent.EtcdLeaderStatus
+		want string
+	}{
+		{agent.EtcdLeaderStatus{Member: "b", Term: 7, Choice: "standby", Placement: "placed", Why: "the standby's member (b) is healthy and caught up"},
+			"leadership: b's member (term 7); kept on the standby node's member; placed: the standby's member (b) is healthy and caught up"},
+		{agent.EtcdLeaderStatus{Member: "a", Term: 7, Choice: "serving", Placement: "waiting", Why: "the last move was 20s ago"},
+			"leadership: a's member (term 7); kept on the serving node's member; waiting: the last move was 20s ago"},
+		{agent.EtcdLeaderStatus{Member: "b", Term: 7, Placement: "not serving", Why: "this node does not serve"},
+			"leadership: b's member (term 7); placed by the serving node"},
+		{agent.EtcdLeaderStatus{Member: "a", Term: 3, Placement: "off", Why: "auto.etcd.place_leader is false"},
+			"leadership: a's member (term 3); placement off (auto.etcd.place_leader)"},
+		{agent.EtcdLeaderStatus{Term: 9}, "leadership: no member that answers leads (term 9)"},
+		{agent.EtcdLeaderStatus{Member: "w", Term: 4}, "leadership: w's member (term 4)"},
+	} {
+		if got := etcdLeaderLine(&c.l); got != c.want {
+			t.Errorf("got  %q\nwant %q", got, c.want)
+		}
+	}
+}

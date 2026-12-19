@@ -128,6 +128,8 @@ type handOverResult struct {
 // refuses, this node serves again; when the answer is lost, the hold keeps
 // Synapse down for autoHandoverWait.
 func (a *Agent) handOver(ctx context.Context, pc PatroniClient, other, why string) handOverResult {
+	a.am.handingOver.Store(true)
+	defer a.am.handingOver.Store(false)
 	a.serveStep(ctx, serve.GiveUp{Why: why, HoldUntil: a.serveClock().Mono + autoHandoverWait})
 	a.cancelSync()
 	if gst, err := a.autoStopAndWithdraw(ctx, why); err != nil {
@@ -138,6 +140,8 @@ func (a *Agent) handOver(ctx context.Context, pc PatroniClient, other, why strin
 		a.log.Warn("the leader record is not marked released before the handover; the other node waits a serving lease",
 			"standing", st.Standing)
 	}
+	// A move of etcd's leadership in flight ends first (D43).
+	a.waitPlacement()
 	sctx, cancel := context.WithTimeout(ctx, a.switchoverTimeout())
 	err := pc.Switchover(sctx, a.cfg.NodeID, other)
 	cancel()

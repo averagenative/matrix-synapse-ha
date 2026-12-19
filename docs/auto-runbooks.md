@@ -1153,8 +1153,16 @@ Symptoms:
   or `<call> failed at <time>: <error>` when a call ended without an answer.
 - On the leader, when its serving lease ended meanwhile, the warning
   `auto.lease` says that Synapse must not run, but that whether it runs or is
-  stopped is not known. When the fence had to kill Postgres, `auto.fence`
-  says the same of Postgres.
+  stopped is not known. When the fence would kill Postgres (this node lost
+  the leader lock, or its lock is about to end, and its Postgres may still
+  accept writes), `auto.fence` says why and that whether it is down is not
+  known. When Patroni reports the database a primary, it says that the
+  Postgres container was to be killed. When neither Patroni nor the database
+  answers (both need a look into a container that the engine does not
+  give), it says that the container is due to be killed unless a look finds
+  Postgres unable to accept writes once the engine answers: the database may
+  be a primary or a replica. When Patroni reports a running replica, it says
+  nothing.
 - `podman info` or `docker info` hangs or fails on the host.
 
 What still works without the engine (design D39): the agent's `/leader`
@@ -1195,8 +1203,10 @@ the lock moves, and only after this node's Synapse lease has ended.
 
 ### Verify
 
-- `../synha status` no longer shows `engine.unresponsive`, `auto.lease` or
-  `auto.fence`.
+- `../synha status` no longer shows `engine.unresponsive` or `auto.lease`,
+  and `auto.fence` no longer says `is not known`. If the fence killed
+  Postgres once the engine answered, `auto.fence` says `the Postgres
+  container was killed at ...`: that is the record of the kill, and it stays.
 - On the node that led before: if its Synapse was stopped by the lease watcher,
   `compose ps synapse` shows it exited (status 78), and the other node leads.
   It stays a standby; nothing needs doing.

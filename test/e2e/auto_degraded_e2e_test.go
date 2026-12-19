@@ -7,8 +7,9 @@ package e2e
 // cluster, as TestE2EAutoFailover does, and then puts it into states that are
 // not clean crashes: a member that comes back without its data, a replica that
 // can no longer catch up, a coordination store that is full, a whole site that
-// freezes and thaws, a slow and lossy link, and the loss of every etcd member's
-// data. Each scenario injects the fault with container-level tools, checks
+// freezes and thaws, a slow and lossy link, the loss of every etcd member's
+// data, a slow disk on the leader, and a hung engine or a stalled agent disk
+// together with a frozen Patroni (auto_throttle_e2e_test.go). Each scenario injects the fault with container-level tools, checks
 // what `synha status` and `synha auto check` report while the cluster is
 // degraded, runs the repair the runbook (docs/auto-runbooks.md) gives, and
 // ends with the cluster in full health: three etcd members tolerating one
@@ -66,6 +67,12 @@ func TestE2EAutoDegraded(t *testing.T) {
 	}
 	c := &autoCluster{e: e, a: e.a, b: e.b, w: e.w, excused: map[string]string{}}
 	c.beforeEtcd = c.applyEtcdQuota
+	// Every I/O limit on the host before any scenario throttles anything
+	// (auto_throttle_e2e_test.go): the end of the run must find no other.
+	c.ioBaseline = scanIOMax()
+	if len(c.ioBaseline) > 0 {
+		t.Logf("io.max limits on the host before the run (not the suite's): %v", c.ioBaseline)
+	}
 	defer func() {
 		c.wl.stop()
 		for _, line := range c.summary {
@@ -75,6 +82,14 @@ func TestE2EAutoDegraded(t *testing.T) {
 			for _, n := range c.wl.notes {
 				t.Log("workload note: " + n)
 			}
+		}
+	}()
+	// Runs first (deferred last), also after a failed scenario, before the
+	// containers are removed: no throttle of the suite outlives it.
+	defer func() {
+		if len(c.throttles) > 0 {
+			c.liftThrottles()
+			c.assertNoThrottle("end of run")
 		}
 	}()
 	scenarios := []struct {
@@ -93,6 +108,9 @@ func TestE2EAutoDegraded(t *testing.T) {
 		{"WholeEtcdLost", c.wholeEtcdLost},
 		{"LeaderDiskFullStaysUp", c.leaderDiskFullStaysUp},
 		{"LeaderDiskFullCrashes", c.leaderDiskFullCrashes},
+		{"SlowDiskOnLeader", c.slowDiskOnLeader},
+		{"EngineStallWithPatroniFrozen", c.engineStallWithPatroniFrozen},
+		{"AgentDiskStallWithPatroniFrozen", c.agentDiskStallWithPatroniFrozen},
 	}
 	selected := scenarioSelector()
 	for _, s := range scenarios {
@@ -412,6 +430,9 @@ func (c *autoCluster) etcdMemberLosesData() {
 func (c *autoCluster) wipeEtcdMember(scenario string, n *node, lead bool) {
 	t := c.t()
 	ld := c.leader
+	// The repair's membership changes run without a move of etcd's
+	// leadership in between (D43).
+	defer c.holdPlacement(scenario)()
 	if lead {
 		c.e.moveEtcdLeader(n)
 	}
@@ -1108,7 +1129,7 @@ func (c *autoCluster) frozenStaleLock() {
 	pgBound := 5 * time.Second
 	// The witness leads raft, so that the thawed member cannot revoke a
 	// lease (the field's race) and the test's own key is the only change.
-	c.e.moveEtcdLeader(c.w)
+	defer c.placeLeaderOn(c.w, "FrozenStaleLock")()
 	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the freeze")
 	lastSeq, _ := c.lastReplicated(nw)
 	oldTL := patroniTimeline(old)
@@ -1308,7 +1329,12 @@ func (c *autoCluster) frozenStaleLock() {
 // poller in its own goroutine: it returns the report, the exit code, and an
 // error when the command did not run or its output is not a report.
 func (n *node) statusQuiet() (agent.StatusReport, int, error) {
-	ctx, cancel := ctxFor(30 * time.Second)
+	return n.statusWithin(30 * time.Second)
+}
+
+// statusWithin is statusQuiet with its own timeout.
+func (n *node) statusWithin(timeout time.Duration) (agent.StatusReport, int, error) {
+	ctx, cancel := ctxFor(timeout)
 	defer cancel()
 	env := append(os.Environ(), "SYNHA_CONTAINER="+n.container(svcAgent), "SYNHA_ENGINE="+n.h.cli)
 	r, err := run(ctx, env, filepath.Join(n.e.root, "deploy/compose/synha"), "status", "--json")

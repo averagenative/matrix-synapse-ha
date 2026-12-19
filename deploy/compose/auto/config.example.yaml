@@ -58,6 +58,12 @@ auto:
   etcd:
     client_port: 2379
     peer_port: 2380
+    # Where the serving node keeps etcd's raft leadership: standby (the
+    # default; the shorter failover), serving (when the standby is the less
+    # reliable node, such as a home server), or off. See
+    # docs/configuration.md. Left commented out because an agent from before
+    # this key refuses a config that names it.
+    # place_leader: standby
   patroni:
     # The agent reaches Patroni through the container network. Empty means
     # http://<postgres.container>:8008.

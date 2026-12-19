@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
 	"github.com/averagenative/matrix-synapse-ha/internal/engine"
+	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
 	"github.com/averagenative/matrix-synapse-ha/internal/serve"
 )
 
@@ -195,9 +198,19 @@ func TestAutoEngineStopsWithoutAnswering(t *testing.T) {
 	aw.etcd.setDown("a", true)
 	aw.clock.set(confirmed.Add(a.cfg.Auto.ServeLease - a.cfg.SynapseStopBudget()))
 	a.eng.hang.Store("stop-done", true)
+	a.eng.ctxStrict.Store(true)
+	mark := aw.mark()
 	a.agent().guardOnce(ctx)
 	if a.synapseRunning() {
 		t.Fatal("Synapse runs")
+	}
+	// The look after the stop had time of its own and found Synapse down:
+	// no kill.
+	if ev := aw.eventsSince(mark); hasEvent(ev, "a:synapse.kill") {
+		t.Fatalf("Synapse killed after the engine said it was down:\n%s", strings.Join(ev, "\n"))
+	}
+	if !strings.Contains(a.logs.String(), "Synapse stopped: it must not run here") {
+		t.Fatalf("the stop was not confirmed:\n%s", a.logs.String())
 	}
 	if w := warning(a, wAutoLease); w != "" {
 		t.Fatalf("lease warning %q with Synapse down", w)
@@ -205,6 +218,36 @@ func TestAutoEngineStopsWithoutAnswering(t *testing.T) {
 	// The stop itself got no answer; the inspection after it did.
 	if w := warning(a, wEngine); w != "" {
 		t.Fatalf("engine warning %q after an answered inspection", w)
+	}
+}
+
+// The stop fails, the kill takes effect but gets no answer, and the time
+// of the look is used up: the look after the kill has time of its own and
+// finds Synapse down.
+func TestAutoEngineKillsWithoutAnswering(t *testing.T) {
+	aw := newAutoWorld(t)
+	a := aw.addData("a", autoOpts{leader: true})
+	serving(t, aw, a)
+	engineStalled(a, 400*time.Millisecond, 50*time.Millisecond)
+	confirmed := aw.clock.now()
+	aw.etcd.setDown("a", true)
+	aw.clock.set(confirmed.Add(a.cfg.Auto.ServeLease - a.cfg.SynapseStopBudget()))
+	aw.inject("a", "synapse.stop", false)
+	a.eng.hang.Store("kill-done", true)
+	a.eng.ctxStrict.Store(true)
+	mark := aw.mark()
+	a.agent().guardOnce(ctx)
+	if a.synapseRunning() {
+		t.Fatal("Synapse runs")
+	}
+	if ev := aw.eventsSince(mark); !hasEvent(ev, "a:synapse.kill") {
+		t.Fatalf("no kill:\n%s", strings.Join(ev, "\n"))
+	}
+	if w := warning(a, wAutoLease); w != "" {
+		t.Fatalf("lease warning %q with Synapse down", w)
+	}
+	if !strings.Contains(a.logs.String(), "Synapse stopped: it must not run here") {
+		t.Fatalf("the stop was not confirmed:\n%s", a.logs.String())
 	}
 }
 
@@ -515,5 +558,320 @@ func TestAutoStatusWarnsOfAnUnwatchedSynapse(t *testing.T) {
 	changeContainer(t, a, "synapse", func(c *engine.Container) { c.Env = nil })
 	if !unwatched() {
 		t.Fatal("no warning for a Synapse without its lease watcher")
+	}
+}
+
+// A fence kill that takes effect but that the engine does not answer before
+// the fence's time is up (run d43-deg): a look with its own time finds the
+// container down, the kill counts, and nothing says it failed. When the
+// container's state cannot be read either, the FAILED report stays.
+func TestAutoFenceKillWithoutAnAnswer(t *testing.T) {
+	for _, inspectHangs := range []bool{false, true} {
+		aw := newAutoWorld(t)
+		a := aw.addData("a", autoOpts{leader: true})
+		a.eng.hang.Store("kill-done", true)
+		a.eng.ctxStrict.Store(true)
+		if inspectHangs {
+			a.eng.hang.Store("inspect", true)
+		}
+		mark := aw.mark()
+		kctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		start := time.Now()
+		a.agent().fenceKill(kctx, "synapse-postgres", fenceDecision{why: "node b holds the lock", otherHolds: true, tenure: "b/1"},
+			postgres.RecoveryUnknown, "the probe failed", "test")
+		took := time.Since(start)
+		cancel()
+		if !hasEvent(aw.eventsSince(mark), "a:synapse-postgres.kill") {
+			t.Fatal("no kill")
+		}
+		if took > fenceKillLook+2*time.Second {
+			t.Fatalf("the report took %v (look %v)", took, fenceKillLook)
+		}
+		logs, w := a.logs.String(), warning(a, wAutoFence)
+		am := a.agent().am
+		am.mu.Lock()
+		kills, unknown := am.fence.kills, am.fence.unknownTenure
+		am.mu.Unlock()
+		if !inspectHangs {
+			if strings.Contains(logs, "FENCING POSTGRES FAILED") || !strings.Contains(logs, "the kill took effect although the container engine did not answer the kill") {
+				t.Fatalf("log:\n%s", logs)
+			}
+			if !strings.Contains(w, "was killed at") || !strings.Contains(w, "the container engine did not answer the kill") ||
+				!strings.Contains(w, "found down after it") {
+				t.Fatalf("warning %q", w)
+			}
+			// The kill counts, so the rule against a second kill on an
+			// unknown answer in the same tenure holds (P5).
+			if kills != 1 || unknown != "b/1" {
+				t.Fatalf("kills %d, unknown tenure %q", kills, unknown)
+			}
+			continue
+		}
+		if !strings.Contains(logs, "FENCING POSTGRES FAILED: the container engine did not answer the kill") || strings.Contains(logs, "took effect") {
+			t.Fatalf("log with the state unreadable:\n%s", logs)
+		}
+		if !strings.Contains(w, "whether it is down is not known") {
+			t.Fatalf("warning %q", w)
+		}
+		if kills != 0 {
+			t.Fatalf("kills %d with the state unreadable", kills)
+		}
+	}
+}
+
+// fenceLook runs the watchdog once on a fresh read of the store, as a poll.
+func fenceLook(n *node) {
+	ag := n.agent()
+	ag.autoFence(ctx, patroniView{}, ag.readStore(ctx, ag.etcdClient()), "poll")
+}
+
+// The watchdog would kill the Postgres container, but the engine does not
+// answer the lookup of it (run d43-abc, EngineStallWithPatroniFrozen):
+// auto.fence says that the kill was wanted, why, and that whether Postgres
+// is down is not known, until the fence completes. Nothing is killed while
+// the engine does not answer. The session looks its container up through
+// the engine too (the faithful fake), so it fails as well; on an armed node
+// Patroni's API says what it can, and only for the warning.
+func TestAutoFenceLookupUnanswered(t *testing.T) {
+	setup := func(t *testing.T) (*autoWorld, *node, *node) {
+		aw := newAutoWorld(t)
+		a := aw.addData("a", autoOpts{leader: true})
+		b := aw.addData("b", autoOpts{})
+		serving(t, aw, a)
+		mustAutoTick(t, b)
+		for _, n := range []*node{a, b} {
+			n.agent().fenceWait = 200 * time.Millisecond
+			n.pg.set(func(p *fakePG) { p.ctxStrict = true })
+		}
+		return aw, a, b
+	}
+	patroniHangs := func(aw *autoWorld, id string) { aw.pat(id).set(func(p *fakePatroni) { p.hang = true }) }
+	// b's Patroni took the lock; the engine on a does not answer.
+	lockMoved := func(aw *autoWorld, a *node) string {
+		aw.etcd.setLock("b", time.Time{})
+		a.eng.hang.Store("find", true)
+		mark := aw.mark()
+		start := time.Now()
+		fenceLook(a)
+		// Patroni is asked alongside the session: the look takes no longer
+		// than the lookup and the session.
+		if took, most := time.Since(start), a.agent().fenceWait+fenceProbeTimeout+700*time.Millisecond; took > most {
+			t.Fatalf("the look took %v, more than %v", took, most)
+		}
+		if ev := aw.eventsSince(mark); hasEvent(ev, "a:synapse-postgres.kill") {
+			t.Fatalf("killed without the engine:\n%s", strings.Join(ev, "\n"))
+		}
+		return warning(a, wAutoFence)
+	}
+	const why = "the store shows the leader lock held by b"
+	const lookup = "the container engine did not answer the lookup of its container"
+	has := func(t *testing.T, w string, want ...string) {
+		t.Helper()
+		for _, s := range want {
+			if !strings.Contains(w, s) {
+				t.Fatalf("auto.fence %q lacks %q", w, s)
+			}
+		}
+	}
+	wantPrimary := func(t *testing.T, w, says string) {
+		t.Helper()
+		has(t, w, "was to be killed because "+why, "Postgres: primary", says, lookup, "whether it is down is not known")
+	}
+	// The role is not known: the warning claims no more than that.
+	wantUnknown := func(t *testing.T, w, says string) {
+		t.Helper()
+		has(t, w, "is due to be killed because "+why,
+			"unless a look once the container engine answers finds Postgres unable to accept writes",
+			"whether it is a primary is not known", "the session failed: locate Postgres container", says, lookup,
+			"whether it is down is not known")
+		if strings.Contains(w, "was to be killed") || strings.Contains(w, "Postgres: primary") {
+			t.Fatalf("auto.fence %q claims a primary", w)
+		}
+	}
+	killLands := func(t *testing.T, aw *autoWorld, a *node) {
+		t.Helper()
+		a.eng.hang.Delete("find")
+		mark := aw.mark()
+		fenceLook(a)
+		if !hasEvent(aw.eventsSince(mark), "a:synapse-postgres.kill") {
+			t.Fatal("not killed once the engine answered")
+		}
+		if w := warning(a, wAutoFence); !strings.Contains(w, "was killed at") || strings.Contains(w, "is not known") {
+			t.Fatalf("auto.fence after the kill: %q", w)
+		}
+	}
+
+	t.Run("a primary as Patroni reports it, then the engine answers and the kill lands", func(t *testing.T) {
+		aw, a, _ := setup(t)
+		wantPrimary(t, lockMoved(aw, a), "Patroni reports role primary, state running")
+		killLands(t, aw, a)
+	})
+	t.Run("Patroni does not answer either, then the engine answers and the kill lands", func(t *testing.T) {
+		// As in run d43-b: the engine stalls and Patroni is frozen.
+		aw, a, _ := setup(t)
+		patroniHangs(aw, "a")
+		wantUnknown(t, lockMoved(aw, a), "Patroni does not answer")
+		killLands(t, aw, a)
+	})
+	t.Run("Patroni answers with a role that settles nothing", func(t *testing.T) {
+		aw, a, _ := setup(t)
+		aw.pat("a").set(func(p *fakePatroni) { p.holds, p.role, p.state = false, "replica", "starting" })
+		wantUnknown(t, lockMoved(aw, a), "Patroni reports role replica, state starting")
+	})
+	t.Run("goes when a look finds nothing to kill", func(t *testing.T) {
+		aw, a, _ := setup(t)
+		patroniHangs(aw, "a")
+		wantUnknown(t, lockMoved(aw, a), "Patroni does not answer")
+		aw.makeReplica("a")
+		a.eng.hang.Delete("find")
+		mark := aw.mark()
+		fenceLook(a)
+		if hasEvent(aw.eventsSince(mark), "a:synapse-postgres.kill") {
+			t.Fatal("a replica was killed")
+		}
+		if w := warning(a, wAutoFence); w != "" {
+			t.Fatalf("auto.fence %q after a look that found a replica", w)
+		}
+	})
+	t.Run("goes when Patroni reports a running replica, the engine still silent", func(t *testing.T) {
+		aw, a, _ := setup(t)
+		wantPrimary(t, lockMoved(aw, a), "Patroni reports role primary")
+		aw.makeReplica("a")
+		mark := aw.mark()
+		fenceLook(a)
+		if hasEvent(aw.eventsSince(mark), "a:synapse-postgres.kill") {
+			t.Fatal("killed without the engine")
+		}
+		if w := warning(a, wAutoFence); w != "" {
+			t.Fatalf("auto.fence %q", w)
+		}
+	})
+	t.Run("goes when this node holds the lock again", func(t *testing.T) {
+		aw, a, _ := setup(t)
+		wantPrimary(t, lockMoved(aw, a), "Patroni reports role primary")
+		aw.etcd.setLock("a", aw.clock.now().Add(25*time.Second))
+		fenceLook(a)
+		if w := warning(a, wAutoFence); w != "" {
+			t.Fatalf("auto.fence %q while this node holds the lock", w)
+		}
+	})
+	t.Run("another auto.fence message stays", func(t *testing.T) {
+		aw, a, _ := setup(t)
+		a.agent().warn.set(wAutoFence, "the Postgres container could not be stopped although the coordination store is lost: x")
+		aw.etcd.setLock("a", aw.clock.now().Add(25*time.Second))
+		fenceLook(a)
+		if w := warning(a, wAutoFence); !strings.Contains(w, "could not be stopped") {
+			t.Fatalf("auto.fence %q", w)
+		}
+	})
+	// Patroni's answer shapes the warning only: once the engine answers, the
+	// look decides on Postgres itself.
+	for _, c := range []struct {
+		name       string
+		patroni    func(p *fakePatroni)
+		pgPrimary  bool
+		wantKilled bool
+	}{
+		{"Patroni says replica, Postgres is a primary", func(p *fakePatroni) { p.holds, p.role, p.state = false, "replica", "streaming" }, true, true},
+		{"Patroni says primary, Postgres is a replica", func(p *fakePatroni) { p.holds, p.role, p.state = true, "primary", "running" }, false, false},
+	} {
+		t.Run("the look decides: "+c.name, func(t *testing.T) {
+			aw, a, _ := setup(t)
+			aw.pat("a").set(c.patroni)
+			a.pg.set(func(p *fakePG) { p.primary = c.pgPrimary })
+			lockMoved(aw, a)
+			a.eng.hang.Delete("find")
+			mark := aw.mark()
+			fenceLook(a)
+			if killed := hasEvent(aw.eventsSince(mark), "a:synapse-postgres.kill"); killed != c.wantKilled {
+				t.Fatalf("killed %v, want %v", killed, c.wantKilled)
+			}
+		})
+	}
+
+	// No reason to kill: no warning, whatever the engine does.
+	t.Run("an engine stall on the node that holds the lock", func(t *testing.T) {
+		aw, a, _ := setup(t)
+		aw.etcd.setLock("a", aw.clock.now().Add(25*time.Second))
+		a.eng.hang.Store("find", true)
+		for range 3 {
+			aw.clock.advance(time.Second)
+			fenceLook(a)
+		}
+		if w := warning(a, wAutoFence); w != "" {
+			t.Fatalf("auto.fence %q on the lock holder", w)
+		}
+	})
+	t.Run("an engine stall on a standby that never held the lock", func(t *testing.T) {
+		// Not armed: only a definite answer of the session counts, and
+		// Patroni is not asked, even one that says primary.
+		aw, _, b := setup(t)
+		b.eng.hang.Store("find", true)
+		aw.pat("b").set(func(p *fakePatroni) { p.role, p.state = "primary", "running" })
+		aw.pat("b").mu.Lock()
+		before := aw.pat("b").calls
+		aw.pat("b").mu.Unlock()
+		for range 3 {
+			aw.clock.advance(time.Second)
+			fenceLook(b)
+		}
+		if w := warning(b, wAutoFence); w != "" {
+			t.Fatalf("auto.fence %q on a standby", w)
+		}
+		aw.pat("b").mu.Lock()
+		after := aw.pat("b").calls
+		aw.pat("b").mu.Unlock()
+		if after != before {
+			t.Fatalf("Patroni asked %d times on a node that is not armed", after-before)
+		}
+		if !strings.Contains(b.agent().fenceStatus(patroniView{}).LastCheck, "cannot be found") {
+			t.Fatalf("the watchdog did not look: %+v", b.agent().fenceStatus(patroniView{}))
+		}
+	})
+	t.Run("no answer from the session after a kill in this tenure", func(t *testing.T) {
+		// P5: on an unknown answer the fence kills once in b's tenure; a
+		// lookup that fails later in it, with no answer from Patroni either,
+		// is no reason to say a kill is wanted. A primary is: a look kills
+		// one every time.
+		aw, a, b := setup(t)
+		mustAutoTick(t, b)
+		aw.makeReplica("a")
+		aw.makeLeader("b")
+		aw.injectSticky("a", "pg.inrecovery")
+		aw.injectSticky("a", "pg.probe")
+		mark := aw.mark()
+		fenceLook(a)
+		if n := countEvent(aw.eventsSince(mark), "a:synapse-postgres.kill"); n != 1 {
+			t.Fatalf("killed %d times", n)
+		}
+		a.eng.hang.Store("find", true)
+		patroniHangs(aw, "a")
+		aw.clock.advance(fenceRekill + time.Second)
+		fenceLook(a)
+		if w := warning(a, wAutoFence); !strings.Contains(w, "was killed at") || strings.Contains(w, "is not known") {
+			t.Fatalf("auto.fence %q", w)
+		}
+		aw.pat("a").set(func(p *fakePatroni) { p.hang, p.role, p.state = false, "primary", "running" })
+		fenceLook(a)
+		wantPrimary(t, warning(a, wAutoFence), "Patroni reports role primary")
+	})
+	for _, frozen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("an engine stall on a former leader that is a replica (Patroni frozen: %v)", frozen), func(t *testing.T) {
+			aw, a, _ := setup(t)
+			aw.makeReplica("a")
+			if frozen {
+				patroniHangs(aw, "a")
+			}
+			w := lockMoved(aw, a)
+			if !frozen {
+				if w != "" {
+					t.Fatalf("auto.fence %q on a replica that Patroni reports running", w)
+				}
+				return
+			}
+			// Nothing without the engine tells that it is a replica: the
+			// warning says the role is not known, which is true.
+			wantUnknown(t, w, "Patroni does not answer")
+		})
 	}
 }

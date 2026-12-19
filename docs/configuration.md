@@ -160,6 +160,49 @@ Traffic switching.
 | `traffic.backend` | `proxy` | The traffic backend. `proxy` is the only supported value. |
 | `traffic.proxy.listen` | `:7481` | The `host:port` of the unauthenticated `GET /leader` endpoint that a reverse proxy checks. It answers `200` on the leader and `503` elsewhere. In a container, use `0.0.0.0:7481`, and publish the port on the private address only. |
 
+## `auto.etcd`
+
+The etcd members of automatic mode. For the other `auto` keys, see the
+comments in
+[`auto/config.example.yaml`](../deploy/compose/auto/config.example.yaml).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `auto.etcd.client_port` | `2379` | The port on which every member's etcd takes client connections, on its address in `auto.members`. |
+| `auto.etcd.peer_port` | `2380` | The port on which every member's etcd talks to the other members. |
+| `auto.etcd.place_leader` | `standby` | Where the serving node's agent keeps etcd's raft leadership: `standby` keeps it on the standby's etcd member, `serving` on the serving node's own member, and `off` leaves it where etcd's elections put it. With `standby` or `serving`, the agent uses the other data node's member when the chosen one is not healthy or not caught up, and never the witness's member while a data node's member can lead. It moves leadership at most once a minute, and never during a switchover or a takeover wait. `status` shows where leadership is and why, and warns when the agent cannot place it for 3 minutes. An agent from before this key refuses a configuration that names it. See [Choose where etcd's leadership stays](#choose-where-etcds-leadership-stays). |
+
+### Choose where etcd's leadership stays
+
+When the etcd member that leads dies, etcd needs up to about 10 seconds to
+elect a new leader. While it has none, the serving node's Patroni may fail to
+renew its lock and demote Postgres: Synapse then stops and starts again on
+the same node at the next epoch. A model of Patroni's renewal puts this at
+about 1 such loss in 10. Measured once, it cost 36 failed requests over about
+7 seconds. An election also lengthens a failover, because it renews Patroni's
+lock for a full `ttl`. `auto.etcd.place_leader` chooses which data node's loss
+costs that election:
+
+| Choice | The serving node dies | The standby dies | The witness dies |
+| --- | --- | --- | --- |
+| `standby` | No election: the standby is writable after 29 to 33 seconds and healthy after 58 to 63 seconds (measured). | An election: about 1 time in 10, Synapse restarts on the serving node. | No election. |
+| `serving` | An election: the standby is writable after 48 to 53 seconds and healthy after 74 to 80 seconds (measured). | No election. | No election. |
+
+With `standby`, the serving node also sends every etcd read and Patroni's lock
+renewals to the standby's member, one more round trip between the data nodes
+each. With `serving`, they stay on its own member.
+
+Use `standby` when both data nodes are about equally reliable: it gives every
+unplanned failover the shorter path. Use `serving` when the standby is the
+less reliable node, for example a home server on a residential connection
+with a VPS serving. With `standby`, each outage of that home server's power or
+connection is an etcd election, with its chance of a Synapse restart on the
+VPS, and every etcd request from the VPS crosses the home connection.
+`serving` removes both, at the price of the longer failover when the serving
+node dies. Leadership follows the serving node, so with `serving` a home
+server that serves keeps leadership on its own member, and the loss of it
+takes the longer path.
+
 ## Command-line flags
 
 These flags apply to every `synha` command.

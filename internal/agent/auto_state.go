@@ -230,6 +230,11 @@ type autoMode struct {
 	// seenRevAt is when the read that showed disk.SeenRev ended; zero after
 	// a restart (every read since began after it).
 	seenRevAt time.Time
+	// place keeps etcd's leadership where losing a member costs the least
+	// (D43); nil on a witness and while auto.etcd.place_leader is false.
+	place *placer
+	// handingOver is set while a handover (D6, D37) runs.
+	handingOver atomic.Bool
 }
 
 type handoverState struct {

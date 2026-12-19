@@ -171,9 +171,11 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/averagenative/matrix-synapse-ha/internal/engine"
 	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
 	"github.com/averagenative/matrix-synapse-ha/internal/serve"
 )
@@ -186,6 +188,8 @@ const (
 	lockDeadlinePersist = 5 * time.Second
 	// fenceRekill is the least time between two kills on an unknown probe.
 	fenceRekill = 30 * time.Second
+	// fenceKillLook bounds the look at the Postgres container after a kill.
+	fenceKillLook = 5 * time.Second
 	// fenceProbeTimeout bounds the session check, and fenceExecTimeout the
 	// one-shot probe.
 	fenceProbeTimeout = time.Second
@@ -251,6 +255,12 @@ type pgFenceState struct {
 	lastCheckAt time.Time
 	// probe is the last one-shot probe.
 	probe probeResult
+	// notKnown is auto.fence's message while it says that a kill was
+	// wanted and that whether Postgres is down is not known (the engine did
+	// not answer the lookup or the kill). It goes when the fence next
+	// completes: a kill confirmed, a look that finds nothing to kill, or a
+	// fresh read that shows this node holding the lock with time left.
+	notKnown string
 }
 
 // PostgresFenceStatus is the database watchdog in status.
@@ -356,7 +366,12 @@ func (a *Agent) autoFence(ctx context.Context, v patroniView, sv storeView, from
 	}
 	armed := f.sawSelf || f.sawPrimary
 	deadline, staleKilled := f.deadline, f.staleKilled
+	// This node holds the lock with time left: there is nothing to kill.
+	held := sv.ok() && sv.lockFound && sv.lockHolder == self && sv.ttlKnown && sv.ttl > fenceMargin
 	am.mu.Unlock()
+	if held {
+		a.fenceKnown()
+	}
 	if sv.ok() {
 		a.fencePersistDeadline(deadline)
 	}
@@ -483,14 +498,27 @@ func (a *Agent) agoString(now, t time.Time) string {
 }
 
 // fenceCheck looks at the local Postgres and kills its container unless it
-// is confirmed unable to accept writes. The caller holds fenceMu.
+// is confirmed unable to accept writes. The caller holds fenceMu. A look
+// that finds nothing to kill completes the fence: an auto.fence that said
+// whether Postgres is down was not known goes.
 func (a *Agent) fenceCheck(ctx context.Context, d fenceDecision, from string) fenceResult {
+	res := a.fenceCheckOnce(ctx, d, from)
+	if res == fenceSafe {
+		a.fenceKnown()
+	}
+	return res
+}
+
+func (a *Agent) fenceCheckOnce(ctx context.Context, d fenceDecision, from string) fenceResult {
 	why := d.why
-	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fenceExecTimeout+fenceProbeTimeout+15*time.Second)
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.fenceBudget())
 	defer cancel()
 	ct, err := a.eng.Find(fctx, a.postgresRef)
 	if err != nil {
 		a.fenceNote(fmt.Sprintf("%s, but the Postgres container cannot be found: %v", why, err))
+		if !errNotFound(err) {
+			a.fenceUnreachable(ctx, d, err)
+		}
 		return fenceSkipped
 	}
 	if !ct.Running {
@@ -678,6 +706,153 @@ func (a *Agent) freshPatroniView() (patroniView, bool) {
 	return v, ok
 }
 
+// fenceBudget bounds one check of the watchdog: the lookup, the probes, the
+// second read and the kill.
+func (a *Agent) fenceBudget() time.Duration {
+	if a.fenceWait > 0 {
+		return a.fenceWait
+	}
+	return fenceExecTimeout + fenceProbeTimeout + 15*time.Second
+}
+
+// fenceUnreachable: the watchdog acts on d, but the engine gave no
+// container to kill (D39). Nothing is killed here, and the next look tries
+// again. Whether a kill is wanted is decided as fenceCheck would, on what
+// can be learned without the engine: the agent's session (a definite answer
+// only, when not armed), a recent one-shot probe that found Postgres unable
+// to accept writes, and the rules against a second kill on an unknown
+// answer (P5). When one is wanted, auto.fence says so and that whether
+// Postgres is down is not known; when the session finds a replica, there is
+// nothing to kill.
+//
+// The session looks its container up through the engine as well, so while
+// the engine does not answer, neither does the session. On an armed node
+// Patroni's API, which needs no engine, is asked at the same time and with
+// the same time, so that this takes no longer than the session alone: a
+// running replica completes the fence as the session's replica does, a
+// primary is reported as one, and otherwise the role is not known, so
+// auto.fence says that the kill is due unless a look finds Postgres unable
+// to accept writes once the engine answers. Patroni's answer only shapes
+// that warning: it does not decide whether or when a kill is attempted.
+func (a *Agent) fenceUnreachable(ctx context.Context, d fenceDecision, lookupErr error) {
+	// The lookup may have used up the check's time: the session gets its own.
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fenceProbeTimeout)
+	defer cancel()
+	type answer struct {
+		v  patroniView
+		ok bool
+	}
+	var asked chan answer
+	if !d.definite {
+		asked = make(chan answer, 1)
+		go func() {
+			v, ok := a.patroniNow(pctx)
+			asked <- answer{v, ok}
+		}()
+	}
+	patroniAnswer := func() answer {
+		if asked == nil {
+			return answer{}
+		}
+		ans := <-asked
+		asked = nil
+		return ans
+	}
+	defer func() {
+		// The session answered first: Patroni's answer is not needed.
+		cancel()
+		patroniAnswer()
+	}()
+	state, detail := a.fenceSessionProbe(pctx)
+	now := a.now()
+	am := a.am
+	am.mu.Lock()
+	f := am.fence
+	am.mu.Unlock()
+	primary := false
+	switch state {
+	case postgres.RecoveryPrimary:
+		primary = true
+	case postgres.RecoveryReplica:
+		a.fenceKnown()
+		return
+	default:
+		if d.definite {
+			// Not armed: only a definite answer counts.
+			return
+		}
+		ans := patroniAnswer()
+		says := "Patroni was not asked"
+		switch {
+		case ans.ok:
+			says = fmt.Sprintf("Patroni reports role %s, state %s", orDefault(ans.v.status.Role, "unknown"), orDefault(ans.v.status.State, "unknown"))
+		case ans.v.err != nil:
+			says = fmt.Sprintf("Patroni does not answer: %v", ans.v.err)
+		}
+		detail += "; " + says
+		switch {
+		case ans.ok && ans.v.status.Role == "replica" && ans.v.status.State == "running":
+			a.fenceKnown()
+			return
+		case ans.ok && ans.v.status.IsPrimary():
+			primary = true
+		}
+		if !primary {
+			p := f.probe
+			switch {
+			case !p.at.IsZero() && now.Sub(p.at) < fenceProbeReuse && probeSafe(p.state):
+				// A recent one-shot probe found it unable to accept writes.
+				return
+			case d.otherHolds && f.unknownTenure == d.tenure:
+				return
+			case f.lastUnknown && now.Sub(f.lastKill) < fenceRekill:
+				return
+			}
+		}
+	}
+	if primary {
+		a.fenceNotKnown(fmt.Sprintf("the Postgres container was to be killed because %s (Postgres: primary, %s), but %s (%v), "+
+			"so it was not killed and whether it is down is not known; synha tries again at every look. Stop it by hand if the "+
+			"engine stays unanswering and this node's Postgres is still a primary", d.why, detail, lookupAnswer(lookupErr), lookupErr))
+		return
+	}
+	a.fenceNotKnown(fmt.Sprintf("the Postgres container is due to be killed because %s, unless a look once the container engine "+
+		"answers finds Postgres unable to accept writes (a replica, or not running); whether it is a primary is not known (%s). "+
+		"It was not killed because %s (%v), and whether it is down is not known; synha tries again at every look. Stop it by "+
+		"hand if the engine stays unanswering and this node's Postgres is a primary", d.why, detail, lookupAnswer(lookupErr), lookupErr))
+}
+
+// lookupAnswer says how the engine answered a lookup that returned an error.
+func lookupAnswer(err error) string {
+	var ae *engine.APIError
+	if errors.As(err, &ae) {
+		return "the container engine answered the lookup of its container with an error"
+	}
+	return "the container engine did not answer the lookup of its container"
+}
+
+// fenceNotKnown sets auto.fence to a kill that was wanted with whether
+// Postgres is down not known.
+func (a *Agent) fenceNotKnown(msg string) {
+	a.am.mu.Lock()
+	a.am.fence.notKnown = msg
+	a.am.mu.Unlock()
+	a.warn.set(wAutoFence, msg)
+}
+
+// fenceKnown clears such a warning, and only such a one, when the fence
+// completed. Another message of auto.fence (a kill done, a container that
+// could not be stopped) stays.
+func (a *Agent) fenceKnown() {
+	a.am.mu.Lock()
+	msg := a.am.fence.notKnown
+	a.am.fence.notKnown = ""
+	a.am.mu.Unlock()
+	if msg != "" {
+		a.warn.clearIf(wAutoFence, msg)
+	}
+}
+
 func (a *Agent) fenceNote(s string) {
 	a.am.mu.Lock()
 	a.am.fence.lastCheck, a.am.fence.lastCheckAt = s, a.now()
@@ -698,18 +873,30 @@ func (a *Agent) fenceKill(ctx context.Context, id string, d fenceDecision, state
 	// stopped, and nothing starts it again (docs/failure-modes.md).
 	a.autoNote(func(s *autoStateDisk) { s.PostgresRestartPending = true })
 	killErr := a.eng.Kill(ctx, id)
+	// The container's state after the kill, within a time of its own: a
+	// kill that the engine did not answer in time has used up ctx, and may
+	// have taken effect all the same (D39). answered: the engine said the
+	// container still runs.
+	lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), fenceKillLook)
 	down, answered := false, false
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		ct, err := a.eng.Inspect(ctx, id)
+	for {
+		ct, err := a.eng.Inspect(lctx, id)
 		if (err == nil && !ct.Running) || errNotFound(err) {
 			down = true
 			break
 		}
-		answered = err == nil
-		if !time.Now().Before(deadline) || ctx.Err() != nil {
+		answered = answered || err == nil
+		if lctx.Err() != nil {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-lctx.Done():
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	lcancel()
+	if down && killErr != nil {
+		a.log.Warn("FENCING POSTGRES: the Postgres container is down: the kill took effect although "+killAnswer(killErr), "error", killErr)
 	}
 	now := a.now()
 	am := a.am
@@ -736,20 +923,37 @@ func (a *Agent) fenceKill(ctx context.Context, id string, d fenceDecision, state
 		} else {
 			// D39: the engine did not say; Postgres may be down already.
 			a.log.Error("FENCING POSTGRES FAILED: the container engine did not answer the kill", "error", killErr)
-			a.warn.set(wAutoFence, fmt.Sprintf("the Postgres container was to be killed because %s, but the container engine "+
+			a.fenceNotKnown(fmt.Sprintf("the Postgres container was to be killed because %s, but the container engine "+
 				"did not answer (%v), so whether it is down is not known; synha tries again. Stop it by hand if the engine "+
 				"stays unanswering and this node's Postgres is still a primary", why, killErr))
 		}
 		return
 	}
 	if a.lapseHolds() {
-		a.warn.set(wAutoFence, fmt.Sprintf("the Postgres container was killed at %s because %s; it is kept stopped (D36)",
-			now.UTC().Format(time.RFC3339), why))
+		a.warn.set(wAutoFence, fmt.Sprintf("the Postgres container was killed at %s because %s%s; it is kept stopped (D36)",
+			now.UTC().Format(time.RFC3339), why, unanswered(killErr)))
 	} else {
-		a.warn.set(wAutoFence, fmt.Sprintf("the Postgres container was killed at %s because %s (Postgres: %s); "+
-			"it is started again so that Patroni rejoins it as a replica", now.UTC().Format(time.RFC3339), why, state))
+		a.warn.set(wAutoFence, fmt.Sprintf("the Postgres container was killed at %s because %s (Postgres: %s)%s; "+
+			"it is started again so that Patroni rejoins it as a replica", now.UTC().Format(time.RFC3339), why, state, unanswered(killErr)))
 	}
 	a.fenceRestart(ctx, id)
+}
+
+// unanswered notes a kill that took effect without the engine's answer.
+func unanswered(killErr error) string {
+	if killErr == nil {
+		return ""
+	}
+	return fmt.Sprintf(" (%s: %v; the container was found down after it)", killAnswer(killErr), killErr)
+}
+
+// killAnswer says how the engine answered a kill that returned an error.
+func killAnswer(killErr error) string {
+	var ae *engine.APIError
+	if errors.As(killErr, &ae) {
+		return "the container engine answered the kill with an error"
+	}
+	return "the container engine did not answer the kill"
 }
 
 // fenceRestart starts the killed container again, unless the store is held

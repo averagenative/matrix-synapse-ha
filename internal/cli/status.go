@@ -359,6 +359,9 @@ func renderAutoStatus(w io.Writer, r agent.StatusReport) error {
 		for _, m := range as.Etcd {
 			line("", "%s", etcdMemberLine(m))
 		}
+		if l := as.EtcdLeader; l != nil {
+			line("", "%s", etcdLeaderLine(l))
+		}
 	}
 	if !witness {
 		line("Sync", "%s", syncLine(n.Sync))
@@ -483,6 +486,31 @@ func etcdMemberLine(m agent.EtcdMemberStatus) string {
 		out += ", etcd leader"
 	}
 	return out + prefixed(", version ", m.Version)
+}
+
+// etcdLeaderLine says where etcd's leadership is and what this node's
+// placement (D43) makes of it.
+func etcdLeaderLine(l *agent.EtcdLeaderStatus) string {
+	out := "leadership: no member that answers leads"
+	if l.Member != "" {
+		out = "leadership: " + l.Member + "'s member"
+	}
+	if l.Term > 0 {
+		out += fmt.Sprintf(" (term %d)", l.Term)
+	}
+	switch l.Placement {
+	case "":
+	case "off":
+		out += "; placement off (auto.etcd.place_leader)"
+	case "not serving":
+		out += "; placed by the serving node"
+	default:
+		if l.Choice != "" {
+			out += "; kept on the " + l.Choice + " node's member"
+		}
+		out += "; " + l.Placement + prefixed(": ", l.Why)
+	}
+	return out
 }
 
 func orUnknown(s string) string {

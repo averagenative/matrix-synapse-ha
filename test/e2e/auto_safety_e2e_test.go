@@ -68,8 +68,8 @@ func (c *autoCluster) needPodman(scenario string) bool {
 // multiprocessing (by fork or by way of a fork server), and it detaches the
 // postmaster, which also ends up a child of PID 1. So every Python process
 // but PID 1 is signalled; when there is none, Patroni does not fork and PID 1
-// is.
-func (n *node) signalPatroni(sig string) {
+// is. It returns the host PIDs it signalled.
+func (n *node) signalPatroni(sig string) []string {
 	n.e.t.Helper()
 	ctx, cancel := ctxFor(30 * time.Second)
 	r, err := n.cli(ctx, "top", n.container(svcPostgres), "pid", "ppid", "hpid", "args")
@@ -127,6 +127,7 @@ func (n *node) signalPatroni(sig string) {
 			}
 		}
 	}
+	return targets
 }
 
 // blockAgentToPatroni drops, in the agent container's network namespace, the
@@ -240,12 +241,13 @@ func (c *autoCluster) noKills(scenario string, t time.Time, nodes ...*node) {
 	}
 }
 
-// waitLockRenewedAfterMove moves etcd's leader to the witness and waits until
-// the node holding the lock has renewed it since, so that the lease's
+// waitLockRenewedAfterMove moves etcd's leader to the witness, with the
+// agents' placement (D43) held until the returned function runs, and waits
+// until the node holding the lock has renewed it since, so that the lease's
 // remaining time is what the next expiry will be (see leaderIsolated).
-func (c *autoCluster) waitLockRenewedAfterMove(holder *node) {
+func (c *autoCluster) waitLockRenewedAfterMove(holder *node) (release func()) {
 	cluster := holder.autoConfig().Auto.Cluster
-	c.e.moveEtcdLeader(c.w)
+	release = c.placeLeaderOn(c.w, "leadership on the witness")
 	moved := time.Now()
 	var prev time.Duration
 	renewed := false
@@ -260,6 +262,7 @@ func (c *autoCluster) waitLockRenewedAfterMove(holder *node) {
 		prev = ttl
 		return renewed && time.Since(moved) > 2*time.Second, fmt.Sprintf("remaining %v", ttl)
 	})
+	return release
 }
 
 // lockSample is one reading of the leader lock's lease. etcd answered at
@@ -684,7 +687,7 @@ func (c *autoCluster) patroniFrozen() {
 	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the freeze")
 	lastSeq, _ := c.lastReplicated(nw)
 	cluster := old.autoConfig().Auto.Cluster
-	c.waitLockRenewedAfterMove(old)
+	defer c.waitLockRenewedAfterMove(old)()
 	t0 := time.Now()
 	c.e.mon.note("SIGSTOP Patroni on %s", old)
 	old.signalPatroni("STOP")
@@ -769,7 +772,7 @@ func (c *autoCluster) leaderPaused() {
 	old.waitStatus(time.Minute, "Patroni paused", func(r agent.StatusReport) (bool, string) {
 		return r.Auto != nil && r.Auto.Patroni != nil && r.Auto.Patroni.Paused, "not yet"
 	})
-	c.waitLockRenewedAfterMove(old)
+	defer c.waitLockRenewedAfterMove(old)()
 	c.e.sealNetworks()
 	t0 := time.Now()
 	c.e.mon.note("cut paused %s off the link", old)

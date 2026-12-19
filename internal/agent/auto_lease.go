@@ -213,9 +213,17 @@ func (a *Agent) stopContainer(ctx context.Context, id string, timeout time.Durat
 // It returns a *stillRunningError only when the engine answered that the
 // container still runs after the stop and the kill; any other error means
 // the engine did not answer, and the container may be down or not.
+//
+// The looks after the stop and after the kill get at least stopLook of
+// their own, as fenceKill's: a stop or a kill without an answer may have
+// used up ctx, and the engine may answer again. The stop and the kill
+// themselves are sent only within ctx.
 func (a *Agent) stopContainerIf(ctx context.Context, id string, timeout time.Duration, due func() bool) error {
 	stopErr := a.eng.Stop(ctx, id, timeout)
-	if ct, err := a.eng.Inspect(ctx, id); err == nil && !ct.Running {
+	lctx, lcancel := lookContext(ctx, stopLook)
+	ct, err := a.eng.Inspect(lctx, id)
+	lcancel()
+	if err == nil && !ct.Running {
 		return nil
 	}
 	if due != nil && !due() {
@@ -223,25 +231,40 @@ func (a *Agent) stopContainerIf(ctx context.Context, id string, timeout time.Dur
 	}
 	killErr := a.eng.Kill(ctx, id)
 	deadline := time.Now().Add(10 * time.Second)
+	lctx, lcancel = lookContext(ctx, stopLook)
+	defer lcancel()
 	for {
-		ct, err := a.eng.Inspect(ctx, id)
+		ct, err := a.eng.Inspect(lctx, id)
 		if err == nil && !ct.Running {
 			return nil
 		}
 		if errNotFound(err) {
 			return nil
 		}
-		if !time.Now().Before(deadline) || ctx.Err() != nil {
+		if !time.Now().Before(deadline) || lctx.Err() != nil {
 			if err == nil {
 				return &stillRunningError{err: errors.Join(stopErr, killErr)}
 			}
 			return fmt.Errorf("no answer from the container engine after the stop and the kill: %w", errors.Join(stopErr, killErr, err))
 		}
 		select {
-		case <-ctx.Done():
+		case <-lctx.Done():
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// stopLook is the least time a look at a container after a stop or a kill
+// gets (stopContainerIf).
+const stopLook = 5 * time.Second
+
+// lookContext is ctx when it has at least d left, and otherwise a context
+// of its own that ends d from now.
+func lookContext(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if dl, ok := ctx.Deadline(); !ok || time.Until(dl) >= d {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), d)
 }
 
 // guardWaitFor is how long the guard waits for the engine in one look: the

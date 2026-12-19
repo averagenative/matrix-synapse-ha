@@ -201,7 +201,7 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 		Env: []string{leaseEnv + "=" + filepath.Join(cfg.Synapse.LeaseDir, leaseFileName)}})
 	n.fake.Add(engine.Container{Name: "synapse-postgres", Running: true, RestartPolicy: "unless-stopped"})
 	n.eng = &recEngine{Fake: n.fake, n: n}
-	n.pg = &fakePG{w: aw.world, id: id, addr: cfg.Postgres.AdvertiseAddress, running: true, primary: o.leader,
+	n.pg = &fakePG{w: aw.world, id: id, eng: n.eng, addr: cfg.Postgres.AdvertiseAddress, running: true, primary: o.leader,
 		slots: map[string]bool{}, timeline: 1, control: "in production"}
 	// The Postgres container under Patroni: a kill ends the database at
 	// once; a start brings Patroni back, which follows the store's lock.

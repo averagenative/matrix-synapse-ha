@@ -44,6 +44,9 @@ func TestAutoConfigDefaultsAndHelpers(t *testing.T) {
 	if c.Auto.ServeLease != 20*time.Second || !c.Auto.FencePostgres || c.Auto.Patroni.Watchdog != WatchdogOff {
 		t.Fatalf("lease %s, fence %v, watchdog %q", c.Auto.ServeLease, c.Auto.FencePostgres, c.Auto.Patroni.Watchdog)
 	}
+	if c.Auto.Etcd.PlaceLeader != PlaceStandby {
+		t.Fatalf("place_leader %q", c.Auto.Etcd.PlaceLeader)
+	}
 	if got := c.SynapseStopBudget(); got != 7*time.Second {
 		t.Fatalf("stop budget: %s", got)
 	}
@@ -79,6 +82,9 @@ func TestAutoConfigValidation(t *testing.T) {
 		{"lease far too short", "auto:\n", "auto:\n  serve_lease: 4s\n", "at least 5s"},
 		{"lease not whole seconds", "auto:\n", "auto:\n  serve_lease: 15500ms\n", "whole number of seconds"},
 		{"unknown watchdog mode", "auto:\n", "auto:\n  patroni: {watchdog: maybe}\n", `auto.patroni.watchdog "maybe"`},
+		{"unknown leader placement", "auto:\n", "auto:\n  etcd: {place_leader: witness}\n", `auto.etcd.place_leader "witness" must be standby, serving or off`},
+		{"leader placement as a bool", "auto:\n", "auto:\n  etcd: {place_leader: true}\n", `auto.etcd.place_leader "true"`},
+		{"leader placement empty", "auto:\n", "auto:\n  etcd: {place_leader: \"\"}\n", `auto.etcd.place_leader ""`},
 		{"ttl too small for the loop", "auto:\n", "auto:\n  patroni: {ttl: 20s, loop_wait: 10s, retry_timeout: 10s}\n", "must not exceed ttl"},
 	}
 	for _, tt := range tests {
@@ -154,5 +160,17 @@ func TestAutoServeLeaseBoundary(t *testing.T) {
 	if _, err := Parse([]byte(strings.Replace(autoBase, "stop_timeout: 5s", "stop_timeout: 30s", 1) +
 		"  serve_lease: 40s\n")); err != nil {
 		t.Fatalf("stop_timeout 30s with a 40s lease: %v", err)
+	}
+}
+
+func TestLeaderPlacementChoices(t *testing.T) {
+	for _, v := range []string{PlaceStandby, PlaceServing, PlaceOff} {
+		c, err := Parse([]byte(strings.Replace(autoBase, "auto:\n", "auto:\n  etcd: {place_leader: "+v+"}\n", 1)))
+		if err != nil {
+			t.Fatalf("%s: %v", v, err)
+		}
+		if c.Auto.Etcd.PlaceLeader != v {
+			t.Fatalf("%s: got %q", v, c.Auto.Etcd.PlaceLeader)
+		}
 	}
 }

@@ -68,11 +68,33 @@ type Member struct {
 }
 
 // AutoEtcd are the ports every member's etcd is published on, on its
-// private address.
+// private address, and where its raft leadership is kept.
 type AutoEtcd struct {
 	ClientPort int `yaml:"client_port"`
 	PeerPort   int `yaml:"peer_port"`
+	// PlaceLeader is where the serving node's agent keeps etcd's raft
+	// leadership (design D43): PlaceStandby, PlaceServing or PlaceOff.
+	PlaceLeader string `yaml:"place_leader"`
 }
+
+// The choices of auto.etcd.place_leader (design D43). With either of the
+// first two, the serving node's agent never leaves leadership on the
+// witness's member while a data node's member can lead, so the loss of the
+// witness costs no etcd election.
+const (
+	// PlaceStandby keeps leadership on the standby's member while it is
+	// healthy and caught up, else on the serving node's own: the loss of
+	// the serving node costs no election (the shorter failover), and the
+	// loss of the standby does.
+	PlaceStandby = "standby"
+	// PlaceServing keeps leadership on the serving node's own member while
+	// it is healthy and caught up, else on the standby's: the loss of the
+	// standby costs no election, and the loss of the serving node does
+	// (the longer failover).
+	PlaceServing = "serving"
+	// PlaceOff leaves leadership wherever etcd's elections put it.
+	PlaceOff = "off"
+)
 
 // AutoPatroni configures Patroni and how the agent follows it.
 type AutoPatroni struct {
@@ -121,7 +143,7 @@ func defaultAuto() Auto {
 	return Auto{
 		Cluster: "synha",
 		Dir:     "/etc/synha/auto",
-		Etcd:    AutoEtcd{ClientPort: 2379, PeerPort: 2380},
+		Etcd:    AutoEtcd{ClientPort: 2379, PeerPort: 2380, PlaceLeader: PlaceStandby},
 		Patroni: AutoPatroni{
 			RESTPort:              8009,
 			TTL:                   30 * time.Second,
@@ -359,6 +381,11 @@ func (c Config) validateAuto(add func(format string, args ...any)) {
 	case WatchdogOff, WatchdogAutomatic, WatchdogRequired:
 	default:
 		add("auto.patroni.watchdog %q must be %s, %s or %s", p.Watchdog, WatchdogOff, WatchdogAutomatic, WatchdogRequired)
+	}
+	switch a.Etcd.PlaceLeader {
+	case PlaceStandby, PlaceServing, PlaceOff:
+	default:
+		add("auto.etcd.place_leader %q must be %s, %s or %s", a.Etcd.PlaceLeader, PlaceStandby, PlaceServing, PlaceOff)
 	}
 	if a.ServeLease%time.Second != 0 || a.ServeLease < 5*time.Second {
 		add("auto.serve_lease %s must be a whole number of seconds, at least 5s", a.ServeLease)

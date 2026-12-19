@@ -133,8 +133,9 @@ type Agent struct {
 	rescueDir string
 	rescue    rescueState
 	// guardWait, when set (tests), is how long the lease guard waits for
-	// the engine in one look; guardWaitFor otherwise.
-	guardWait time.Duration
+	// the engine in one look; guardWaitFor otherwise. fenceWait, when set
+	// (tests), bounds one check of the watchdog; fenceBudget otherwise.
+	guardWait, fenceWait time.Duration
 	// am is automatic mode's state; nil in manual mode.
 	am *autoMode
 
@@ -143,6 +144,9 @@ type Agent struct {
 	// opsWaiting counts operations waiting for sem; the reconcile loop
 	// yields to them.
 	opsWaiting atomic.Int32
+	// placeMu is held while a move of etcd's leadership is sent (D43);
+	// operations wait for it once they hold the node.
+	placeMu sync.Mutex
 
 	peerSrv atomic.Pointer[api.Server]
 
@@ -581,6 +585,9 @@ func (a *Agent) acquire(ctx context.Context, op string) error {
 		a.mu.Lock()
 		a.op = op
 		a.mu.Unlock()
+		// No move of etcd's leadership starts now (placeGate sees the
+		// operation); one in flight ends within placeMoveTimeout.
+		a.waitPlacement()
 	}
 	return nil
 }

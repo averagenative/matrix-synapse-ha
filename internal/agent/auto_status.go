@@ -32,6 +32,9 @@ type AutoStatus struct {
 	// Etcd is every member's etcd endpoint, as it answers itself.
 	Etcd   []EtcdMemberStatus `json:"etcd,omitempty"`
 	Quorum *QuorumStatus      `json:"quorum,omitempty"`
+	// EtcdLeader is where etcd's leadership is and, on a data node, what
+	// the placement makes of it (D43).
+	EtcdLeader *EtcdLeaderStatus `json:"etcd_leader,omitempty"`
 	// LeaderRecord is synha's leader record (node and epoch) in the store.
 	LeaderRecord      *LeaderRecordStatus `json:"leader_record,omitempty"`
 	LeaderRecordError string              `json:"leader_record_error,omitempty"`
@@ -98,6 +101,26 @@ type EtcdMemberStatus struct {
 	Error     string `json:"error,omitempty"`
 	Leader    bool   `json:"leader,omitempty"`
 	Version   string `json:"version,omitempty"`
+}
+
+// EtcdLeaderStatus is etcd's leadership and its placement (D43).
+type EtcdLeaderStatus struct {
+	// Member is the node whose member leads, "" when no member that
+	// answered leads; Term the highest raft term among the answers.
+	Member string `json:"member,omitempty"`
+	Term   uint64 `json:"term,omitempty"`
+	// Placement is the placement's state on this node: off, not serving,
+	// placed, waiting, moved, move failed, held, paused, backing off or
+	// cannot place; empty on a witness. Why explains it, Target is the node
+	// whose member should lead. Choice is auto.etcd.place_leader (standby,
+	// serving or off) on a data node.
+	Choice     string `json:"choice,omitempty"`
+	Placement  string `json:"placement,omitempty"`
+	Why        string `json:"why,omitempty"`
+	Target     string `json:"target,omitempty"`
+	LastMove   string `json:"last_move,omitempty"`
+	LastError  string `json:"last_error,omitempty"`
+	CheckedAgo string `json:"checked_ago,omitempty"`
 }
 
 // QuorumStatus summarises the etcd endpoints.
@@ -340,6 +363,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		f.quorumKnown, f.quorum = true, q
 		as.Quorum = &QuorumStatus{Total: q.Total, Healthy: q.Healthy, HasQuorum: q.HasQuorum, Tolerates: q.Tolerates}
 		as.Etcd = a.etcdMembers(eps)
+		as.EtcdLeader = a.etcdLeaderStatus(eps, as.Etcd)
 		a.quorumWarning(q, as.Etcd)
 		switch {
 		case recErr != nil:

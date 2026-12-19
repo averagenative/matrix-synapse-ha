@@ -664,12 +664,25 @@ func (c *autoCluster) expiredEtcdLeader() {
 	at := time.Now()
 	c.issueCert(issuer, sb, at.Add(-48*time.Hour), at.Add(-time.Hour))
 	s := c.waitPlacement("ExpiredEtcdLeader", ld, time.Minute)
-	took := s.at.Sub(at)
+	// The time is the agent's: the first look of waitPlacement goes through
+	// etcdctl, which waits on the expired member's endpoint, and may already
+	// find the move done.
+	took, measured := s.at.Sub(at), "the test's first look at the leader, an upper bound"
 	logs := ld.logsSince(svcAgent, at.Add(-time.Second))
 	past := false
+	var moving, moved string
 	for _, l := range strings.Split(logs, "\n") {
-		if strings.Contains(l, "etcd leadership moved") && (strings.Contains(l, "past_expiry=true") || strings.Contains(l, `"past_expiry":true`)) {
-			past = true
+		if !strings.Contains(l, "past_expiry=true") && !strings.Contains(l, `"past_expiry":true`) {
+			continue
+		}
+		switch {
+		case strings.Contains(l, "moving etcd leadership") && moving == "":
+			moving = l
+		case strings.Contains(l, "etcd leadership moved") && moved == "":
+			moved, past = l, true
+			if mt, ok := logLineTime(l); ok {
+				took, measured = mt.Sub(at), "the agent's log"
+			}
 		}
 	}
 	if !past {
@@ -679,9 +692,9 @@ func (c *autoCluster) expiredEtcdLeader() {
 	term1 := c.raftTermOn(ld)
 	demoted := c.demotionsSince(at, c.e.dataNodes()...)
 	ok, failed := c.wl.window(at.Add(-2*time.Second), time.Now().Add(5*time.Second))
-	c.reportf("ExpiredEtcdLeader: MEASURE leadership left %s's member %v after its certificate expired (agent: %s); raft term %d to %d; "+
-		"Patroni demotions: %d%s; workload %d sends, %s", sb, took.Round(100*time.Millisecond), orNone(s.moved), term0, term1,
-		len(demoted), firstOf(demoted), ok, outage(failed))
+	c.reportf("ExpiredEtcdLeader: MEASURE leadership left %s's member %v after its certificate expired (from %s; agent: %s | %s); "+
+		"raft term %d to %d; Patroni demotions: %d%s; workload %d sends, %s", sb, took.Round(100*time.Millisecond), measured,
+		orNone(truncate(moving, 400)), orNone(truncate(moved, 300)), term0, term1, len(demoted), firstOf(demoted), ok, outage(failed))
 	if len(demoted) > 0 || c.leaderEpoch(ld) != epoch0 {
 		t.Errorf("ExpiredEtcdLeader: the expired leader cost a demotion or the epoch (%d to %d):\n%s", epoch0, c.leaderEpoch(ld),
 			strings.Join(demoted, "\n"))

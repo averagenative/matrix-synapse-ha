@@ -505,10 +505,11 @@ func (a *Agent) diskHoldStep(ctx context.Context, sv storeView) {
 		a.warn.clear(wAutoDiskHold)
 		return
 	}
-	if a.lapseHolds() {
-		// This node's lock lapsed (D36): the restart is left pending, and
-		// the lapse's rules start the container when they allow it.
-		a.log.Warn("the hold for the full data volume ends, but this node's lapsed lock keeps the Postgres container stopped",
+	if a.lapseHolds() || a.tlHoldHolds() {
+		// This node's lock lapsed (D36), or it is held for a timeline
+		// collision (D45): the restart is left pending, and that hold's
+		// rules start the container when they allow it.
+		a.log.Warn("the hold for the full data volume ends, but a lapsed lock or a timeline hold keeps the Postgres container stopped",
 			"reason", end)
 		am.mu.Lock()
 		am.diskHold, am.fenceRestartPending = nil, true

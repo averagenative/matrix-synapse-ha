@@ -155,6 +155,14 @@ type Agent struct {
 	// this node claims the leader record, so that a spent restore
 	// designation is removed seconds after the designated node leads.
 	housekeepSoon atomic.Bool
+	// nodeRec is what the housekeeping loop last put in the node record
+	// that the auto loop cannot know (its start, the hook state), for a
+	// publish outside the loop (publishNodeRecord).
+	nodeRec struct {
+		sync.Mutex
+		started time.Time
+		hook    string
+	}
 
 	// cycleMu is held while a sync cycle runs.
 	cycleMu sync.Mutex

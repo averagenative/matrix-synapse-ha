@@ -1002,6 +1002,10 @@ func (a *Agent) fenceRestart(ctx context.Context, id string) {
 		a.log.Warn("the Postgres container stays stopped: this node's lock lapsed while it was gone (D36)")
 		return
 	}
+	if a.tlHoldHolds() {
+		a.log.Warn("the Postgres container stays stopped: this node is held for a timeline collision (D45)")
+		return
+	}
 	if why := a.storeLostWhy(); why != "" {
 		a.log.Warn("the Postgres container is not started again after the kill: the coordination store is held as lost", "reason", why)
 		a.am.mu.Lock()
@@ -1033,7 +1037,7 @@ func (a *Agent) autoFenceRestartPending(ctx context.Context) {
 		a.postgresStoppedNote(ctx)
 		return
 	}
-	if a.storeLostWhy() != "" || a.lapseHolds() || a.diskHoldHolds() {
+	if a.storeLostWhy() != "" || a.lapseHolds() || a.diskHoldHolds() || a.tlHoldHolds() {
 		return
 	}
 	am.fenceMu.Lock()
@@ -1081,7 +1085,7 @@ func (a *Agent) postgresStoppedNote(ctx context.Context) {
 	if !due {
 		return
 	}
-	if held || a.storeLostWhy() != "" || a.lapseHolds() || a.diskHoldHolds() {
+	if held || a.storeLostWhy() != "" || a.lapseHolds() || a.diskHoldHolds() || a.tlHoldHolds() {
 		a.warn.clear(wPostgresStopped)
 		return
 	}

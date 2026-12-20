@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/averagenative/matrix-synapse-ha/internal/auto"
 	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
 	"github.com/averagenative/matrix-synapse-ha/internal/serve"
@@ -235,6 +236,10 @@ func (a *Agent) autoPromote(ctx context.Context, req PromoteRequest) (PromoteRes
 	if why := a.storeLostWhy(); why != "" {
 		return res, refuse("the coordination store is held as lost (%s); restore the cluster first (runbook \"Restore after losing etcd entirely\")", why)
 	}
+	if h, _ := a.tlHoldNow(); h != nil {
+		// D45: as D36 (iv), the hold ends here or with `synha rejoin`.
+		return a.tlPromoteHeld(ctx, req, res, *h)
+	}
 	if ls := a.lapseStatus(); ls != nil {
 		// D36: the hold of a node whose lock lapsed ends here only.
 		if !req.Confirm && !req.ConfirmOldLeaderDown {
@@ -325,7 +330,12 @@ func (a *Agent) autoPromote(ctx context.Context, req PromoteRequest) (PromoteRes
 }
 
 // autoRejoin asks Patroni to rebuild this replica from the leader (POST
-// /reinitialize), for a replica that cannot catch up by itself.
+// /reinitialize), for a replica that cannot catch up by itself. On a node
+// held for a timeline collision (D45) it starts the stopped Postgres
+// container first, the hold in the node record (the pre_promote hook refuses
+// a promotion while it is there), and asks at once. The rejoin completes,
+// ending Led and the hold, when this node streams from the leader on the
+// leader's timeline (rejoinDone): here, or on a later tick.
 func (a *Agent) autoRejoin(ctx context.Context, req RejoinRequest) (RejoinResult, error) {
 	self := a.cfg.NodeID
 	res := RejoinResult{Method: "patroni reinitialize"}
@@ -361,25 +371,48 @@ func (a *Agent) autoRejoin(ctx context.Context, req RejoinRequest) (RejoinResult
 	if sv.recFound && sv.recErr == nil {
 		res.Epoch = sv.rec.Epoch
 	}
+	hold, _ := a.tlHoldNow()
 	if !req.Confirm {
-		return res, &ConfirmationRequiredError{Operation: "rejoin", Field: "confirm", Prompt: fmt.Sprintf(
-			"Patroni deletes this node's database and copies it again from %s; changes here that %s does not have are lost. Continue?",
-			res.Leader, res.Leader)}
+		prompt := fmt.Sprintf("Patroni deletes this node's database and copies it again from %s; changes here that %s does not have are lost. Continue?",
+			res.Leader, res.Leader)
+		if hold != nil {
+			prompt = fmt.Sprintf("This node is held for a timeline collision (D45): it led on timeline %d, and %s led on timeline %d after "+
+				"it. Its Postgres container is started, and Patroni deletes this node's database at once and copies it again from %s; "+
+				"the writes only this node had are lost. Continue?", hold.Timeline, hold.Leader, hold.Timeline, res.Leader)
+		}
+		return res, &ConfirmationRequiredError{Operation: "rejoin", Field: "confirm", Prompt: prompt}
 	}
-	a.log.Warn("asking Patroni to rebuild this replica from the leader", "op", "rejoin", "leader", res.Leader)
-	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	err = pc.Reinitialize(rctx, false)
-	cancel()
+	// From here until it completes, the rejoin keeps a held container
+	// running and the detection quiet (auto_tlhold.go).
+	a.autoNote(func(s *autoStateDisk) { s.Rejoining = a.now().UTC() })
+	undo := func() { a.autoNote(func(s *autoStateDisk) { s.Rejoining, s.RejoinReinit = time.Time{}, time.Time{} }) }
+	if hold != nil {
+		if err := a.publishNodeRecord(ctx); err != nil {
+			undo()
+			return res, refuse("could not publish the hold in this node's record (%v), which the pre_promote hook relies on while the "+
+				"container runs; nothing was started", err)
+		}
+		if err := a.tlRejoinStart(ctx, pc); err != nil {
+			undo()
+			return res, err
+		}
+	}
+	a.log.Warn("asking Patroni to rebuild this replica from the leader", "op", "rejoin", "leader", res.Leader, "held", hold != nil)
+	reinitAt, err := a.reinitialize(ctx, pc, hold != nil)
 	if err != nil {
+		undo()
 		return res, fmt.Errorf("the rebuild did not start: %w", err)
 	}
+	a.autoNote(func(s *autoStateDisk) { s.RejoinReinit = reinitAt })
 	held = false
 	a.release()
 	deadline := time.Now().Add(autoRejoinWait)
 	for {
 		cl, cerr := a.autoRefreshCluster(ctx, pc, true)
-		if m, ok := findMember(cl, self); cerr == nil && ok && isReplicaRole(m.Role) && m.State == "streaming" {
+		st, perr := a.postgres().Status(ctx)
+		if rejoinDone(self, cl, cerr, st, perr, reinitAt) {
 			res.Streaming = true
+			a.tlRejoined(ctx, cl.Leader)
 			return res, nil
 		}
 		if time.Now().After(deadline) {
@@ -393,4 +426,106 @@ func (a *Agent) autoRejoin(ctx context.Context, req RejoinRequest) (RejoinResult
 		case <-time.After(5 * autoOpPoll):
 		}
 	}
+}
+
+// tlRejoinStart starts the Postgres container a timeline hold keeps stopped,
+// for a rejoin, and waits for Patroni to answer.
+func (a *Agent) tlRejoinStart(ctx context.Context, pc PatroniClient) error {
+	sctx, cancel := context.WithTimeout(ctx, tlRejoinStartWait)
+	defer cancel()
+	ct, err := a.eng.Find(sctx, a.postgresRef)
+	if err != nil {
+		return fmt.Errorf("find the Postgres container: %w", err)
+	}
+	if !ct.Running {
+		if err := a.eng.Start(sctx, ct.ID); err != nil {
+			return fmt.Errorf("start the Postgres container: %w", err)
+		}
+		a.log.Warn("started the Postgres container of this node, held for a timeline collision (D45), for the rejoin")
+	}
+	for {
+		if v := a.askPatroni(sctx, pc); v.asked && v.err == nil {
+			return nil
+		}
+		select {
+		case <-sctx.Done():
+			return fmt.Errorf("Patroni did not answer within %s after the Postgres container started", tlRejoinStartWait)
+		case <-time.After(5 * autoOpPoll):
+		}
+	}
+}
+
+// reinitialize asks Patroni to reinitialize; retry: until it accepts or
+// tlRejoinStartWait passes (a Patroni that just started may refuse while it
+// starts Postgres), else one try. It returns when the accepted request was
+// sent: the rebuilt database's postmaster starts after it.
+func (a *Agent) reinitialize(ctx context.Context, pc PatroniClient, retry bool) (time.Time, error) {
+	deadline := time.Now().Add(tlRejoinStartWait)
+	for {
+		at := a.now().UTC()
+		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err := pc.Reinitialize(rctx, false)
+		cancel()
+		if err == nil {
+			return at, nil
+		}
+		if !retry || time.Now().After(deadline) {
+			return time.Time{}, err
+		}
+		a.log.Info("Patroni does not accept the reinitialization yet; asking again", "error", err)
+		select {
+		case <-ctx.Done():
+			return time.Time{}, ctx.Err()
+		case <-time.After(5 * autoOpPoll):
+		}
+	}
+}
+
+// tlPromoteHeld ends a timeline hold (D45) on the operator's word: this node
+// leads with its own database, and what the node it collided with accepted
+// is lost. Only while no other member holds the lock: while one does,
+// `synha rejoin` is the way.
+func (a *Agent) tlPromoteHeld(ctx context.Context, req PromoteRequest, res PromoteResult, h auto.TimelineHold) (PromoteResult, error) {
+	self := a.cfg.NodeID
+	_, ec, err := a.autoClients()
+	if err != nil {
+		return res, refuse("the cluster material is not usable: %v", err)
+	}
+	sv := a.readStore(ctx, ec)
+	switch {
+	case !sv.ok():
+		return res, refuse("the store cannot be read (%v); nothing was changed", sv.err)
+	case sv.lockFound && sv.lockHolder != self:
+		return res, refuse("this node is held for a timeline collision (D45), and %s holds the leader lock: run `synha rejoin` here "+
+			"to copy its database. `synha promote --yes` ends the hold only while no member holds the lock (%s lost)",
+			sv.lockHolder, h.Leader)
+	}
+	if !req.Confirm && !req.ConfirmOldLeaderDown {
+		return res, &ConfirmationRequiredError{Operation: "promote", Field: "confirm", Prompt: fmt.Sprintf(
+			"This node is held for a timeline collision (D45): it led on timeline %[1]d, and %[2]s led on timeline %[1]d after it "+
+				"(epoch %[3]d). Letting this node lead keeps its own database and loses every write %[2]s accepted since it took over, "+
+				"at epoch %[3]d and after. Its Postgres container starts, and Patroni takes the lock if no other member does. End the "+
+				"hold and let %[4]s lead?", h.Timeline, h.Leader, h.Epoch, self)}
+	}
+	a.autoNote(func(s *autoStateDisk) { s.TimelineHold, s.Rejoining, s.RejoinReinit = nil, time.Time{}, time.Time{} })
+	a.log.Error("THE TIMELINE HOLD ENDS ON THE OPERATOR'S WORD (`synha promote --yes`): this node may lead with its own database; "+
+		"what the other node accepted since it took over is lost", "timeline", h.Timeline, "other", h.Leader, "epoch", h.Epoch)
+	a.housekeepSoon.Store(true)
+	if err := a.publishNodeRecord(ctx); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("the node record still shows the hold (%v), and the pre_promote hook refuses "+
+			"a promotion until the housekeeping loop publishes it, within 15 s", err))
+	}
+	sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if ct, err := a.eng.Find(sctx, a.postgresRef); err != nil {
+		res.Warnings = append(res.Warnings, "the Postgres container was not found to start it: "+err.Error())
+	} else if !ct.Running {
+		if err := a.eng.Start(sctx, ct.ID); err != nil {
+			res.Warnings = append(res.Warnings, "the Postgres container did not start: "+err.Error())
+		}
+	}
+	res.Message = fmt.Sprintf("ended the timeline hold of %s (accepted: losing what %s accepted at epoch %d and after); its Postgres "+
+		"container is started, and Patroni takes the lock if no other member does; run `synha promote --yes` again if this node "+
+		"stays a replica", self, h.Leader, h.Epoch)
+	return res, nil
 }

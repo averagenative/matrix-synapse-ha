@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
 )
 
 // D36: a node whose tenure lapsed while it was gone (auto_lapse.go).
@@ -140,8 +142,24 @@ func TestAutoLapseStaleNodeHandsTheLockBack(t *testing.T) {
 	if lapseOf(a) == nil {
 		t.Fatal("the lapse was resolved before a streamed on the newer timeline")
 	}
-	// Rewound, it streams on b's timeline: the lapse is resolved.
+	// Patroni reports it streaming on b's timeline, but its own walreceiver
+	// has heard nothing for 80 s (Patroni's "streaming" is the flag): the
+	// lapse holds (D45).
+	aw.pat("a").set(func(p *fakePatroni) {
+		p.walrcv = func(st postgres.Status) postgres.Status {
+			st.Streaming = false
+			st.WalReceiver.LastMsg = aw.clock.now().Add(-80 * time.Second)
+			st.WalReceiver.LastMsgAge = 80 * time.Second
+			return st
+		}
+	})
 	aw.follow("a", 3)
+	aw.ticks(t, a, 3, time.Second)
+	if lapseOf(a) == nil {
+		t.Fatal("the lapse was resolved on Patroni's word while a's own walreceiver heard nothing from b")
+	}
+	// Rewound, it streams on b's timeline: the lapse is resolved.
+	aw.pat("a").set(func(p *fakePatroni) { p.walrcv = nil })
 	aw.ticks(t, a, 2, time.Second)
 	if r := a.agent().Status(ctx); r.Auto.Lapse != nil {
 		t.Fatalf("lapse not resolved: %+v", r.Auto.Lapse)
@@ -714,7 +732,24 @@ func TestLapseResolution(t *testing.T) {
 	l := lapseState{noticed: t0, fresh: t0, lease: 0x10, seen: 4, timeline: 3}
 	mine := storeView{at: at, lockFound: true, lockHolder: "a", lockLease: 0x10, recFound: true, rec: leaderRecord{Node: "a", Epoch: 4}}
 	other := storeView{at: at, lockFound: true, lockHolder: "b", lockLease: 0x20, recFound: true, rec: leaderRecord{Node: "b", Epoch: 5}}
-	streams := lapseFollow{at: at, asked: true, streaming: true, leader: "b", timeline: 4}
+	streams := lapseFollow{at: at, asked: true, streaming: true, leader: "b", timeline: 4,
+		pgAt: at, pgAsked: true, pgStreaming: true, receivedTLI: 4, lastMsg: at.Add(300 * time.Millisecond)}
+	// Patroni's "streaming" is the walreceiver's flag: this node's own
+	// Postgres must confirm it (D45).
+	pgUnasked := streams
+	pgUnasked.pgAsked = false
+	pgStale := streams
+	pgStale.pgStreaming = false
+	pgOldTL := streams
+	pgOldTL.receivedTLI = 3
+	pgOldMsg := streams
+	pgOldMsg.lastMsg = at.Add(-time.Millisecond)
+	pgNoMsg := streams
+	pgNoMsg.lastMsg = time.Time{}
+	pgAskedBefore := streams
+	pgAskedBefore.pgAt = t0
+	pgUnknownTL := streams
+	pgUnknownTL.receivedTLI = 0
 	withStale := l
 	withStale.stale = "b has served at epoch 5"
 	unknownTL := l
@@ -760,6 +795,13 @@ func TestLapseResolution(t *testing.T) {
 		{"(ii) not asked", l, other, lapseFollow{}, ""},
 		{"(ii) timeline unknown, holder claimed", unknownTL, other, streams, "not known"},
 		{"(ii) timeline unknown, holder did not claim", unknownTL, otherNoClaim, streams, ""},
+		{"(ii) own Postgres not asked", l, other, pgUnasked, ""},
+		{"(ii) own walreceiver not streaming", l, other, pgStale, ""},
+		{"(ii) own walreceiver on the old timeline", l, other, pgOldTL, ""},
+		{"(ii) no message since the read began", l, other, pgOldMsg, ""},
+		{"(ii) no message at all", l, other, pgNoMsg, ""},
+		{"(ii) own Postgres asked before the read", l, other, pgAskedBefore, ""},
+		{"(ii) timeline unknown, walreceiver on none", unknownTL, other, pgUnknownTL, ""},
 		{"key of another node, record seen", l, otherNoClaim, lapseFollow{}, ""},
 	} {
 		got := lapseResolution("a", c.l, c.sv, c.fw)

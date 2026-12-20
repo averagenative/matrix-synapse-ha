@@ -931,7 +931,7 @@ func (a *Agent) replicaLag(ctx context.Context, peer api.NodeState) (lag int64, 
 	case !pst.InRecovery:
 		return -1, "Postgres here is a primary, not a replica"
 	case !pst.Streaming:
-		return -1, "Postgres here is a replica that is not streaming from the leader"
+		return -1, "Postgres here is a replica that is not streaming from the leader" + prefixedWith(": ", pst.StreamingNote())
 	}
 	theirs, err := postgres.ParseLSN(peer.WALPosition)
 	if peer.WALPosition == "" || err != nil {

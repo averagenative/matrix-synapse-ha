@@ -52,7 +52,12 @@ package agent
 //	      history. With that timeline unknown, the lock holder must also be
 //	      the record's holder. This node's own promotion is never proof: an
 //	      un-rewound database that Patroni promotes is on a higher timeline
-//	      too;
+//	      too. Patroni's "streaming" is the walreceiver's status flag, which
+//	      a walreceiver that never connected or hangs keeps (D45), so this
+//	      node's own Postgres, asked after the read too, must also show its
+//	      walreceiver streaming (postgres.Status.Streaming), on a timeline
+//	      above that one (above 0 when it is unknown), with a message from
+//	      the primary received after the read began;
 //	(iii) the key naming this node and the record at an epoch this node had
 //	      seen: nobody served since, and while the key is this node's nobody
 //	      else can claim; Patroni keeps this node's own tail too. A key naming
@@ -405,6 +410,23 @@ type lapseFollow struct {
 	streaming bool
 	leader    string
 	timeline  int64
+	// pgAt is when this node's own Postgres was asked, pgAsked whether it
+	// answered; pgStreaming its walreceiver streams (Status.Streaming),
+	// receivedTLI is the walreceiver's timeline, and lastMsg when it last
+	// received a message from the primary.
+	pgAt        time.Time
+	pgAsked     bool
+	pgStreaming bool
+	receivedTLI int64
+	lastMsg     time.Time
+}
+
+// ownFollows reports whether this node's own Postgres, asked after the read,
+// confirms Patroni's view: its walreceiver streams on a timeline above
+// above, and received a message once the read had begun (D36 (ii)).
+func (fw lapseFollow) ownFollows(sv storeView, above int64) bool {
+	return fw.pgAsked && !fw.pgAt.Before(sv.at) && fw.pgStreaming && fw.receivedTLI > above && !fw.lastMsg.IsZero() &&
+		!fw.lastMsg.Before(sv.at)
 }
 
 // lapseResolution says why what one read, and Patroni's cluster view asked
@@ -420,7 +442,8 @@ func lapseResolution(self string, l lapseState, sv storeView, fw lapseFollow) st
 	// this node had as leader unknown, the lock holder must also be the
 	// record's holder (it claimed, so it is the history that counts).
 	follows := other && fw.asked && !fw.at.Before(sv.at) && fw.streaming && fw.leader == sv.lockHolder && fw.timeline > 0 &&
-		((l.timeline > 0 && fw.timeline > l.timeline) || (l.timeline == 0 && recOK && sv.rec.Node == sv.lockHolder))
+		((l.timeline > 0 && fw.timeline > l.timeline) || (l.timeline == 0 && recOK && sv.rec.Node == sv.lockHolder)) &&
+		fw.ownFollows(sv, l.timeline)
 	// Once another node is known to have served since this node's tenure,
 	// only (ii) or the operator ends the lapse. (iii) could not fire then
 	// anyway, since epochs do not go down; (i) is excluded here too.
@@ -467,6 +490,12 @@ func (a *Agent) lapseResolve(ctx context.Context, pc PatroniClient, sv storeView
 		m, ok := findMember(cl, self)
 		fw = lapseFollow{at: at, asked: err == nil, streaming: ok && isReplicaRole(m.Role) && m.State == "streaming", leader: cl.Leader,
 			timeline: m.Timeline}
+		if fw.asked && fw.streaming {
+			fw.pgAt = a.now()
+			st, perr := a.postgres().Status(ctx)
+			fw.pgAsked = perr == nil && st.Running && st.InRecovery
+			fw.pgStreaming, fw.receivedTLI, fw.lastMsg = st.Streaming, int64(st.WalReceiver.ReceivedTLI), st.WalReceiver.LastMsg
+		}
 	}
 	if why := lapseResolution(self, cur, sv, fw); why != "" {
 		a.lapseEnd(why)

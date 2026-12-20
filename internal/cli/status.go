@@ -175,6 +175,9 @@ func postgresLine(p agent.PostgresStatus) string {
 		if p.Streaming {
 			st = "streaming"
 		}
+		if p.StreamingNote != "" {
+			st += " (" + p.StreamingNote + ")"
+		}
 		return fmt.Sprintf("replica, %s, replayed %s%s", st, p.ReplayLSN, prefixed(", last transaction ", p.ReplayAge)+agoSuffix(p.ReplayAge))
 	}
 	if d := p.Disk; d != nil && d.WriteError != "" {

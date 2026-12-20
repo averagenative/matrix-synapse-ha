@@ -115,7 +115,19 @@ type autoStateDisk struct {
 	// DiskGaveUp is a handover for a full data volume that the other node
 	// took (D37): status names it until a test write works again here.
 	DiskGaveUp *diskGaveUpDisk `json:"disk_gave_up,omitempty"`
-	UpdatedAt  time.Time       `json:"updated_at"`
+	// Led is the timeline this node last led on (D45, auto_tlhold.go),
+	// kept until a `synha rejoin` completes; TimelineCounterRev the highest
+	// revision of the timeline reservation the agent has looked at.
+	Led                *auto.TimelineLed `json:"led,omitempty"`
+	TimelineCounterRev int64             `json:"timeline_counter_revision,omitempty"`
+	// TimelineHold keeps the Postgres container stopped after Patroni made
+	// this node a replica on the very timeline it led on (D45); Rejoining
+	// is when a `synha rejoin` began, and RejoinReinit when Patroni
+	// accepted its reinitialization, until it completes.
+	TimelineHold *auto.TimelineHold `json:"timeline_hold,omitempty"`
+	Rejoining    time.Time          `json:"rejoining,omitzero"`
+	RejoinReinit time.Time          `json:"rejoin_reinitialized,omitzero"`
+	UpdatedAt    time.Time          `json:"updated_at"`
 }
 
 func loadAutoState(path, nodeID string) (autoStateDisk, error) {
@@ -239,6 +251,9 @@ type autoMode struct {
 	place *placer
 	// handingOver is set while a handover (D6, D37) runs.
 	handingOver atomic.Bool
+	// tlWatch is the timeline backstop's run of observations (D45,
+	// auto_tlhold.go).
+	tlWatch tlWatch
 }
 
 type handoverState struct {

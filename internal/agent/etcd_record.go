@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"slices"
 	"strconv"
@@ -46,6 +47,51 @@ type NodeRecord struct {
 	// TimelineHook is auto.TimelineHookState of the node's Patroni container
 	// (data nodes; "" on a witness or when the container was not found).
 	TimelineHook string `json:"timeline_hook,omitempty"`
+	// Led is the timeline the node last led on, and TimelineHold its hold
+	// for a timeline collision (D45, auto_tlhold.go). The node's pre_promote
+	// hook (synha_timeline.py) refuses a promotion while timeline_hold is
+	// set.
+	Led          *auto.TimelineLed  `json:"led,omitempty"`
+	TimelineHold *auto.TimelineHold `json:"timeline_hold,omitempty"`
+}
+
+// nodeRecord is the record this node publishes now.
+func (a *Agent) nodeRecord(started time.Time, hook string) NodeRecord {
+	cfg := a.cfg
+	rec := NodeRecord{Node: cfg.NodeID, Mode: cfg.Mode, Version: version.Version, Commit: version.Commit, Started: started, Updated: time.Now().UTC()}
+	if a.am != nil && !a.am.witness {
+		rec.TimelineHook = hook
+		rec.Led, rec.TimelineHold = a.tlPublished()
+	}
+	return rec
+}
+
+// publishNodeRecord puts this node's record through the auto loop's store
+// client, at once: a hold must be in the record before anything starts the
+// Postgres container (auto_tlhold.go). Until the housekeeping loop ran once,
+// the record carries this process's start time and no hook state; the
+// loop's next round sets them.
+func (a *Agent) publishNodeRecord(ctx context.Context) error {
+	a.am.mu.Lock()
+	ec := a.am.etcd
+	a.am.mu.Unlock()
+	if ec == nil {
+		return errors.New("the cluster material is not loaded")
+	}
+	// Held across the build and the put, here and in housekeepOnce: the
+	// puts land in the order the records were built, so an older build
+	// never overwrites a hold.
+	a.nodeRec.Lock()
+	defer a.nodeRec.Unlock()
+	started, hook := a.nodeRec.started, a.nodeRec.hook
+	if started.IsZero() {
+		started = a.am.procStart.UTC()
+	}
+	b, _ := json.Marshal(a.nodeRecord(started, hook))
+	pctx, cancel := context.WithTimeout(ctx, a.storeBudget())
+	defer cancel()
+	_, err := ec.PutIf(pctx, NodeRecordPrefix(a.cfg.Auto.Cluster)+a.cfg.NodeID, b)
+	return err
 }
 
 const (
@@ -107,14 +153,13 @@ func (a *Agent) housekeepOnce(ctx context.Context, started time.Time, hook strin
 	defer cancel()
 	cl := etcdgw.New(cfg.EtcdEndpoints(), rt.TLS, housekeepingTimeout/2)
 
-	rec := NodeRecord{Node: cfg.NodeID, Mode: cfg.Mode, Version: version.Version, Commit: version.Commit, Started: started, Updated: time.Now().UTC()}
-	if !a.am.witness {
-		rec.TimelineHook = hook
-	}
-	b, _ := json.Marshal(rec)
+	a.nodeRec.Lock()
+	a.nodeRec.started, a.nodeRec.hook = started, hook
+	b, _ := json.Marshal(a.nodeRecord(started, hook))
 	if err := cl.Put(cctx, NodeRecordPrefix(cfg.Auto.Cluster)+cfg.NodeID, b); err != nil {
 		a.log.Debug("could not publish the node record", "error", err)
 	}
+	a.nodeRec.Unlock()
 	if !a.am.witness {
 		a.raiseTimelineReservation(cctx, cl)
 	}

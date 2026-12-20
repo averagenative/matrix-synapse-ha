@@ -233,6 +233,7 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 			if p := aw.pat(id); p != nil {
 				p.set(func(p *fakePatroni) {
 					p.hang, p.err = false, nil
+					p.pgStarted = aw.clock.now()
 					switch {
 					case cut:
 						p.holds, p.role, p.state = false, "replica", "stopped"
@@ -344,7 +345,7 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 		Leadership:  n.lead,
 		Engine:      n.eng,
 		Gate:        n.gate,
-		Postgres:    &strictPG{fakePG: n.pg, t: aw.t},
+		Postgres:    &strictPG{fakePG: n.pg, t: aw.t, aw: aw},
 		Traffic:     n.traffic,
 		NewPeer:     aw.newPeer(n.id),
 		NewSyncer:   func(PeerInfo) (Syncer, error) { return n.sync, nil },
@@ -395,10 +396,25 @@ func (aw *autoWorld) makeReplica(id string) {
 	aw.node(id).pg.set(func(p *fakePG) { p.primary = false })
 }
 
-// makeLeader gives id the lock and makes its database the primary.
+// makeLeader gives id the lock and makes its database the primary. A
+// promotion of a node that is not the primary already takes a timeline above
+// every one the world's members report, as Postgres does.
 func (aw *autoWorld) makeLeader(id string) {
+	var top int64 = 1
+	for _, m := range []string{"a", "b"} {
+		if q := aw.pat(m); q != nil {
+			q.mu.Lock()
+			top = max(top, q.timeline)
+			q.mu.Unlock()
+		}
+	}
 	aw.node(id).pg.set(func(p *fakePG) { p.primary, p.running = true, true })
-	aw.pat(id).set(func(p *fakePatroni) { p.holds, p.role, p.state = true, "primary", "running" })
+	aw.pat(id).set(func(p *fakePatroni) {
+		if !p.holds || (p.role != "primary" && p.role != "master") {
+			p.timeline = top + 1
+		}
+		p.holds, p.role, p.state = true, "primary", "running"
+	})
 }
 
 // lockHolder is the member whose Patroni holds the lock, as the store has it.
@@ -460,7 +476,40 @@ func (aw *autoWorld) ticks(t *testing.T, n *node, k int, step time.Duration) {
 // change. Any changing call fails the test.
 type strictPG struct {
 	*fakePG
-	t *testing.T
+	t  *testing.T
+	aw *autoWorld
+}
+
+// Status is the fake's, with a replica's walreceiver as its node's Patroni
+// shows it: streaming on Patroni's timeline with a message just received
+// while Patroni reports the member streaming, none otherwise; walrcv, when
+// set on the node's Patroni, changes it.
+func (p *strictPG) Status(ctx context.Context) (postgres.Status, error) {
+	st, err := p.fakePG.Status(ctx)
+	if err != nil || !st.Running {
+		return st, err
+	}
+	if !st.InRecovery {
+		st.WALTimeline = st.Timeline
+		return st, nil
+	}
+	st.Streaming, st.WalReceiver, st.ReceiverTimeout = false, postgres.WalReceiver{LastMsgAge: -1}, time.Minute
+	var walrcv func(postgres.Status) postgres.Status
+	if q := p.aw.pat(p.id); q != nil {
+		q.mu.Lock()
+		if q.role != "primary" && q.role != "master" && q.state == "streaming" {
+			now := p.aw.clock.now()
+			st.Streaming = true
+			st.WalReceiver = postgres.WalReceiver{PID: 100, Status: "streaming", ReceivedTLI: int(max(q.timeline, 1)), LastMsg: now}
+		}
+		walrcv = q.walrcv
+		st.StartTime = q.pgStarted
+		q.mu.Unlock()
+	}
+	if walrcv != nil {
+		st = walrcv(st)
+	}
+	return st, nil
 }
 
 var errForbidden = errors.New("auto mode must not change Postgres")
@@ -568,6 +617,12 @@ type fakePatroni struct {
 	lag int64
 	// timeline is the timeline it reports (0: 1).
 	timeline int64
+	// walrcv, when set, changes what the node's Postgres status says of
+	// its walreceiver (strictPG.Status).
+	walrcv func(postgres.Status) postgres.Status
+	// pgStarted is when the node's postmaster last started: a start of
+	// the container, or a reinitialization.
+	pgStarted time.Time
 	// absent leaves the member out of every cluster view.
 	absent     bool
 	clusterErr error
@@ -676,6 +731,7 @@ func (p *fakePatroni) Reinitialize(ctx context.Context, force bool) error {
 	p.mu.Lock()
 	p.reinits++
 	hook := p.onReinit
+	p.pgStarted = p.aw.clock.now()
 	p.mu.Unlock()
 	p.aw.record(p.node, "patroni.reinitialize")
 	if hook != nil {

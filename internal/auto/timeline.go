@@ -84,6 +84,44 @@ func TimelineHookState(ct engine.Container) string {
 	return TimelineHookOn
 }
 
+// TimelineLed is the timeline a data node last led on, as its agent records
+// it and its node record publishes it (D45): from its Patroni reporting the
+// node the lock-holding leader on it, or from the reservation naming the node
+// (its pre_promote hook reserved it), whichever came first. A completed
+// `synha rejoin` clears it.
+type TimelineLed struct {
+	Timeline int64 `json:"timeline"`
+	// Epoch is the highest leader-record epoch the agent knew when it
+	// recorded the timeline, raised by the records this node claimed while
+	// it led on it: a record above it was claimed after this node led.
+	Epoch uint64    `json:"epoch"`
+	At    time.Time `json:"at"`
+	// From is TimelineLedPatroni or TimelineLedReservation.
+	From string `json:"from"`
+}
+
+// Sources of a TimelineLed.
+const (
+	TimelineLedPatroni     = "patroni"
+	TimelineLedReservation = "reservation"
+)
+
+// TimelineHold is a data node's Postgres held stopped because the node led
+// on Timeline and Patroni then made it a replica of Leader on the same
+// number (D45): Patroni does not rewind between equal timelines, so the
+// node's database has writes the leader never had. Its node record publishes
+// it, and the node's pre_promote hook refuses a promotion while it does.
+type TimelineHold struct {
+	Timeline int64  `json:"timeline"`
+	Leader   string `json:"leader"`
+	// Epoch is the leader record's epoch the detection saw (Leader's).
+	Epoch uint64    `json:"epoch"`
+	Since time.Time `json:"since"`
+	// Rejoin is when a `synha rejoin` started the container to copy the
+	// leader's database; zero before.
+	Rejoin time.Time `json:"rejoin,omitzero"`
+}
+
 // Levels of a TimelineAssessment.
 const (
 	TimelineOK      = "ok"
@@ -108,6 +146,14 @@ type TimelineFacts struct {
 	LeaderTL int64  // its timeline, 0 when not known
 	// Hooks maps each data node to TimelineHookState, or "" when not known.
 	Hooks map[string]string
+	// LeaderExactTL is the leader's timeline from its own Postgres (the
+	// current WAL file's), when the assessment runs on the leader; 0
+	// elsewhere, where LeaderTL (Patroni's view) counts.
+	LeaderExactTL int64
+	// Led and Holds are the data nodes' published TimelineLed and
+	// TimelineHold; a node without one is absent.
+	Led   map[string]TimelineLed
+	Holds map[string]TimelineHold
 }
 
 // AssessTimeline says what status and `auto check` show about timeline
@@ -117,7 +163,11 @@ type TimelineFacts struct {
 // counter (its promotion reserved nothing), when the counter is unreadable,
 // or when a data node does not run the hook; a note when numbers above the
 // leader's are reserved (a promotion that did not complete burns its number).
-// TimelineProblem is for what is known to be a collision.
+// TimelineProblem is for what is known to be a collision: a node held for
+// one (TimelineHold), or another node that led on the very timeline the
+// leader runs on (its TimelineLed); without a published TimelineLed (an
+// older agent), the leader on a number another node's promotion reserved
+// stays a warning.
 func AssessTimeline(f TimelineFacts) TimelineAssessment {
 	worst := TimelineAssessment{Level: TimelineOK}
 	var parts []string
@@ -143,24 +193,53 @@ func AssessTimeline(f TimelineFacts) TimelineAssessment {
 			rec, recOK = r, true
 		}
 	}
+	leaderTL := f.LeaderTL
+	if f.LeaderExactTL > 0 {
+		leaderTL = f.LeaderExactTL
+	}
+	collided := map[string]bool{}
+	for _, n := range sortedKeys(f.Holds) {
+		h := f.Holds[n]
+		msg := fmt.Sprintf("%s is held (D45): it led on timeline %d, and Patroni then made it a replica of %s, which runs on "+
+			"timeline %d too; Patroni does not rewind between equal timelines, so its database has writes %s never had. Its "+
+			"Postgres is stopped until `synha rejoin` runs on it", n, h.Timeline, h.Leader, h.Timeline, h.Leader)
+		if !h.Rejoin.IsZero() {
+			msg = fmt.Sprintf("%s is held (D45) for leading on timeline %d, the number %s took too; a `synha rejoin` started "+
+				"at %s copies %s's database", n, h.Timeline, h.Leader, h.Rejoin.UTC().Format(time.RFC3339), h.Leader)
+		}
+		raise(TimelineProblem, "%s", msg)
+		collided[n] = true
+	}
+	for _, n := range sortedKeys(f.Led) {
+		l := f.Led[n]
+		if n == f.Leader || f.Leader == "" || collided[n] || leaderTL < 1 || l.Timeline != leaderTL {
+			continue
+		}
+		raise(TimelineProblem, "%s led on timeline %d, the timeline the leader %s runs on: both promotions took the same "+
+			"number, so %s's database has writes %s never had, and Patroni does not rewind between equal timelines. Run "+
+			"`synha rejoin` on %s; the writes only it had are lost", n, l.Timeline, f.Leader, n, f.Leader, n)
+		collided[n] = true
+	}
 	if recOK {
 		parts = append(parts, "reserved up to "+describeTimelineRecord(rec))
 		switch {
-		case f.Leader == "" || f.LeaderTL < 1:
-		case f.LeaderTL > rec.Timeline:
+		case f.Leader == "" || leaderTL < 1:
+		case leaderTL > rec.Timeline:
 			raise(TimelineWarn, "the leader %s runs on timeline %d, above the reserved %d: its promotion reserved no number "+
 				"(a node without the hook, or the reservation was lost with etcd's data); the agents raise the reservation",
-				f.Leader, f.LeaderTL, rec.Timeline)
-		case f.LeaderTL == rec.Timeline && rec.Node != "" && rec.Node != f.Leader:
+				f.Leader, leaderTL, rec.Timeline)
+		case leaderTL == rec.Timeline && rec.Node != "" && rec.Node != f.Leader && collided[rec.Node]:
+			// Reported as a problem.
+		case leaderTL == rec.Timeline && rec.Node != "" && rec.Node != f.Leader:
 			// The leader's own promotion reserved nothing (it runs without the
 			// hook). Whether rec.Node promoted too, or its promotion was
 			// cancelled after the reservation, is not known here: a warning.
 			raise(TimelineWarn, "the leader %s runs on timeline %d, which %s's promotion reserved: %s's own promotion "+
 				"reserved no number. If %s promoted too, the two diverge on the same timeline: when %s comes back as a "+
 				"replica, run `synha rejoin` on it", f.Leader, rec.Timeline, rec.Node, f.Leader, rec.Node, rec.Node)
-		case f.LeaderTL < rec.Timeline:
+		case leaderTL < rec.Timeline:
 			raise(TimelineNote, "the leader %s runs on timeline %d; numbers up to %d are taken (a promotion that did not "+
-				"complete keeps its number)", f.Leader, f.LeaderTL, rec.Timeline)
+				"complete keeps its number)", f.Leader, leaderTL, rec.Timeline)
 		default:
 			parts = append(parts, fmt.Sprintf("the leader %s runs on it", f.Leader))
 		}
@@ -229,7 +308,7 @@ func levelRank(l string) int {
 	return 0
 }
 
-func sortedKeys(m map[string]string) []string {
+func sortedKeys[V any](m map[string]V) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
 		out = append(out, k)

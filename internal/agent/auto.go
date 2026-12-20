@@ -45,6 +45,7 @@ import (
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/api"
+	"github.com/averagenative/matrix-synapse-ha/internal/auto"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
 	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
@@ -441,6 +442,9 @@ func (a *Agent) autoTick(ctx context.Context) error {
 	a.diskHoldStep(ctx, sv)
 	a.diskBackstop(ctx, v)
 	tr.step("data volume hold")
+	// A timeline collision the reservation did not prevent (D45).
+	a.tlHoldTick(ctx, pc, v, sv)
+	tr.step("timeline hold")
 	if why := a.storeLostWhy(); why != "" {
 		// The store is not the one this node confirmed (auto_store.go).
 		return a.autoStoreLost(ctx, why)
@@ -550,6 +554,7 @@ func (a *Agent) autoPoll(ctx context.Context, pc PatroniClient, ec EtcdClient) (
 		a.warn.clear(wAutoStoreOther)
 	}
 	a.am.mu.Lock()
+	sv.seenBefore = a.am.disk.Seen
 	a.am.store = sv
 	a.am.mu.Unlock()
 	if sv.err == nil && sv.recFound && sv.recErr == nil {
@@ -689,6 +694,15 @@ type storeView struct {
 	ttlKnown bool
 	ttl      time.Duration
 	ttlErr   error
+	// The timeline reservation (auto.TimelineKey, D45), read in the same
+	// transaction: a revision this node has not seen that names it is its
+	// own hook's reservation (auto_tlhold.go).
+	counterFound bool
+	counterVal   []byte
+	counterRev   int64
+	// seenBefore is the highest leader-record epoch this node knew before
+	// this read (autoPoll; 0 for reads outside the loop).
+	seenBefore uint64
 }
 
 func (sv storeView) ok() bool { return !sv.at.IsZero() && sv.err == nil }
@@ -742,7 +756,8 @@ func (a *Agent) readStore(ctx context.Context, ec EtcdClient) storeView {
 		}()
 	}
 	start := time.Now()
-	kvs, hdr, err := ec.GetKeysAt(rctx, recKey, lockKey)
+	counterKey := auto.TimelineKey(a.cfg.Auto.Cluster)
+	kvs, hdr, err := ec.GetKeysAt(rctx, recKey, lockKey, counterKey)
 	a.recordRead(start, err)
 	if err != nil {
 		sv.err = err
@@ -754,6 +769,9 @@ func (a *Agent) readStore(ctx context.Context, ec EtcdClient) storeView {
 	}
 	if kv, ok := kvs[lockKey]; ok {
 		sv.lockFound, sv.lockHolder, sv.lockLease, sv.lockRev = true, strings.TrimSpace(string(kv.Value)), kv.Lease, kv.ModRevision
+	}
+	if kv, ok := kvs[counterKey]; ok {
+		sv.counterFound, sv.counterVal, sv.counterRev = true, kv.Value, kv.ModRevision
 	}
 	if a.storeIdentity(&sv, hdr); sv.err != nil {
 		return sv

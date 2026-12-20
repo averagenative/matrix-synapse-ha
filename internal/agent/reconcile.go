@@ -457,7 +457,8 @@ func (a *Agent) keepReplica(ctx context.Context, snap pgSnapshot) error {
 	}
 	a.warn.clear(wAnomaly)
 	if snap.status.Running && !snap.status.Streaming {
-		a.warn.set(wReplication, "this standby is not streaming from the leader and is falling behind")
+		a.warn.set(wReplication, "this standby is not streaming from the leader and is falling behind"+
+			prefixedWith(": ", snap.status.StreamingNote()))
 	} else {
 		a.warn.clear(wReplication)
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/averagenative/matrix-synapse-ha/internal/engine/enginetest"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
 	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
+	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
 )
 
 func TestAutoStatusExitRules(t *testing.T) {
@@ -553,5 +554,40 @@ func TestWitnessRun(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after cancel")
+	}
+}
+
+// TestReplicaNotStreamingStaleWalreceiver: a walreceiver that says streaming
+// but has heard nothing from the leader for longer than 1.25 times
+// wal_receiver_timeout is reported, although Patroni's member state, which
+// comes from the same status flag, says streaming; a fresh one is not.
+func TestReplicaNotStreamingStaleWalreceiver(t *testing.T) {
+	v := patroniView{asked: true, status: patroni.NodeStatus{Role: "replica", State: "running"}}
+	cl := patroni.Cluster{Leader: "a", Members: []patroni.Member{
+		{Name: "a", Role: "leader", State: "running"},
+		{Name: "b", Role: "replica", State: "streaming", LagBytes: 0},
+	}}
+	snap := func(age time.Duration, timeout time.Duration) pgSnapshot {
+		st := postgres.Status{Running: true, InRecovery: true, ReceiverTimeout: timeout,
+			WalReceiver: postgres.WalReceiver{PID: 812, Status: "streaming", ReceivedTLI: 3, LastMsgAge: age}}
+		st.Streaming = age <= postgres.StreamFreshness(timeout) || timeout == 0
+		st.StreamingByFlag = timeout == 0
+		return pgSnapshot{status: st}
+	}
+	if p := replicaNotStreaming("b", v, cl, nil, snap(20*time.Second, time.Minute), 0); p != "" {
+		t.Fatalf("a fresh walreceiver is reported: %s", p)
+	}
+	p := replicaNotStreaming("b", v, cl, nil, snap(3*time.Minute, time.Minute), 0)
+	for _, want := range []string{"replica of a but does not stream from it", "has received nothing from the primary for 3m0s",
+		"at least every 30s"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("the problem does not say %q: %q", want, p)
+		}
+	}
+	if p := replicaNotStreaming("b", v, cl, nil, snap(3*time.Minute, 0), 0); p != "" {
+		t.Fatalf("reported with wal_receiver_timeout 0, where only the flag counts: %s", p)
+	}
+	if n := snap(3*time.Minute, 0).status.StreamingNote(); !strings.Contains(n, "wal_receiver_timeout is 0") {
+		t.Fatalf("the note does not say streaming rests on the flag: %q", n)
 	}
 }

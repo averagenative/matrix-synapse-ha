@@ -48,6 +48,7 @@ Runbooks in this page:
 - [Replace the witness](#replace-the-witness)
 - [An etcd member lost its data](#an-etcd-member-lost-its-data)
 - [A replica cannot catch up](#a-replica-cannot-catch-up)
+- [A node held for a timeline collision](#a-node-held-for-a-timeline-collision)
 - [etcd is out of space](#etcd-is-out-of-space)
 - [Disk full on the leader](#disk-full-on-the-leader)
 - [Back up and restore the CA key](#back-up-and-restore-the-ca-key)
@@ -603,6 +604,91 @@ Run the commands on a data node in `deploy/compose/auto`.
   (`basebackup` with `checkpoint: "fast"`), and the copy waits for the
   leader's next checkpoint: let it finish, then see [Rolling
   upgrade](#rolling-upgrade).
+
+## A node held for a timeline collision
+
+### When to use it
+
+Use this when the agent holds a data node because it led on a timeline that
+the other node then took too. Every promotion reserves its own timeline
+number in etcd (the Patroni image's `pre_promote` hook), but a promotion
+without the hook, or with the reservation lost with etcd's data, can take a
+number another node already took. Patroni then starts the old leader as a
+replica of the new one without `pg_rewind`, because it rewinds only onto a
+higher timeline. The old leader's database keeps writes the new leader never
+had. The agent notices this after 30 seconds, stops the node's Postgres
+container and keeps it stopped.
+
+Symptoms:
+
+- On the held node, `status` exits with 1 and says `this node led on timeline
+  <n>, and Patroni then made it a replica of <leader>, which leads on timeline
+  <n> too`. It also says `Patroni does not answer because the Postgres
+  container it runs in is kept stopped`.
+- On the other node, `status` and `auto check` (row `timelines`) say `<node>
+  is held (D45)`.
+- The held node's agent log says `TIMELINE COLLISION`.
+- On the leader, `status` can also say `<node> led on timeline <n>, the
+  timeline the leader <leader> runs on`, before the hold or with an older
+  agent on the other node.
+
+While the node is held, its Patroni does not run, and its `pre_promote` hook
+refuses a promotion. If the leader is lost now, no node takes over by itself.
+
+### Before you start
+
+Run the commands on the held node in `deploy/compose/auto`.
+
+1. Run `../synha status` on the leader. Check that the leader holds the lock
+   and that Synapse runs.
+2. Decide which data you keep. The held node's writes since the two
+   promotions took the same number are not on the leader, and the leader's
+   are not on the held node. `synha rejoin` keeps the leader's and loses the
+   held node's. Keep the held node's only when the leader is lost.
+
+### Steps
+
+1. If the leader runs, on the held node run:
+
+   ```sh
+   ../synha rejoin
+   ```
+
+   After you confirm, the agent starts the Postgres container and has Patroni
+   delete this node's database at once and copy it again from the leader. The
+   hold ends when the node streams from the leader on the leader's timeline.
+2. If the leader is lost and you accept losing what it accepted, on the held
+   node run:
+
+   ```sh
+   ../synha promote --yes
+   ```
+
+   The prompt names the epoch from which the leader's writes are lost. The
+   command refuses while another node holds the leader lock.
+
+Do not run `patronictl reinit` by hand instead of `synha rejoin`. The agent
+does not see a hand reinitialization, and the copy of the leader's database on
+the leader's timeline then looks like a collision: the node is held again
+after 30 seconds. If that happened, run `../synha rejoin`, which ends it.
+
+### Verify
+
+1. On the formerly held node, run `../synha status`. Expect no problem and
+   the replica as `streaming`.
+2. Run `../synha auto check` on any node. Expect the row `timelines` without
+   FAIL.
+
+### What can go wrong
+
+- **The rejoin does not stream within 10 minutes.** Patroni may still be
+  copying the database. The hold stays until the node streams. Follow the
+  copy with `compose logs -f postgres`.
+- **Patroni never accepts the reinitialization.** The command fails, and the
+  hold applies again: the agent stops the container. Read the message, then
+  run `../synha rejoin` again.
+- **`synha promote --yes` refuses.** Another node holds the leader lock. Run
+  `../synha rejoin` instead.
 
 ## etcd is out of space
 

@@ -30,6 +30,7 @@ import synha_timeline as tl  # noqa: E402
 SCOPE, NAME = "synha", "node-b"
 LEADER_KEY = "/service/synha/leader"
 COUNTER_KEY = "/synha/synha/timeline"
+NODE_KEY = "/synha/synha/nodes/node-b"
 
 
 # --- the shared logic --------------------------------------------------------
@@ -136,6 +137,22 @@ class LogicTest(unittest.TestCase):
         for bad in ([], [("Latest checkpoint's TimeLineID", "0")], [("Latest checkpoint's TimeLineID", "x")]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 tl.control_timeline(out(bad))
+
+    def test_record_hold(self):
+        hold = {"timeline": 2, "leader": "node-a", "epoch": 5, "since": "2026-12-20T12:00:00Z"}
+        for raw, want in [
+            (None, (None, False)),
+            ('{"node":"node-b","led":{"timeline":2}}', (None, False)),
+            ('{"node":"node-b","timeline_hold":null}', (None, False)),
+            ('{"node":"node-b","timeline_hold":{}}', (None, False)),
+            ('{"node":"node-b","timeline_hold":false}', (None, False)),
+            (json.dumps({"node": "node-b", "timeline_hold": hold}), (hold, False)),
+            ('{"timeline_hold":true}', (True, False)),
+            ("garbage", (None, True)),
+            ("[1,2]", (None, True)),
+            ('"text"', (None, True)),
+        ]:
+            self.assertEqual(tl.record_hold(raw), want, raw)
 
     def test_server_data_dir(self):
         d = "/var/lib/postgresql/data"
@@ -491,6 +508,55 @@ class HookTest(unittest.TestCase):
         self.etcd.fail = True
         with self.assertRaisesRegex(tl.Refused, "etcd did not answer"):
             self.run_hook()
+        self.assertEqual(os.listdir(self.wal), [])
+
+    def hold_record(self, hold=True):
+        rec = {"node": NAME, "mode": "auto", "led": {"timeline": 2, "epoch": 4}}
+        if hold:
+            rec["timeline_hold"] = {"timeline": 2, "leader": "node-a", "epoch": 5}
+        self.etcd.put(NODE_KEY, json.dumps(rec))
+
+    def test_refuses_while_this_nodes_record_shows_a_hold(self):
+        self.counter(2)
+        self.hold_record()
+        with self.assertRaisesRegex(tl.Refused, "shows a timeline hold \\(D45\\): it led on timeline 2, and Patroni then "
+                                    "made it a replica of node-a"):
+            self.run_hook()
+        self.assertEqual(self.reserved()["timeline"], 2)
+        self.assertEqual(os.listdir(self.wal), [])
+
+    def test_another_nodes_hold_does_not_block(self):
+        self.etcd.put("/synha/synha/nodes/node-a", json.dumps({"node": "node-a", "timeline_hold": {"timeline": 2}}))
+        self.assertEqual(self.run_hook(), 2)
+
+    def test_a_record_without_a_hold_does_not_block(self):
+        self.hold_record(hold=False)
+        self.assertEqual(self.run_hook(), 2)
+        # The write compared the record's revision.
+        cmps = [c for c in self.etcd.txns[-1]["compare"] if base64.b64decode(c["key"]).decode() == NODE_KEY]
+        self.assertEqual([(c["target"], c["mod_revision"]) for c in cmps], [("MOD", str(self.etcd.kv[NODE_KEY][2]))])
+
+    def test_a_missing_record_does_not_block(self):
+        self.assertEqual(self.run_hook(), 2)
+        cmps = [c for c in self.etcd.txns[-1]["compare"] if base64.b64decode(c["key"]).decode() == NODE_KEY]
+        self.assertEqual([(c["target"], c["create_revision"]) for c in cmps], [("CREATE", "0")])
+
+    def test_an_unreadable_record_does_not_block(self):
+        self.etcd.put(NODE_KEY, "garbage")
+        self.assertEqual(self.run_hook(), 2)
+        self.assertTrue(any("is not taken as a timeline hold" in l for l in self.logs))
+
+    def test_a_hold_published_between_read_and_write_refuses(self):
+        self.hold_record(hold=False)
+
+        def publish(body):
+            if "compare" in body and self.etcd.before_txn:
+                self.etcd.before_txn = None
+                self.hold_record()
+        self.etcd.before_txn = publish
+        with self.assertRaisesRegex(tl.Refused, "shows a timeline hold"):
+            self.run_hook()
+        self.assertIsNone(self.etcd.value(COUNTER_KEY))
         self.assertEqual(os.listdir(self.wal), [])
 
     def test_unreadable_counter_is_overwritten(self):

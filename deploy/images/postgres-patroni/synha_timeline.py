@@ -15,7 +15,11 @@ This module is the logic three callers share, and the hook itself:
   transaction that also checks that Patroni's leader key names this node. For
   every number below the reserved one that this node has no history file for,
   it writes a placeholder, so that Postgres skips them and takes the reserved
-  number.
+  number. It refuses the promotion while this node's record
+  (/synha/<scope>/nodes/<name>, read in the same transaction) shows a timeline
+  hold: the agent stopped this node after Patroni made it a replica on the very
+  timeline it had led on, and only `synha rejoin` (or `synha promote --yes`)
+  may end that; while a rejoin runs, the old database runs for a moment.
 - cleanup, run by the start guard at container start and by the postgres
   wrapper that Patroni starts every postmaster through: removes placeholders
   on top of the consecutive chain. A standby that starts with one there takes
@@ -44,6 +48,10 @@ PREFIX = "synha-timeline: "
 # The etcd key every promotion reserves its number under; its value is JSON
 # {"timeline": N, "node": ..., "nonce": ..., "at": unix seconds}.
 COUNTER_KEY = "/synha/%s/timeline"
+
+# The agent's node record (agent.NodeRecord); "timeline_hold" set means the
+# node is held for a timeline collision (design D45).
+NODE_RECORD_KEY = "/synha/%s/nodes/%s"
 
 HISTORY_RE = re.compile(r"^([0-9A-F]{8})\.history$")
 
@@ -400,6 +408,31 @@ def parse_counter(raw):
         return 0, None
 
 
+def record_hold(raw):
+    """(hold, unreadable) from this node's record as read: hold is the value
+    of its "timeline_hold" when that is set (any value but null, false or an
+    empty one), else None; unreadable is True for a value that is not a JSON
+    object, which is not taken as a hold."""
+    import json
+    if raw is None:
+        return None, False
+    try:
+        rec = json.loads(raw)
+    except ValueError:
+        return None, True
+    if not isinstance(rec, dict):
+        return None, True
+    hold = rec.get("timeline_hold")
+    return (hold if hold else None), False
+
+
+def describe_hold(hold):
+    if isinstance(hold, dict):
+        return "it led on timeline %s, and Patroni then made it a replica of %s on the same number" % (
+            hold.get("timeline", "?"), hold.get("leader", "?"))
+    return "%.80r" % (hold,)
+
+
 def pre_promote(conf, controldata="pg_controldata", now=None, out=log):
     """Reserves this node's promotion timeline and writes the placeholders;
     returns the reserved number. Raises Refused (or Terminated) after removing
@@ -421,6 +454,7 @@ def pre_promote(conf, controldata="pg_controldata", now=None, out=log):
     # Patroni's AbstractDCS._base_path.
     leader_key = re.sub("/+", "/", "/".join(["", namespace, scope])) + "/leader"
     counter_key = COUNTER_KEY % scope
+    node_key = NODE_RECORD_KEY % (scope, name)
     wal = os.path.join(data_dir, "pg_wal")
     gw = Gateway(etcd)
     base = read_control_timeline(data_dir, controldata)
@@ -430,11 +464,25 @@ def pre_promote(conf, controldata="pg_controldata", now=None, out=log):
     try:
         for _ in range(ATTEMPTS):
             reply = gw.txn({"success": [{"request_range": {"key": b64(counter_key)}},
-                                        {"request_range": {"key": b64(leader_key)}}]}, deadline)
+                                        {"request_range": {"key": b64(leader_key)}},
+                                        {"request_range": {"key": b64(node_key)}}]}, deadline)
             raw, rev = range_result(reply, 0)
             leader, _ = range_result(reply, 1)
             if leader != name:
                 raise Refused("Patroni's leader key %s names %s, not this node" % (leader_key, leader))
+            node_raw, node_rev = range_result(reply, 2)
+            hold, unreadable = record_hold(node_raw)
+            if hold is not None:
+                raise Refused("this node's record %s shows a timeline hold (D45): %s; `synha rejoin` or `synha promote "
+                              "--yes` on this node ends it" % (node_key, describe_hold(hold)))
+            if unreadable:
+                out("this node's record %s holds an unreadable value %.80r; it is not taken as a timeline hold" % (
+                    node_key, node_raw))
+            # The write compares the record's revision too, so that a hold
+            # the agent publishes meanwhile is seen on the next attempt.
+            node_cmp = ({"key": b64(node_key), "target": "MOD", "result": "EQUAL", "mod_revision": str(node_rev)}
+                        if node_rev else
+                        {"key": b64(node_key), "target": "CREATE", "result": "EQUAL", "create_revision": "0"})
             counter, rec = parse_counter(raw)
             if raw is not None and rec is None:
                 out("the reservation key %s holds an unreadable value %.80r; it is overwritten" % (counter_key, raw))
@@ -452,7 +500,7 @@ def pre_promote(conf, controldata="pg_controldata", now=None, out=log):
                 try:
                     reply = gw.txn({
                         "compare": [cmp_, {"key": b64(leader_key), "target": "VALUE", "result": "EQUAL",
-                                           "value": b64(name)}],
+                                           "value": b64(name)}, node_cmp],
                         "success": [{"request_put": {"key": b64(counter_key), "value": b64(value)}}],
                     }, deadline)
                 except Refused:

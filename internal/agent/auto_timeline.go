@@ -34,6 +34,9 @@ type TimelineStatus struct {
 	Hooks   map[string]string `json:"hooks,omitempty"`
 	Level   string            `json:"level"`
 	Message string            `json:"message"`
+	// Led and Hold are this node's (auto_tlhold.go).
+	Led  *auto.TimelineLed  `json:"led,omitempty"`
+	Hold *auto.TimelineHold `json:"hold,omitempty"`
 }
 
 // timelineKnower is the part of postgres.Manager the counter's raise needs.
@@ -198,6 +201,18 @@ func timelineFacts(cfg config.Config, kvs map[string]etcdgw.KV, readErr error, c
 			var r NodeRecord
 			if json.Unmarshal(kv.Value, &r) == nil {
 				f.Hooks[m.NodeID] = r.TimelineHook
+				if r.Led != nil {
+					if f.Led == nil {
+						f.Led = map[string]auto.TimelineLed{}
+					}
+					f.Led[m.NodeID] = *r.Led
+				}
+				if r.TimelineHold != nil {
+					if f.Holds == nil {
+						f.Holds = map[string]auto.TimelineHold{}
+					}
+					f.Holds[m.NodeID] = *r.TimelineHold
+				}
 			}
 		}
 	}
@@ -223,6 +238,22 @@ func TimelineCheckKeys(cfg config.Config) []string { return timelineKeys(cfg, tr
 // shows, with every node's hook from its record.
 func TimelineCheck(cfg config.Config, kvs map[string]etcdgw.KV, readErr error, cl patroni.Cluster, clErr error) auto.TimelineAssessment {
 	return auto.AssessTimeline(timelineFacts(cfg, kvs, readErr, cl, clErr, "", false))
+}
+
+// ownTimelineFacts adds to f, status's facts on this node, what only this
+// node knows: its own Led (a held node's own problem says it in full, so
+// neither its Led nor its hold is repeated), and, on the leader, its exact
+// timeline from its own Postgres.
+func ownTimelineFacts(f *auto.TimelineFacts, self string, led *auto.TimelineLed, hold *auto.TimelineHold, leader bool, snap pgSnapshot) {
+	if led != nil && hold == nil {
+		if f.Led == nil {
+			f.Led = map[string]auto.TimelineLed{}
+		}
+		f.Led[self] = *led
+	}
+	if s := snap.status; leader && snap.err == nil && s.Running && !s.InRecovery && s.WALTimeline > 0 {
+		f.LeaderExactTL = int64(s.WALTimeline)
+	}
 }
 
 // timelineStatus is TimelineStatus for f.

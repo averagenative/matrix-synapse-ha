@@ -340,6 +340,8 @@ func (a *Agent) AcceptStore(ctx context.Context, req AcceptStoreRequest) (Accept
 	am.mu.Unlock()
 	if err := a.autoSave(func(s *autoStateDisk) {
 		s.EtcdCluster, s.Seen, s.SeenRev, s.PostgresHeldDown = req.ClusterID, seen, seenRev, false
+		// The reservation's revisions start again with the store's.
+		s.TimelineCounterRev = 0
 	}); err != nil {
 		ec.SetCluster(prev)
 		return res, fmt.Errorf("the acknowledgement could not be written to the local state file: %w", err)

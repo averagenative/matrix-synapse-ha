@@ -348,7 +348,7 @@ func TestStatusPrimaryParsing(t *testing.T) {
 		case strings.Contains(sql, "pg_is_in_recovery()"):
 			return engine.Result{Stdout: "f\n"}, nil
 		case strings.Contains(sql, "current_setting('synchronous_standby_names')"):
-			return engine.Result{Stdout: "0/5000000" + s + `"synha_b"` + s + "2\n"}, nil
+			return engine.Result{Stdout: "0/5000000" + s + `"synha_b"` + s + "2" + s + "0000000B\n"}, nil
 		case strings.Contains(sql, "pg_stat_replication"):
 			return engine.Result{Stdout: "synha_b" + s + "streaming" + s + "sync" + s + "128" + s + "0.5\n"}, nil
 		case strings.Contains(sql, "pg_replication_slots"):
@@ -361,7 +361,7 @@ func TestStatusPrimaryParsing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !st.Running || st.InRecovery || st.Timeline != 2 || st.CurrentLSN != 0x5000000 || st.SynchronousNames != `"synha_b"` {
+	if !st.Running || st.InRecovery || st.Timeline != 2 || st.WALTimeline != 11 || st.CurrentLSN != 0x5000000 || st.SynchronousNames != `"synha_b"` {
 		t.Errorf("status = %+v", st)
 	}
 	r, ok := st.Replica("synha_b")
@@ -570,5 +570,90 @@ func TestParseKnownTimeline(t *testing.T) {
 	}
 	if _, err := parseKnownTimeline(nil); err == nil {
 		t.Error("parseKnownTimeline(nil): no error")
+	}
+}
+
+func TestWalReceiverStreaming(t *testing.T) {
+	const timeout = 60 * time.Second
+	if got := StreamFreshness(timeout); got != 75*time.Second {
+		t.Fatalf("StreamFreshness(60s) = %v, want 75s", got)
+	}
+	for _, c := range []struct {
+		name            string
+		w               WalReceiver
+		timeout         time.Duration
+		streaming, flag bool
+	}{
+		{"fresh", WalReceiver{Status: "streaming", LastMsgAge: 2 * time.Second}, timeout, true, false},
+		{"just started: the start time counts as the last message", WalReceiver{Status: "streaming", LastMsgAge: 0}, timeout, true, false},
+		{"a ping's answer is due at 30s", WalReceiver{Status: "streaming", LastMsgAge: 31 * time.Second}, timeout, true, false},
+		{"at the bound", WalReceiver{Status: "streaming", LastMsgAge: 75 * time.Second}, timeout, true, false},
+		{"past the bound: the flag alone", WalReceiver{Status: "streaming", LastMsgAge: 76 * time.Second}, timeout, false, false},
+		{"age not known", WalReceiver{Status: "streaming", LastMsgAge: -1}, timeout, false, false},
+		{"waiting", WalReceiver{Status: "waiting", LastMsgAge: time.Second}, timeout, false, false},
+		{"no walreceiver", WalReceiver{LastMsgAge: -1}, timeout, false, false},
+		{"timeout disabled: the flag", WalReceiver{Status: "streaming", LastMsgAge: time.Hour}, 0, true, true},
+		{"timeout disabled, not streaming", WalReceiver{Status: "stopping", LastMsgAge: time.Second}, 0, false, false},
+		{"a short timeout", WalReceiver{Status: "streaming", LastMsgAge: 13 * time.Second}, 10 * time.Second, false, false},
+	} {
+		s, f := walReceiverStreaming(c.w, c.timeout)
+		if s != c.streaming || f != c.flag {
+			t.Errorf("%s: streaming %v by flag %v, want %v %v", c.name, s, f, c.streaming, c.flag)
+		}
+	}
+}
+
+func TestParseReplicaStatus(t *testing.T) {
+	var st Status
+	err := parseReplicaStatus(&st, []string{"0/3000148", "0/3000100", "streaming", "4.5", "3",
+		"812", "3", "1766259600123456", "2.25", "60000", "1766259000000000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := WalReceiver{PID: 812, Status: "streaming", ReceivedTLI: 3, LastMsg: time.UnixMicro(1766259600123456),
+		LastMsgAge: 2250 * time.Millisecond}
+	if st.WalReceiver != want || st.ReceiverTimeout != time.Minute || !st.Streaming || st.StreamingByFlag ||
+		!st.StartTime.Equal(time.UnixMicro(1766259000000000)) ||
+		st.Timeline != 3 || st.ReceiveLSN != 0x3000148 || st.ReplayLSN != 0x3000100 || st.ReplayAge != 4500*time.Millisecond {
+		t.Fatalf("parsed %+v", st)
+	}
+
+	// No walreceiver row: the coalesced values.
+	st = Status{}
+	if err := parseReplicaStatus(&st, []string{"0/0", "0/3000100", "", "-1", "3", "0", "0", "0", "-1", "60000", "1766259000000000"}); err != nil {
+		t.Fatal(err)
+	}
+	if st.Streaming || st.WalReceiver.PID != 0 || !st.WalReceiver.LastMsg.IsZero() || st.WalReceiver.LastMsgAge != -1 {
+		t.Fatalf("no walreceiver: %+v", st)
+	}
+
+	// The flag with a message 80 s old: not streaming.
+	st = Status{}
+	if err := parseReplicaStatus(&st, []string{"0/3000148", "0/3000100", "streaming", "90", "3", "812", "3",
+		"1766259600123456", "80", "60000", "1766259000000000"}); err != nil {
+		t.Fatal(err)
+	}
+	if st.Streaming {
+		t.Fatalf("a walreceiver silent for 80 s with wal_receiver_timeout 60s counts as streaming: %+v", st)
+	}
+
+	// wal_receiver_timeout 0: the flag alone, and said so.
+	st = Status{}
+	if err := parseReplicaStatus(&st, []string{"0/3000148", "0/3000100", "streaming", "90", "3", "812", "3",
+		"1766259600123456", "800", "0", "1766259000000000"}); err != nil {
+		t.Fatal(err)
+	}
+	if !st.Streaming || !st.StreamingByFlag || st.ReceiverTimeout != 0 {
+		t.Fatalf("timeout disabled: %+v", st)
+	}
+
+	for _, bad := range [][]string{
+		{"0/0", "0/0", "", "-1", "3"},
+		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "", "0"},
+		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "-5", "0"},
+	} {
+		if err := parseReplicaStatus(&Status{}, bad); err == nil {
+			t.Errorf("parseReplicaStatus(%q) accepted", bad)
+		}
 	}
 }

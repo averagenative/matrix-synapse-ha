@@ -208,6 +208,11 @@ type autoFacts struct {
 	// diskGaveUp is a handover for a full data volume that the other node
 	// took (D37), as a problem until a test write works here again, or "".
 	diskGaveUp string
+	// tlHold is the hold for a timeline collision (D45) as a problem, or
+	// ""; tlHeld: it keeps the Postgres container, and with it Patroni,
+	// stopped.
+	tlHold string
+	tlHeld bool
 	// extra problems (Patroni's configuration).
 	extra []string
 }
@@ -232,6 +237,9 @@ func autoProblems(f autoFacts) []string {
 			add("Patroni does not answer because the Postgres container it runs in is kept stopped: this node's lock lapsed (D36)")
 		case f.view.err != nil && f.diskHold != "":
 			add("Patroni does not answer because the Postgres container it runs in is kept stopped: its data volume is full (D37)")
+		case f.view.err != nil && f.tlHeld:
+			add("Patroni does not answer because the Postgres container it runs in is kept stopped: this node is held for a " +
+				"timeline collision (D45)")
 		case f.view.err != nil:
 			add("%s", f.view.why)
 		case leader && !f.confirmed:
@@ -263,6 +271,9 @@ func autoProblems(f autoFacts) []string {
 	if f.lapse != "" && !f.witness {
 		add("%s", f.lapse)
 	}
+	if f.tlHold != "" && !f.witness {
+		add("%s", f.tlHold)
+	}
 	if f.diskHold != "" && !f.witness {
 		add("%s", f.diskHold)
 	} else if f.diskGaveUp != "" && !f.witness {
@@ -286,7 +297,8 @@ func (a *Agent) autoCachedFacts() autoFacts {
 		confirmed: st.Standing == "active", epochWhy: st.Why, waitLeft: st.WaitLeft,
 		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, announced: announced, disk: a.diskProblem(),
 		lapseHeld: am.lapse != nil && am.lapse.hold, lapse: lapseText(am.lapse), diskHold: diskHoldText(am.diskHold),
-		diskGaveUp: diskGaveUpText(am.disk.DiskGaveUp)}
+		diskGaveUp: diskGaveUpText(am.disk.DiskGaveUp), tlHold: tlHoldProblem(am.disk.TimelineHold, am.disk.Rejoining),
+		tlHeld: am.disk.TimelineHold != nil && am.disk.Rejoining.IsZero()}
 }
 
 // autoStatus is Status in auto and witness modes.
@@ -372,6 +384,13 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 
 	f := autoFacts{witness: witness, materialErr: lerr, announced: announced, disk: a.diskProblem(), lapseHeld: a.lapseHolds(),
 		lapse: a.lapseMessage(), diskHold: a.diskHoldMessage(), diskGaveUp: a.diskGaveUpMessage()}
+	var ownLed *auto.TimelineLed
+	var ownHold *auto.TimelineHold
+	if !witness {
+		ownLed, ownHold = a.tlPublished()
+		h, rejoining := a.tlHoldNow()
+		f.tlHold, f.tlHeld = tlHoldProblem(h, rejoining), h != nil && rejoining.IsZero()
+	}
 	if ec != nil {
 		q := etcdgw.Summarise(eps)
 		f.quorumKnown, f.quorum = true, q
@@ -453,7 +472,10 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 			as.PromotionWithheld = a.promotionWithheld(cl, clErr, f)
 			f.replica = replicaNotStreaming(a.cfg.NodeID, view, cl, clErr, snap, a.startingFor())
 			if ec != nil {
-				as.Timeline = timelineStatus(timelineFacts(a.cfg, tlKVs, tlErr, cl, clErr, tlHook, true))
+				tf := timelineFacts(a.cfg, tlKVs, tlErr, cl, clErr, tlHook, true)
+				ownTimelineFacts(&tf, a.cfg.NodeID, ownLed, ownHold, view.leader, snap)
+				as.Timeline = timelineStatus(tf)
+				as.Timeline.Led, as.Timeline.Hold = ownLed, ownHold
 				if as.Timeline.Level == auto.TimelineWarn {
 					a.warn.set(wAutoTimeline, as.Timeline.Message)
 				} else {
@@ -578,6 +600,11 @@ func replicaNotStreaming(self string, v patroniView, cl patroni.Cluster, clErr e
 	s := snap.status
 	if snap.err != nil || !s.Running || !s.InRecovery || s.Streaming {
 		return ""
+	}
+	if note := s.StreamingNote(); note != "" {
+		// Patroni's "streaming" is the walreceiver's flag: no answer here.
+		return fmt.Sprintf("this node is a replica of %s but does not stream from it: %s. It cannot take over, and what "+
+			"the leader writes now is not here", cl.Leader, note)
 	}
 	state, lag := "not in Patroni's view", "lag unknown"
 	if m, ok := findMember(cl, self); ok {

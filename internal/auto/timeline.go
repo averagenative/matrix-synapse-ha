@@ -178,16 +178,26 @@ func AssessTimeline(f TimelineFacts) TimelineAssessment {
 			unknown = append(unknown, n)
 		}
 	}
-	if len(missing) > 0 {
+	if len(missing) == 1 {
 		raise(TimelineWarn, "%s runs a Patroni image without the timeline hook: its promotions reserve no number and can "+
-			"take one another node took; finish the rolling upgrade", strings.Join(missing, " and "))
+			"take one another node took; finish the rolling upgrade", missing[0])
+	} else if len(missing) > 1 {
+		raise(TimelineWarn, "%s run a Patroni image without the timeline hook: their promotions reserve no number and can "+
+			"take the same one; finish the rolling upgrade", strings.Join(missing, " and "))
 	}
-	if len(off) > 0 {
+	if len(off) == 1 {
 		raise(TimelineWarn, "%s turns the timeline hook off (SYNHA_TIMELINE_RESERVATION=off): its promotions reserve no number",
+			off[0])
+	} else if len(off) > 1 {
+		raise(TimelineWarn, "%s turn the timeline hook off (SYNHA_TIMELINE_RESERVATION=off): their promotions reserve no number",
 			strings.Join(off, " and "))
 	}
 	if len(unknown) > 0 && len(missing)+len(off) == 0 {
-		parts = append(parts, fmt.Sprintf("whether %s runs the hook is not known yet", strings.Join(unknown, " and ")))
+		verb := "runs"
+		if len(unknown) > 1 {
+			verb = "run"
+		}
+		parts = append(parts, fmt.Sprintf("whether %s %s the hook is not known yet", strings.Join(unknown, " and "), verb))
 	}
 	worst.Message = strings.Join(parts, "; ")
 	return worst

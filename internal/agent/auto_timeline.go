@@ -3,11 +3,13 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/auto"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
+	"github.com/averagenative/matrix-synapse-ha/internal/engine"
 	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
 )
@@ -53,6 +55,68 @@ func (a *Agent) timelineHookState(ctx context.Context) string {
 		return ""
 	}
 	return auto.TimelineHookState(ct)
+}
+
+// timelineHookReadTimeout bounds housekeeping's look at the Patroni
+// container; a variable for tests.
+var timelineHookReadTimeout = 3 * time.Second
+
+// readTimelineHook is the timeline hook state for this node's record: ok is
+// false when the engine did not answer, or did not answer with one container
+// or none (then the record keeps what it said). A missing container is an
+// answer: "", not known.
+func (a *Agent) readTimelineHook(ctx context.Context) (state string, ok bool) {
+	rctx, cancel := context.WithTimeout(ctx, timelineHookReadTimeout)
+	defer cancel()
+	ct, err := a.eng.Find(rctx, a.postgresRef)
+	switch {
+	case err == nil:
+		return auto.TimelineHookState(ct), true
+	case errors.Is(err, engine.ErrNotFound):
+		return "", true
+	default:
+		return "", false
+	}
+}
+
+// hookWatch is what the housekeeping loop remembers of the hook state it
+// publishes. The loop's first look always runs a round.
+type hookWatch struct {
+	published string // what the last round published (or tried to)
+}
+
+// housekeepingTick decides one look of the housekeeping loop: whether a round
+// runs (due: the periodic or an asked-for round), and the hook state it
+// publishes. On a data node it reads the Patroni container once (its own
+// timeout) and also runs a round when the state differs from what the last
+// round published, "" included: one round per change, since the round
+// records the state as published even when its write fails (the next
+// periodic round writes it again). An engine that does not answer changes
+// nothing: no round for it, and a round publishes the last state.
+func (a *Agent) housekeepingTick(ctx context.Context, w *hookWatch, due bool) (hook string, run bool) {
+	if a.am.witness {
+		return "", due
+	}
+	state, ok := a.readTimelineHook(ctx)
+	changed := ok && state != w.published
+	if changed {
+		a.log.Info("whether this node's Patroni reserves timeline numbers changed; publishing it in the node record",
+			"was", hookOrUnknown(w.published), "now", hookOrUnknown(state))
+	}
+	if !due && !changed {
+		return "", false
+	}
+	if ok {
+		w.published = state
+	}
+	return w.published, true
+}
+
+func hookOrUnknown(s string) string {
+	if s == "" {
+		return "not known"
+	}
+	return s
 }
 
 // raiseTimelineReservation raises the cluster's timeline reservation to the

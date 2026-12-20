@@ -25,6 +25,12 @@ import (
 //     a fresh, empty cluster together with another member that lost its data,
 //     nor rejoin the running cluster under its old identity. It starts again
 //     only after `synha auto member replace` and `synha auto member rejoin`.
+//   - On a data node, whether its Patroni container reserves timeline numbers
+//     (design D45), in the node record, and the raise of the reservation. The
+//     loop looks at the container on every tick and runs a round when that
+//     changed, so the record follows a bring-up (the first round can come
+//     before the container exists) or an upgrade within a tick, not 5
+//     minutes later.
 
 // NodeRecordPrefix is the prefix of the node records of cluster.
 func NodeRecordPrefix(cluster string) string { return "/synha/" + cluster + "/nodes/" }
@@ -60,14 +66,17 @@ func (a *Agent) etcdHousekeeping(ctx context.Context) {
 	t := time.NewTimer(housekeepingFirst)
 	defer t.Stop()
 	var last time.Time
+	var hw hookWatch
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
-		if now := time.Now(); a.housekeepSoon.Swap(false) || housekeepingDue(a.cfg, last, now) {
-			a.housekeepOnce(ctx, started)
+		now := time.Now()
+		due := a.housekeepSoon.Swap(false) || housekeepingDue(a.cfg, last, now)
+		if hook, run := a.housekeepingTick(ctx, &hw, due); run {
+			a.housekeepOnce(ctx, started, hook)
 			last = now
 		}
 		t.Reset(housekeepingUnsealed)
@@ -86,7 +95,9 @@ func housekeepingDue(cfg config.Config, last, now time.Time) bool {
 	return err == nil && !auto.EtcdStateSealed(cfg, st)
 }
 
-func (a *Agent) housekeepOnce(ctx context.Context, started time.Time) {
+// housekeepOnce runs one round; hook is the timeline hook state a data node
+// publishes (housekeepingTick).
+func (a *Agent) housekeepOnce(ctx context.Context, started time.Time, hook string) {
 	cfg := a.cfg
 	rt, err := auto.LoadRuntime(cfg.Auto.Dir)
 	if err != nil {
@@ -98,7 +109,7 @@ func (a *Agent) housekeepOnce(ctx context.Context, started time.Time) {
 
 	rec := NodeRecord{Node: cfg.NodeID, Mode: cfg.Mode, Version: version.Version, Commit: version.Commit, Started: started, Updated: time.Now().UTC()}
 	if !a.am.witness {
-		rec.TimelineHook = a.timelineHookState(cctx)
+		rec.TimelineHook = hook
 	}
 	b, _ := json.Marshal(rec)
 	if err := cl.Put(cctx, NodeRecordPrefix(cfg.Auto.Cluster)+cfg.NodeID, b); err != nil {

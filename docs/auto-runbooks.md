@@ -517,6 +517,11 @@ Postgres removes such files, but a Postgres started some other way (by hand,
 or with a Patroni image from before the hook) treats the placeholder as its
 timeline and waits forever for WAL on it.
 
+Skipped numbers are normal. `patronictl history` lists only the ancestors of
+the current timeline, so a skipped number never appears there. For example,
+after a promotion from timeline 5 that skipped 6, it shows a row for 5 and
+none for 6.
+
 1. On the standby, print the first line of each history file:
 
    ```sh

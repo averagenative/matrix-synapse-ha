@@ -608,7 +608,7 @@ func (c *autoCluster) timelineRollingUpgrade() {
 	tl, _ := primaryTimeline(ld)
 	st := c.wantTimelineStatus(scenario, ld, 2*time.Minute, auto.TimelineWarn,
 		hooksAre(map[*node]string{ld: auto.TimelineHookMissing, sb: auto.TimelineHookMissing}),
-		"runs a Patroni image without the timeline hook", fmt.Sprintf("reserved up to %d", tl))
+		"run a Patroni image without the timeline hook", fmt.Sprintf("reserved up to %d", tl))
 	c.reportf("%s: before the upgrade (%s on both): %s", scenario, from, timelineOf(st).Message)
 	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the upgrade")
 

@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +14,7 @@ import (
 	"github.com/averagenative/matrix-synapse-ha/internal/auto"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
 	"github.com/averagenative/matrix-synapse-ha/internal/engine"
+	"github.com/averagenative/matrix-synapse-ha/internal/engine/enginetest"
 	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
 )
@@ -234,4 +238,146 @@ func warningSays(list []Warning, key, s string) bool {
 		}
 	}
 	return false
+}
+
+// hookEngine answers Find for the Patroni container from find, and counts
+// the calls; everything else is enginetest's fake.
+type hookEngine struct {
+	*enginetest.Fake
+	find  func(ctx context.Context) (engine.Container, error)
+	finds int
+}
+
+func (e *hookEngine) Find(ctx context.Context, ref engine.Ref) (engine.Container, error) {
+	e.finds++
+	return e.find(ctx)
+}
+
+func hookAgent(e engine.Engine, witness bool) *Agent {
+	return &Agent{eng: e, postgresRef: engine.Ref{Name: "synapse-postgres"}, am: &autoMode{witness: witness},
+		log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+}
+
+func patroniCt(label string, env ...string) engine.Container {
+	ct := engine.Container{Name: "synapse-postgres", Env: env, Labels: map[string]string{}}
+	if label != "" {
+		ct.Labels[auto.TimelineLabel] = label
+	}
+	return ct
+}
+
+func TestReadTimelineHook(t *testing.T) {
+	defer func(d time.Duration) { timelineHookReadTimeout = d }(timelineHookReadTimeout)
+	timelineHookReadTimeout = 50 * time.Millisecond
+	notFound := fmt.Errorf("%w: nothing matches", engine.ErrNotFound)
+	for _, c := range []struct {
+		name   string
+		find   func(ctx context.Context) (engine.Container, error)
+		want   string
+		wantOK bool
+	}{
+		{"hook", func(context.Context) (engine.Container, error) { return patroniCt("1"), nil }, auto.TimelineHookOn, true},
+		{"old image", func(context.Context) (engine.Container, error) { return patroniCt(""), nil }, auto.TimelineHookMissing, true},
+		{"turned off", func(context.Context) (engine.Container, error) {
+			return patroniCt("1", "SYNHA_TIMELINE_RESERVATION=off"), nil
+		}, auto.TimelineHookOff, true},
+		{"no container", func(context.Context) (engine.Container, error) { return engine.Container{}, notFound }, "", true},
+		{"engine error", func(context.Context) (engine.Container, error) {
+			return engine.Container{}, errors.New("connection refused")
+		}, "", false},
+		{"two containers", func(context.Context) (engine.Container, error) {
+			return engine.Container{}, errors.New("synapse-postgres matches 2 containers")
+		}, "", false},
+		{"engine hangs", func(ctx context.Context) (engine.Container, error) {
+			<-ctx.Done()
+			return engine.Container{}, ctx.Err()
+		}, "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := hookAgent(&hookEngine{Fake: enginetest.New("podman"), find: c.find}, false)
+			t0 := time.Now()
+			got, ok := a.readTimelineHook(context.Background())
+			if got != c.want || ok != c.wantOK {
+				t.Fatalf("readTimelineHook = %q, %v; want %q, %v", got, ok, c.want, c.wantOK)
+			}
+			if d := time.Since(t0); d > 2*time.Second {
+				t.Fatalf("readTimelineHook took %v: its own timeout does not bound it", d)
+			}
+		})
+	}
+}
+
+// TestHousekeepingTickHook follows the hook state through ticks: a round runs
+// when one is due, and once for each change of the state, "" included; an
+// engine that does not answer changes nothing.
+func TestHousekeepingTickHook(t *testing.T) {
+	defer func(d time.Duration) { timelineHookReadTimeout = d }(timelineHookReadTimeout)
+	timelineHookReadTimeout = 50 * time.Millisecond
+	var ct engine.Container
+	var err error
+	hang := false
+	e := &hookEngine{Fake: enginetest.New("podman"), find: func(ctx context.Context) (engine.Container, error) {
+		if hang {
+			<-ctx.Done()
+			return engine.Container{}, ctx.Err()
+		}
+		return ct, err
+	}}
+	a := hookAgent(e, false)
+	var w hookWatch
+	missing := func() { ct, err, hang = engine.Container{}, fmt.Errorf("%w: none", engine.ErrNotFound), false }
+	present := func(c engine.Container) { ct, err, hang = c, nil, false }
+	down := func() { ct, err, hang = engine.Container{}, errors.New("engine: connection refused"), false }
+
+	steps := []struct {
+		name    string
+		set     func()
+		due     bool
+		wantRun bool
+		want    string
+	}{
+		// Bring-up: the first round comes before the Patroni container.
+		{"first round, no container yet", missing, true, true, ""},
+		{"still no container", missing, false, false, ""},
+		{"the container appears", func() { present(patroniCt("1")) }, false, true, auto.TimelineHookOn},
+		{"no change", func() { present(patroniCt("1")) }, false, false, ""},
+		{"the engine does not answer", down, false, false, ""},
+		{"a periodic round while the engine does not answer keeps the state", down, true, true, auto.TimelineHookOn},
+		{"the engine hangs", func() { hang = true }, false, false, ""},
+		{"the engine answers again, no change", func() { present(patroniCt("1")) }, false, false, ""},
+		// A recreate: the container is gone a moment, then runs another image.
+		{"the container is gone", missing, false, true, ""},
+		{"gone, no change", missing, false, false, ""},
+		{"recreated from an image without the hook", func() { present(patroniCt("")) }, false, true, auto.TimelineHookMissing},
+		{"turned off", func() { present(patroniCt("1", "SYNHA_TIMELINE_RESERVATION=off")) }, false, true, auto.TimelineHookOff},
+		{"a periodic round, no change", func() { present(patroniCt("1", "SYNHA_TIMELINE_RESERVATION=off")) }, true, true, auto.TimelineHookOff},
+		{"after the periodic round, no change", func() { present(patroniCt("1", "SYNHA_TIMELINE_RESERVATION=off")) }, false, false, ""},
+	}
+	for i, s := range steps {
+		s.set()
+		before := e.finds
+		hook, run := a.housekeepingTick(context.Background(), &w, s.due)
+		if e.finds != before+1 {
+			t.Fatalf("step %d (%s): %d engine lookups, want 1", i, s.name, e.finds-before)
+		}
+		if run != s.wantRun || (run && hook != s.want) {
+			t.Fatalf("step %d (%s): round %v publishing %q; want round %v publishing %q", i, s.name, run, hook, s.wantRun, s.want)
+		}
+	}
+}
+
+func TestHousekeepingTickWitness(t *testing.T) {
+	e := &hookEngine{Fake: enginetest.New("podman"), find: func(context.Context) (engine.Container, error) {
+		return patroniCt("1"), nil
+	}}
+	a := hookAgent(e, true)
+	var w hookWatch
+	for _, due := range []bool{true, false, true} {
+		if hook, run := a.housekeepingTick(context.Background(), &w, due); run != due || hook != "" {
+			t.Fatalf("witness, due %v: round %v publishing %q", due, run, hook)
+		}
+	}
+	if e.finds != 0 {
+		t.Fatalf("the witness looked for a Patroni container %d times", e.finds)
+	}
 }

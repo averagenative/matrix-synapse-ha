@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -193,6 +194,30 @@ func TestExecTarget(t *testing.T) {
 		if ct != c.ct || first != c.first {
 			t.Errorf("execTarget(%q) = %q, %q; want %q, %q", c.args, ct, cmd, c.ct, c.first)
 		}
+	}
+}
+
+// keepLogs saves the containers that `compose up --force-recreate` names (or
+// all of the node's, when it names none) and the node's own containers that
+// `engine rm` names; IDs and other containers are left out.
+func TestKeepLogsTargets(t *testing.T) {
+	all := []string{svcAgent, svcPostgres, svcEtcd}
+	for _, c := range []struct {
+		args, want []string
+	}{
+		{[]string{"--no-start", "--force-recreate", svcPostgres}, []string{svcPostgres}},
+		{[]string{"-d", "--no-deps", "--force-recreate", svcEtcd, svcAgent}, []string{svcEtcd, svcAgent}},
+		{[]string{"--no-start", "--force-recreate"}, all},
+	} {
+		if got := recreatedServices(c.args, all); !slices.Equal(got, c.want) {
+			t.Errorf("recreatedServices(%q) = %q, want %q", c.args, got, c.want)
+		}
+	}
+	n := &node{prefix: "synha-e2e-a-", services: all}
+	pg, etcd := n.container(svcPostgres), n.container(svcEtcd)
+	got := n.ownContainers([]string{"-f", "-v", pg, "3f2a9c", "synha-e2e-b-synapse-postgres", "synha-e2e-a-e2e-walrm", etcd})
+	if !slices.Equal(got, []string{pg, etcd}) {
+		t.Errorf("ownContainers = %q, want %q", got, []string{pg, etcd})
 	}
 }
 

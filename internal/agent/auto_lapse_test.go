@@ -149,6 +149,121 @@ func TestAutoLapseStaleNodeHandsTheLockBack(t *testing.T) {
 	aw.assertNoViolations(t)
 }
 
+// auto.fence says that the killed container is kept stopped only while it
+// is: once another node holds the lock and the agent starts the container
+// again, the warning says until when it was held and that it was started,
+// and it keeps the time of the kill. In d44-deg "it is kept stopped (D36)"
+// stayed for 15 minutes on two nodes whose Postgres ran.
+func TestAutoLapseFenceWarningFollowsTheHold(t *testing.T) {
+	aw, a, b := staleThaw(t)
+	aw.clock.advance(time.Second)
+	_ = autoTick(t, a)
+	aw.setAllowDual(false)
+	held := warning(a, wAutoFence)
+	if !strings.Contains(held, "was killed at") || !strings.HasSuffix(held, "; it is kept stopped (D36)") {
+		t.Fatalf("auto.fence while held: %q", held)
+	}
+	since := func() time.Time {
+		for _, w := range a.agent().warn.list() {
+			if w.Key == wAutoFence {
+				return w.Since
+			}
+		}
+		return time.Time{}
+	}
+	killedAt := since()
+	// Still held while nobody holds the lock.
+	aw.ticks(t, a, 3, time.Second)
+	if w := warning(a, wAutoFence); w != held {
+		t.Fatalf("auto.fence changed while the container was held: %q", w)
+	}
+	// b takes the lock again; a starts its Postgres.
+	aw.etcd.setLockLease("b", 5555, 11, time.Time{})
+	aw.makeLeader("b")
+	aw.pat("b").set(func(p *fakePatroni) { p.timeline = 3 })
+	servingWithin(t, aw, b, 40)
+	mark := aw.mark()
+	aw.clock.advance(time.Second)
+	_ = autoTick(t, a)
+	if !hasEvent(aw.eventsSince(mark), "a:synapse-postgres.start") {
+		t.Fatalf("a's Postgres was not started once b held the lock:\n%s", strings.Join(aw.eventsSince(mark), "\n"))
+	}
+	started := warning(a, wAutoFence)
+	if strings.Contains(started, "it is kept stopped") || !strings.HasPrefix(started, strings.TrimSuffix(held, "; it is kept stopped (D36)")) ||
+		!strings.Contains(started, "it was kept stopped (D36) until ") || !strings.Contains(started, "then started again") {
+		t.Fatalf("auto.fence after the start: %q", started)
+	}
+	if !since().Equal(killedAt) {
+		t.Fatalf("auto.fence since %v, want the kill's %v", since(), killedAt)
+	}
+	// The lapse is resolved: the record of the kill stays as it is.
+	aw.follow("a", 3)
+	aw.ticks(t, a, 2, time.Second)
+	if lapseOf(a) != nil {
+		t.Fatalf("lapse not resolved: %+v", lapseOf(a))
+	}
+	if w := warning(a, wAutoFence); w != started {
+		t.Fatalf("auto.fence after the lapse ended: %q", w)
+	}
+	aw.assertNoViolations(t)
+}
+
+// An operator who starts the held container makes the warning say that it
+// was found running, not that it is kept stopped.
+func TestAutoLapseFenceWarningContainerFoundRunning(t *testing.T) {
+	aw, a, b := staleThaw(t)
+	aw.clock.advance(time.Second)
+	_ = autoTick(t, a)
+	aw.setAllowDual(false)
+	held := warning(a, wAutoFence)
+	if !strings.HasSuffix(held, "; it is kept stopped (D36)") {
+		t.Fatalf("auto.fence while held: %q", held)
+	}
+	aw.etcd.setLockLease("b", 5555, 11, time.Time{})
+	aw.makeLeader("b")
+	aw.pat("b").set(func(p *fakePatroni) { p.timeline = 3 })
+	servingWithin(t, aw, b, 40)
+	// The container runs before the agent starts it: the tick that reads b
+	// holding the lock finds nothing to start, and the next one clears the
+	// pending restart.
+	a.fake.SetRunning("synapse-postgres", true)
+	mark := aw.mark()
+	aw.ticks(t, a, 2, time.Second)
+	if hasEvent(aw.eventsSince(mark), "a:synapse-postgres.start") {
+		t.Fatalf("a started a running container:\n%s", strings.Join(aw.eventsSince(mark), "\n"))
+	}
+	if w := warning(a, wAutoFence); strings.Contains(w, "it is kept stopped") || !strings.Contains(w, "then found running") {
+		t.Fatalf("auto.fence after the container was found running: %q", w)
+	}
+}
+
+// A later message of auto.fence is not rewritten when the held container
+// runs again.
+func TestAutoLapseFenceWarningLaterMessageStays(t *testing.T) {
+	aw, a, b := staleThaw(t)
+	aw.clock.advance(time.Second)
+	_ = autoTick(t, a)
+	aw.setAllowDual(false)
+	if w := warning(a, wAutoFence); !strings.HasSuffix(w, "; it is kept stopped (D36)") {
+		t.Fatalf("auto.fence while held: %q", w)
+	}
+	later := "the Postgres container could not be stopped although the coordination store is lost: x"
+	a.agent().warn.set(wAutoFence, later)
+	aw.etcd.setLockLease("b", 5555, 11, time.Time{})
+	aw.makeLeader("b")
+	aw.pat("b").set(func(p *fakePatroni) { p.timeline = 3 })
+	servingWithin(t, aw, b, 40)
+	mark := aw.mark()
+	aw.clock.advance(time.Second)
+	_ = autoTick(t, a)
+	if !hasEvent(aw.eventsSince(mark), "a:synapse-postgres.start") {
+		t.Fatalf("a's Postgres was not started once b held the lock:\n%s", strings.Join(aw.eventsSince(mark), "\n"))
+	}
+	if w := warning(a, wAutoFence); w != later {
+		t.Fatalf("auto.fence: %q, want the later message", w)
+	}
+}
+
 // lapsedAndResolved checks that a's agent noticed a lapse and resolved it
 // for the reason given.
 func lapsedAndResolved(t *testing.T, n *node, reason string) {

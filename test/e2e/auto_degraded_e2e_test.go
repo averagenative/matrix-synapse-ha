@@ -1908,12 +1908,12 @@ func (c *autoCluster) slowLink() {
 		"round trips measured after shaping: %s; leader samples: %s",
 		hold, outcome, term0, term1, ok, len(failed), slowShown, rtt1, strings.Join(sampled, "; "))
 
-	c.slowLinkEdge(ss)
+	// The edge's report covers everything up to t1, when its shaping changes.
+	t1 := c.slowLinkEdge(ss)
 	ld, sb = c.leader, c.leader.peer
 
 	// 2 s of latency: recorded, not required to keep serving.
 	c.e.mon.note("SlowLink: 2s latency between the sites")
-	t1 := time.Now()
 	c.changeLink(ss, "delay", "2000ms")
 	// 2 s each way: 4 s; an interface left at 300ms ± 100ms gives about 2.3 s.
 	rtt2 := c.verifyLink("SlowLink 2s", ss, 3*time.Second)
@@ -1991,10 +1991,16 @@ func (c *autoCluster) slowLinkLogs(ld *node, failed []wlSend) {
 }
 
 // slowLinkEdge holds the link at the edge, 300 ms ± 100 ms one way with 5%
-// loss, for three minutes and requires safety only (see slowLink). It
-// reports whether Patroni demoted itself and how long Synapse was down, and
-// leaves c.leader and c.epoch at the node that serves afterwards.
-func (c *autoCluster) slowLinkEdge(ss []*shaped) {
+// loss, for three minutes and requires safety only (see slowLink). The
+// shaping stays on until slowLink changes it at the time this returns, so
+// what the edge brings about after the hold is judged here too: in d44-deg2
+// Patroni demoted itself 1.8 s after the hold and Synapse was down for 33 s,
+// and a report made at the hold's end said neither. It waits until no stop
+// of Synapse on either node is left without a start after it and a node
+// serves, then reports whether Patroni demoted itself and how long Synapse
+// was down up to that moment, and leaves c.leader and c.epoch at the node
+// that serves.
+func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 	t := c.t()
 	ld, sb := c.leader, c.leader.peer
 	epoch := c.epoch
@@ -2008,62 +2014,94 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) {
 	for time.Now().Before(te.Add(hold)) {
 		time.Sleep(time.Second)
 	}
-	// Every stop of Synapse is followed by a start on either node within
-	// slowEdgeBack; a stop late in the hold is waited for.
-	stops := c.e.mon.synapseStopsSince(ld, te)
+	// Every stop of Synapse, on either node, is followed by a start on either
+	// node within slowEdgeBack. A stop late in the hold or after it is waited
+	// for, and so is one that comes meanwhile.
 	var down time.Duration
 	var downs []string
-	for _, stop := range stops {
-		var back time.Time
-		c.e.waitFor(time.Until(stop.Add(slowEdgeBack))+time.Second, "a node serves again after the stop at "+c.e.mon.rel(stop),
-			func() (bool, string) {
-				for _, n := range []*node{ld, sb} {
-					for _, s := range c.e.mon.synapseStartsSince(n, stop) {
-						if back.IsZero() || s.Before(back) {
-							back = s
-						}
+	handled := map[*node]int{}
+	pending := func() bool {
+		for _, n := range []*node{ld, sb} {
+			if len(c.e.mon.synapseStopsSince(n, te)) > handled[n] {
+				return true
+			}
+		}
+		return false
+	}
+	settle := func() {
+		for pending() {
+			for _, n := range []*node{ld, sb} {
+				stops := c.e.mon.synapseStopsSince(n, te)
+				for _, stop := range stops[handled[n]:] {
+					var back time.Time
+					c.e.waitFor(time.Until(stop.Add(slowEdgeBack))+time.Second, "a node serves again after the stop at "+c.e.mon.rel(stop),
+						func() (bool, string) {
+							for _, m := range []*node{ld, sb} {
+								for _, s := range c.e.mon.synapseStartsSince(m, stop) {
+									if back.IsZero() || s.Before(back) {
+										back = s
+									}
+								}
+							}
+							return !back.IsZero(), "no Synapse start yet"
+						})
+					if back.Sub(stop) > slowEdgeBack {
+						t.Errorf("SlowLink edge: Synapse stopped on %s at %s and no node served again until %s, more than %v later",
+							n, c.e.mon.rel(stop), c.e.mon.rel(back), slowEdgeBack)
 					}
+					down += back.Sub(stop)
+					downs = append(downs, fmt.Sprintf("%s at %s for %v", n, c.e.mon.rel(stop), back.Sub(stop).Round(100*time.Millisecond)))
 				}
-				return !back.IsZero(), "no Synapse start yet"
-			})
-		if back.Sub(stop) > slowEdgeBack {
-			t.Errorf("SlowLink edge: Synapse stopped on %s at %s and no node served again until %s, more than %v later",
-				ld, c.e.mon.rel(stop), c.e.mon.rel(back), slowEdgeBack)
+				handled[n] = len(stops)
+			}
 		}
-		down += back.Sub(stop)
-		downs = append(downs, fmt.Sprintf("%s for %v", c.e.mon.rel(stop), back.Sub(stop).Round(100*time.Millisecond)))
 	}
-	// Patroni's own account of a demotion on the leader.
-	ctx, cancel := ctxFor(30 * time.Second)
-	r, _ := ld.cli(ctx, "logs", "--since", te.Format(time.RFC3339Nano), ld.container(svcPostgres))
-	cancel()
+	// Who serves: the node whose Synapse runs, once no stop is pending; a
+	// stop while its messages are read is waited for in turn.
+	var cur *node
+	var lost []wlSend
+	for {
+		settle()
+		cur = ld
+		if !c.e.mon.synapseRunning(ld) && c.e.mon.synapseRunning(sb) {
+			cur = sb
+		}
+		c.leader = cur
+		c.epoch = cur.mustStatus().Node.Epoch
+		lost = c.verifyServes(cur, "SlowLink edge", nil)
+		if !pending() {
+			break
+		}
+	}
+	end = time.Now()
+	// Patroni's own account of a demotion, on either node, while the edge's
+	// shaping was on.
 	var demotions []string
-	for _, l := range strings.Split(r.output(), "\n") {
-		if strings.Contains(l, "demoting self because DCS is not accessible") {
-			demotions = append(demotions, l)
+	for _, n := range []*node{ld, sb} {
+		ctx, cancel := ctxFor(30 * time.Second)
+		r, _ := n.cli(ctx, "logs", "--since", te.Format(time.RFC3339Nano), "--until", end.Format(time.RFC3339Nano), n.container(svcPostgres))
+		cancel()
+		for _, l := range strings.Split(r.output(), "\n") {
+			if strings.Contains(l, "demoting self because DCS is not accessible") {
+				demotions = append(demotions, n.id+": "+l)
+			}
 		}
 	}
-	// Who serves now: the node whose Synapse runs.
-	cur := ld
-	if !c.e.mon.synapseRunning(ld) && c.e.mon.synapseRunning(sb) {
-		cur = sb
-	}
-	c.leader = cur
-	c.epoch = cur.mustStatus().Node.Epoch
-	ok, failed := c.wl.window(te, time.Time{})
-	lost := c.verifyServes(cur, "SlowLink edge", nil)
+	ok, failed := c.wl.window(te, end)
 	demoted := "Patroni did not demote itself"
 	if len(demotions) > 0 {
 		demoted = fmt.Sprintf("Patroni demoted itself %d time(s) (\"DCS is not accessible\"), first: %s", len(demotions),
 			truncate(demotions[0], 160))
 	}
 	synapse := "Synapse did not stop"
-	if len(stops) > 0 {
+	if len(downs) > 0 {
 		synapse = fmt.Sprintf("Synapse was down %v in all (%s)", down.Round(100*time.Millisecond), strings.Join(downs, ", "))
 	}
-	c.reportf("SlowLink edge: %v of 300ms ± 100ms one-way latency and 5%% loss (beyond the supported limit; safety only): %s; %s; "+
-		"%s serves at epoch %d (before: %s at %d); workload %d sends, %s; %d acknowledged messages lost; round trips: %s",
-		hold, demoted, synapse, cur, c.epoch, ld, epoch, ok, outage(failed), len(lost), rtt)
+	c.reportf("SlowLink edge: %v of 300ms ± 100ms one-way latency and 5%% loss (beyond the supported limit; safety only), "+
+		"judged until the shaping changed %v after the hold: %s; %s; %s serves at epoch %d (before: %s at %d); workload %d sends, %s; "+
+		"%d acknowledged messages lost; round trips: %s",
+		hold, end.Sub(te.Add(hold)).Round(100*time.Millisecond), demoted, synapse, cur, c.epoch, ld, epoch, ok, outage(failed), len(lost), rtt)
+	return end
 }
 
 // --- etcd loses all its data (D11.7) -----------------------------------------------------

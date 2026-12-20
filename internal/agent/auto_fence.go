@@ -173,6 +173,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/engine"
@@ -261,6 +262,10 @@ type pgFenceState struct {
 	// completes: a kill confirmed, a look that finds nothing to kill, or a
 	// fresh read that shows this node holding the lock with time left.
 	notKnown string
+	// held is auto.fence's message while it says that the killed container
+	// is kept stopped for a lapse (D36): fenceHeldEnded rewrites it when the
+	// container runs again.
+	held string
 }
 
 // PostgresFenceStatus is the database watchdog in status.
@@ -929,14 +934,41 @@ func (a *Agent) fenceKill(ctx context.Context, id string, d fenceDecision, state
 		}
 		return
 	}
+	var msg, held string
 	if a.lapseHolds() {
-		a.warn.set(wAutoFence, fmt.Sprintf("the Postgres container was killed at %s because %s%s; it is kept stopped (D36)",
-			now.UTC().Format(time.RFC3339), why, unanswered(killErr)))
+		msg = fmt.Sprintf("the Postgres container was killed at %s because %s%s", now.UTC().Format(time.RFC3339), why,
+			unanswered(killErr)) + fenceHeldSuffix
+		held = msg
 	} else {
-		a.warn.set(wAutoFence, fmt.Sprintf("the Postgres container was killed at %s because %s (Postgres: %s)%s; "+
-			"it is started again so that Patroni rejoins it as a replica", now.UTC().Format(time.RFC3339), why, state, unanswered(killErr)))
+		msg = fmt.Sprintf("the Postgres container was killed at %s because %s (Postgres: %s)%s; "+
+			"it is started again so that Patroni rejoins it as a replica", now.UTC().Format(time.RFC3339), why, state, unanswered(killErr))
 	}
+	am.mu.Lock()
+	am.fence.held = held
+	am.mu.Unlock()
+	a.warn.set(wAutoFence, msg)
 	a.fenceRestart(ctx, id)
+}
+
+// fenceHeldSuffix ends auto.fence's message while a kill under a lapse keeps
+// the container stopped.
+const fenceHeldSuffix = "; it is kept stopped (D36)"
+
+// fenceHeldEnded rewrites auto.fence when the container that a kill under a
+// lapse kept stopped runs again (how: what made it run): the warning stays
+// the record of the kill, with the kill's time as its since, but it no
+// longer says that the container is kept stopped. Only that message is
+// rewritten; one that replaced it stays as it is.
+func (a *Agent) fenceHeldEnded(how string) {
+	a.am.mu.Lock()
+	held := a.am.fence.held
+	a.am.fence.held = ""
+	a.am.mu.Unlock()
+	if held == "" {
+		return
+	}
+	a.warn.replaceIf(wAutoFence, held, strings.TrimSuffix(held, fenceHeldSuffix)+
+		fmt.Sprintf("; it was kept stopped (D36) until %s, then %s", a.now().UTC().Format(time.RFC3339), how))
 }
 
 // unanswered notes a kill that took effect without the engine's answer.
@@ -987,6 +1019,7 @@ func (a *Agent) fenceRestart(ctx context.Context, id string) {
 	a.am.fenceRestartPending = false
 	a.am.mu.Unlock()
 	a.autoNote(func(s *autoStateDisk) { s.PostgresRestartPending = false })
+	a.fenceHeldEnded("started again so that Patroni rejoins it as a replica")
 }
 
 // autoFenceRestartPending finishes a restart that a kill left pending, also
@@ -1016,6 +1049,7 @@ func (a *Agent) autoFenceRestartPending(ctx context.Context) {
 		am.fenceRestartPending = false
 		am.mu.Unlock()
 		a.autoNote(func(s *autoStateDisk) { s.PostgresRestartPending = false })
+		a.fenceHeldEnded("found running: something other than synha started it")
 		return
 	}
 	a.fenceRestart(fctx, ct.ID)

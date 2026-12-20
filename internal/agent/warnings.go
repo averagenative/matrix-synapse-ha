@@ -156,6 +156,16 @@ func (w *warnings) clearIf(key, msg string) {
 	}
 }
 
+// replaceIf replaces the warning under key with msg only while its message
+// is old, and keeps its since.
+func (w *warnings) replaceIf(key, old, msg string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if v, ok := w.m[key]; ok && v.Message == old {
+		w.m[key] = Warning{Key: key, Message: msg, Since: v.Since}
+	}
+}
+
 // list returns the active warnings sorted by key.
 func (w *warnings) list() []Warning {
 	w.mu.Lock()

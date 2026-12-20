@@ -42,7 +42,9 @@ package e2e
 //	SYNHA_E2E_SSHD_IMAGE   sidecar image (default: compose.yaml's default)
 //	SYNHA_E2E_LOG_DIR      if set, every container's log, the command
 //	                       transcript and the invariant timeline are written
-//	                       there at the end of the run
+//	                       there at the end of the run, and the log of a
+//	                       container the suite removes or recreates is
+//	                       written there before (<container>.kept-<n>.log)
 //	SYNHA_E2E_TOPOLOGY     link (default) or host
 //	SYNHA_E2E_HOST_ADDR    host address for the host topology
 //	SYNHA_E2E_MIXED        "docker-podman": node A on Docker, node B on
@@ -156,6 +158,10 @@ type env struct {
 
 	transcriptMu sync.Mutex
 	transcript   bytes.Buffer
+
+	// kept counts the logs keepLogs saved, per container.
+	keptMu sync.Mutex
+	kept   map[string]int
 }
 
 func newEnv(t *testing.T) *env {
@@ -695,6 +701,13 @@ func (n *node) compose(ctx context.Context, args ...string) (cmdResult, error) {
 			noteExec(n.container(svc), "test", cmd)
 		}
 	}
+	if len(args) > 0 && args[0] == "up" && slices.Contains(args, "--force-recreate") {
+		var names []string
+		for _, svc := range recreatedServices(args[1:], n.services) {
+			names = append(names, n.container(svc))
+		}
+		n.keepLogs(ctx, "compose up --force-recreate", names...)
+	}
 	env := n.processEnv()
 	if len(n.envVars) == 0 {
 		// Teardown of a project from an earlier run: compose needs the
@@ -728,7 +741,75 @@ func (n *node) cli(ctx context.Context, args ...string) (cmdResult, error) {
 			noteExec(ct, "test", cmd)
 		}
 	}
+	if len(args) > 0 && args[0] == "rm" {
+		n.keepLogs(ctx, "rm", n.ownContainers(args[1:])...)
+	}
 	return run(ctx, env, n.h.cli, args...)
+}
+
+// recreatedServices are the services `compose up` args (after "up") name,
+// or all of them when the args name none.
+func recreatedServices(args, all []string) []string {
+	var out []string
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			out = append(out, a)
+		}
+	}
+	if len(out) == 0 {
+		return all
+	}
+	return out
+}
+
+// ownContainers are the args (of `engine rm`) that name one of the node's
+// service containers; IDs and other containers are left out.
+func (n *node) ownContainers(args []string) []string {
+	var out []string
+	for _, a := range args {
+		for _, svc := range n.services {
+			if a == n.container(svc) {
+				out = append(out, a)
+			}
+		}
+	}
+	return out
+}
+
+// keepLogs writes the log of each named container that exists to the log
+// directory before a command removes or recreates it: the engine keeps a
+// container's log only as long as the container, and captureLogs at the end
+// sees only the last one (a Postgres container recreated mid-suite takes
+// its walreceiver's account of the earlier scenarios with it). The copies
+// are <container>.kept-<n>.log, numbered per container in the order they
+// were kept. Nothing happens without a log directory.
+func (n *node) keepLogs(ctx context.Context, why string, names ...string) {
+	if n.e.logDir == "" || len(names) == 0 {
+		return
+	}
+	if err := os.MkdirAll(n.e.logDir, 0o755); err != nil {
+		n.e.logf("%s: keep logs: %v", n, err)
+		return
+	}
+	for _, name := range names {
+		r, err := n.cli(ctx, "logs", "-t", name)
+		if err != nil || r.code != 0 {
+			continue
+		}
+		n.e.keptMu.Lock()
+		if n.e.kept == nil {
+			n.e.kept = map[string]int{}
+		}
+		n.e.kept[name]++
+		file := fmt.Sprintf("%s.kept-%d.log", name, n.e.kept[name])
+		n.e.keptMu.Unlock()
+		text := r.stdout + r.stderr
+		if err := os.WriteFile(filepath.Join(n.e.logDir, file), []byte(text), 0o644); err != nil {
+			n.e.logf("%s: keep the log of %s: %v", n, name, err)
+			continue
+		}
+		n.e.logf("%s: kept the log of %s (%d lines) as %s before %s", n, name, strings.Count(text, "\n"), file, why)
+	}
 }
 
 // setRestart changes a container's restart policy in place. It reports

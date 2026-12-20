@@ -49,7 +49,7 @@ The epoch stays the cross-cutting ordering used by traffic backends and `status`
 ### D7. Existing commands in auto mode
 - `switchover`: stop Synapse, final file sync, then Patroni's switchover API; zero loss.
 - `promote`: Patroni's failover API, for when no automatic promotion is possible (for example lag over the limit); still demands confirmation.
-- `rejoin`: normally unnecessary because Patroni rewinds and rejoins automatically; the command remains for forcing a rebuild.
+- `rejoin`: normally unnecessary because Patroni rewinds and rejoins automatically; the command remains for forcing a rebuild. The exception is a rewind that leaves the node needing WAL the leader no longer has: after a double promotion, pg_rewind keeps only the segments from the last common checkpoint record on and deletes an earlier local segment that holds that checkpoint's redo point, so when the leader has removed that segment too, the rewound node stays starting for good and never streams. Status reports a replica that Patroni has shown starting for two minutes, and `rejoin` rebuilds it (runbook "A replica cannot catch up").
 - `status`: adds etcd member health, quorum state, lock holder, lock TTL and watchdog state.
 
 ### D8. File sync follows the leader

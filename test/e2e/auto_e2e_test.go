@@ -121,6 +121,17 @@ func scenarioSelector() func(name string) bool {
 	}
 }
 
+// scenarioNamed reports whether SYNHA_E2E_SCENARIOS names the scenario: a
+// lab runs only then, never as part of every scenario.
+func scenarioNamed(name string) bool {
+	for _, s := range strings.Split(os.Getenv("SYNHA_E2E_SCENARIOS"), ",") {
+		if strings.TrimSpace(s) == name {
+			return true
+		}
+	}
+	return false
+}
+
 type autoCluster struct {
 	e       *env
 	a, b, w *node

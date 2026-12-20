@@ -24,7 +24,10 @@ package e2e
 // member's etcd.env before its container is created).
 //
 // SYNHA_E2E_SCENARIOS, a comma-separated list of scenario names, runs only
-// those (after BringUp), in the suite's order.
+// those (after BringUp), in the suite's order. TimelineCollision, a lab that
+// leaves Patroni's rejoin of a node with a colliding timeline to be judged
+// (auto_timeline_lab_e2e_test.go), runs only when the list names it, after
+// every other scenario, and gives the whole run a lock ttl of 60s.
 
 import (
 	"context"
@@ -65,6 +68,11 @@ func TestE2EAutoDegraded(t *testing.T) {
 	e.clusterConfig = map[string]any{
 		"replication.max_slot_wal_keep_size":    "32MB",
 		"auto.patroni.parameters.wal_keep_size": "64MB",
+	}
+	if scenarioNamed("TimelineCollision") {
+		// The old leader's lock has to outlive the lab's loss of quorum
+		// (about 25 s from its last renewal to Patroni's demote).
+		e.clusterConfig["auto.patroni.ttl"] = timelineLabTTL.String()
 	}
 	// EngineStallOnLeader stalls an agent's engine socket: the data nodes'
 	// agents reach their engine through a proxy for the whole run (made
@@ -123,6 +131,14 @@ func TestE2EAutoDegraded(t *testing.T) {
 		// Last: it waits out the agent's bound of two minutes and rebuilds
 		// the standby, and a failure here stops no other scenario.
 		{"ReplicaStuckStarting", c.replicaStuckStarting},
+	}
+	// The lab only when named: it leaves a node with another history
+	// running as a replica until it repairs it.
+	if scenarioNamed("TimelineCollision") {
+		scenarios = append(scenarios, struct {
+			name string
+			run  func()
+		}{"TimelineCollision", c.timelineCollision})
 	}
 	selected := scenarioSelector()
 	for _, s := range scenarios {
@@ -1563,6 +1579,10 @@ type shaped struct {
 	svc, dev string
 	pid      string
 	others   []string // the other sites' addresses, which the filters send to netem
+	// match are more u32 selectors for every filter: only packets that
+	// also match them go to netem (TimelineCollision's block of new TCP
+	// connections, auto_timeline_lab_e2e_test.go).
+	match []string
 }
 
 // tc runs tc in the network namespace of the process pid.
@@ -1574,20 +1594,12 @@ func (s *shaped) tc(pid string, args ...string) (cmdResult, error) {
 
 // install puts the shaping into the network namespace of the process pid
 // (a prio qdisc whose third band has netem with spec, and one u32 filter per
-// address of the other sites), on the container's link interface, and makes
-// that namespace s's.
+// address of the other sites, with s.match), on the container's link
+// interface, and makes that namespace s's.
 func (s *shaped) install(pid string, spec []string) error {
 	s.pid = pid
 	s.dev = s.n.linkDev(s.svc, pid)
-	cmds := [][]string{
-		{"qdisc", "add", "dev", s.dev, "root", "handle", "1:", "prio", "bands", "3", "priomap", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1"},
-		append([]string{"qdisc", "add", "dev", s.dev, "parent", "1:3", "handle", "30:", "netem"}, spec...),
-	}
-	for _, ip := range s.others {
-		cmds = append(cmds, []string{"filter", "add", "dev", s.dev, "parent", "1:0", "protocol", "ip", "prio", "1", "u32",
-			"match", "ip", "dst", ip + "/32", "flowid", "1:3"})
-	}
-	for _, cmd := range cmds {
+	for _, cmd := range s.cmds(spec) {
 		r, err := s.tc(pid, cmd...)
 		if err != nil {
 			return fmt.Errorf("tc %s: %w\n%s", strings.Join(cmd, " "), err, r)
@@ -1597,6 +1609,21 @@ func (s *shaped) install(pid string, spec []string) error {
 		}
 	}
 	return nil
+}
+
+// cmds are install's tc commands for s.dev.
+func (s *shaped) cmds(spec []string) [][]string {
+	cmds := [][]string{
+		{"qdisc", "add", "dev", s.dev, "root", "handle", "1:", "prio", "bands", "3", "priomap", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1", "1"},
+		append([]string{"qdisc", "add", "dev", s.dev, "parent", "1:3", "handle", "30:", "netem"}, spec...),
+	}
+	for _, ip := range s.others {
+		f := []string{"filter", "add", "dev", s.dev, "parent", "1:0", "protocol", "ip", "prio", "1", "u32",
+			"match", "ip", "dst", ip + "/32"}
+		f = append(f, s.match...)
+		cmds = append(cmds, append(f, "flowid", "1:3"))
+	}
+	return cmds
 }
 
 // livePID is the host PID of the main process of one of the node's

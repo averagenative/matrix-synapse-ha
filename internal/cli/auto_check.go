@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"regexp"
 	"slices"
@@ -44,7 +45,9 @@ func (a *app) autoCheckCommand() *cobra.Command {
 		Long: "Checks the configuration; the cluster material and that the generated files match config.yaml; the " +
 			"certificates (FAIL within 30 days of expiry, warn within 90); every member's etcd over mutual TLS, " +
 			"quorum, that the etcd member list is exactly auto.members, one cluster ID, alarms (NOSPACE, CORRUPT), " +
-			"the database size against the quota, clock skew and version skew between the nodes; whether the " +
+			"the database size against the quota, clock skew and version skew between the nodes; where etcd's " +
+			"leadership is and what the local agent's placement makes of it (skipped when the agent does not " +
+			"answer); whether the " +
 			"cluster exists in etcd or who is designated to create it; and on a data node Patroni, the Patroni and " +
 			"Postgres versions of both data nodes, the rewind and replication roles, md5 passwords and the " +
 			"replication slots. Prints a table and exits with status 1 when something FAILs. Patroni is only " +
@@ -86,6 +89,10 @@ var etcdCheckTimeout = 5 * time.Second
 // is 5 s plus two election timeouts (15 s with auto.etcd's 5 s); this is
 // longer, so that the answer, not a guess, decides. A variable for tests.
 var etcdMemberTimeout = 30 * time.Second
+
+// etcdLeaderCheckTimeout bounds the wait for the local agent's status, which
+// the row "etcd leadership" shows; a variable for tests.
+var etcdLeaderCheckTimeout = 5 * time.Second
 
 // patroniCheckTimeout bounds the wait for Patroni's REST API; a variable for tests.
 var patroniCheckTimeout = 5 * time.Second
@@ -129,6 +136,8 @@ func (a *app) runChecks(ctx context.Context, needPatroni bool) []checkRow {
 		return rows
 	}
 	add("configuration", resOK, "mode %s%s, node %s (%s) at %s, cluster %q", cfg.Mode, note, self.NodeID, self.Role, self.Address, cfg.Auto.Cluster)
+	// Asked now, answered alongside the etcd checks.
+	leaderRow := a.etcdLeaderRowAsync(ctx)
 
 	broken := false
 	for _, f := range auto.CheckMaterial(cfg, time.Now()) {
@@ -157,6 +166,7 @@ func (a *app) runChecks(ctx context.Context, needPatroni bool) []checkRow {
 	rows = append(rows, etcdReadRow(ctx, cfg, func(ep string, timeout time.Duration) *etcdgw.Client {
 		return etcdgw.New([]string{ep}, rt.TLS, timeout)
 	}))
+	rows = append(rows, leaderRow())
 	if self.Role != config.RoleData {
 		return rows
 	}
@@ -483,6 +493,67 @@ func assessBootstrap(st bootstrapState, lock bool, now time.Time) checkRow {
 		return checkRow{"cluster in etcd", resWarn, desc}
 	}
 	return checkRow{"cluster in etcd", resOK, desc}
+}
+
+// etcdLeaderRowAsync asks the local agent for its status in the background
+// and returns a function that makes the row "etcd leadership" from the
+// answer. That function returns at the latest etcdLeaderCheckTimeout after
+// the question, with a skip when the agent has not answered by then, so a
+// slow or hung agent adds no more than that to `auto check`, and one that
+// is not running adds nothing.
+func (a *app) etcdLeaderRowAsync(ctx context.Context) func() checkRow {
+	deadline := time.Now().Add(etcdLeaderCheckTimeout)
+	ch := make(chan checkRow, 1)
+	go func() {
+		var rep agent.StatusReport
+		err := a.call(ctx, http.MethodGet, agent.RouteStatus, etcdLeaderCheckTimeout, nil, &rep)
+		ch <- etcdLeaderRow(rep, err)
+	}()
+	return func() checkRow {
+		// An answer that is in counts, even when the other checks took
+		// longer than the timeout.
+		select {
+		case r := <-ch:
+			return r
+		default:
+		}
+		t := time.NewTimer(time.Until(deadline))
+		defer t.Stop()
+		select {
+		case r := <-ch:
+			return r
+		case <-t.C:
+			return etcdLeaderRow(agent.StatusReport{}, fmt.Errorf("no answer within %v", etcdLeaderCheckTimeout))
+		}
+	}
+}
+
+// etcdLeaderRow says where etcd's leadership is and what this node's
+// placement (D43) makes of it, as `synha status` does (etcdLeaderLine),
+// from the local agent's status or the error asking for it. It warns when
+// the placement backs off, cannot place or failed to move, and never fails:
+// it is skipped when the agent does not answer, so `auto check` exits as it
+// would without it.
+func etcdLeaderRow(rep agent.StatusReport, err error) checkRow {
+	const name = "etcd leadership"
+	switch {
+	case err != nil:
+		return checkRow{name, resSkip, fmt.Sprintf("the local agent does not answer (%v); `synha status` on the serving node shows "+
+			"where etcd's leadership is kept", err)}
+	case rep.Auto == nil || rep.Auto.EtcdLeader == nil:
+		return checkRow{name, resSkip, "the local agent's status has no etcd leadership (not in automatic mode yet); `synha status` " +
+			"on the serving node shows where it is kept"}
+	}
+	l := rep.Auto.EtcdLeader
+	line := etcdLeaderLine(l)
+	// The placement's states (agent.EtcdLeaderStatus.Placement).
+	switch l.Placement {
+	case "backing off":
+		return checkRow{name, resWarn, line + `. It ends by itself (runbook "Steps: etcd")`}
+	case "cannot place", "move failed":
+		return checkRow{name, resWarn, line}
+	}
+	return checkRow{name, resOK, line}
 }
 
 // lapseRow says whether this node's leader lock lapsed while it stood still

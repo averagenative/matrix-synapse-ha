@@ -652,6 +652,10 @@ type gateway struct {
 	// on a slow disk; membership records the member removals and additions.
 	memberDelay time.Duration
 	membership  []string
+	// statusDelay is how long a member takes to answer status, and
+	// firstStatus when the first answer was sent.
+	statusDelay time.Duration
+	firstStatus time.Time
 }
 
 // modRev is the mod revision of key, 0 when it does not exist.
@@ -798,6 +802,10 @@ func (g *gateway) handler(cfg config.Config, id, node string) http.Handler {
 				api.WriteJSON(w, http.StatusOK, map[string]any{"deleted": map[bool]string{true: "1", false: "0"}[had]})
 			}
 		case "/v3/maintenance/status":
+			time.Sleep(g.statusDelay)
+			if g.firstStatus.IsZero() {
+				g.firstStatus = time.Now()
+			}
 			v := "3.5.21"
 			if x := g.etcdVersion[node]; x != "" {
 				v = x
@@ -964,6 +972,7 @@ func TestAutoCheck(t *testing.T) {
 			"etcd quorum": resOK, "etcd members": resOK, "etcd cluster ID": resOK, "etcd alarms": resOK,
 			"etcd database size": resOK, "clocks": resOK, "synha versions": resOK, "cluster in etcd": resOK,
 			"generated files": resOK, "certificate copies": resOK, "patroni": resSkip, "timelines": resOK,
+			"etcd leadership": resSkip,
 		} {
 			if got := checkRowOf(out, name); got != want {
 				t.Errorf("%s = %q, want %q", name, got, want)
@@ -977,6 +986,67 @@ func TestAutoCheck(t *testing.T) {
 		// With --patroni the missing Patroni is a failure.
 		if _, _, err := run(t, false, "", "--config", n.path, "auto", "check", "--patroni"); err == nil {
 			t.Fatal("--patroni passed without Patroni")
+		}
+	})
+	t.Run("etcd leadership from the local agent", func(t *testing.T) {
+		oldL := etcdLeaderCheckTimeout
+		etcdLeaderCheckTimeout = 300 * time.Millisecond
+		t.Cleanup(func() { etcdLeaderCheckTimeout = oldL })
+		n := healthyNode(t, nil, [3]bool{true, true, true})
+		check := func(sock string) (string, time.Duration, error) {
+			start := time.Now()
+			out, _, err := run(t, false, "", "--config", n.path, "--socket", sock, "auto", "check")
+			return out, time.Since(start), err
+		}
+		// No agent: skipped at once, and the exit status is the same.
+		out, none, err := check(filepath.Join(shortDir(t), "none.sock"))
+		if err != nil || checkRowOf(out, "etcd leadership") != resSkip || !strings.Contains(out, "cannot reach the local agent") {
+			t.Fatalf("no agent: err = %v\n%s", err, out)
+		}
+		// An agent that hangs costs at most the row's timeout.
+		out, hung, err := check(hangingSocket(t))
+		if err != nil || checkRowOf(out, "etcd leadership") != resSkip || hung > none+etcdLeaderCheckTimeout+time.Second {
+			t.Fatalf("hung agent: err = %v after %v (%v without an agent)\n%s", err, hung, none, out)
+		}
+		// The placement backs off: a warning, which leaves the exit status
+		// alone.
+		f := newFakeAgent(t, func(string, map[string]any) (int, any) {
+			return http.StatusOK, agent.StatusReport{Auto: &agent.AutoStatus{EtcdLeader: backingOff()}}
+		})
+		// The agent is asked before the etcd checks have their answers.
+		var g *gateway
+		slow := healthyNode(t, func(n autoNode) *gateway {
+			g = newGateway(n)
+			g.statusDelay = 100 * time.Millisecond
+			return g
+		}, [3]bool{true, true, true})
+		var askedAt time.Time
+		var askedMu sync.Mutex
+		timed := newFakeAgent(t, func(string, map[string]any) (int, any) {
+			askedMu.Lock()
+			askedAt = time.Now()
+			askedMu.Unlock()
+			return http.StatusOK, agent.StatusReport{Auto: &agent.AutoStatus{EtcdLeader: backingOff()}}
+		})
+		g.mu.Lock()
+		g.firstStatus = time.Time{}
+		g.mu.Unlock()
+		out, _, err = run(t, false, "", "--config", slow.path, "--socket", timed.sock, "auto", "check")
+		g.mu.Lock()
+		first := g.firstStatus
+		g.mu.Unlock()
+		askedMu.Lock()
+		asked := askedAt
+		askedMu.Unlock()
+		if err != nil || checkRowOf(out, "etcd leadership") != resWarn || asked.IsZero() || !asked.Before(first) {
+			t.Fatalf("agent asked at %s, etcd's first status answer at %s: err = %v\n%s", asked.Format("15:04:05.000"),
+				first.Format("15:04:05.000"), err, out)
+		}
+		out, _, err = check(f.sock)
+		if err != nil || checkRowOf(out, "etcd leadership") != resWarn ||
+			!strings.Contains(out, "backing off: leadership left the member it was kept on 2 times in a row; moving again after "+
+				`2026-12-20T23:04:28Z. It ends by itself (runbook "Steps: etcd")`) {
+			t.Fatalf("backing off: err = %v\n%s", err, out)
 		}
 	})
 	t.Run("one member down is a warning, two are a failure", func(t *testing.T) {

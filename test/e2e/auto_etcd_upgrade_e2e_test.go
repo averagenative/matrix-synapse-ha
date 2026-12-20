@@ -176,11 +176,13 @@ const (
 //   - leadership back on the standby's member within 3 minutes; or
 //   - a back-off the agent explains: it logged it, and the serving node's
 //     status (JSON and text) says that placement is backing off, why, until
-//     when, and which member leads meanwhile, the member etcd names.
+//     when, and which member leads meanwhile, the member etcd names; its
+//     `auto check` warns the same in the row "etcd leadership" and still
+//     exits 0.
 //
 // It reports which, with the placements of the standby's member that began
 // between its recreates (sbSteps), so the two shapes can be told apart in
-// the report. `auto check` has no row on the placement; it is not asked.
+// the report.
 func (c *autoCluster) etcdUpgradePlacement(scenario string, t0 time.Time, sbSteps []time.Time) {
 	t := c.t()
 	ld, sb := c.leader, c.leader.peer
@@ -280,8 +282,18 @@ func (c *autoCluster) etcdUpgradePlacement(scenario string, t0 time.Time, sbStep
 		return strings.Contains(line, "leadership: "+leader.id+"'s member") && strings.Contains(line, "; backing off: "+why),
 			fmt.Sprintf("etcd names %s's member; status says %q", leader, line)
 	})
+	var row string
+	c.e.waitFor(time.Minute, ld.id+"'s `synha auto check --patroni` warns that the placement backs off", func() (bool, string) {
+		r := ld.synhaLog(false, "auto", "check", "--patroni")
+		res, detail, ok := checkRowResult(r.stdout, "etcd leadership")
+		row = res + " " + detail
+		return r.code == 0 && ok && res == "warn" && strings.Contains(detail, "; backing off: "+why) &&
+				strings.HasSuffix(detail, `It ends by itself (runbook "Steps: etcd")`),
+			fmt.Sprintf("exit %d, row %q", r.code, row)
+	})
 	c.reportf("%s: placement afterwards: backing off until %s (logged at %s); losses since the passes began: %s; %s; "+
-		"status on %s: %q", scenario, backoff.until, backoff.at.Local().Format("15:04:05.0"), losses, between, ld, line)
+		"status on %s: %q; auto check: %q", scenario, backoff.until, backoff.at.Local().Format("15:04:05.0"), losses, between, ld,
+		line, row)
 }
 
 // etcdUpgradeStep moves n's etcd member to image by the runbook's three

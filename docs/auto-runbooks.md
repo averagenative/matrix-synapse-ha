@@ -1761,6 +1761,13 @@ etcd's leadership stays](configuration.md#choose-where-etcds-leadership-stays)).
 leadership: node-w's member (term 29); kept on the standby node's member; backing off: leadership left the member it was kept on 2 times in a row; moving again after 2026-12-20T23:04:28Z
 ```
 
+On the serving node, `../synha auto check` warns in the row `etcd
+leadership` with the same text. The row only warns: `auto check` still exits
+with 0 when nothing FAILs. On the standby the row says that the serving node
+places leadership, and on the witness it names the member that leads. When
+the local agent is not running, or does not answer within 5 seconds, the row
+is skipped.
+
 The back-off ends by itself at that time, and the agent then moves
 leadership back. If you plan to recreate the standby's member twice, avoid
 the back-off: after the first time, wait until the `leadership:` line has
@@ -1807,12 +1814,12 @@ members.
 
 - **The version row warns about skew.** A node has not been upgraded yet. Finish
   the part you are doing.
-- **`status` says that the placement of etcd's leadership is `backing off`.**
-  The standby's etcd member lost leadership twice in a row, usually because
-  you recreated it twice within a few minutes. Nothing is broken. The agent
-  moves leadership back at the time the `leadership:` line names. Until then,
-  avoid stopping the node whose member leads. After 3 minutes, `status` also
-  warns that leadership has not been where the agent keeps it.
+- **`status` or `auto check` says that the placement of etcd's leadership is
+  `backing off`.** The standby's etcd member lost leadership twice in a row,
+  usually because you recreated it twice within a few minutes. Nothing is
+  broken. The agent moves leadership back at the time the line names. Until
+  then, avoid stopping the node whose member leads. After 3 minutes, `status`
+  also warns that leadership has not been where the agent keeps it.
 - **The standby does not stream after the upgrade.** Read `compose logs
   postgres`. If the replica cannot catch up, use
   [A replica cannot catch up](#a-replica-cannot-catch-up).

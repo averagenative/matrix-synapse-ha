@@ -498,6 +498,46 @@ Symptoms:
   If the log instead shows `started streaming WAL from primary` without that
   error, wait: the replica is catching up, and a large backlog takes longer
   than 2 minutes.
+- The standby's Postgres log repeats `unexpected timeline ID <n> in WAL
+  segment ...`, and its walreceiver starts again and again: `started
+  streaming WAL from primary at ... on timeline <n>`, then `terminating
+  walreceiver process due to administrator command`. A timeline placeholder
+  sits on top of the standby's history: see [Look for a timeline
+  placeholder](#look-for-a-timeline-placeholder) first, because a restart
+  fixes that without a copy.
+
+### Look for a timeline placeholder
+
+Every promotion reserves its timeline number in etcd first, and Patroni's
+`pre_promote` hook writes a placeholder history file on the promoting node for
+each number below it that another node took. The placeholder makes Postgres
+skip the number. When a promotion is cancelled after the hook wrote a
+placeholder, the file can stay on top of the node's history. Each start of
+Postgres removes such files, but a Postgres started some other way (by hand,
+or with a Patroni image from before the hook) treats the placeholder as its
+timeline and waits forever for WAL on it.
+
+1. On the standby, print the first line of each history file:
+
+   ```sh
+   compose exec -T postgres sh -c 'head -n 1 /var/lib/postgresql/data/pg_wal/*.history'
+   ```
+
+   Use your data directory if `postgres.data_dir` is not the default. A
+   placeholder's first line starts with `# synha: timeline`.
+2. If the file with the highest number is a placeholder, restart Postgres:
+
+   ```sh
+   compose restart postgres
+   ```
+
+   The start removes the placeholders on top of the history and logs `removed
+   timeline placeholders on top of the history chain`. Wait for `../synha
+   status` to show the replica `streaming`.
+3. If the Patroni image has no timeline hook (`auto check` warns that the
+   node `runs a Patroni image without the timeline hook`), nothing removes
+   the file. Continue with [Steps](#steps): the copy replaces the database
+   and its history.
 
 ### Before you start
 

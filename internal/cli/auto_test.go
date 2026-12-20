@@ -963,7 +963,7 @@ func TestAutoCheck(t *testing.T) {
 		for name, want := range map[string]string{
 			"etcd quorum": resOK, "etcd members": resOK, "etcd cluster ID": resOK, "etcd alarms": resOK,
 			"etcd database size": resOK, "clocks": resOK, "synha versions": resOK, "cluster in etcd": resOK,
-			"generated files": resOK, "certificate copies": resOK, "patroni": resSkip,
+			"generated files": resOK, "certificate copies": resOK, "patroni": resSkip, "timelines": resOK,
 		} {
 			if got := checkRowOf(out, name); got != want {
 				t.Errorf("%s = %q, want %q", name, got, want)
@@ -1107,6 +1107,24 @@ func TestAutoCheck(t *testing.T) {
 		}
 		if !strings.Contains(out, "Cluster: not in etcd yet. Designation: home may create a new database") {
 			t.Errorf("the designation is not shown:\n%s", out)
+		}
+	})
+	t.Run("timelines: the reservation and a node without the hook", func(t *testing.T) {
+		n := healthyNode(t, func(n autoNode) *gateway {
+			g := newGateway(n)
+			rec, _ := json.Marshal(agent.NodeRecord{Node: "vps", Version: version.Version, TimelineHook: auto.TimelineHookMissing})
+			g.kv[agent.NodeRecordPrefix(n.cfg.Auto.Cluster)+"vps"] = string(rec)
+			g.kv[auto.TimelineKey(n.cfg.Auto.Cluster)] = `{"timeline":4,"node":"home","at":1797000000}`
+			return g
+		}, [3]bool{true, true, true})
+		out, _, err := run(t, false, "", "--config", n.path, "auto", "check")
+		if err != nil || checkRowOf(out, "timelines") != resWarn {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		for _, want := range []string{"reserved up to 4 by home's promotion", "vps runs a Patroni image without the timeline hook"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output lacks %q:\n%s", want, out)
+			}
 		}
 	})
 	t.Run("drift after a change in config.yaml", func(t *testing.T) {

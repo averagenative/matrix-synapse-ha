@@ -25,6 +25,8 @@ GUARD_PATH = os.path.join(HERE, "synha-guard.py")
 spec = importlib.util.spec_from_file_location("synha_guard", GUARD_PATH)
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
+timeline = guard.synha_timeline
+import yaml  # noqa: E402  (the guard needs it too)
 
 SCOPE, NAME = "synha", "vps"
 INIT_KEY = "/service/synha/initialize"
@@ -759,6 +761,108 @@ class GuardTest(unittest.TestCase):
         self.assertIn("patroni ran", r.stdout)
         self.assertIn("starting Patroni", r.stderr)
         self.assertIn("removed from postgresql.auto.conf", r.stderr)
+
+    # --- unique timeline numbers (design D45) ---------------------------------
+
+    def test_main_removes_trailing_timeline_placeholders(self):
+        self.make_data()
+        self.fake_tools(controldata="Latest checkpoint's TimeLineID:       1\n"
+                                    "Min recovery ending loc's timeline:   0\n")
+        wal = os.path.join(self.data, "pg_wal")
+        os.makedirs(wal)
+        timeline.write_placeholder(wal, 2)
+        timeline.write_placeholder(wal, 3)
+        with open(os.path.join(wal, "00000005.history"), "wb") as f:
+            f.write(timeline.placeholder_content(5) + b"# not only the marker\n")
+        self.etcd.kv[DESIG_KEY] = designate("adopt")
+        env = dict(os.environ)
+        r = subprocess.run([sys.executable, "-I", GUARD_PATH, self.conf_path, self.data, sys.executable, "-c",
+                            "print('patroni ran')"], capture_output=True, text=True, timeout=20, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("removed timeline placeholders on top of the history chain: 3, 2", r.stderr)
+        self.assertEqual(sorted(os.listdir(wal)), ["00000005.history"])
+
+    def test_main_starts_when_the_placeholder_cleanup_fails(self):
+        self.make_data()
+        wal = os.path.join(self.data, "pg_wal")
+        os.makedirs(wal)
+        timeline.write_placeholder(wal, 2)
+        self.etcd.kv[DESIG_KEY] = designate("adopt")
+        r = subprocess.run([sys.executable, "-I", GUARD_PATH, self.conf_path, self.data, sys.executable, "-c",
+                            "print('patroni ran')"], capture_output=True, text=True, timeout=20,
+                           env=dict(os.environ, PATH="/nonexistent"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("patroni ran", r.stdout)
+        self.assertIn("timeline placeholder cleanup failed", r.stderr)
+        self.assertEqual(os.listdir(wal), ["00000002.history"])
+
+    def test_timeline_hook_settings(self):
+        lib = os.path.join(self.tmp.name, "lib")
+        os.makedirs(lib)
+        py = sys.executable
+        self.assertIsNone(guard.timeline_hook_settings("/run/patroni/patroni.yml", lib=lib, python=py))
+        open(os.path.join(lib, "synha_timeline.py"), "w").close()
+        self.assertIsNone(guard.timeline_hook_settings("/run/patroni/patroni.yml", lib=lib, python=py))
+        wrapper = os.path.join(lib, "postgres")
+        open(wrapper, "w").close()
+        self.assertIsNone(guard.timeline_hook_settings("/run/patroni/patroni.yml", lib=lib, python=py))
+        os.chmod(wrapper, 0o755)
+        hook, w = guard.timeline_hook_settings("/run/patroni/patroni.yml", lib=lib, python=py)
+        self.assertEqual(w, wrapper)
+        self.assertEqual(hook.split(), [py, "-I", os.path.join(lib, "synha_timeline.py"), "pre-promote",
+                                        "/run/patroni/patroni.yml"])
+        self.assertIsNone(guard.timeline_hook_settings("/x.yml", lib=lib, python="/nonexistent/python"))
+
+    def test_enable_timeline_hook(self):
+        settings = ("/opt/patroni/bin/python -I /usr/local/lib/synha/synha_timeline.py pre-promote " + self.conf_path,
+                    "/usr/local/lib/synha/postgres")
+
+        def conf_with(pg):
+            c = {"scope": SCOPE, "name": NAME, "etcd3": {"hosts": ["h:2379"]}}
+            if pg is not None:
+                c["postgresql"] = pg
+            with open(self.conf_path, "w") as f:
+                yaml.safe_dump(c, f)
+            os.chmod(self.conf_path, 0o600)
+            return c
+
+        def file_conf():
+            with open(self.conf_path) as f:
+                return yaml.safe_load(f)
+
+        # The image lacks the hook: nothing changes.
+        c = conf_with({"data_dir": "/d"})
+        self.assertIsNone(guard.enable_timeline_hook(self.conf_path, c, None, {}))
+        self.assertEqual(file_conf(), c)
+
+        # Turned off in the container's environment.
+        c = conf_with({"data_dir": "/d"})
+        msg = guard.enable_timeline_hook(self.conf_path, c, settings, {"SYNHA_TIMELINE_RESERVATION": "off"})
+        self.assertIn("off", msg)
+        self.assertNotIn("pre_promote", file_conf()["postgresql"])
+
+        # Added, other bin_name entries kept, mode kept; a second run changes nothing.
+        c = conf_with({"data_dir": "/d", "bin_name": {"pg_ctl": "pg_ctl"}, "parameters": {"port": 5432}})
+        msg = guard.enable_timeline_hook(self.conf_path, c, settings, {})
+        self.assertIn("unique timeline numbers on", msg)
+        got = file_conf()
+        self.assertEqual(got["postgresql"]["pre_promote"], settings[0])
+        self.assertEqual(got["postgresql"]["bin_name"], {"pg_ctl": "pg_ctl", "postgres": settings[1]})
+        self.assertEqual(got["postgresql"]["parameters"], {"port": 5432})
+        self.assertEqual((got["scope"], got["name"], got["etcd3"]), (SCOPE, NAME, {"hosts": ["h:2379"]}))
+        self.assertEqual(os.stat(self.conf_path).st_mode & 0o777, 0o600)
+        self.assertIsNone(guard.enable_timeline_hook(self.conf_path, got, settings, {}))
+
+        # Something else configured: neither is added.
+        for pg in ({"pre_promote": "/bin/true"}, {"bin_name": {"postgres": "/usr/bin/postgres"}}):
+            with self.subTest(pg=pg):
+                c = conf_with(dict(pg))
+                msg = guard.enable_timeline_hook(self.conf_path, c, settings, {})
+                self.assertIn("stay off", msg)
+                self.assertEqual(file_conf()["postgresql"], pg)
+
+        c = conf_with(None)
+        self.assertIn("no postgresql section", guard.enable_timeline_hook(self.conf_path, c, settings, {}))
 
     def test_waits_and_stops_on_sigterm(self):
         self.make_data(standby=True)

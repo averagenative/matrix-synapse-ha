@@ -71,6 +71,15 @@ default) name the postmaster's PID too and survive a kill and a start of the
 same container: the guard removes them and their sockets under the same rule
 (remove_stale_sockets), also when the data directory is empty.
 
+It turns on unique timeline numbers (design D45, synha_timeline.py, next to
+this file): before Patroni starts it removes timeline placeholders on top of
+the history chain, and it adds postgresql.pre_promote (the reservation hook)
+and postgresql.bin_name.postgres (the postgres wrapper, synha-postgres.py) to
+the runtime copy of patroni.yml, when this image has both and the container's
+environment does not set SYNHA_TIMELINE_RESERVATION=off
+(enable_timeline_hook). The setting comes with the image, not with the
+rendered patroni.yml, so a node runs the hook exactly when its image has it.
+
 Only the standard library and PyYAML (a Patroni dependency) are used. Run it
 with the Patroni virtualenv's interpreter and -I.
 """
@@ -92,7 +101,19 @@ import urllib.request
 
 import yaml
 
+# synha_timeline.py lies next to this file, in the image and in the source tree;
+# -I keeps this file's directory off sys.path. No __pycache__ is written next
+# to it (the image's files stay as built).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.dont_write_bytecode = True
+import synha_timeline  # noqa: E402
+
 PREFIX = "synha-guard: "
+
+# Where the image installs the timeline hook and the postgres wrapper, and the
+# interpreter that runs them.
+SYNHA_LIB = "/usr/local/lib/synha"
+PATRONI_PYTHON = "/opt/patroni/bin/python"
 POLL_SECONDS = 5
 REPEAT_SECONDS = 60
 REQUEST_TIMEOUT = 5
@@ -798,6 +819,65 @@ def remove_stale_sockets(dirs, data_dir, proc="/proc", main_process=None):
     return removed
 
 
+def remove_timeline_placeholders(data_dir):
+    """Removes timeline placeholders on top of the history chain
+    (synha_timeline.cleanup). Errors are logged; Patroni starts anyway, and
+    the postgres wrapper tries again before every start."""
+    try:
+        removed = synha_timeline.cleanup(data_dir)
+    except Exception as e:
+        log("timeline placeholder cleanup failed (%s: %s)" % (type(e).__name__, e))
+        return
+    if removed:
+        log("removed timeline placeholders on top of the history chain: " + ", ".join(str(n) for n in removed))
+
+
+def timeline_hook_settings(conf_path, lib=SYNHA_LIB, python=PATRONI_PYTHON):
+    """(pre_promote, bin_name.postgres) for this image, or None when it lacks
+    the hook, the wrapper or the interpreter."""
+    module = os.path.join(lib, "synha_timeline.py")
+    wrapper = os.path.join(lib, "postgres")
+    if not (os.path.isfile(module) and os.access(wrapper, os.X_OK) and os.access(python, os.X_OK)):
+        return None
+    import shlex
+    hook = " ".join(shlex.quote(a) for a in (python, "-I", module, "pre-promote", conf_path))
+    return hook, wrapper
+
+
+def enable_timeline_hook(conf_path, conf, settings, environ):
+    """Adds the timeline hook and the postgres wrapper to the runtime
+    patroni.yml at conf_path (conf is its parsed content) and returns what to
+    log, or None. Settings that name something else are left alone, and then
+    neither is added: the hook without the wrapper leaves placeholders that
+    nothing removes before a start."""
+    if environ.get("SYNHA_TIMELINE_RESERVATION", "") == "off":
+        return ("unique timeline numbers are off (SYNHA_TIMELINE_RESERVATION=off): this node's promotions "
+                "reserve no number")
+    if settings is None:
+        return None
+    hook, wrapper = settings
+    pg = conf.get("postgresql")
+    if not isinstance(pg, dict):
+        return "patroni.yml has no postgresql section; unique timeline numbers stay off"
+    bin_name = pg.get("bin_name")
+    if bin_name is not None and not isinstance(bin_name, dict):
+        return "postgresql.bin_name in patroni.yml is not a mapping; unique timeline numbers stay off"
+    have_hook, have_wrapper = pg.get("pre_promote"), (bin_name or {}).get("postgres")
+    if have_hook == hook and have_wrapper == wrapper:
+        return None
+    if have_hook not in (None, hook) or have_wrapper not in (None, wrapper):
+        return ("patroni.yml sets postgresql.pre_promote (%r) or postgresql.bin_name.postgres (%r) to something "
+                "else; unique timeline numbers stay off" % (have_hook, have_wrapper))
+    pg["pre_promote"] = hook
+    pg["bin_name"] = dict(bin_name or {}, postgres=wrapper)
+    text = yaml.safe_dump(conf, default_flow_style=False, sort_keys=False)
+    # In place: the file keeps its owner (postgres) and mode (0600).
+    with open(conf_path, "w") as f:
+        f.write(text)
+    return "unique timeline numbers on: Patroni runs %s before a promotion and starts postgres through %s" % (
+        hook, wrapper)
+
+
 def main(argv):
     if len(argv) < 4:
         die("usage: synha-guard.py PATRONI_YML DATA_DIR COMMAND [ARG...]")
@@ -858,9 +938,13 @@ def main(argv):
     if not data_dir_empty(data_dir):
         strip_auto_conf(data_dir)
         remove_stale_pid(data_dir)
+        remove_timeline_placeholders(data_dir)
     # Also with an empty data directory: the socket directory is the
     # container's own and outlives a data volume that was emptied.
     remove_stale_sockets(socket_dirs(conf), data_dir)
+    msg = enable_timeline_hook(conf_path, conf, timeline_hook_settings(conf_path), os.environ)
+    if msg:
+        log(msg)
     try:
         os.execvp(command[0], command)
     except OSError as e:

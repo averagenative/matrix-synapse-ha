@@ -85,6 +85,9 @@ const (
 	wAutoLease     = "auto.lease"
 	wAutoFence     = "auto.fence"
 	wAutoReplica   = "auto.replica"
+	// wAutoTimeline: timeline numbers (D45): a promotion that reserved none,
+	// an unreadable reservation, a data node without the hook.
+	wAutoTimeline  = "auto.timeline"
 	wAutoStoreLost = "auto.store_lost"
 	wAutoLapse     = "auto.lapse"
 	// wAutoFenceOff: auto.fence_postgres is false (D21, D36).

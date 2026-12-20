@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/averagenative/matrix-synapse-ha/internal/auto"
 	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
 	"github.com/averagenative/matrix-synapse-ha/internal/serve"
@@ -62,6 +63,8 @@ type AutoStatus struct {
 	StoreLost     string `json:"store_lost,omitempty"`
 	// Lapse is this node's lapsed tenure while it is not resolved (D36).
 	Lapse *LapseStatus `json:"lapse,omitempty"`
+	// Timeline: timeline numbers (D45), on a data node.
+	Timeline *TimelineStatus `json:"timeline,omitempty"`
 }
 
 // LeaseStatus is the serving lease of a data node.
@@ -310,6 +313,9 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		synFound    bool
 		synRunning  bool
 		synWatch    string
+		tlKVs       map[string]etcdgw.KV
+		tlErr       error
+		tlHook      string
 		clusterName = a.cfg.Auto.Cluster
 	)
 	run := func(f func()) {
@@ -324,6 +330,9 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		run(func() { eps = ec.Status(qctx) })
 		run(func() { rec, _, recFound, recErr = readLeaderRecord(qctx, ec, leaderKey(clusterName)) })
 		run(func() { lockVal, _, lockFound, lockErr = ec.Get(qctx, patroniLeaderKey(clusterName)) })
+		if !witness {
+			run(func() { tlKVs, _, tlErr = ec.GetKeysAt(qctx, timelineKeys(a.cfg, false)...) })
+		}
 	}
 	if !witness {
 		if pc != nil {
@@ -331,6 +340,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 			run(func() { cl, clErr = pc.Cluster(qctx) })
 		}
 		run(func() { snap = a.refreshPG(qctx) })
+		run(func() { tlHook = a.timelineHookState(qctx) })
 		// The engine's word, not only the gate's last look: something
 		// else may have started Synapse since the last tick.
 		run(func() {
@@ -442,6 +452,14 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 			}
 			as.PromotionWithheld = a.promotionWithheld(cl, clErr, f)
 			f.replica = replicaNotStreaming(a.cfg.NodeID, view, cl, clErr, snap, a.startingFor())
+			if ec != nil {
+				as.Timeline = timelineStatus(timelineFacts(a.cfg, tlKVs, tlErr, cl, clErr, tlHook, true))
+				if as.Timeline.Level == auto.TimelineWarn {
+					a.warn.set(wAutoTimeline, as.Timeline.Message)
+				} else {
+					a.warn.clear(wAutoTimeline)
+				}
+			}
 			if w := replicaLagWarning(a.cfg.NodeID, a.cfg.Auto.Patroni.MaximumLagOnFailover, view, cl, clErr); w != "" {
 				a.warn.set(wAutoReplica, w)
 			} else {
@@ -458,6 +476,9 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		}
 	}
 	r.Problems = autoProblems(f)
+	if p := timelineProblem(as.Timeline); p != "" {
+		r.Problems = append(r.Problems, p)
+	}
 	if why := a.storeLostWhy(); why != "" {
 		as.StoreLost = why
 		r.Problems = append([]string{storeLostMessage(why)}, r.Problems...)
@@ -549,7 +570,9 @@ func replicaNotStreaming(self string, v patroniView, cl patroni.Cluster, clErr e
 		return fmt.Sprintf("this node is a replica of %s, but Patroni has reported its Postgres starting for %s: it does not "+
 			"accept connections and does not stream, so it cannot take over. It may still be replaying WAL. If its Postgres log "+
 			"(`compose logs postgres`) says that a requested WAL segment has already been removed (as after a double promotion "+
-			"and pg_rewind), it never catches up by itself: run `synha rejoin` here (runbook \"A replica cannot catch up\")",
+			"and pg_rewind), it never catches up by itself: run `synha rejoin` here (runbook \"A replica cannot catch up\"). "+
+			"If it repeats `unexpected timeline ID`, a timeline placeholder may sit on top of its history: a restart of "+
+			"Postgres removes it (runbook \"Look for a timeline placeholder\")",
 			cl.Leader, startingFor.Round(time.Second))
 	}
 	s := snap.status

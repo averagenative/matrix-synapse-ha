@@ -37,6 +37,9 @@ type NodeRecord struct {
 	Commit  string    `json:"commit,omitempty"`
 	Started time.Time `json:"started"`
 	Updated time.Time `json:"updated"`
+	// TimelineHook is auto.TimelineHookState of the node's Patroni container
+	// (data nodes; "" on a witness or when the container was not found).
+	TimelineHook string `json:"timeline_hook,omitempty"`
 }
 
 const (
@@ -94,9 +97,15 @@ func (a *Agent) housekeepOnce(ctx context.Context, started time.Time) {
 	cl := etcdgw.New(cfg.EtcdEndpoints(), rt.TLS, housekeepingTimeout/2)
 
 	rec := NodeRecord{Node: cfg.NodeID, Mode: cfg.Mode, Version: version.Version, Commit: version.Commit, Started: started, Updated: time.Now().UTC()}
+	if !a.am.witness {
+		rec.TimelineHook = a.timelineHookState(cctx)
+	}
 	b, _ := json.Marshal(rec)
 	if err := cl.Put(cctx, NodeRecordPrefix(cfg.Auto.Cluster)+cfg.NodeID, b); err != nil {
 		a.log.Debug("could not publish the node record", "error", err)
+	}
+	if !a.am.witness {
+		a.raiseTimelineReservation(cctx, cl)
 	}
 
 	if err := RecordEtcdBootstrap(cctx, cfg, cl, time.Now()); err != nil {

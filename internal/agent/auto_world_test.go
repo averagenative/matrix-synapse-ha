@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/averagenative/matrix-synapse-ha/internal/auto"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
 	"github.com/averagenative/matrix-synapse-ha/internal/engine"
 	"github.com/averagenative/matrix-synapse-ha/internal/engine/enginetest"
@@ -199,7 +200,9 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 		Mounts: []engine.Mount{{Type: "volume", Name: "synapse-start", Destination: cfg.Synapse.StartTokenDir},
 			{Type: "volume", Name: "synha-lease", Destination: cfg.Synapse.LeaseDir}},
 		Env: []string{leaseEnv + "=" + filepath.Join(cfg.Synapse.LeaseDir, leaseFileName)}})
-	n.fake.Add(engine.Container{Name: "synapse-postgres", Running: true, RestartPolicy: "unless-stopped"})
+	// The Patroni image reserves timeline numbers (D45).
+	n.fake.Add(engine.Container{Name: "synapse-postgres", Running: true, RestartPolicy: "unless-stopped",
+		Labels: map[string]string{auto.TimelineLabel: "1"}})
 	n.eng = &recEngine{Fake: n.fake, n: n}
 	n.pg = &fakePG{w: aw.world, id: id, eng: n.eng, addr: cfg.Postgres.AdvertiseAddress, running: true, primary: o.leader,
 		slots: map[string]bool{}, timeline: 1, control: "in production"}

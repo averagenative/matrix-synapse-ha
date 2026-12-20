@@ -549,3 +549,26 @@ func TestParseWALPositions(t *testing.T) {
 		}
 	}
 }
+
+func TestParseKnownTimeline(t *testing.T) {
+	for _, c := range []struct {
+		row  []string
+		want int64
+		ok   bool
+	}{
+		{[]string{"1", "0", ""}, 1, true},
+		{[]string{"2", "0", "00000002.history"}, 2, true},
+		{[]string{"2", "3", "00000002.history"}, 3, true},
+		{[]string{"2", "0", "0000000A.history"}, 10, true}, // a placeholder above the node's own timeline
+		{[]string{"x", "0", ""}, 0, false},
+		{[]string{"0", "0", ""}, 0, false},
+	} {
+		got, err := parseKnownTimeline([][]string{c.row})
+		if (err == nil) != c.ok || got != c.want {
+			t.Errorf("parseKnownTimeline(%v) = %d, %v", c.row, got, err)
+		}
+	}
+	if _, err := parseKnownTimeline(nil); err == nil {
+		t.Error("parseKnownTimeline(nil): no error")
+	}
+}

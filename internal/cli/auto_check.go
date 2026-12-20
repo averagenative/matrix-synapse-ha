@@ -165,6 +165,9 @@ func (a *app) runChecks(ctx context.Context, needPatroni bool) []checkRow {
 		rows = append(rows, lapseRow(cfg))
 	}
 	rows = append(rows, patroniChecks(ctx, cfg, rt.Secrets, needPatroni)...)
+	if cfg.Mode == config.ModeAuto {
+		rows = append(rows, timelineRow(ctx, cfg, cl, rt.Secrets))
+	}
 	rows = append(rows, postgresChecks(ctx, cfg, rt.Secrets, manual)...)
 	rows = append(rows, startGateRow(ctx, cfg, manual))
 	return rows
@@ -587,6 +590,27 @@ func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needP
 		rows = append(rows, checkRow{"patroni versions", resOK, describe(pv)})
 	}
 	return rows
+}
+
+// timelineRow shows timeline numbers (D45): the number promotions reserved,
+// the leader's timeline, and whether every data node's Patroni reserves one.
+func timelineRow(ctx context.Context, cfg config.Config, cl *etcdgw.Client, s auto.Secrets) checkRow {
+	cctx, cancel := context.WithTimeout(ctx, etcdCheckTimeout+time.Second)
+	kvs, _, err := cl.GetKeysAt(cctx, agent.TimelineCheckKeys(cfg)...)
+	cancel()
+	pc := &patroni.Client{BaseURL: cfg.PatroniURL(), Username: s.PatroniRESTUser, Password: s.PatroniRESTPassword}
+	pctx, cancel := context.WithTimeout(ctx, patroniCheckTimeout)
+	cluster, clErr := pc.Cluster(pctx)
+	cancel()
+	a := agent.TimelineCheck(cfg, kvs, err, cluster, clErr)
+	res := resOK
+	switch a.Level {
+	case auto.TimelineWarn:
+		res = resWarn
+	case auto.TimelineProblem:
+		res = resFail
+	}
+	return checkRow{"timelines", res, a.Message}
 }
 
 // postgresDiskRow looks at the local Postgres data volume (D37): free space,

@@ -350,7 +350,8 @@ func TestStatusPrimaryParsing(t *testing.T) {
 		case strings.Contains(sql, "current_setting('synchronous_standby_names')"):
 			return engine.Result{Stdout: "0/5000000" + s + `"synha_b"` + s + "2" + s + "0000000B\n"}, nil
 		case strings.Contains(sql, "pg_stat_replication"):
-			return engine.Result{Stdout: "synha_b" + s + "streaming" + s + "sync" + s + "128" + s + "0.5\n"}, nil
+			return engine.Result{Stdout: "synha_b" + s + "streaming" + s + "sync" + s + "128" + s + "0.5" + s + "0/4FFFF00" + s +
+				"256" + s + "1.5\n"}, nil
 		case strings.Contains(sql, "pg_replication_slots"):
 			return engine.Result{Stdout: "synha_b" + s + "t" + s + "reserved" + s + "64" + s + "-1\n"}, nil
 		}
@@ -365,7 +366,8 @@ func TestStatusPrimaryParsing(t *testing.T) {
 		t.Errorf("status = %+v", st)
 	}
 	r, ok := st.Replica("synha_b")
-	if !ok || r.State != "streaming" || r.SyncState != "sync" || r.LagBytes != 128 || r.ReplayLag != 500*time.Millisecond {
+	if !ok || r.State != "streaming" || r.SyncState != "sync" || r.LagBytes != 128 || r.ReplayLag != 500*time.Millisecond ||
+		r.FlushLSN != 0x4FFFF00 || r.FlushLagBytes != 256 || r.ReplyAge != 1500*time.Millisecond {
 		t.Errorf("replica = %+v", r)
 	}
 	if len(st.Slots) != 1 || !st.Slots[0].Active || st.Slots[0].RetainedBytes != 64 || st.Slots[0].SafeBytes != -1 {
@@ -606,12 +608,14 @@ func TestWalReceiverStreaming(t *testing.T) {
 func TestParseReplicaStatus(t *testing.T) {
 	var st Status
 	err := parseReplicaStatus(&st, []string{"0/3000148", "0/3000100", "streaming", "4.5", "3",
-		"812", "3", "1766259600123456", "2.25", "60000", "1766259000000000"})
+		"812", "3", "1766259600123456", "2.25", "60000", "1766259000000000",
+		"812", "1766259500000000", "100.5", "Activity/WalReceiverMain"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := WalReceiver{PID: 812, Status: "streaming", ReceivedTLI: 3, LastMsg: time.UnixMicro(1766259600123456),
-		LastMsgAge: 2250 * time.Millisecond}
+		LastMsgAge: 2250 * time.Millisecond, ProcPID: 812, ProcStart: time.UnixMicro(1766259500000000),
+		ProcAge: 100500 * time.Millisecond, Wait: "Activity/WalReceiverMain"}
 	if st.WalReceiver != want || st.ReceiverTimeout != time.Minute || !st.Streaming || st.StreamingByFlag ||
 		!st.StartTime.Equal(time.UnixMicro(1766259000000000)) ||
 		st.Timeline != 3 || st.ReceiveLSN != 0x3000148 || st.ReplayLSN != 0x3000100 || st.ReplayAge != 4500*time.Millisecond {
@@ -620,17 +624,32 @@ func TestParseReplicaStatus(t *testing.T) {
 
 	// No walreceiver row: the coalesced values.
 	st = Status{}
-	if err := parseReplicaStatus(&st, []string{"0/0", "0/3000100", "", "-1", "3", "0", "0", "0", "-1", "60000", "1766259000000000"}); err != nil {
+	if err := parseReplicaStatus(&st, []string{"0/0", "0/3000100", "", "-1", "3", "0", "0", "0", "-1", "60000", "1766259000000000",
+		"0", "0", "-1", ""}); err != nil {
 		t.Fatal(err)
 	}
-	if st.Streaming || st.WalReceiver.PID != 0 || !st.WalReceiver.LastMsg.IsZero() || st.WalReceiver.LastMsgAge != -1 {
+	if st.Streaming || st.WalReceiver.PID != 0 || !st.WalReceiver.LastMsg.IsZero() || st.WalReceiver.LastMsgAge != -1 ||
+		st.WalReceiver.ProcPID != 0 || !st.WalReceiver.ProcStart.IsZero() || st.WalReceiver.ProcAge != -1 {
 		t.Fatalf("no walreceiver: %+v", st)
+	}
+
+	// A walreceiver process that has not connected: no row of
+	// pg_stat_wal_receiver, its process in pg_stat_activity.
+	st = Status{}
+	if err := parseReplicaStatus(&st, []string{"0/0", "0/3000100", "", "-1", "3", "0", "0", "0", "-1", "60000", "1766259000000000",
+		"901", "1766259500000000", "130", "Client/LibpqwalreceiverConnect"}); err != nil {
+		t.Fatal(err)
+	}
+	st.Running, st.InRecovery = true, true
+	if h, ok := st.WalReceiverHang(2 * time.Minute); st.Streaming || !ok || h.PID != 901 || !h.Connecting ||
+		h.Describe() != "has not connected to the primary in 2m10s (waiting in Client/LibpqwalreceiverConnect)" {
+		t.Fatalf("connecting walreceiver: %+v, %+v %v", st, h, ok)
 	}
 
 	// The flag with a message 80 s old: not streaming.
 	st = Status{}
 	if err := parseReplicaStatus(&st, []string{"0/3000148", "0/3000100", "streaming", "90", "3", "812", "3",
-		"1766259600123456", "80", "60000", "1766259000000000"}); err != nil {
+		"1766259600123456", "80", "60000", "1766259000000000", "812", "1766259500000000", "100", ""}); err != nil {
 		t.Fatal(err)
 	}
 	if st.Streaming {
@@ -640,7 +659,7 @@ func TestParseReplicaStatus(t *testing.T) {
 	// wal_receiver_timeout 0: the flag alone, and said so.
 	st = Status{}
 	if err := parseReplicaStatus(&st, []string{"0/3000148", "0/3000100", "streaming", "90", "3", "812", "3",
-		"1766259600123456", "800", "0", "1766259000000000"}); err != nil {
+		"1766259600123456", "800", "0", "1766259000000000", "812", "1766259500000000", "100", ""}); err != nil {
 		t.Fatal(err)
 	}
 	if !st.Streaming || !st.StreamingByFlag || st.ReceiverTimeout != 0 {
@@ -649,11 +668,71 @@ func TestParseReplicaStatus(t *testing.T) {
 
 	for _, bad := range [][]string{
 		{"0/0", "0/0", "", "-1", "3"},
-		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "", "0"},
-		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "-5", "0"},
+		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "60000", "0"},
+		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "", "0", "0", "0", "-1", ""},
+		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "-5", "0", "0", "0", "-1", ""},
 	} {
 		if err := parseReplicaStatus(&Status{}, bad); err == nil {
 			t.Errorf("parseReplicaStatus(%q) accepted", bad)
 		}
+	}
+}
+
+// Rejoin copies the primary's database instead of rewinding when the local
+// control file is on the primary's current timeline (pg_rewind changes
+// nothing between equal numbers, D45) or the primary's cannot be read; it
+// rewinds when they differ, and leaves a database without a readable
+// control file to pg_rewind as before.
+func TestRejoinCopiesOnTheSameTimeline(t *testing.T) {
+	control := "Database cluster state:               shut down\nLatest checkpoint location:           0/3000028\n" +
+		"Latest checkpoint's TimeLineID:       2\n"
+	for name, c := range map[string]struct {
+		control, primary string
+		psqlExit         int
+		want             RejoinMethod
+		rewinds          bool
+	}{
+		"same timeline":         {control: control, primary: "00000002\n", want: RejoinBaseBackup},
+		"primary ahead":         {control: control, primary: "00000003\n", want: RejoinRewind, rewinds: true},
+		"primary ahead, hex":    {control: strings.Replace(control, "TimeLineID:       2", "TimeLineID:       10", 1), primary: "00000010\n", want: RejoinRewind, rewinds: true},
+		"primary unreadable":    {control: control, psqlExit: 2, want: RejoinBaseBackup},
+		"primary's answer odd":  {control: control, primary: "x\n", want: RejoinBaseBackup},
+		"no local control file": {control: "", primary: "00000002\n", want: RejoinRewind, rewinds: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, m := newFake(t, true)
+			var ran []string
+			f.RunFunc = func(spec engine.RunSpec) (engine.Result, error) {
+				cmd := spec.Entrypoint[0] + " " + strings.Join(spec.Cmd, " ")
+				ran = append(ran, cmd)
+				if strings.Contains(cmd, "ls -A") {
+					return engine.Result{Stdout: "PG_VERSION\n"}, nil
+				}
+				switch spec.Entrypoint[0] {
+				case "pg_controldata":
+					if c.control == "" {
+						return engine.Result{ExitCode: 1, Stderr: "could not open file global/pg_control"}, nil
+					}
+					return engine.Result{Stdout: c.control}, nil
+				case "psql":
+					if !strings.Contains(cmd, "pg_walfile_name(pg_current_wal_lsn())") || !strings.Contains(cmd, "host='h'") {
+						t.Errorf("psql against the primary: %s", cmd)
+					}
+					return engine.Result{ExitCode: c.psqlExit, Stdout: c.primary, Stderr: "FATAL: password s3cret"}, nil
+				}
+				return engine.Result{}, nil
+			}
+			method, err := m.Rejoin(context.Background(), Primary{Host: "h", Port: 5432}, "synha_a")
+			if err != nil || method != c.want {
+				t.Fatalf("Rejoin: %q, %v; ran:\n%s", method, err, strings.Join(ran, "\n"))
+			}
+			joined := strings.Join(ran, "\n")
+			if strings.Contains(joined, "pg_rewind") != c.rewinds {
+				t.Errorf("pg_rewind ran: %v, want %v:\n%s", !c.rewinds, c.rewinds, joined)
+			}
+			if c.want == RejoinBaseBackup && !strings.Contains(joined, "pg_basebackup") {
+				t.Errorf("no copy:\n%s", joined)
+			}
+		})
 	}
 }

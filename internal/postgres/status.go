@@ -45,7 +45,8 @@ type Status struct {
 	// wal_receiver_timeout is 0.
 	StreamingByFlag bool
 	// WalReceiver is the walreceiver's pg_stat_wal_receiver row, zero when
-	// there is none (no walreceiver, or it has not connected yet).
+	// there is none (no walreceiver, or it has not connected yet), and its
+	// process as pg_stat_activity shows it, also before it connects.
 	WalReceiver WalReceiver
 	// ReceiverTimeout is wal_receiver_timeout, 0 when disabled.
 	ReceiverTimeout time.Duration
@@ -73,6 +74,63 @@ type WalReceiver struct {
 	// LastMsgAge is how long ago LastMsg was, on the replica's clock; -1
 	// when not known.
 	LastMsgAge time.Duration
+	// The walreceiver process as pg_stat_activity shows it, also while it
+	// connects: ProcPID 0 when none runs, ProcStart its start, ProcAge its
+	// age on the replica's clock (-1 when not known), Wait its wait event
+	// ("Client/LibpqwalreceiverConnect" while it connects).
+	ProcPID   int
+	ProcStart time.Time
+	ProcAge   time.Duration
+	Wait      string
+}
+
+// WalReceiverHang is a walreceiver that Postgres does not end by itself
+// (Status.WalReceiverHang).
+type WalReceiverHang struct {
+	PID   int
+	Start time.Time
+	// Connecting: it has not connected to the primary; For is then its
+	// age. Otherwise it says streaming but has received nothing for For.
+	Connecting bool
+	For        time.Duration
+	Wait       string
+}
+
+// Describe says what the walreceiver does, after "it".
+func (h WalReceiverHang) Describe() string {
+	wait := ""
+	if h.Wait != "" {
+		wait = " (waiting in " + h.Wait + ")"
+	}
+	if h.Connecting {
+		return fmt.Sprintf("has not connected to the primary in %s%s", h.For.Round(time.Second), wait)
+	}
+	return fmt.Sprintf("says streaming but has received nothing from the primary for %s%s", h.For.Round(time.Second), wait)
+}
+
+// WalReceiverHang reports a walreceiver process that has run for at least
+// after and either has not connected to the primary (no
+// pg_stat_wal_receiver row) or says streaming but has received nothing for
+// longer than StreamFreshness. Postgres ends a walreceiver that hears
+// nothing only once it streams (wal_receiver_timeout); while it connects,
+// and while it waits for the primary's answers before streaming, nothing
+// ends it. With wal_receiver_timeout 0 a silent connection is no sign: only
+// the connect counts.
+func (s Status) WalReceiverHang(after time.Duration) (WalReceiverHang, bool) {
+	w := s.WalReceiver
+	if !s.Running || !s.InRecovery || w.ProcPID == 0 || w.ProcAge < 0 || w.ProcAge < after {
+		return WalReceiverHang{}, false
+	}
+	h := WalReceiverHang{PID: w.ProcPID, Start: w.ProcStart, Wait: w.Wait}
+	switch {
+	case w.PID == 0:
+		h.Connecting, h.For = true, w.ProcAge
+		return h, true
+	case w.PID == w.ProcPID && w.Status == "streaming" && s.ReceiverTimeout > 0 && w.LastMsgAge > StreamFreshness(s.ReceiverTimeout):
+		h.For = w.LastMsgAge
+		return h, true
+	}
+	return WalReceiverHang{}, false
 }
 
 // StreamFreshness is how recent the walreceiver's last message must be for
@@ -118,11 +176,17 @@ func (s Status) StreamingNote() string {
 
 // Replica is a standby connected to this primary.
 type Replica struct {
-	Name      string // application_name, which is the standby's slot name
+	Name      string // application_name: the standby's slot name, or its Patroni member name
 	State     string // streaming, catchup, ...
 	SyncState string // async, sync, potential, quorum
 	LagBytes  int64
 	ReplayLag time.Duration
+	// FlushLSN is what the standby has flushed, FlushLagBytes how far
+	// that is behind this primary's current position (-1: not known), and
+	// ReplyAge how long ago the standby last answered (-1: not known).
+	FlushLSN      LSN
+	FlushLagBytes int64
+	ReplyAge      time.Duration
 }
 
 // Slot is a replication slot on this primary.
@@ -185,18 +249,27 @@ SELECT pg_current_wal_lsn()::text,
 	reps, err := m.rows(ctx, `
 SELECT application_name, state, sync_state,
        COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn), -1)::bigint,
-       COALESCE(EXTRACT(EPOCH FROM replay_lag), -1)
+       COALESCE(EXTRACT(EPOCH FROM replay_lag), -1),
+       COALESCE(flush_lsn::text, '0/0'),
+       COALESCE(pg_wal_lsn_diff(pg_current_wal_lsn(), flush_lsn), -1)::bigint,
+       COALESCE(EXTRACT(EPOCH FROM clock_timestamp() - reply_time), -1)
 FROM pg_stat_replication ORDER BY application_name`)
 	if err != nil {
 		return st, fmt.Errorf("read connected replicas: %w", err)
 	}
 	for _, c := range reps {
-		if len(c) != 5 {
+		if len(c) != 8 {
 			continue
 		}
 		lag, _ := strconv.ParseInt(c[3], 10, 64)
+		flush, _ := ParseLSN(c[5])
+		flushLag, err := strconv.ParseInt(c[6], 10, 64)
+		if err != nil {
+			flushLag = -1
+		}
 		st.Replicas = append(st.Replicas, Replica{
 			Name: c[0], State: c[1], SyncState: c[2], LagBytes: lag, ReplayLag: seconds(c[4]),
+			FlushLSN: flush, FlushLagBytes: flushLag, ReplyAge: seconds(c[7]),
 		})
 	}
 
@@ -222,7 +295,8 @@ FROM pg_replication_slots WHERE slot_type = 'physical' ORDER BY slot_name`)
 }
 
 // replicaStatusSQL reads the replica side in one row; the walreceiver's
-// columns are NULL (coalesced) when pg_stat_wal_receiver has no row.
+// columns are NULL (coalesced) when pg_stat_wal_receiver has no row, and its
+// process's when pg_stat_activity shows no walreceiver.
 const replicaStatusSQL = `
 SELECT
   COALESCE(pg_last_wal_receive_lsn()::text, '0/0'),
@@ -235,13 +309,20 @@ SELECT
   COALESCE((EXTRACT(EPOCH FROM w.last_msg_receipt_time) * 1000000)::bigint, 0),
   COALESCE(EXTRACT(EPOCH FROM clock_timestamp() - w.last_msg_receipt_time), -1),
   (SELECT setting FROM pg_settings WHERE name = 'wal_receiver_timeout'),
-  (EXTRACT(EPOCH FROM pg_postmaster_start_time()) * 1000000)::bigint
-FROM (SELECT 1) AS one LEFT JOIN pg_stat_wal_receiver w ON true`
+  (EXTRACT(EPOCH FROM pg_postmaster_start_time()) * 1000000)::bigint,
+  COALESCE(p.pid, 0),
+  COALESCE((EXTRACT(EPOCH FROM p.backend_start) * 1000000)::bigint, 0),
+  COALESCE(EXTRACT(EPOCH FROM clock_timestamp() - p.backend_start), -1),
+  COALESCE(p.wait_event_type || '/' || p.wait_event, '')
+FROM (SELECT 1) AS one
+LEFT JOIN pg_stat_wal_receiver w ON true
+LEFT JOIN (SELECT pid, backend_start, wait_event_type, wait_event FROM pg_stat_activity
+           WHERE backend_type = 'walreceiver' ORDER BY backend_start DESC LIMIT 1) p ON true`
 
 // parseReplicaStatus fills the replica side of st from replicaStatusSQL's
 // row.
 func parseReplicaStatus(st *Status, c []string) error {
-	if len(c) != 11 {
+	if len(c) != 15 {
 		return fmt.Errorf("unexpected replica status output %v", c)
 	}
 	st.ReceiveLSN, _ = ParseLSN(c[0])
@@ -262,6 +343,12 @@ func parseReplicaStatus(st *Status, c []string) error {
 	if us, err := strconv.ParseInt(c[10], 10, 64); err == nil && us > 0 {
 		st.StartTime = time.UnixMicro(us)
 	}
+	w.ProcPID, _ = strconv.Atoi(c[11])
+	if us, err := strconv.ParseInt(c[12], 10, 64); err == nil && us > 0 {
+		w.ProcStart = time.UnixMicro(us)
+	}
+	w.ProcAge, w.Wait = seconds(c[13]), c[14]
+	st.WalReceiver = w
 	st.Streaming, st.StreamingByFlag = walReceiverStreaming(w, st.ReceiverTimeout)
 	return nil
 }

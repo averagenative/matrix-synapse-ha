@@ -126,6 +126,35 @@ func TestAutoStatusRendersLeaseAndFencing(t *testing.T) {
 	}
 }
 
+// A rejoin that has not completed: before Patroni accepts it, while it
+// copies, and stalled.
+func TestRejoinLine(t *testing.T) {
+	began, re := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC), time.Date(2026, 12, 20, 10, 0, 5, 0, time.UTC)
+	for _, c := range []struct {
+		rj   agent.RejoinStatus
+		want string
+	}{
+		{agent.RejoinStatus{Began: began}, "began 2026-12-20T10:00:00Z; Patroni has not accepted the reinitialization yet"},
+		{agent.RejoinStatus{Began: began, Reinitialized: re},
+			"began 2026-12-20T10:00:00Z; Patroni copies the leader's database since 2026-12-20T10:00:05Z"},
+		{agent.RejoinStatus{Began: began, Reinitialized: re, Stalled: true},
+			"began 2026-12-20T10:00:00Z; Patroni copies the leader's database since 2026-12-20T10:00:05Z: STALLED (see problems)"},
+	} {
+		if got := rejoinLine(&c.rj); got != c.want {
+			t.Errorf("got  %q\nwant %q", got, c.want)
+		}
+	}
+	r := autoReport(true)
+	r.Auto.Rejoin = &agent.RejoinStatus{Began: began}
+	var b strings.Builder
+	if err := renderStatus(&b, r); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), "Rejoin") {
+		t.Errorf("the rejoin is not rendered:\n%s", b.String())
+	}
+}
+
 // The agent's reads of the store in the last minute, against their budget.
 func TestStoreReadsLine(t *testing.T) {
 	got := storeReadsLine(&agent.StoreReadStatus{Budget: "3.5s", Last: "1.2s", Max: "2.1s", Reads: 40, Failed: 1, Slow: true,

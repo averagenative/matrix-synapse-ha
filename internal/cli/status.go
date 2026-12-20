@@ -340,6 +340,9 @@ func renderAutoStatus(w io.Writer, r agent.StatusReport) error {
 	if f := as.Fence; f != nil && !witness {
 		line("Fencing", "%s", fenceLine(f))
 	}
+	if rj := as.Rejoin; rj != nil && !witness {
+		line("Rejoin", "%s", rejoinLine(rj))
+	}
 	if pc := as.PatroniConfig; pc != nil && !witness {
 		switch {
 		case pc.Error != "":
@@ -416,6 +419,19 @@ func leaseLine(l *agent.LeaseStatus) string {
 		return fmt.Sprintf("epoch %d, ENDED: %s", l.Epoch, l.Revoked)
 	}
 	return fmt.Sprintf("epoch %d, ENDED: last confirmed %s ago (lease %s)", l.Epoch, l.ConfirmedAgo, l.Length)
+}
+
+// rejoinLine is a `synha rejoin` that has not completed.
+func rejoinLine(rj *agent.RejoinStatus) string {
+	out := "began " + rj.Began.UTC().Format(time.RFC3339)
+	switch {
+	case rj.Reinitialized.IsZero():
+		return out + "; Patroni has not accepted the reinitialization yet"
+	case rj.Stalled:
+		return out + "; Patroni copies the leader's database since " + rj.Reinitialized.UTC().Format(time.RFC3339) +
+			": STALLED (see problems)"
+	}
+	return out + "; Patroni copies the leader's database since " + rj.Reinitialized.UTC().Format(time.RFC3339)
 }
 
 func fenceLine(f *agent.PostgresFenceStatus) string {

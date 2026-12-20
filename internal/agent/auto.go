@@ -445,6 +445,11 @@ func (a *Agent) autoTick(ctx context.Context) error {
 	// A timeline collision the reservation did not prevent (D45).
 	a.tlHoldTick(ctx, pc, v, sv)
 	tr.step("timeline hold")
+	// A hung walreceiver here, a replica that does not stream from here
+	// (D45).
+	a.walrcvTick(ctx, pc, v)
+	a.replicaStreamTick(ctx, pc, v)
+	tr.step("streams")
 	if why := a.storeLostWhy(); why != "" {
 		// The store is not the one this node confirmed (auto_store.go).
 		return a.autoStoreLost(ctx, why)

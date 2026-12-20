@@ -493,9 +493,142 @@ func TestAutoTimelineHoldPendingRestart(t *testing.T) {
 	if hasEvent(aw.eventsSince(mark), "a:synapse-postgres.start") {
 		t.Fatal("a pending restart started the container while held")
 	}
+	// Started by hand while held: the hold stops it again, and the restart
+	// stays pending (it is not the restart the kill left, and the hold's
+	// end may need it); fenceRestart is not reached.
+	a.fake.SetRunning("synapse-postgres", true)
+	a.pg.set(func(p *fakePG) { p.running = true })
+	aw.ticks(t, a, 1, time.Second)
+	a.agent().am.mu.Lock()
+	pending := a.agent().am.disk.PostgresRestartPending
+	a.agent().am.mu.Unlock()
+	if !pending || a.fake.Running("synapse-postgres") {
+		t.Fatalf("started by hand while held: restart pending %v, running %v\n%s", pending, a.fake.Running("synapse-postgres"),
+			strings.Join(aw.eventsSince(mark), "\n"))
+	}
+	mark = aw.mark()
 	a.agent().autoNote(func(s *autoStateDisk) { s.Rejoining = aw.clock.now() })
 	aw.ticks(t, a, 2, time.Second)
 	if !hasEvent(aw.eventsSince(mark), "a:synapse-postgres.start") {
 		t.Fatalf("the pending restart did not happen while a rejoin runs:\n%s", strings.Join(aw.eventsSince(mark), "\n"))
+	}
+}
+
+// counterRevOf is the highest reservation revision n looked at.
+func counterRevOf(n *node) int64 {
+	am := n.agent().am
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	return am.disk.TimelineCounterRev
+}
+
+// An acknowledged store counts its revisions from the start again, and so
+// does the reservation: AcceptStore forgets the highest revision this node
+// looked at, or its hook's reservations in the new store, at revisions below
+// it, would never record Led.
+func TestAutoAcceptStoreResetsTheReservationRevision(t *testing.T) {
+	aw := newAutoWorld(t)
+	a := aw.addData("a", autoOpts{leader: true})
+	b := aw.addData("b", autoOpts{})
+	serving(t, aw, a)
+	key := auto.TimelineKey(b.cfg.Auto.Cluster)
+	aw.etcd.mu.Lock()
+	aw.etcd.rev = 1000
+	aw.etcd.mu.Unlock()
+	aw.etcd.put(key, []byte(`{"timeline":3,"node":"a","nonce":"n","at":1797000000}`))
+	aw.ticks(t, b, 1, time.Second)
+	if rev := counterRevOf(b); rev <= 1000 {
+		t.Fatalf("b looked at the reservation at revision %d, want above 1000", rev)
+	}
+	// etcd comes back empty as a new cluster, its revisions from the start,
+	// and b acknowledges it.
+	aw.etcd.recreate(7002)
+	aw.etcd.mu.Lock()
+	aw.etcd.rev = 0
+	aw.etcd.mu.Unlock()
+	acceptStore(t, aw, b, 0)
+	if rev := counterRevOf(b); rev != 0 {
+		t.Fatalf("after the acknowledgement b keeps the reservation revision %d", rev)
+	}
+	// b's hook reserves 4 in the new store, at a revision below 1000.
+	aw.etcd.put(key, []byte(`{"timeline":4,"node":"b","nonce":"m","at":1797000100}`))
+	aw.ticks(t, b, 1, time.Second)
+	if led := ledOf(b); led == nil || led.Timeline != 4 || led.From != auto.TimelineLedReservation {
+		t.Fatalf("Led from b's reservation in the new store: %+v", led)
+	}
+}
+
+// A rejoin, held or not, whose copy does not complete is reported stalled
+// tlRejoinBound after Patroni accepted the reinitialization, once in the log
+// and in status with what to do. It goes on: nothing is stopped, the
+// detection stays quiet, and a copy that completes later ends it.
+func TestAutoTimelineRejoinStalled(t *testing.T) {
+	fastOps(t)
+	autoRejoinWait = 200 * time.Millisecond
+	bound := tlRejoinBound
+	tlRejoinBound = 3 * time.Minute
+	t.Cleanup(func() { tlRejoinBound = bound })
+	for _, held := range []bool{true, false} {
+		t.Run(map[bool]string{true: "held", false: "not held"}[held], func(t *testing.T) {
+			aw, a, _ := tlCollide(t)
+			if held {
+				aw.ticks(t, a, 35, time.Second)
+				if holdOf(a) == nil {
+					t.Fatal("not held")
+				}
+			}
+			// Patroni accepts the reinitialization; its copy does not
+			// complete.
+			aw.pat("a").set(func(p *fakePatroni) {
+				p.onReinit = func() {
+					aw.pat("a").set(func(p *fakePatroni) { p.state = "creating replica" })
+					a.pg.set(func(p *fakePG) { p.running = false })
+				}
+			})
+			res, err := a.agent().Rejoin(ctx, RejoinRequest{Confirm: true})
+			if err != nil || res.Streaming || len(res.Warnings) == 0 {
+				t.Fatalf("rejoin: %+v %v", res, err)
+			}
+			mark := aw.mark()
+			aw.ticks(t, a, 34, 5*time.Second)
+			r := a.agent().Status(ctx)
+			all := strings.Join(r.Problems, "\n")
+			if rj := r.Auto.Rejoin; rj == nil || rj.Reinitialized.IsZero() || rj.Stalled || strings.Contains(all, "A rejoin does not complete") {
+				t.Fatalf("170 s after the reinitialization: %+v\n%s", r.Auto.Rejoin, all)
+			}
+			aw.ticks(t, a, 3, 5*time.Second)
+			r = a.agent().Status(ctx)
+			all = strings.Join(r.Problems, "\n")
+			for _, want := range []string{"Patroni accepted its reinitialization at", "Patroni reports it \"creating replica\"",
+				"runbook \"A rejoin does not complete\"", "the timeline collision check (D45) is off on this node"} {
+				if !strings.Contains(all, want) {
+					t.Errorf("a's problems do not say %q:\n%s", want, all)
+				}
+			}
+			if held != strings.Contains(all, "the pre_promote hook here refuses a promotion") {
+				t.Errorf("the hold, held %v:\n%s", held, all)
+			}
+			if rj := r.Auto.Rejoin; rj == nil || !rj.Stalled || r.Healthy {
+				t.Errorf("stalled: %+v, healthy %v", rj, r.Healthy)
+			}
+			aw.ticks(t, a, 5, 5*time.Second)
+			if n := strings.Count(a.logs.String(), "a `synha rejoin` began here at"); n != 1 {
+				t.Errorf("the stalled rejoin is in the log %d times, want once", n)
+			}
+			ev := aw.eventsSince(mark)
+			if hasEvent(ev, "a:synapse-postgres.stop") || (held && publishedHold(t, aw, a) == nil) || (!held && holdOf(a) != nil) {
+				t.Fatalf("while stalled: hold %+v, published %+v\n%s", holdOf(a), publishedHold(t, aw, a), strings.Join(ev, "\n"))
+			}
+			// The copy completes: the rejoin ends, and with it Led and any
+			// hold.
+			aw.pat("a").set(func(p *fakePatroni) { p.state = "streaming" })
+			a.pg.set(func(p *fakePG) { p.running = true })
+			aw.ticks(t, a, 2, time.Second)
+			r = a.agent().Status(ctx)
+			all = strings.Join(r.Problems, "\n")
+			if r.Auto.Rejoin != nil || holdOf(a) != nil || ledOf(a) != nil || strings.Contains(all, "rejoin") {
+				t.Fatalf("after the copy: rejoin %+v, hold %+v, Led %+v\n%s", r.Auto.Rejoin, holdOf(a), ledOf(a), all)
+			}
+		})
 	}
 }

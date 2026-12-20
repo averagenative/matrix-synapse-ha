@@ -29,7 +29,11 @@ package e2e
 // (auto_timeline_e2e_test.go), in a run started on a Patroni image without
 // the timeline hook, and TimelineCollision, the double promotion that found
 // design D45 (auto_timeline_lab_e2e_test.go), which gives the whole run a
-// lock ttl of 60s.
+// lock ttl of 60s: with the suite's 30s, the agent's database watchdog can
+// kill the old leader's second promotion during the loss of quorum, which
+// makes another variant (SlowLink's). TimelineStaleReplicaPromotes, a
+// regular scenario, requires the same of the reservation and the rewind at
+// the suite's ttl.
 
 import (
 	"context"
@@ -134,9 +138,14 @@ func TestE2EAutoDegraded(t *testing.T) {
 		{"SlowDiskOnLeader", c.slowDiskOnLeader},
 		{"EngineStallWithPatroniFrozen", c.engineStallWithPatroniFrozen},
 		{"AgentDiskStallWithPatroniFrozen", c.agentDiskStallWithPatroniFrozen},
-		// Last: it waits out the agent's bound of two minutes and rebuilds
-		// the standby, and a failure here stops no other scenario.
+		// It waits out the agent's bound of two minutes and rebuilds the
+		// standby.
 		{"ReplicaStuckStarting", c.replicaStuckStarting},
+		// A walreceiver that connects for good (D45,
+		// auto_walrcv_e2e_test.go). Last, so that a failure here stops no
+		// older scenario.
+		{"HungWalReceiver", c.hungWalReceiver},
+		{"TimelineStaleReplicaPromotes", c.timelineStaleReplicaPromotes},
 	}
 	// Only when named: TimelineRollingUpgrade needs a run started on a
 	// Patroni image without the timeline hook, and TimelineCollision a lock

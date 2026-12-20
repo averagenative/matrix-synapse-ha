@@ -49,6 +49,7 @@ Runbooks in this page:
 - [An etcd member lost its data](#an-etcd-member-lost-its-data)
 - [A replica cannot catch up](#a-replica-cannot-catch-up)
 - [A node held for a timeline collision](#a-node-held-for-a-timeline-collision)
+- [A rejoin does not complete](#a-rejoin-does-not-complete)
 - [etcd is out of space](#etcd-is-out-of-space)
 - [Disk full on the leader](#disk-full-on-the-leader)
 - [Back up and restore the CA key](#back-up-and-restore-the-ca-key)
@@ -488,6 +489,10 @@ Symptoms:
 - On the leader, `status` warns that the replica `is N bytes behind ..., more
   than auto.patroni.maximum_lag_on_failover`: Patroni would not promote it, so
   losing the leader stops the homeserver.
+- On the leader, `status` warns that `<replica> has not been seen streaming
+  from this node since <time>`, once that has lasted 30 seconds, with the
+  bytes of WAL it lacks. If the leader is lost now, a failover to the replica
+  loses them.
 - While the replica is down, `auto check` on the leader FAILs with `slot ...
   was invalidated (wal_status lost)`. Once the replica runs again, Patroni
   creates the slot again, and `auto check` only warns that the slot `is about
@@ -506,6 +511,18 @@ Symptoms:
   sits on top of the standby's history: see [Look for a timeline
   placeholder](#look-for-a-timeline-placeholder) first, because a restart
   fixes that without a copy.
+- On the replica, `status` says `its walreceiver has not connected to the
+  primary in <duration>`, or that it `says streaming but has received nothing
+  from the primary for <duration>`. The network, or the leader's Postgres,
+  does not answer the walreceiver's connection, and nothing in Postgres ends
+  that wait. After 2 minutes the agent stops the walreceiver, and Postgres
+  starts a new one within 5 seconds; `status` warns about each stop (`the
+  agent stopped this node's walreceiver`). The agent waits 2, 4, 8, 16, then
+  30 minutes between stops. If the stops repeat, the link between the nodes
+  drops traffic to or from the leader's port 5432: fix the link. A copy does
+  not help while the link is broken. If the warning says that the agent
+  `could not stop this node's walreceiver`, it names the reason; the agent
+  tries again every 2 minutes.
 
 ### Look for a timeline placeholder
 
@@ -683,12 +700,89 @@ after 30 seconds. If that happened, run `../synha rejoin`, which ends it.
 
 - **The rejoin does not stream within 10 minutes.** Patroni may still be
   copying the database. The hold stays until the node streams. Follow the
-  copy with `compose logs -f postgres`.
+  copy with `compose logs -f postgres`. If it has not completed an hour after
+  Patroni accepted the reinitialization, see [A rejoin does not
+  complete](#a-rejoin-does-not-complete).
 - **Patroni never accepts the reinitialization.** The command fails, and the
   hold applies again: the agent stops the container. Read the message, then
   run `../synha rejoin` again.
 - **`synha promote --yes` refuses.** Another node holds the leader lock. Run
   `../synha rejoin` instead.
+
+## A rejoin does not complete
+
+### When to use it
+
+Use this when `synha rejoin` ran on a data node and the node still does not
+stream from the leader an hour after Patroni accepted the reinitialization.
+After the acceptance, Patroni stops the node's Postgres, deletes its database
+and copies the leader's with `pg_basebackup`. A copy fails when this node's
+data volume runs out of space, when the leader refuses the connection
+(`pg_hba.conf`, or all `max_wal_senders` in use), or when the link between the
+nodes fails. Patroni then deletes the partial copy and tries again by itself,
+on every cycle. A large database over a slow link can also take longer than
+an hour: at 10 MB/s, an hour copies about 36 GB.
+
+Symptoms:
+
+- On the node, `status` exits with 1 and says that `Patroni accepted its
+  reinitialization at <time>, <duration> ago, but this node does not stream
+  from the leader yet`, with the state Patroni reports, for example `"creating
+  replica"`.
+- `status` shows the row `Rejoin` with `STALLED (see problems)`.
+- The node's agent log says the same once, at level ERROR.
+- The Postgres log (`compose logs postgres`) shows `Error when fetching
+  backup: pg_basebackup exited with code=<n>` or `failed to bootstrap from
+  leader '<leader>'`, then `trying to bootstrap from leader '<leader>'` again.
+
+The agent does not end the rejoin by itself, because the copy may still be
+running. Until the node streams:
+
+- The node is not a replica the cluster can fail over to. If the leader is
+  lost now, no node takes over by itself.
+- The node's timeline collision check is off. Its old database is deleted,
+  and the copy, on the leader's timeline, looks like a collision until it
+  streams.
+- On a node held for a timeline collision, the hold stands: its `pre_promote`
+  hook refuses a promotion. The Postgres container runs so that Patroni can
+  copy.
+
+### Steps
+
+Run the commands on the node in `deploy/compose/auto`.
+
+1. Read the Postgres log:
+
+   ```sh
+   compose logs --tail 200 postgres
+   ```
+
+   If the log shows `pg_basebackup` writing without errors, the copy is still
+   running. Leave it, and check `../synha status` again later.
+2. If `pg_basebackup` fails, fix the cause the error names:
+   - `No space left on device`: free space on this node's data volume. [A
+     replica cannot catch up](#a-replica-cannot-catch-up) shows how to find
+     the volume's path and check its free space.
+   - `no pg_hba.conf entry`, a password failure, or `number of requested
+     standby connections exceeds max_wal_senders`: the leader refuses the
+     copy's connection. Read the leader's Postgres log at the same time
+     (`compose logs postgres` on the leader) and fix the reason it gives.
+   - A connection timeout or reset: check the link between the nodes.
+
+   Patroni tries again on its next cycle. You do not need to run anything.
+3. If the copy still does not start, run the rejoin again. It starts a fresh
+   copy:
+
+   ```sh
+   ../synha rejoin
+   ```
+
+### Verify
+
+1. On the node, run `../synha status`. Expect no problem, no `Rejoin` row,
+   and the replica as `streaming`.
+2. On a node that was held for a timeline collision, expect no hold: `auto
+   check` on any node shows the row `timelines` without FAIL.
 
 ## etcd is out of space
 

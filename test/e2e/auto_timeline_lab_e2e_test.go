@@ -626,6 +626,11 @@ func TestTimelineLabHelpers(t *testing.T) {
 	if len(cmds) != 3 || strings.Join(cmds[2], " ") != want || strings.Join(cmds[1], " ") != "qdisc add dev eth1 parent 1:3 handle 30: netem loss 100%" {
 		t.Errorf("tc commands for the SYN block:\n%q", cmds)
 	}
+	if got := (&shaped{dev: "eth1", others: []string{"10.0.0.2"}, match: nonSynFrom5432}).cmds(nil)[2]; strings.Join(got, " ") !=
+		"filter add dev eth1 parent 1:0 protocol ip prio 1 u32 match ip dst 10.0.0.2/32 match ip protocol 6 0xff "+
+			"match u16 5432 0xffff at 20 match u8 0x00 0x02 at 33 flowid 1:3" {
+		t.Errorf("tc filter for the answers from port 5432: %q", got)
+	}
 	if got := (&shaped{dev: "eth1", others: []string{"10.0.0.1"}}).cmds(nil)[2]; strings.Join(got, " ") !=
 		"filter add dev eth1 parent 1:0 protocol ip prio 1 u32 match ip dst 10.0.0.1/32 flowid 1:3" {
 		t.Errorf("a filter without match: %q", got)

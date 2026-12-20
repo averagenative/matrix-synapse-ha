@@ -244,8 +244,11 @@ changes, back up this node's Postgres volume and media first.
    The command shows what it will discard and asks you to type `yes`. To skip
    the prompt, pass `--yes`. It then stops Synapse, rewinds the database with
    `pg_rewind` or, if the rewind fails, replaces it with a full copy of the
-   leader's database. It waits for streaming to start. When it finishes, it
-   prints a line like this:
+   leader's database. If this node's database is on the leader's current
+   timeline, or the command cannot read the leader's, it copies the leader's
+   database without a rewind: `pg_rewind` sees no divergence between two
+   databases on one timeline. It waits for streaming to start. When it
+   finishes, it prints a line like this:
 
    ```text
    Rejoined as a streaming standby of vps at epoch 2 (method: rewind).
@@ -269,8 +272,9 @@ changes, back up this node's Postgres volume and media first.
 - **The peer is not the leader, or its epoch is lower than this node's.** The
   command refuses. Check `synha status` on both nodes. If neither is leader,
   use [Fail over after losing the leader](#fail-over-after-losing-the-leader).
-- **The rewind fails.** The command falls back to a full base backup. This
-  takes longer and needs space for a second copy of the database.
+- **The rewind fails, or cannot be trusted.** The command falls back to a
+  full base backup. This takes longer and needs space for a second copy of the
+  database. Its log names the reason.
 - **Streaming does not start.** The command reports a timeout after 2 minutes.
   Check the Postgres logs and that the leader's Postgres port is reachable on
   the private link.

@@ -65,6 +65,20 @@ type AutoStatus struct {
 	Lapse *LapseStatus `json:"lapse,omitempty"`
 	// Timeline: timeline numbers (D45), on a data node.
 	Timeline *TimelineStatus `json:"timeline,omitempty"`
+	// Rejoin is a `synha rejoin` that has not completed, on a data node.
+	Rejoin *RejoinStatus `json:"rejoin,omitempty"`
+}
+
+// RejoinStatus is a `synha rejoin` from its start until this node streams
+// from the leader on the leader's timeline (auto_tlhold.go).
+type RejoinStatus struct {
+	Began time.Time `json:"began"`
+	// Reinitialized is when Patroni accepted the reinitialization: it
+	// copies the leader's database from then on.
+	Reinitialized time.Time `json:"reinitialized,omitzero"`
+	// Stalled: the copy has run for tlRejoinBound (problems say what to
+	// do).
+	Stalled bool `json:"stalled,omitempty"`
 }
 
 // LeaseStatus is the serving lease of a data node.
@@ -208,9 +222,9 @@ type autoFacts struct {
 	// diskGaveUp is a handover for a full data volume that the other node
 	// took (D37), as a problem until a test write works here again, or "".
 	diskGaveUp string
-	// tlHold is the hold for a timeline collision (D45) as a problem, or
-	// ""; tlHeld: it keeps the Postgres container, and with it Patroni,
-	// stopped.
+	// tlHold is the hold for a timeline collision (D45), or a stalled
+	// rejoin, as a problem, or ""; tlHeld: the hold keeps the Postgres
+	// container, and with it Patroni, stopped.
 	tlHold string
 	tlHeld bool
 	// extra problems (Patroni's configuration).
@@ -290,15 +304,16 @@ func (a *Agent) autoCachedFacts() autoFacts {
 	a.mu.Unlock()
 	am := a.am
 	now := a.queryClock()
+	wall := a.now()
 	am.mu.Lock()
 	defer am.mu.Unlock()
 	st := am.sm.Status(now)
+	tlHold, tlHeld := tlProblemOf(&am.disk, wall, patroniState(am.view))
 	return autoFacts{witness: am.witness, materialErr: am.loadErr, view: am.view,
 		confirmed: st.Standing == "active", epochWhy: st.Why, waitLeft: st.WaitLeft,
 		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, announced: announced, disk: a.diskProblem(),
 		lapseHeld: am.lapse != nil && am.lapse.hold, lapse: lapseText(am.lapse), diskHold: diskHoldText(am.diskHold),
-		diskGaveUp: diskGaveUpText(am.disk.DiskGaveUp), tlHold: tlHoldProblem(am.disk.TimelineHold, am.disk.Rejoining),
-		tlHeld: am.disk.TimelineHold != nil && am.disk.Rejoining.IsZero()}
+		diskGaveUp: diskGaveUpText(am.disk.DiskGaveUp), tlHold: tlHold, tlHeld: tlHeld}
 }
 
 // autoStatus is Status in auto and witness modes.
@@ -388,8 +403,11 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 	var ownHold *auto.TimelineHold
 	if !witness {
 		ownLed, ownHold = a.tlPublished()
-		h, rejoining := a.tlHoldNow()
-		f.tlHold, f.tlHeld = tlHoldProblem(h, rejoining), h != nil && rejoining.IsZero()
+		a.am.mu.Lock()
+		d := a.am.disk
+		a.am.mu.Unlock()
+		f.tlHold, f.tlHeld = tlProblemOf(&d, a.now(), patroniState(view))
+		as.Rejoin = rejoinStatus(&d, a.now())
 	}
 	if ec != nil {
 		q := etcdgw.Summarise(eps)
@@ -600,6 +618,13 @@ func replicaNotStreaming(self string, v patroniView, cl patroni.Cluster, clErr e
 	s := snap.status
 	if snap.err != nil || !s.Running || !s.InRecovery || s.Streaming {
 		return ""
+	}
+	if h, ok := s.WalReceiverHang(10 * time.Second); ok {
+		// The walreceiver waits on a connection that does not answer.
+		return fmt.Sprintf("this node is a replica of %s but does not stream from it: its walreceiver %s. The network, or "+
+			"the leader's Postgres, does not answer its connection, and nothing in Postgres ends that wait: the agent stops a "+
+			"walreceiver hung for %s, and Postgres starts a new one (D45). It cannot take over, and what the leader writes now "+
+			"is not here (runbook \"A replica cannot catch up\")", cl.Leader, h.Describe(), walrcvStuckAfter)
 	}
 	if note := s.StreamingNote(); note != "" {
 		// Patroni's "streaming" is the walreceiver's flag: no answer here.

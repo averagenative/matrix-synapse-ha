@@ -138,7 +138,9 @@ benefit of each.
 The `init` command prepares Postgres for replication, and `join` copies the
 leader's database with a base backup. A promotion runs `pg_promote()` on the
 standby. A rejoin of an old leader uses `pg_rewind`, and falls back to a base
-backup if the rewind fails.
+backup if the rewind fails. It copies without a rewind when the old leader's
+database is on the leader's current timeline, where `pg_rewind` sees no
+divergence.
 
 ### Stream positions and sequences
 

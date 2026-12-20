@@ -482,8 +482,10 @@ type strictPG struct {
 
 // Status is the fake's, with a replica's walreceiver as its node's Patroni
 // shows it: streaming on Patroni's timeline with a message just received
-// while Patroni reports the member streaming, none otherwise; walrcv, when
-// set on the node's Patroni, changes it.
+// while Patroni reports the member streaming, none otherwise; and a
+// primary's replicas as Patroni names them, each other node whose Patroni
+// reports it a streaming replica, answering and caught up. walrcv, when set
+// on the node's Patroni, changes either.
 func (p *strictPG) Status(ctx context.Context) (postgres.Status, error) {
 	st, err := p.fakePG.Status(ctx)
 	if err != nil || !st.Running {
@@ -491,6 +493,27 @@ func (p *strictPG) Status(ctx context.Context) (postgres.Status, error) {
 	}
 	if !st.InRecovery {
 		st.WALTimeline = st.Timeline
+		st.Replicas = nil
+		for _, id := range []string{"a", "b"} {
+			q := p.aw.pat(id)
+			if id == p.id || q == nil {
+				continue
+			}
+			q.mu.Lock()
+			if q.role != "primary" && q.role != "master" && q.state == "streaming" {
+				st.Replicas = append(st.Replicas, postgres.Replica{Name: id, State: "streaming", SyncState: "async",
+					FlushLSN: st.CurrentLSN, ReplyAge: time.Second})
+			}
+			q.mu.Unlock()
+		}
+		if q := p.aw.pat(p.id); q != nil {
+			q.mu.Lock()
+			walrcv := q.walrcv
+			q.mu.Unlock()
+			if walrcv != nil {
+				st = walrcv(st)
+			}
+		}
 		return st, nil
 	}
 	st.Streaming, st.WalReceiver, st.ReceiverTimeout = false, postgres.WalReceiver{LastMsgAge: -1}, time.Minute

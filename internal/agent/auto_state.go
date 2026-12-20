@@ -123,7 +123,8 @@ type autoStateDisk struct {
 	// TimelineHold keeps the Postgres container stopped after Patroni made
 	// this node a replica on the very timeline it led on (D45); Rejoining
 	// is when a `synha rejoin` began, and RejoinReinit when Patroni
-	// accepted its reinitialization, until it completes.
+	// accepted its reinitialization, until it completes (status reports
+	// it stalled tlRejoinBound after RejoinReinit).
 	TimelineHold *auto.TimelineHold `json:"timeline_hold,omitempty"`
 	Rejoining    time.Time          `json:"rejoining,omitzero"`
 	RejoinReinit time.Time          `json:"rejoin_reinitialized,omitzero"`
@@ -252,8 +253,14 @@ type autoMode struct {
 	// handingOver is set while a handover (D6, D37) runs.
 	handingOver atomic.Bool
 	// tlWatch is the timeline backstop's run of observations (D45,
-	// auto_tlhold.go).
-	tlWatch tlWatch
+	// auto_tlhold.go); tlRejoinLogged the reinitialization whose stalled
+	// rejoin the log reported.
+	tlWatch        tlWatch
+	tlRejoinLogged time.Time
+	// walrcv is the hung walreceiver watchdog's memory, replicas the
+	// leader's view of each other data node's stream (auto_walrcv.go).
+	walrcv   walrcvWatch
+	replicas replicaWatch
 }
 
 type handoverState struct {

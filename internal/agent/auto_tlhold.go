@@ -36,6 +36,16 @@ package agent
 //     the leader's timeline. `synha promote --yes` ends it too, accepting the
 //     loss of what X accepted: while held, no node takes over automatically
 //     if X is lost (as D36 (iv)).
+//   - A rejoin, held or not, quiets the detection until it completes: once
+//     Patroni accepted the reinitialization, it deletes the database the
+//     detection watches before it copies X's, and the copy, on X's
+//     timeline, looks like the collision until it streams. A rejoin that
+//     has not completed tlRejoinBound after the acceptance is reported
+//     stalled (status, and once in the log) with what to do; it is not
+//     ended, since ending it would stop a copy that is only slow (a held
+//     node's container) and leave a copy that completes later looking like
+//     the collision. One whose reinitialization Patroni never accepted ends
+//     tlRejoinStartWait plus a minute after it began.
 //
 // Not covered: a promotion without a reservation by this node (no hook)
 // that lives shorter than a tick is never recorded; a reservation whose
@@ -64,6 +74,11 @@ var (
 	// tlRejoinStartWait bounds the wait for Patroni to answer, and to
 	// accept the reinitialization, after a rejoin started the container.
 	tlRejoinStartWait = 2 * time.Minute
+	// tlRejoinBound is how long a rejoin's copy may run, after Patroni
+	// accepted the reinitialization, before status reports the rejoin
+	// stalled. pg_basebackup copies the whole database: at 10 MB/s, about
+	// 36 GB an hour.
+	tlRejoinBound = time.Hour
 )
 
 // tlWatch is the detection's run of observations, in memory only.
@@ -309,6 +324,16 @@ func (a *Agent) tlHoldTick(ctx context.Context, pc PatroniClient, v patroniView,
 			st, err := a.postgres().Status(ctx)
 			if rejoinDone(a.cfg.NodeID, cl, clErr, st, err, d.RejoinReinit) {
 				a.tlRejoined(ctx, cl.Leader)
+				return
+			}
+		}
+		if tlRejoinStalled(d.RejoinReinit, a.now()) {
+			am.mu.Lock()
+			first := !am.tlRejoinLogged.Equal(d.RejoinReinit)
+			am.tlRejoinLogged = d.RejoinReinit
+			am.mu.Unlock()
+			if first {
+				a.log.Error(tlRejoinProblem(d.TimelineHold, d.Rejoining, d.RejoinReinit, a.now(), patroniState(v)))
 			}
 		}
 		return
@@ -436,4 +461,60 @@ func tlHoldProblem(h *auto.TimelineHold, rejoining time.Time) string {
 		"this node had are lost. If %[2]s is lost instead, `synha promote --yes` here lets this node lead with its own database "+
 		"and loses every write %[2]s accepted since it took over (epoch %[4]d and after)",
 		h.Timeline, h.Leader, h.Since.UTC().Format(time.RFC3339), h.Epoch)
+}
+
+// tlRejoinStalled reports whether a rejoin whose reinitialization Patroni
+// accepted at reinit has run for tlRejoinBound without completing.
+func tlRejoinStalled(reinit, now time.Time) bool {
+	return !reinit.IsZero() && now.Sub(reinit) >= tlRejoinBound
+}
+
+// patroniState is this node's state as Patroni answered it, "" without an
+// answer.
+func patroniState(v patroniView) string {
+	if !v.asked || v.err != nil {
+		return ""
+	}
+	return v.status.State
+}
+
+// tlRejoinProblem is a stalled rejoin (tlRejoinStalled) as a problem: h is
+// the hold, nil when there is none, and state this node's Patroni state, ""
+// when Patroni does not answer.
+func tlRejoinProblem(h *auto.TimelineHold, rejoining, reinit, now time.Time, state string) string {
+	patroni := "Patroni does not answer"
+	if state != "" {
+		patroni = fmt.Sprintf("Patroni reports it %q", state)
+	}
+	held := ""
+	if h != nil {
+		held = fmt.Sprintf(" The hold for the timeline collision with %s on timeline %d stands: the pre_promote hook here refuses "+
+			"a promotion, and the Postgres container runs for the copy", h.Leader, h.Timeline)
+	}
+	return fmt.Sprintf("a `synha rejoin` began here at %s, and Patroni accepted its reinitialization at %s, %s ago, but this node "+
+		"does not stream from the leader yet (%s). Patroni deleted this node's database and copies the leader's with "+
+		"pg_basebackup: a large database over a slow link may still be copying, or the copy fails and Patroni tries again. Read "+
+		"this node's Postgres log (`compose logs postgres`). If pg_basebackup fails (no space on this node's data volume, the "+
+		"leader's pg_hba.conf or max_wal_senders, the link), fix the cause: Patroni tries again by itself, and `synha rejoin` "+
+		"starts a fresh copy (runbook \"A rejoin does not complete\"). Until the rejoin completes, the timeline collision check "+
+		"(D45) is off on this node.%s",
+		rejoining.UTC().Format(time.RFC3339), reinit.UTC().Format(time.RFC3339), now.Sub(reinit).Round(time.Minute), patroni, held)
+}
+
+// tlProblemOf is the timeline hold's or a stalled rejoin's problem from the
+// state file, "" when there is neither; held: the hold keeps the Postgres
+// container stopped. state is as for tlRejoinProblem.
+func tlProblemOf(d *autoStateDisk, now time.Time, state string) (problem string, held bool) {
+	if !d.Rejoining.IsZero() && tlRejoinStalled(d.RejoinReinit, now) {
+		return tlRejoinProblem(d.TimelineHold, d.Rejoining, d.RejoinReinit, now, state), false
+	}
+	return tlHoldProblem(d.TimelineHold, d.Rejoining), d.TimelineHold != nil && d.Rejoining.IsZero()
+}
+
+// rejoinStatus is a rejoin in status, nil when none runs.
+func rejoinStatus(d *autoStateDisk, now time.Time) *RejoinStatus {
+	if d.Rejoining.IsZero() {
+		return nil
+	}
+	return &RejoinStatus{Began: d.Rejoining.UTC(), Reinitialized: d.RejoinReinit.UTC(), Stalled: tlRejoinStalled(d.RejoinReinit, now)}
 }

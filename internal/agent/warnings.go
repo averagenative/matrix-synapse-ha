@@ -106,6 +106,11 @@ const (
 	// wAutoEtcdLeader: etcd's leadership has been away from where the
 	// serving node keeps it for a while (D43).
 	wAutoEtcdLeader = "auto.etcd_leader"
+	// wAutoWalReceiver: the agent stopped this node's hung walreceiver;
+	// wAutoReplicaStream: on the leader, another data node does not stream
+	// from it (D45, auto_walrcv.go).
+	wAutoWalReceiver   = "auto.walreceiver"
+	wAutoReplicaStream = "auto.replica_stream"
 )
 
 // warnings is the registry that feeds status.

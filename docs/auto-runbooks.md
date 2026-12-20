@@ -1381,6 +1381,18 @@ Only if the other data node cannot come back (its disk or machine is lost):
   state file and continues.
 - **The node rejoins but does not stream.** Follow [A replica cannot catch
   up](#a-replica-cannot-catch-up).
+- **The node streams, but the lapse stays.** If status says `Not resolved
+  yet: this node's walreceiver is connected to <A>, not to <B>, where
+  Patroni's cluster view lists the lock holder <node>`, the replica follows
+  an address other than the one Patroni lists for the leader. The agent
+  ends the lapse only when the two match (ignoring case and IPv6 brackets),
+  because the stream proves that the database follows the leader's history
+  only when it comes from the leader. Check `postgresql.connect_address` in
+  the leader's Patroni configuration and the host and port in the replica's
+  `primary_conninfo` (`compose exec -T postgres psql -U synapse -d postgres
+  -Atc "SHOW primary_conninfo"`; the output contains the replication
+  password, so do not share it). Once Patroni has written the listed
+  address, the replica reconnects and the lapse ends.
 - **`auto.fence_postgres: false`.** The agent then does not watch the lock,
   and this protection is off too. Status warns (`auto.fence_off`) and `auto
   check` warns on the row `lock lapse`.

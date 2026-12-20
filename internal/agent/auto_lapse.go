@@ -54,10 +54,18 @@ package agent
 //	      un-rewound database that Patroni promotes is on a higher timeline
 //	      too. Patroni's "streaming" is the walreceiver's status flag, which
 //	      a walreceiver that never connected or hangs keeps (D45), so this
-//	      node's own Postgres, asked after the read too, must also show its
-//	      walreceiver streaming (postgres.Status.Streaming), on a timeline
-//	      above that one (above 0 when it is unknown), with a message from
-//	      the primary received after the read began;
+//	      node's own Postgres, asked after the read too, must also run in
+//	      recovery with its walreceiver streaming (postgres.Status.Streaming:
+//	      a message within 1.25 times wal_receiver_timeout) on a timeline
+//	      above that one (above 0 when it is unknown), connected to the host
+//	      and port Patroni's view lists for the lock holder, by a walreceiver
+//	      process that started after the lapsed lock's end. The timeline is
+//	      the proof: Postgres moves its recovery onto a timeline only if that
+//	      timeline forks at or after its replay position, and the primary's
+//	      walsender refuses a start outside its history, so a database that
+//	      kept writes past the fork streams on the newer timeline only once
+//	      pg_rewind removed them; and that stays true. How recent the last
+//	      message is adds nothing to it (design D36, D45);
 //	(iii) the key naming this node and the record at an epoch this node had
 //	      seen: nobody served since, and while the key is this node's nobody
 //	      else can claim; Patroni keeps this node's own tail too. A key naming
@@ -85,7 +93,10 @@ package agent
 import (
 	"context"
 	"fmt"
+	"net"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
@@ -119,14 +130,11 @@ type lapseState struct {
 }
 
 // lapseWait is the condition a lapse waits for (lapseWaiting's why), since
-// when and over how many ticks; for the last-message clause of (ii), the
-// least and the most time between the walreceiver's last message and the
-// read's start over those ticks.
+// when and over how many ticks.
 type lapseWait struct {
-	why            string
-	since          time.Time
-	ticks          int
-	gapMin, gapMax time.Duration
+	why   string
+	since time.Time
+	ticks int
 }
 
 // logArgs are w's figures for a log line, each key prefixed with p.
@@ -134,13 +142,8 @@ func (w lapseWait) logArgs(p string, now time.Time) []any {
 	if w.why == "" {
 		return nil
 	}
-	args := []any{p + "waited_on", w.why, p + "waited_for", now.Sub(w.since).Round(100 * time.Millisecond).String(),
+	return []any{p + "waited_on", w.why, p + "waited_for", now.Sub(w.since).Round(100 * time.Millisecond).String(),
 		p + "waited_ticks", w.ticks}
-	if w.gapMax > 0 {
-		args = append(args, p+"msg_before_read_min", w.gapMin.Round(time.Millisecond).String(), p+"msg_before_read_max",
-			w.gapMax.Round(time.Millisecond).String())
-	}
-	return args
 }
 
 // lapseDisk is lapseState in the state file.
@@ -449,15 +452,26 @@ type lapseFollow struct {
 	streaming   bool
 	leader      string
 	timeline    int64
+	// holderListed: the view lists the lock holder (the read's) with a
+	// host; holderHost and holderPort are that member's, which Patroni
+	// writes into this node's primary_conninfo when it follows it.
+	holderListed bool
+	holderHost   string
+	holderPort   int
 	// pgAt is when this node's own Postgres was asked, pgAsked whether it
-	// answered; pgStreaming its walreceiver streams (Status.Streaming),
-	// receivedTLI is the walreceiver's timeline, and lastMsg when it last
-	// received a message from the primary.
-	pgAt        time.Time
-	pgAsked     bool
-	pgStreaming bool
-	receivedTLI int64
-	lastMsg     time.Time
+	// answered and runs in recovery; pgStreaming its walreceiver streams
+	// (Status.Streaming), receivedTLI is the walreceiver's timeline,
+	// senderHost and senderPort whom it connected to (pg_stat_wal_receiver,
+	// as primary_conninfo names it), rowPID the process of that row, and
+	// procPID and procStart the walreceiver process pg_stat_activity shows.
+	pgAt            time.Time
+	pgAsked         bool
+	pgStreaming     bool
+	receivedTLI     int64
+	senderHost      string
+	senderPort      int
+	rowPID, procPID int
+	procStart       time.Time
 	// For lapseWaiting: the query's error, what Postgres showed, its
 	// walreceiver's status and the age of its last message (-1 unknown),
 	// and wal_receiver_timeout.
@@ -468,11 +482,42 @@ type lapseFollow struct {
 }
 
 // ownFollows reports whether this node's own Postgres, asked after the read,
-// confirms Patroni's view: its walreceiver streams on a timeline above
-// above, and received a message once the read had begun (D36 (ii)).
-func (fw lapseFollow) ownFollows(sv storeView, above int64) bool {
-	return fw.pgAsked && !fw.pgAt.Before(sv.at) && fw.pgStreaming && fw.receivedTLI > above && !fw.lastMsg.IsZero() &&
-		!fw.lastMsg.Before(sv.at)
+// confirms Patroni's view (D36 (ii)): it runs in recovery, and its
+// walreceiver streams (Status.Streaming) on a timeline above l's, connected
+// to the lock holder's host and port as the view lists them, and its process
+// started after the lapsed lock's end. When its last message came does not
+// count: see the comment at the top.
+func (fw lapseFollow) ownFollows(sv storeView, l lapseState) bool {
+	return fw.pgAsked && !fw.pgAt.Before(sv.at) && fw.pgStreaming && fw.receivedTLI > l.timeline && fw.senderIsHolder() &&
+		fw.rowPID != 0 && fw.rowPID == fw.procPID && fw.procStart.After(l.deadline)
+}
+
+// senderIsHolder reports whether the walreceiver is connected to the lock
+// holder: the sender's host and port are the ones Patroni's cluster view
+// lists for it. Patroni 4.1.5 writes primary_conninfo from that member's
+// conn_kwargs (its conn_url through urlparse: the host lowercased, an IPv6
+// address without brackets, the port 5432 when the URL has none), and the
+// view lists the same host and port; Postgres reports the sender as
+// primary_conninfo names it (libpq's PQhost and PQport), not as resolved.
+// Case and IPv6 brackets are ignored. A socket directory (a path) never
+// matches, since Patroni lists no member at one.
+func (fw lapseFollow) senderIsHolder() bool {
+	return fw.holderListed && fw.senderHost != "" && connHost(fw.senderHost) == connHost(fw.holderHost) && fw.senderPort != 0 &&
+		fw.senderPort == fw.holderPort
+}
+
+// connHost is a host as primary_conninfo and Patroni's view name it, for
+// comparing: lower case, without IPv6 brackets.
+func connHost(h string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(h, "["), "]"))
+}
+
+// hostPort shows a host and port for a waiting reason.
+func hostPort(host string, port int) string {
+	if host == "" {
+		return "no sender"
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // lapseResolution says why what one read, and Patroni's cluster view asked
@@ -489,7 +534,7 @@ func lapseResolution(self string, l lapseState, sv storeView, fw lapseFollow) st
 	// record's holder (it claimed, so it is the history that counts).
 	follows := other && fw.asked && !fw.at.Before(sv.at) && fw.streaming && fw.leader == sv.lockHolder && fw.timeline > 0 &&
 		((l.timeline > 0 && fw.timeline > l.timeline) || (l.timeline == 0 && recOK && sv.rec.Node == sv.lockHolder)) &&
-		fw.ownFollows(sv, l.timeline)
+		fw.ownFollows(sv, l)
 	// Once another node is known to have served since this node's tenure,
 	// only (ii) or the operator ends the lapse. (iii) could not fire then
 	// anyway, since epochs do not go down; (i) is excluded here too.
@@ -534,15 +579,19 @@ func (a *Agent) lapseResolve(ctx context.Context, pc PatroniClient, sv storeView
 		at := a.now()
 		cl, err := a.autoRefreshCluster(ctx, pc, true)
 		m, ok := findMember(cl, self)
+		hm, hok := findMember(cl, sv.lockHolder)
 		fw = lapseFollow{at: at, asked: err == nil, askErr: err, member: ok, role: m.Role, state: m.State,
-			streaming: ok && isReplicaRole(m.Role) && m.State == "streaming", leader: cl.Leader, timeline: m.Timeline}
+			streaming: ok && isReplicaRole(m.Role) && m.State == "streaming", leader: cl.Leader, timeline: m.Timeline,
+			holderListed: hok && hm.Host != "", holderHost: hm.Host, holderPort: hm.Port}
 		if fw.asked && fw.streaming {
 			fw.pgAt = a.now()
 			st, perr := a.postgres().Status(ctx)
+			w := st.WalReceiver
 			fw.pgAsked = perr == nil && st.Running && st.InRecovery
-			fw.pgStreaming, fw.receivedTLI, fw.lastMsg = st.Streaming, int64(st.WalReceiver.ReceivedTLI), st.WalReceiver.LastMsg
+			fw.pgStreaming, fw.receivedTLI = st.Streaming, int64(w.ReceivedTLI)
+			fw.senderHost, fw.senderPort, fw.rowPID, fw.procPID, fw.procStart = w.SenderHost, w.SenderPort, w.PID, w.ProcPID, w.ProcStart
 			fw.pgErr, fw.pgRunning, fw.pgInRecovery = perr, st.Running, st.InRecovery
-			fw.walStatus, fw.lastMsgAge, fw.rcvTimeout = st.WalReceiver.Status, st.WalReceiver.LastMsgAge, st.ReceiverTimeout
+			fw.walStatus, fw.lastMsgAge, fw.rcvTimeout = w.Status, w.LastMsgAge, st.ReceiverTimeout
 		}
 	}
 	if why := lapseResolution(self, cur, sv, fw); why != "" {
@@ -552,14 +601,12 @@ func (a *Agent) lapseResolve(ctx context.Context, pc PatroniClient, sv storeView
 	a.lapseWaitNote(l, lapseWaiting(self, cur, sv, fw))
 }
 
-// lapseWaitReason is lapseWaiting's answer: why is a text without times, for
-// status and for noticing a change; detail the values behind it, for the
-// log; gap, for the last-message clause of (ii), how long before the read
-// began the walreceiver last received a message.
+// lapseWaitReason is lapseWaiting's answer: why is a text for status and for
+// noticing a change, with no value that changes from tick to tick; detail
+// the values behind it, for the log.
 type lapseWaitReason struct {
 	why    string
 	detail []any
-	gap    time.Duration
 }
 
 // lapseWaiting names the first condition that keeps what one read, and for
@@ -634,15 +681,17 @@ func lapseWaiting(self string, l lapseState, sv storeView, fw lapseFollow) lapse
 			"status", orUnknown(fw.walStatus), "last_msg_age", ms(fw.lastMsgAge), "wal_receiver_timeout", ms(fw.rcvTimeout))
 	case fw.receivedTLI <= l.timeline:
 		return r(fmt.Sprintf("this node's walreceiver is on timeline %d, not above %d", fw.receivedTLI, l.timeline))
-	case fw.lastMsg.IsZero():
-		return r("this node's walreceiver shows no time for its last message")
-	case fw.lastMsg.Before(sv.at):
-		gap := sv.at.Sub(fw.lastMsg)
-		w := r("this node's walreceiver received its last message from the primary before the read began (D45 needs one after it)",
-			"last_msg", fw.lastMsg.UTC(), "read_began", sv.at.UTC(), "msg_before_read", ms(gap), "postgres_asked_after_read",
-			ms(fw.pgAt.Sub(sv.at)), "last_msg_age", ms(fw.lastMsgAge))
-		w.gap = gap
-		return w
+	case !fw.holderListed:
+		return r(fmt.Sprintf("Patroni's cluster view lists no host for the lock holder %s", h))
+	case !fw.senderIsHolder():
+		return r(fmt.Sprintf("this node's walreceiver is connected to %s, not to %s, where Patroni's cluster view lists the lock holder %s",
+			hostPort(fw.senderHost, fw.senderPort), hostPort(fw.holderHost, fw.holderPort), h))
+	case fw.rowPID == 0 || fw.rowPID != fw.procPID:
+		return r(fmt.Sprintf("this node's walreceiver row (PID %d) is not the walreceiver process Postgres lists (PID %d)", fw.rowPID,
+			fw.procPID))
+	case !fw.procStart.After(l.deadline):
+		return r(fmt.Sprintf("this node's walreceiver process (PID %d) started at %s, not after the lapsed lock's end at %s", fw.procPID,
+			fw.procStart.UTC().Format(time.RFC3339Nano), l.deadline.UTC().Format(time.RFC3339Nano)))
 	}
 	return r("no condition found unmet: lapseResolution and lapseWaiting disagree")
 }
@@ -671,12 +720,6 @@ func (a *Agent) lapseWaitNote(l *lapseState, w lapseWaitReason) {
 		l.wait = lapseWait{why: w.why, since: now}
 	}
 	l.wait.ticks++
-	if w.gap > 0 {
-		if l.wait.gapMax == 0 || w.gap < l.wait.gapMin {
-			l.wait.gapMin = w.gap
-		}
-		l.wait.gapMax = max(l.wait.gapMax, w.gap)
-	}
 	am.mu.Unlock()
 	if !changed {
 		return

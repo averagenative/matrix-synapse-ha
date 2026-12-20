@@ -609,13 +609,13 @@ func TestParseReplicaStatus(t *testing.T) {
 	var st Status
 	err := parseReplicaStatus(&st, []string{"0/3000148", "0/3000100", "streaming", "4.5", "3",
 		"812", "3", "1766259600123456", "2.25", "60000", "1766259000000000",
-		"812", "1766259500000000", "100.5", "Activity/WalReceiverMain"})
+		"812", "1766259500000000", "100.5", "Activity/WalReceiverMain", "site-a.e2e", "5432"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := WalReceiver{PID: 812, Status: "streaming", ReceivedTLI: 3, LastMsg: time.UnixMicro(1766259600123456),
 		LastMsgAge: 2250 * time.Millisecond, ProcPID: 812, ProcStart: time.UnixMicro(1766259500000000),
-		ProcAge: 100500 * time.Millisecond, Wait: "Activity/WalReceiverMain"}
+		ProcAge: 100500 * time.Millisecond, Wait: "Activity/WalReceiverMain", SenderHost: "site-a.e2e", SenderPort: 5432}
 	if st.WalReceiver != want || st.ReceiverTimeout != time.Minute || !st.Streaming || st.StreamingByFlag ||
 		!st.StartTime.Equal(time.UnixMicro(1766259000000000)) ||
 		st.Timeline != 3 || st.ReceiveLSN != 0x3000148 || st.ReplayLSN != 0x3000100 || st.ReplayAge != 4500*time.Millisecond {
@@ -625,11 +625,12 @@ func TestParseReplicaStatus(t *testing.T) {
 	// No walreceiver row: the coalesced values.
 	st = Status{}
 	if err := parseReplicaStatus(&st, []string{"0/0", "0/3000100", "", "-1", "3", "0", "0", "0", "-1", "60000", "1766259000000000",
-		"0", "0", "-1", ""}); err != nil {
+		"0", "0", "-1", "", "", "0"}); err != nil {
 		t.Fatal(err)
 	}
 	if st.Streaming || st.WalReceiver.PID != 0 || !st.WalReceiver.LastMsg.IsZero() || st.WalReceiver.LastMsgAge != -1 ||
-		st.WalReceiver.ProcPID != 0 || !st.WalReceiver.ProcStart.IsZero() || st.WalReceiver.ProcAge != -1 {
+		st.WalReceiver.ProcPID != 0 || !st.WalReceiver.ProcStart.IsZero() || st.WalReceiver.ProcAge != -1 ||
+		st.WalReceiver.SenderHost != "" || st.WalReceiver.SenderPort != 0 {
 		t.Fatalf("no walreceiver: %+v", st)
 	}
 
@@ -637,7 +638,7 @@ func TestParseReplicaStatus(t *testing.T) {
 	// pg_stat_wal_receiver, its process in pg_stat_activity.
 	st = Status{}
 	if err := parseReplicaStatus(&st, []string{"0/0", "0/3000100", "", "-1", "3", "0", "0", "0", "-1", "60000", "1766259000000000",
-		"901", "1766259500000000", "130", "Client/LibpqwalreceiverConnect"}); err != nil {
+		"901", "1766259500000000", "130", "Client/LibpqwalreceiverConnect", "", "0"}); err != nil {
 		t.Fatal(err)
 	}
 	st.Running, st.InRecovery = true, true
@@ -649,7 +650,7 @@ func TestParseReplicaStatus(t *testing.T) {
 	// The flag with a message 80 s old: not streaming.
 	st = Status{}
 	if err := parseReplicaStatus(&st, []string{"0/3000148", "0/3000100", "streaming", "90", "3", "812", "3",
-		"1766259600123456", "80", "60000", "1766259000000000", "812", "1766259500000000", "100", ""}); err != nil {
+		"1766259600123456", "80", "60000", "1766259000000000", "812", "1766259500000000", "100", "", "site-a.e2e", "5432"}); err != nil {
 		t.Fatal(err)
 	}
 	if st.Streaming {
@@ -659,7 +660,7 @@ func TestParseReplicaStatus(t *testing.T) {
 	// wal_receiver_timeout 0: the flag alone, and said so.
 	st = Status{}
 	if err := parseReplicaStatus(&st, []string{"0/3000148", "0/3000100", "streaming", "90", "3", "812", "3",
-		"1766259600123456", "800", "0", "1766259000000000", "812", "1766259500000000", "100", ""}); err != nil {
+		"1766259600123456", "800", "0", "1766259000000000", "812", "1766259500000000", "100", "", "site-a.e2e", "5432"}); err != nil {
 		t.Fatal(err)
 	}
 	if !st.Streaming || !st.StreamingByFlag || st.ReceiverTimeout != 0 {
@@ -669,11 +670,28 @@ func TestParseReplicaStatus(t *testing.T) {
 	for _, bad := range [][]string{
 		{"0/0", "0/0", "", "-1", "3"},
 		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "60000", "0"},
-		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "", "0", "0", "0", "-1", ""},
-		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "-5", "0", "0", "0", "-1", ""},
+		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "60000", "0", "0", "0", "-1", ""},
+		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "", "0", "0", "0", "-1", "", "", "0"},
+		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "-5", "0", "0", "0", "-1", "", "", "0"},
+		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "60000", "0", "0", "0", "-1", "", "", "x"},
+		{"0/0", "0/0", "", "-1", "3", "0", "0", "0", "-1", "60000", "0", "0", "0", "-1", "", "", "-1"},
 	} {
 		if err := parseReplicaStatus(&Status{}, bad); err == nil {
 			t.Errorf("parseReplicaStatus(%q) accepted", bad)
+		}
+	}
+
+	// sender_host is the host as primary_conninfo names it (PQhost): a
+	// host name, an IP address (v6 without brackets), or the socket
+	// directory; it is taken as it is.
+	for _, h := range []string{"site-a.e2e", "100.64.0.1", "fd00::1", "/var/run/postgresql"} {
+		st = Status{}
+		if err := parseReplicaStatus(&st, []string{"0/3000148", "0/3000100", "streaming", "1", "3", "812", "3",
+			"1766259600123456", "1", "60000", "1766259000000000", "812", "1766259500000000", "100", "", h, "5432"}); err != nil {
+			t.Fatal(err)
+		}
+		if st.WalReceiver.SenderHost != h || st.WalReceiver.SenderPort != 5432 {
+			t.Errorf("sender %q: %q %d", h, st.WalReceiver.SenderHost, st.WalReceiver.SenderPort)
 		}
 	}
 }

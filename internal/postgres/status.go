@@ -82,6 +82,13 @@ type WalReceiver struct {
 	ProcStart time.Time
 	ProcAge   time.Duration
 	Wait      string
+	// SenderHost and SenderPort are the primary the walreceiver connected
+	// to, as its primary_conninfo names it (libpq's PQhost and PQport, not
+	// a resolved address): a host name, an IP address, or a socket
+	// directory (an absolute path); "" and 0 when there is no row or the
+	// walreceiver has not connected.
+	SenderHost string
+	SenderPort int
 }
 
 // WalReceiverHang is a walreceiver that Postgres does not end by itself
@@ -313,7 +320,9 @@ SELECT
   COALESCE(p.pid, 0),
   COALESCE((EXTRACT(EPOCH FROM p.backend_start) * 1000000)::bigint, 0),
   COALESCE(EXTRACT(EPOCH FROM clock_timestamp() - p.backend_start), -1),
-  COALESCE(p.wait_event_type || '/' || p.wait_event, '')
+  COALESCE(p.wait_event_type || '/' || p.wait_event, ''),
+  COALESCE(w.sender_host, ''),
+  COALESCE(w.sender_port, 0)
 FROM (SELECT 1) AS one
 LEFT JOIN pg_stat_wal_receiver w ON true
 LEFT JOIN (SELECT pid, backend_start, wait_event_type, wait_event FROM pg_stat_activity
@@ -322,7 +331,7 @@ LEFT JOIN (SELECT pid, backend_start, wait_event_type, wait_event FROM pg_stat_a
 // parseReplicaStatus fills the replica side of st from replicaStatusSQL's
 // row.
 func parseReplicaStatus(st *Status, c []string) error {
-	if len(c) != 15 {
+	if len(c) != 17 {
 		return fmt.Errorf("unexpected replica status output %v", c)
 	}
 	st.ReceiveLSN, _ = ParseLSN(c[0])
@@ -348,6 +357,10 @@ func parseReplicaStatus(st *Status, c []string) error {
 		w.ProcStart = time.UnixMicro(us)
 	}
 	w.ProcAge, w.Wait = seconds(c[13]), c[14]
+	w.SenderHost = c[15]
+	if w.SenderPort, err = strconv.Atoi(c[16]); err != nil || w.SenderPort < 0 {
+		return fmt.Errorf("unexpected walreceiver sender port %q", c[16])
+	}
 	st.WalReceiver = w
 	st.Streaming, st.StreamingByFlag = walReceiverStreaming(w, st.ReceiverTimeout)
 	return nil

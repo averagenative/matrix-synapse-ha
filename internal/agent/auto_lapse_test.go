@@ -26,10 +26,14 @@ func (aw *autoWorld) demote(id string, tl int64) {
 }
 
 // follow makes a node's Patroni and Postgres a replica streaming on
-// timeline tl: rewound if need be, it follows the lock holder.
+// timeline tl: rewound if need be, it follows the lock holder, and its
+// postmaster (with the walreceiver) started now.
 func (aw *autoWorld) follow(id string, tl int64) {
 	aw.node(id).pg.set(func(p *fakePG) { p.primary, p.running = false, true })
-	aw.pat(id).set(func(p *fakePatroni) { p.holds, p.role, p.state, p.timeline = false, "replica", "streaming", tl })
+	now := aw.clock.now()
+	aw.pat(id).set(func(p *fakePatroni) {
+		p.holds, p.role, p.state, p.timeline, p.pgStarted = false, "replica", "streaming", tl, now
+	})
 }
 
 // lapseOf is n's unresolved lapse in status, nil without one.
@@ -142,9 +146,48 @@ func TestAutoLapseStaleNodeHandsTheLockBack(t *testing.T) {
 	if lapseOf(a) == nil {
 		t.Fatal("the lapse was resolved before a streamed on the newer timeline")
 	}
-	// Patroni reports it streaming on b's timeline, but its own walreceiver
-	// has heard nothing for 80 s (Patroni's "streaming" is the flag): the
-	// lapse holds (D45).
+	// Patroni reports it streaming on b's timeline, but its walreceiver is
+	// connected elsewhere than where Patroni's view lists b: the lapse
+	// holds, and status names both.
+	aw.pat("a").set(func(p *fakePatroni) {
+		p.walrcv = func(st postgres.Status) postgres.Status {
+			st.WalReceiver.SenderHost = "site-c.e2e"
+			return st
+		}
+	})
+	aw.follow("a", 3)
+	aw.ticks(t, a, 2, time.Second)
+	const elsewhere = "this node's walreceiver is connected to site-c.e2e:5432, not to site-b.e2e:5432, where Patroni's cluster " +
+		"view lists the lock holder b"
+	if r := a.agent().Status(ctx); r.Auto.Lapse == nil || r.Auto.Lapse.Waiting != elsewhere ||
+		!strings.Contains(strings.Join(r.Problems, "\n"), "Not resolved yet: "+elsewhere) {
+		t.Fatalf("lapse %+v, problems %v", r.Auto.Lapse, r.Problems)
+	}
+	// Each other part of its own Postgres's answer, wrong by itself, holds
+	// the lapse too: another port, a row of another process, a walreceiver
+	// started before the lock ended.
+	lockEnded := lapseOf(a).LockEnded
+	for _, c := range []struct {
+		change func(*postgres.WalReceiver)
+		want   string
+	}{
+		{func(w *postgres.WalReceiver) { w.SenderPort = 5433 }, "this node's walreceiver is connected to site-b.e2e:5433, not to site-b.e2e:5432"},
+		{func(w *postgres.WalReceiver) { w.PID = 101 }, "this node's walreceiver row (PID 101) is not the walreceiver process Postgres lists (PID 100)"},
+		{func(w *postgres.WalReceiver) { w.ProcStart = lockEnded.Add(-time.Second) }, "this node's walreceiver process (PID 100) started at"},
+	} {
+		aw.pat("a").set(func(p *fakePatroni) {
+			p.walrcv = func(st postgres.Status) postgres.Status {
+				c.change(&st.WalReceiver)
+				return st
+			}
+		})
+		aw.ticks(t, a, 2, time.Second)
+		if l := lapseOf(a); l == nil || !strings.HasPrefix(l.Waiting, c.want) {
+			t.Fatalf("want waiting on %q: lapse %+v", c.want, l)
+		}
+	}
+	// Its own walreceiver has heard nothing for 80 s (Patroni's
+	// "streaming" is the flag; a hung walreceiver): the lapse holds (D45).
 	aw.pat("a").set(func(p *fakePatroni) {
 		p.walrcv = func(st postgres.Status) postgres.Status {
 			st.Streaming = false
@@ -167,10 +210,18 @@ func TestAutoLapseStaleNodeHandsTheLockBack(t *testing.T) {
 	if n := strings.Count(a.logs.String(), "the lapse waits (D36): "+notStreaming); n != 1 {
 		t.Fatalf("the wait was logged %d times, want once:\n%s", n, a.logs.String())
 	}
-	// Rewound, it streams on b's timeline: the lapse is resolved, and the
-	// resolution says what it waited for last.
-	aw.pat("a").set(func(p *fakePatroni) { p.walrcv = nil })
-	aw.ticks(t, a, 2, time.Second)
+	// It streams on b's timeline from an idle primary: the last message
+	// came 20 s before the read, within the streaming bound. The lapse is
+	// resolved, and the resolution says what it waited for last.
+	aw.pat("a").set(func(p *fakePatroni) {
+		p.walrcv = func(st postgres.Status) postgres.Status {
+			st.WalReceiver.LastMsg = aw.clock.now().Add(-20 * time.Second)
+			st.WalReceiver.LastMsgAge = 20 * time.Second
+			st.Streaming = st.WalReceiver.LastMsgAge <= postgres.StreamFreshness(st.ReceiverTimeout)
+			return st
+		}
+	})
+	aw.ticks(t, a, 1, time.Second)
 	if r := a.agent().Status(ctx); r.Auto.Lapse != nil {
 		t.Fatalf("lapse not resolved: %+v", r.Auto.Lapse)
 	}
@@ -742,11 +793,13 @@ func TestAutoLapseUnknownTimelineNeedsTheRecordHolder(t *testing.T) {
 func TestLapseResolution(t *testing.T) {
 	t0 := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	at := t0.Add(time.Second)
-	l := lapseState{noticed: t0, fresh: t0, lease: 0x10, seen: 4, timeline: 3}
+	l := lapseState{noticed: t0, fresh: t0, deadline: t0.Add(-30 * time.Second), lease: 0x10, seen: 4, timeline: 3}
 	mine := storeView{at: at, lockFound: true, lockHolder: "a", lockLease: 0x10, recFound: true, rec: leaderRecord{Node: "a", Epoch: 4}}
 	other := storeView{at: at, lockFound: true, lockHolder: "b", lockLease: 0x20, recFound: true, rec: leaderRecord{Node: "b", Epoch: 5}}
 	streams := lapseFollow{at: at, asked: true, member: true, role: "replica", state: "streaming", streaming: true, leader: "b", timeline: 4,
-		pgAt: at, pgAsked: true, pgStreaming: true, receivedTLI: 4, lastMsg: at.Add(300 * time.Millisecond)}
+		holderListed: true, holderHost: "site-b.e2e", holderPort: 5432,
+		pgAt: at, pgAsked: true, pgStreaming: true, receivedTLI: 4, senderHost: "site-b.e2e", senderPort: 5432, rowPID: 100, procPID: 100,
+		procStart: t0.Add(-10 * time.Second), lastMsgAge: 20 * time.Second, rcvTimeout: time.Minute}
 	// Patroni's "streaming" is the walreceiver's flag: this node's own
 	// Postgres must confirm it (D45).
 	pgUnasked := streams
@@ -755,10 +808,42 @@ func TestLapseResolution(t *testing.T) {
 	pgStale.pgStreaming = false
 	pgOldTL := streams
 	pgOldTL.receivedTLI = 3
-	pgOldMsg := streams
-	pgOldMsg.lastMsg = at.Add(-time.Millisecond)
-	pgNoMsg := streams
-	pgNoMsg.lastMsg = time.Time{}
+	// The sender: the lock holder's host and port as Patroni's view lists
+	// them (Patroni wrote them into primary_conninfo), in every form
+	// sender_host takes.
+	with := func(f func(*lapseFollow)) lapseFollow {
+		fw := streams
+		f(&fw)
+		return fw
+	}
+	senderOther := with(func(fw *lapseFollow) { fw.senderHost = "site-c.e2e" })
+	senderPort := with(func(fw *lapseFollow) { fw.senderPort = 5433 })
+	senderNone := with(func(fw *lapseFollow) { fw.senderHost, fw.senderPort = "", 0 })
+	senderSocket := with(func(fw *lapseFollow) { fw.senderHost = "/var/run/postgresql" })
+	senderIP := with(func(fw *lapseFollow) { fw.holderHost, fw.senderHost = "100.64.0.2", "100.64.0.2" })
+	senderIPOther := with(func(fw *lapseFollow) { fw.holderHost, fw.senderHost = "100.64.0.2", "100.64.0.1" })
+	senderIPv6 := with(func(fw *lapseFollow) { fw.holderHost, fw.senderHost = "fd00::2", "[FD00::2]" })
+	senderCase := with(func(fw *lapseFollow) { fw.senderHost = "SITE-B.e2e" })
+	holderUnlisted := with(func(fw *lapseFollow) { fw.holderListed, fw.holderHost, fw.holderPort = false, "", 0 })
+	holderNoPort := with(func(fw *lapseFollow) { fw.holderPort = 0 })
+	// Neither side's host, or neither side's port, known: no match.
+	bothNoHost := with(func(fw *lapseFollow) { fw.holderHost, fw.senderHost = "", "" })
+	bothNoPort := with(func(fw *lapseFollow) { fw.holderPort, fw.senderPort = 0, 0 })
+	// Each flag counts by itself, whatever the other fields say.
+	viewNoAnswer := with(func(fw *lapseFollow) { fw.asked = false })
+	holderFlagOff := with(func(fw *lapseFollow) { fw.holderListed = false })
+	noProcess := with(func(fw *lapseFollow) { fw.rowPID, fw.procPID = 0, 0 })
+	// The walreceiver process: its row's, started after the lock's end.
+	rowNone := with(func(fw *lapseFollow) { fw.rowPID = 0 })
+	rowOther := with(func(fw *lapseFollow) { fw.rowPID = 101 })
+	startAtEnd := with(func(fw *lapseFollow) { fw.procStart = l.deadline })
+	startBefore := with(func(fw *lapseFollow) { fw.procStart = l.deadline.Add(-time.Second) })
+	startUnknown := with(func(fw *lapseFollow) { fw.procStart = time.Time{} })
+	// The last message's time does not count: an idle primary's replica
+	// that heard last 20 s ago, before the read began, follows (its
+	// Streaming holds); a hung walreceiver does not stream.
+	idle := with(func(fw *lapseFollow) { fw.lastMsgAge = 20 * time.Second })
+	hung := with(func(fw *lapseFollow) { fw.pgStreaming, fw.lastMsgAge = false, 80*time.Second })
 	pgAskedBefore := streams
 	pgAskedBefore.pgAt = t0
 	pgUnknownTL := streams
@@ -829,8 +914,30 @@ func TestLapseResolution(t *testing.T) {
 		{"(ii) own Postgres does not answer", l, other, pgDown, "", "this node's Postgres does not answer"},
 		{"(ii) own walreceiver not streaming", l, other, pgStale, "", "this node's walreceiver does not stream"},
 		{"(ii) own walreceiver on the old timeline", l, other, pgOldTL, "", "this node's walreceiver is on timeline 3, not above 3"},
-		{"(ii) no message since the read began", l, other, pgOldMsg, "", "this node's walreceiver received its last message from the primary before"},
-		{"(ii) no message at all", l, other, pgNoMsg, "", "this node's walreceiver shows no time"},
+		{"(ii) idle primary, last message before the read", l, other, idle, "above 3", ""},
+		{"(ii) hung walreceiver", l, other, hung, "", "this node's walreceiver does not stream"},
+		{"(ii) sender another host", l, other, senderOther, "",
+			"this node's walreceiver is connected to site-c.e2e:5432, not to site-b.e2e:5432, where Patroni's cluster view lists the lock holder b"},
+		{"(ii) sender another port", l, other, senderPort, "", "this node's walreceiver is connected to site-b.e2e:5433, not to site-b.e2e:5432"},
+		{"(ii) no sender", l, other, senderNone, "", "this node's walreceiver is connected to no sender, not to site-b.e2e:5432"},
+		{"(ii) sender a socket", l, other, senderSocket, "",
+			"this node's walreceiver is connected to /var/run/postgresql:5432, not to site-b.e2e:5432"},
+		{"(ii) sender an IP address", l, other, senderIP, "above 3", ""},
+		{"(ii) sender another IP address", l, other, senderIPOther, "", "this node's walreceiver is connected to 100.64.0.1:5432, not to 100.64.0.2:5432"},
+		{"(ii) sender an IPv6 address", l, other, senderIPv6, "above 3", ""},
+		{"(ii) sender in other case", l, other, senderCase, "above 3", ""},
+		{"(ii) holder not listed", l, other, holderUnlisted, "", "Patroni's cluster view lists no host for the lock holder b"},
+		{"(ii) holder without a port", l, other, holderNoPort, "", "this node's walreceiver is connected to site-b.e2e:5432, not to site-b.e2e:0"},
+		{"(ii) no host on either side", l, other, bothNoHost, "", "this node's walreceiver is connected to no sender, not to no sender"},
+		{"(ii) no port on either side", l, other, bothNoPort, "", "this node's walreceiver is connected to site-b.e2e:0, not to site-b.e2e:0"},
+		{"(ii) view did not answer, fields set", l, other, viewNoAnswer, "", "this node's Patroni does not answer"},
+		{"(ii) holder not listed, address set", l, other, holderFlagOff, "", "Patroni's cluster view lists no host for the lock holder b"},
+		{"(ii) no walreceiver row or process", l, other, noProcess, "", "this node's walreceiver row (PID 0) is not the walreceiver process Postgres lists (PID 0)"},
+		{"(ii) no walreceiver row", l, other, rowNone, "", "this node's walreceiver row (PID 0) is not the walreceiver process Postgres lists (PID 100)"},
+		{"(ii) row of another process", l, other, rowOther, "", "this node's walreceiver row (PID 101) is not the walreceiver process"},
+		{"(ii) walreceiver started at the lock's end", l, other, startAtEnd, "", "this node's walreceiver process (PID 100) started at 2026-12-11T11:59:30Z, not after"},
+		{"(ii) walreceiver started before the lock's end", l, other, startBefore, "", "this node's walreceiver process (PID 100) started at"},
+		{"(ii) walreceiver start unknown", l, other, startUnknown, "", "this node's walreceiver process (PID 100) started at"},
 		{"(ii) own Postgres asked before the read", l, other, pgAskedBefore, "", "this node's Postgres was asked before"},
 		{"(ii) timeline unknown, walreceiver on none", unknownTL, other, pgUnknownTL, "", "this node's walreceiver is on timeline 0, not above 0"},
 		{"key of another node, record seen", l, otherNoClaim, lapseFollow{}, "", "Patroni's cluster view was not asked"},
@@ -846,13 +953,6 @@ func TestLapseResolution(t *testing.T) {
 		if !strings.HasPrefix(w.why, c.wait) || c.wait == "" {
 			t.Errorf("%s: waiting %q, want %q", c.name, w.why, c.wait)
 		}
-		if strings.ContainsAny(w.why, "0123456789") && !strings.Contains(c.wait, "timeline") && !strings.Contains(w.why, "D36") &&
-			!strings.Contains(w.why, "D45") {
-			t.Errorf("%s: waiting %q carries a figure that is not a timeline", c.name, w.why)
-		}
-	}
-	if w := lapseWaiting("a", l, other, pgOldMsg); w.gap != time.Millisecond {
-		t.Errorf("gap %v, want 1ms", w.gap)
 	}
 }
 

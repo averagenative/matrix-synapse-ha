@@ -523,7 +523,16 @@ func (p *strictPG) Status(ctx context.Context) (postgres.Status, error) {
 		if q.role != "primary" && q.role != "master" && q.state == "streaming" {
 			now := p.aw.clock.now()
 			st.Streaming = true
-			st.WalReceiver = postgres.WalReceiver{PID: 100, Status: "streaming", ReceivedTLI: int(max(q.timeline, 1)), LastMsg: now}
+			// The walreceiver started with the postmaster (or, for a
+			// node that never started one here, at the world's start), and
+			// connected to the other data node, as Patroni wrote it into
+			// primary_conninfo.
+			other := "a"
+			if p.id == "a" {
+				other = "b"
+			}
+			st.WalReceiver = postgres.WalReceiver{PID: 100, Status: "streaming", ReceivedTLI: int(max(q.timeline, 1)), LastMsg: now,
+				LastMsgAge: 0, ProcPID: 100, ProcStart: q.pgStarted, SenderHost: fakePGHost(other), SenderPort: 5432}
 		}
 		walrcv = q.walrcv
 		st.StartTime = q.pgStarted
@@ -534,6 +543,10 @@ func (p *strictPG) Status(ctx context.Context) (postgres.Status, error) {
 	}
 	return st, nil
 }
+
+// fakePGHost is a data node's Postgres host in the fake cluster view and
+// in its replica's primary_conninfo.
+func fakePGHost(id string) string { return "site-" + id + ".e2e" }
 
 var errForbidden = errors.New("auto mode must not change Postgres")
 
@@ -778,7 +791,7 @@ func (p *fakePatroni) Cluster(ctx context.Context) (patroni.Cluster, error) {
 			continue
 		}
 		q.mu.Lock()
-		m := patroni.Member{Name: id, Timeline: max(q.timeline, 1), LagBytes: q.lag}
+		m := patroni.Member{Name: id, Timeline: max(q.timeline, 1), LagBytes: q.lag, Host: fakePGHost(id), Port: 5432}
 		switch {
 		case q.holds && (q.role == "primary" || q.role == "master"):
 			m.Role, m.State, m.LagBytes = "leader", q.state, 0

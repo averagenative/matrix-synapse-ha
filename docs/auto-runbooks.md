@@ -1507,6 +1507,16 @@ node does not take pushes`. The old sidecar with the new agent syncs as before.
 5. Run `../synha auto check --patroni` on both data nodes. The `postgres
    versions` and `patroni versions` rows must show the new version on both.
 
+When you upgrade to the release that reserves timeline numbers (design D45),
+do both data nodes in one sitting, after the agents. The new image's
+`pre_promote` hook reserves each promotion's timeline number in etcd. A node
+on the old image promotes without a reservation, so two promotions can still
+take the same number while one node runs it. Until both nodes run the new
+image, `../synha status` warns that a node `runs a Patroni image without the
+timeline hook`, and `auto check` warns in its `timelines` row. After a
+promotion on the old image, that node's agent raises the reservation to its
+timeline about 15 seconds after it claims the leader record.
+
 A clean stop of the leader's Patroni is also a switchover: Patroni hands over
 only to a replica that has the shutdown checkpoint. Still, prefer
 `../synha switchover`, because the agent then stops Synapse and syncs files

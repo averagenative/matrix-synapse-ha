@@ -24,10 +24,12 @@ package e2e
 // member's etcd.env before its container is created).
 //
 // SYNHA_E2E_SCENARIOS, a comma-separated list of scenario names, runs only
-// those (after BringUp), in the suite's order. TimelineCollision, a lab that
-// leaves Patroni's rejoin of a node with a colliding timeline to be judged
-// (auto_timeline_lab_e2e_test.go), runs only when the list names it, after
-// every other scenario, and gives the whole run a lock ttl of 60s.
+// those (after BringUp), in the suite's order. Two run only when the list
+// names them, after every other scenario: TimelineRollingUpgrade
+// (auto_timeline_e2e_test.go), in a run started on a Patroni image without
+// the timeline hook, and TimelineCollision, the double promotion that found
+// design D45 (auto_timeline_lab_e2e_test.go), which gives the whole run a
+// lock ttl of 60s.
 
 import (
 	"context"
@@ -123,6 +125,10 @@ func TestE2EAutoDegraded(t *testing.T) {
 		{"EtcdLeaderRestart", c.etcdLeaderRestart},
 		{"ExpiredEtcdLeader", c.expiredEtcdLeader},
 		{"WholeEtcdLost", c.wholeEtcdLost},
+		// Unique timeline numbers (D45, auto_timeline_e2e_test.go).
+		{"TimelineSkip", c.timelineSkip},
+		{"TimelinePlaceholderStart", c.timelinePlaceholderStart},
+		{"TimelineReseed", c.timelineReseed},
 		{"LeaderDiskFullStaysUp", c.leaderDiskFullStaysUp},
 		{"LeaderDiskFullCrashes", c.leaderDiskFullCrashes},
 		{"SlowDiskOnLeader", c.slowDiskOnLeader},
@@ -132,8 +138,15 @@ func TestE2EAutoDegraded(t *testing.T) {
 		// the standby, and a failure here stops no other scenario.
 		{"ReplicaStuckStarting", c.replicaStuckStarting},
 	}
-	// The lab only when named: it leaves a node with another history
-	// running as a replica until it repairs it.
+	// Only when named: TimelineRollingUpgrade needs a run started on a
+	// Patroni image without the timeline hook, and TimelineCollision a lock
+	// ttl of 60s.
+	if scenarioNamed("TimelineRollingUpgrade") {
+		scenarios = append(scenarios, struct {
+			name string
+			run  func()
+		}{"TimelineRollingUpgrade", c.timelineRollingUpgrade})
+	}
 	if scenarioNamed("TimelineCollision") {
 		scenarios = append(scenarios, struct {
 			name string

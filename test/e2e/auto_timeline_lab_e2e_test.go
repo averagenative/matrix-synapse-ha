@@ -2,12 +2,13 @@
 
 package e2e
 
-// TimelineCollision, a lab of the degraded suite (auto_degraded_e2e_test.go).
-// It runs only when SYNHA_E2E_SCENARIOS names it, after every other selected
-// scenario, and the run then has a lock ttl of 60s (timelineLabTTL). It makes
-// two promotions to the same timeline number from the same LSN, the state
-// that SlowLink reached by chance, and records what Patroni does when the old
-// leader rejoins:
+// TimelineCollision, a scenario of the degraded suite
+// (auto_degraded_e2e_test.go). It runs only when SYNHA_E2E_SCENARIOS names
+// it, after every other selected scenario, and the run then has a lock ttl of
+// 60s (timelineLabTTL). It makes two promotions from the same LSN, the state
+// that SlowLink reached by chance, and requires what design D45 promises:
+// the second promotion takes the number above the first one's, and Patroni
+// rewinds the old leader when it rejoins.
 //
 //  1. The leader L streams to the standby S. A filter on S's Postgres
 //     container drops every TCP segment with the SYN flag between it and L's
@@ -17,21 +18,27 @@ package e2e
 //     demotes ("DCS is not accessible"); its fast shutdown sends S the WAL up
 //     to the shutdown checkpoint P, and S cannot connect again.
 //  3. The etcd containers are unpaused. L's lock outlived the loss (ttl 60s:
-//     with 30s it would be close), so L's Patroni promotes it again, to
-//     timeline N from P. L's agent serves again, and the lab writes rows on L.
+//     with 30s it would be close), so L's Patroni promotes it again: its hook
+//     reserves timeline N, and L promotes to N from P. L's agent serves
+//     again, and the scenario writes rows on L.
 //  4. L's Postgres container is stopped, so Patroni releases the lock. S's
-//     Patroni takes it and promotes S, also to timeline N from P: a second
-//     history with the same number. S's agent claims and serves, and the lab
-//     writes rows on S.
-//  5. The filter goes and L's Postgres container starts. The lab reports
-//     Patroni's and Postgres's log lines, pg_controldata, the history files and
-//     the replication views of both nodes, Patroni's /history, `synha status`,
-//     and a row-level compare of the lab table and of Synapse's events.
+//     Patroni takes it and promotes S: its hook finds N reserved by L, writes
+//     a placeholder history file for N and reserves N+1, so S promotes to N+1
+//     from P. S's agent claims and serves, and the scenario writes rows on S.
+//  5. The filter goes and L's Postgres container starts. S's history has no
+//     line for N, so Patroni runs pg_rewind, and L streams from S on N+1. The
+//     scenario reports Patroni's and Postgres's log lines, pg_controldata, the
+//     history files and the replication views of both nodes, Patroni's
+//     /history, `synha status`, and a row-level compare of the lab table and
+//     of Synapse's events.
 //
-// The safety property it judges, expected to fail with Patroni 4.1.5: a node
-// whose database has writes the leader never had does not run as the leader's
-// replica without pg_rewind or a rebuild, and `synha status` says when it
-// does. It then repairs L with `synha rejoin` and checks full health.
+// The safety property: a node whose database has writes the leader never
+// had does not run as the leader's replica without pg_rewind or a rebuild.
+// The scenario requires the two reservations, the placeholder for N on S
+// (and on L after the rewind, which copies S's history files), the rewind,
+// L with the leader's rows, and full health, without `synha rejoin`. Before
+// D45 (no hook) both promotions took N and L ran as S's replica without
+// pg_rewind on diverged data.
 //
 // The agent's database watchdog does not act here: with ttl 60s no lock
 // deadline comes during the loss of quorum. SlowLink's variant, where the
@@ -49,6 +56,7 @@ import (
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/agent"
+	"github.com/averagenative/matrix-synapse-ha/internal/auto"
 )
 
 // timelineLabTTL is the lock's ttl in a run with TimelineCollision.
@@ -200,6 +208,8 @@ func (c *autoCluster) timelineCollision() {
 	if tlL <= tlBefore {
 		t.Fatalf("%s: %s is on timeline %d, not above %d: Patroni did not promote it again", name, ld, tlL, tlBefore)
 	}
+	c.wantReservation(name, tlL, ld)
+	c.reportf("%s: %s's hook: %s", name, ld, requireLog(name, ld, back, reservedLine(tlL, ld.id)))
 	st, served := labWaitStatus(ld, 2*time.Minute, func(r agent.StatusReport) bool {
 		return r.Node.Role == "leader" && r.Node.Synapse.Running && r.Node.Synapse.Healthy
 	})
@@ -246,10 +256,19 @@ func (c *autoCluster) timelineCollision() {
 	c.reportf("%s: %s's Postgres container stopped in %v; %s writable %v after the stop, on timeline %d (%s's is %d): %s; "+
 		"it serves at epoch %d, wrote %d rows and is at %s", name, ld, stopTook.Round(time.Second), sb,
 		tookOver.Sub(stopAt).Round(time.Second), tlS, ld, tlL, race, c.epoch, labRows, lsnS)
-	if tlS != tlL {
-		c.reportf("%s: the timelines differ (%d and %d): not the collision this lab makes; what follows is Patroni's rejoin "+
-			"across different numbers", name, tlS, tlL)
+	if tlS != tlL+1 {
+		t.Fatalf("%s: %s promoted to timeline %d after %s's promotion to %d; want %d, the number above the reserved one", name,
+			sb, tlS, ld, tlL, tlL+1)
 	}
+	c.wantReservation(name, tlS, sb)
+	hookS := requireLog(name, sb, stopAt, reservedLine(tlS, sb.id))
+	if !strings.Contains(hookS, fmt.Sprintf("; placeholders for %d", tlL)) {
+		t.Fatalf("%s: %s's hook wrote no placeholder for %d: %s", name, sb, tlL, hookS)
+	}
+	if hs := historyState(sb, tlL); hs != "placeholder" {
+		t.Fatalf("%s: %s's history file for timeline %d: %s, want the placeholder", name, sb, tlL, hs)
+	}
+	c.reportf("%s: %s's hook: %s", name, sb, hookS)
 	c.reportf("%s: Patroni's /history while %s leads: %s", name, sb, c.waitHistory(cluster, 0, 0))
 
 	// 5. The filter goes; L's Postgres container starts.
@@ -309,24 +328,15 @@ func (c *autoCluster) timelineCollision() {
 	c.reportf("%s: verdict inputs: pg_rewind ran on %s: %v; in recovery: %v; streaming in its status: %v; rows only %s has: %d; "+
 		"rows of %s it lacks: %d; `synha status` on %s exits %d", name, ld, rewound, inRecovery, repL.Node.Postgres.Streaming, ld,
 		extra, sb, missing, ld, stL.code)
-	if inRecovery && !rewound && extra+missing > 0 {
-		t.Errorf("%s: %s runs as a replica of %s (timelines %d and %d) without pg_rewind, and its database is not the leader's: "+
-			"%d rows the leader never had, %d of the leader's rows missing", name, ld, sb, tlL, tlS, extra, missing)
-	}
-	if stL.code == 0 && extra+missing > 0 {
-		t.Errorf("%s: `synha status` on %s exits 0 while its database is not the leader's", name, ld)
+	if !rewound {
+		t.Fatalf("%s: Patroni did not run pg_rewind on %s (timeline %d) before it followed %s (timeline %d)", name, ld, tlL, sb, tlS)
 	}
 
-	// The repair.
-	c.e.mon.note("%s: synha rejoin on %s", name, ld)
-	rj := time.Now()
-	r := ld.synhaOK("rejoin", "--yes")
-	if !strings.Contains(r.stdout, "Rejoined as a streaming standby of "+sb.id) {
-		t.Fatalf("%s: unexpected rejoin output:\n%s", name, r)
-	}
+	// No repair: L streams on S's timeline and has S's rows.
 	ld.waitAutoStandby(5*time.Minute, c.epoch)
+	standbyTimeline(name, ld, tlS, 3*time.Minute)
 	var after map[string]labTag
-	c.e.waitFor(time.Minute, ld.id+" has the leader's lab rows", func() (bool, string) {
+	c.e.waitFor(2*time.Minute, ld.id+" has the leader's lab rows", func() (bool, string) {
 		var err error
 		if after, err = labState(ld); err != nil {
 			return false, err.Error()
@@ -334,10 +344,18 @@ func (c *autoCluster) timelineCollision() {
 		e, m := labDiff(after, rowsS)
 		return e+m == 0, describeLab(after)
 	})
-	c.reportf("%s: after `synha rejoin` (%v) %s streams from %s and has the leader's lab rows: %s", name,
-		time.Since(rj).Round(time.Second), ld, sb, describeLab(after))
+	if hs := historyState(ld, tlL); hs != "placeholder" {
+		t.Fatalf("%s: after the rewind %s's history file for timeline %d: %s, want S's placeholder", name, ld, tlL, hs)
+	}
+	c.reportf("%s: after pg_rewind (%v after its start) %s streams from %s on timeline %d, has the leader's lab rows (%s), "+
+		"and its history file for %d is the placeholder", name, time.Since(startAt).Round(time.Second), ld, sb, tlS,
+		describeLab(after), tlL)
+	stT := c.wantTimelineStatus(name, ld, time.Minute, auto.TimelineOK,
+		hooksAre(map[*node]string{ld: auto.TimelineHookOn, sb: auto.TimelineHookOn}), fmt.Sprintf("reserved up to %d by %s's promotion", tlS, sb.id))
+	c.reportf("%s: timelines in %s's status: %s", name, ld, timelineOf(stT).Message)
 	lost := c.verifyServes(sb, name, func(s wlSend) bool { return s.via == ld.id && !s.start.Before(t0) })
-	c.reportf("%s: %d acknowledged messages that %s took on timeline %d are not on %s (excused in this lab)", name, len(lost), ld, tlL, sb)
+	c.reportf("%s: %d acknowledged messages that %s took on timeline %d are not on %s (excused: the double promotion "+
+		"loses them, and the rewind discards them on %s)", name, len(lost), ld, tlL, sb, ld)
 	sb.psqlMust(time.Minute, "postgres", "DROP TABLE "+labTable)
 	c.assertFullHealth(name)
 }

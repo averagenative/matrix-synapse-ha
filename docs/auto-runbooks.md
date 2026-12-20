@@ -1745,6 +1745,27 @@ Do one member at a time, the witness first.
 Never recreate two etcd members at once. With two members down the cluster
 has no quorum, and no failover can happen.
 
+Recreating the standby's member hands etcd's leadership to another member.
+The serving node's agent moves it back within about a minute (design D43).
+If the member it keeps leadership on loses it twice in a row, without
+keeping it for 10 minutes in between, the agent stops moving leadership for
+10 minutes. Recreating the standby's member twice within a few minutes does
+that, for example when you go back right after an upgrade. Meanwhile
+leadership stays where etcd's elections put it, possibly on the witness's
+member, so losing the node whose member leads costs an etcd election, and
+the serving node's Patroni may demote and restart Synapse (see [Choose where
+etcd's leadership stays](configuration.md#choose-where-etcds-leadership-stays)).
+`../synha status` on the serving node shows it in the `leadership:` line:
+
+```text
+leadership: node-w's member (term 29); kept on the standby node's member; backing off: leadership left the member it was kept on 2 times in a row; moving again after 2026-12-20T23:04:28Z
+```
+
+The back-off ends by itself at that time, and the agent then moves
+leadership back. If you plan to recreate the standby's member twice, avoid
+the back-off: after the first time, wait until the `leadership:` line has
+shown `placed:` on the standby's member for 10 minutes.
+
 #### Move to etcd v3.5.37
 
 The compose files default to `quay.io/coreos/etcd:v3.5.37` (design D44).
@@ -1770,7 +1791,9 @@ After you copy this release's compose files to a node, recreate etcd only
 as in these steps. A `compose up -d` that names etcd, or names no service,
 recreates it with the new image at once.
 
-To go back, follow the same steps with `quay.io/coreos/etcd:v3.5.21`.
+To go back, follow the same steps with `quay.io/coreos/etcd:v3.5.21`. If you
+go back within 10 minutes of the upgrade, the agent may stop moving etcd's
+leadership for 10 minutes, as described in [Steps: etcd](#steps-etcd).
 
 ### Verify
 
@@ -1784,6 +1807,12 @@ members.
 
 - **The version row warns about skew.** A node has not been upgraded yet. Finish
   the part you are doing.
+- **`status` says that the placement of etcd's leadership is `backing off`.**
+  The standby's etcd member lost leadership twice in a row, usually because
+  you recreated it twice within a few minutes. Nothing is broken. The agent
+  moves leadership back at the time the `leadership:` line names. Until then,
+  avoid stopping the node whose member leads. After 3 minutes, `status` also
+  warns that leadership has not been where the agent keeps it.
 - **The standby does not stream after the upgrade.** Read `compose logs
   postgres`. If the replica cannot catch up, use
   [A replica cannot catch up](#a-replica-cannot-catch-up).

@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -465,9 +466,21 @@ func (c *autoCluster) waitPatroniForgets(ld, gone *node) {
 // the witness's member leads when the witness is lost, cut just before the
 // serving node's Patroni renews its lock, so that its keepalive meets the
 // whole leaderless time (the worst case). etcd elects a leader among the
-// data nodes' members; Patroni may run out of retries and demote. Safety
-// only: what happened is recorded.
+// data nodes' members; Patroni may run out of retries and demote. It did once
+// in six runs (d45-auto, 2026-12-20): its requests went to its own member and
+// then the standby's, both waiting for the election, and its last try to the
+// lost witness's. The demoted Patroni promotes again while it still holds
+// the lock, and the agent claims at the next epoch.
+//
+// The scenario records etcd's election time and Patroni's requests to the
+// store, and checks what that path allows: at most one demotion, no watchdog
+// kill, and, with the same node serving afterwards, no acknowledged message
+// lost and failed sends for at most one ttl. The demoted Patroni promotes
+// again only while its lock lives, at most one ttl after its last renewal
+// before the cut, and the agent claims at its next tick and starts Synapse
+// without a wait, since the record was its own.
 func (c *autoCluster) witnessLostWhileLeading() {
+	t := c.t()
 	ld, w := c.leader, c.w
 	ld.peer.waitAutoStandby(time.Minute, c.epoch)
 	release := c.placeLeaderOn(w, "WitnessLostWhileLeading")
@@ -491,6 +504,11 @@ func (c *autoCluster) witnessLostWhileLeading() {
 	killed := w.powerCut()
 	from := killed.Add(-2 * time.Second)
 
+	need := int(c.ttl/workloadEvery) + 10
+	c.wl.waitAcked(3*time.Minute, killed, need, fmt.Sprintf("%d acknowledged sends without the witness", need))
+	// Read the leader and its epoch only now: a demotion, and the claim
+	// after Patroni promotes again, come seconds after the cut, and a leader
+	// read right after the cut still shows the epoch from before.
 	l := c.waitAnyLeader(3 * time.Minute)
 	if l != ld {
 		// Only the serving node's Patroni can lose the lock here, and only
@@ -498,14 +516,13 @@ func (c *autoCluster) witnessLostWhileLeading() {
 		// safe, and recorded.
 		c.reportf("WitnessLostWhileLeading: %s leads afterwards at epoch %d, not %s", l, c.epoch, ld)
 	}
-	need := int(c.ttl/workloadEvery) + 10
-	c.wl.waitAcked(3*time.Minute, killed, need, fmt.Sprintf("%d acknowledged sends without the witness", need))
 	ok, failed := c.wl.window(from, time.Time{})
 	elections := c.electionLines(killed, c.a, c.b)
 	elected := firstElected(elections)
 	term1 := c.raftTermOn(ld)
 	demoted := c.demotionsSince(killed, c.a, c.b)
 	stops := c.e.mon.synapseStopsSince(ld, killed)
+	tries := c.patroniStoreTries(ld, killed)
 	leaderless := "not seen"
 	if !elected.IsZero() {
 		leaderless = elected.Sub(killed).Round(10 * time.Millisecond).String()
@@ -513,11 +530,27 @@ func (c *autoCluster) witnessLostWhileLeading() {
 	c.reportf("WitnessLostWhileLeading: cut %s; etcd elected a leader %s after the cut (term %d to %d); "+
 		"Patroni demotions: %d%s; Synapse stops on %s: %d; epoch %d to %d; workload %d sends, %s",
 		timing, leaderless, term0, term1, len(demoted), firstOf(demoted), ld, len(stops), epoch0, c.epoch, ok, outage(failed))
+	c.reportf("WitnessLostWhileLeading: %s's Patroni on the store since the cut: %s", ld, tries)
+	if len(demoted) > 1 {
+		t.Errorf("WitnessLostWhileLeading: %d Patroni demotions, at most 1 expected: %s", len(demoted), strings.Join(demoted, "; "))
+	}
+	if l == ld && len(failed) > 0 {
+		if span := failed[len(failed)-1].end.Sub(failed[0].start); span > c.ttl {
+			t.Errorf("WitnessLostWhileLeading: %s served again at epoch %d, but sends failed for %v, more than the lock's ttl %v: %s",
+				ld, c.epoch, span.Round(time.Millisecond), c.ttl, outage(failed))
+		}
+	}
 	lost := c.verifyServes(c.leader, "WitnessLostWhileLeading", func(s wlSend) bool { return s.via == ld.id && s.seq > lastSeq && l != ld })
 	if len(lost) > 0 {
 		c.reportf("WitnessLostWhileLeading: %d acknowledged messages lost in a failover", len(lost))
 	}
-	c.noKills("WitnessLostWhileLeading", killed, c.leader)
+	if l == ld {
+		c.noKills("WitnessLostWhileLeading", killed, c.a, c.b)
+	} else {
+		// After a failover the old leader's watchdog may kill its own
+		// Postgres (rule (a)); the new leader's must not.
+		c.noKills("WitnessLostWhileLeading", killed, c.leader)
+	}
 
 	c.e.mon.note("%s boots", w)
 	w.boot()
@@ -533,6 +566,70 @@ func firstOf(lines []string) string {
 		return ""
 	}
 	return " (" + lines[0] + ")"
+}
+
+// patroniStoreTries says what n's Patroni logged since t about the store, in
+// order and at podman's times after t: each failed request with its server
+// and error, its giving up, a demotion (begun and done) and a promotion.
+func (c *autoCluster) patroniStoreTries(n *node, t time.Time) string {
+	ctx, cancel := ctxFor(30 * time.Second)
+	r, _ := n.cli(ctx, "logs", "-t", "--since", t.Format(time.RFC3339Nano), n.container(svcPostgres))
+	cancel()
+	return storeTries(strings.Split(r.output(), "\n"), t)
+}
+
+// storeTries is patroniStoreTries on log lines with podman's timestamps.
+func storeTries(lines []string, t0 time.Time) string {
+	var out []string
+	for _, l := range lines {
+		ts, rest, ok := strings.Cut(l, " ")
+		if !ok {
+			continue
+		}
+		at, err := time.Parse(time.RFC3339Nano, ts)
+		if err != nil {
+			continue
+		}
+		var what string
+		switch {
+		case strings.Contains(rest, "Request to server "):
+			_, srv, _ := strings.Cut(rest, "Request to server ")
+			srv, _, _ = strings.Cut(srv, " ")
+			if u, err := url.Parse(srv); err == nil && u.Hostname() != "" {
+				srv = u.Hostname()
+			}
+			kind := "failed"
+			switch {
+			case strings.Contains(rest, "ConnectTimeoutError"):
+				kind = "connect timeout"
+			case strings.Contains(rest, "ReadTimeoutError"):
+				kind = "read timeout"
+			case strings.Contains(rest, "Connection refused"):
+				kind = "connection refused"
+			default:
+				if _, e, ok := strings.Cut(rest, " failed: "); ok {
+					e, _, _ = strings.Cut(e, "(")
+					kind = e
+				}
+			}
+			what = srv + " " + kind
+		case strings.Contains(rest, "Error communicating with DCS"):
+			what = "gives up on the store"
+		case strings.Contains(rest, "demoting self"):
+			what = "demotes"
+		case strings.Contains(rest, "demoted self"):
+			what = "demoted"
+		case strings.Contains(rest, "promoted self"):
+			what = "promotes"
+		default:
+			continue
+		}
+		out = append(out, since(t0, at)+" "+what)
+	}
+	if len(out) == 0 {
+		return "no failed request, demotion or promotion logged"
+	}
+	return strings.Join(out, ", ")
 }
 
 // --- planned stops and certificates (D43) ------------------------------------------

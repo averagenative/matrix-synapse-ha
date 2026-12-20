@@ -158,11 +158,24 @@ func TestAutoLapseStaleNodeHandsTheLockBack(t *testing.T) {
 	if lapseOf(a) == nil {
 		t.Fatal("the lapse was resolved on Patroni's word while a's own walreceiver heard nothing from b")
 	}
-	// Rewound, it streams on b's timeline: the lapse is resolved.
+	// The wait names the clause, in status and once in the log.
+	const notStreaming = "this node's walreceiver does not stream"
+	if r := a.agent().Status(ctx); !strings.HasPrefix(r.Auto.Lapse.Waiting, notStreaming) ||
+		!strings.Contains(strings.Join(r.Problems, "\n"), "Not resolved yet: "+notStreaming) {
+		t.Fatalf("lapse %+v, problems %v", r.Auto.Lapse, r.Problems)
+	}
+	if n := strings.Count(a.logs.String(), "the lapse waits (D36): "+notStreaming); n != 1 {
+		t.Fatalf("the wait was logged %d times, want once:\n%s", n, a.logs.String())
+	}
+	// Rewound, it streams on b's timeline: the lapse is resolved, and the
+	// resolution says what it waited for last.
 	aw.pat("a").set(func(p *fakePatroni) { p.walrcv = nil })
 	aw.ticks(t, a, 2, time.Second)
 	if r := a.agent().Status(ctx); r.Auto.Lapse != nil {
 		t.Fatalf("lapse not resolved: %+v", r.Auto.Lapse)
+	}
+	if !strings.Contains(a.logs.String(), `waited_on="`+notStreaming) {
+		t.Fatalf("the resolution does not say what the lapse waited for:\n%s", a.logs.String())
 	}
 	aw.assertNoViolations(t)
 }
@@ -732,7 +745,7 @@ func TestLapseResolution(t *testing.T) {
 	l := lapseState{noticed: t0, fresh: t0, lease: 0x10, seen: 4, timeline: 3}
 	mine := storeView{at: at, lockFound: true, lockHolder: "a", lockLease: 0x10, recFound: true, rec: leaderRecord{Node: "a", Epoch: 4}}
 	other := storeView{at: at, lockFound: true, lockHolder: "b", lockLease: 0x20, recFound: true, rec: leaderRecord{Node: "b", Epoch: 5}}
-	streams := lapseFollow{at: at, asked: true, streaming: true, leader: "b", timeline: 4,
+	streams := lapseFollow{at: at, asked: true, member: true, role: "replica", state: "streaming", streaming: true, leader: "b", timeline: 4,
 		pgAt: at, pgAsked: true, pgStreaming: true, receivedTLI: 4, lastMsg: at.Add(300 * time.Millisecond)}
 	// Patroni's "streaming" is the walreceiver's flag: this node's own
 	// Postgres must confirm it (D45).
@@ -765,49 +778,81 @@ func TestLapseResolution(t *testing.T) {
 	sameTL := streams
 	sameTL.timeline = 3
 	primary := streams
-	primary.streaming = false
+	primary.streaming, primary.role, primary.state = false, "leader", "running"
 	askedBefore := streams
 	askedBefore.at = t0
 	fromElse := streams
 	fromElse.leader = "c"
 	otherNoClaim := other
 	otherNoClaim.rec = leaderRecord{Node: "a", Epoch: 4, Released: true}
+	unreadable := storeView{at: at, err: errors.New("deadline exceeded")}
+	noLock := other
+	noLock.lockFound = false
+	mineNoRec := newLease
+	mineNoRec.recFound = false
+	noMember := lapseFollow{at: at, asked: true, leader: "b"}
+	running := lapseFollow{at: at, asked: true, member: true, role: "replica", state: "running", leader: "b", timeline: 4}
+	pgDown := pgUnasked
+	pgDown.pgErr = errors.New("psql session ended")
 	for _, c := range []struct {
 		name string
 		l    lapseState
 		sv   storeView
 		fw   lapseFollow
 		want string // a substring of the reason, "" for unresolved
+		wait string // for unresolved: the start of lapseWaiting's why
 	}{
-		{"(i) same lease", l, mine, lapseFollow{}, "same lease"},
-		{"(iii) new lease, record seen", l, newLease, lapseFollow{}, "no other node served since"},
-		{"old read", l, oldRead, lapseFollow{}, ""},
-		{"stale: no (i)", withStale, mine, lapseFollow{}, ""},
-		{"stale: no (iii)", withStale, newLease, lapseFollow{}, ""},
-		{"newer record, released: no (i)", l, mineNewer, lapseFollow{}, ""},
-		{"(ii)", l, other, streams, "above 3"},
-		{"(ii) on a stale lapse", withStale, other, streams, "above 3"},
-		{"(ii) same timeline", l, other, sameTL, ""},
-		{"(ii) own promotion", l, other, primary, ""},
-		{"(ii) from another node", l, other, fromElse, ""},
-		{"(ii) old read", l, otherOld, streams, ""},
-		{"(ii) cluster asked before the read", l, other, askedBefore, ""},
-		{"(ii) not asked", l, other, lapseFollow{}, ""},
-		{"(ii) timeline unknown, holder claimed", unknownTL, other, streams, "not known"},
-		{"(ii) timeline unknown, holder did not claim", unknownTL, otherNoClaim, streams, ""},
-		{"(ii) own Postgres not asked", l, other, pgUnasked, ""},
-		{"(ii) own walreceiver not streaming", l, other, pgStale, ""},
-		{"(ii) own walreceiver on the old timeline", l, other, pgOldTL, ""},
-		{"(ii) no message since the read began", l, other, pgOldMsg, ""},
-		{"(ii) no message at all", l, other, pgNoMsg, ""},
-		{"(ii) own Postgres asked before the read", l, other, pgAskedBefore, ""},
-		{"(ii) timeline unknown, walreceiver on none", unknownTL, other, pgUnknownTL, ""},
-		{"key of another node, record seen", l, otherNoClaim, lapseFollow{}, ""},
+		{"(i) same lease", l, mine, lapseFollow{}, "same lease", ""},
+		{"(iii) new lease, record seen", l, newLease, lapseFollow{}, "no other node served since", ""},
+		{"no read", l, storeView{}, lapseFollow{}, "", "no read of the store"},
+		{"store unreadable", l, unreadable, lapseFollow{}, "", "the store cannot be read"},
+		{"old read", l, oldRead, lapseFollow{}, "", "no read begun after the lapse was noticed"},
+		{"no lock", l, noLock, lapseFollow{}, "", "the store shows no member holding"},
+		{"stale: no (i)", withStale, mine, lapseFollow{}, "", "the lock names this node, but another node served"},
+		{"stale: no (iii)", withStale, newLease, lapseFollow{}, "", "the lock names this node, but another node served"},
+		{"newer record, released: no (i)", l, mineNewer, lapseFollow{}, "", "the lock names this node, but another node served"},
+		{"mine, record unreadable", l, mineNoRec, lapseFollow{}, "", "the lock names this node on a new lease, and the leader record"},
+		{"(ii)", l, other, streams, "above 3", ""},
+		{"(ii) on a stale lapse", withStale, other, streams, "above 3", ""},
+		{"(ii) same timeline", l, other, sameTL, "", "Patroni's cluster view shows this node on timeline 3, not above 3"},
+		{"(ii) own promotion", l, other, primary, "", "Patroni's cluster view shows this node as leader in state running"},
+		{"(ii) member running", l, other, running, "", "Patroni's cluster view shows this node as replica in state running"},
+		{"(ii) not listed", l, other, noMember, "", "Patroni's cluster view does not list this node"},
+		{"(ii) from another node", l, other, fromElse, "", "Patroni's cluster view names c as leader, not the lock holder b"},
+		{"(ii) old read", l, otherOld, streams, "", "no read begun after the lapse was noticed"},
+		{"(ii) cluster asked before the read", l, other, askedBefore, "", "Patroni's cluster view was asked before"},
+		{"(ii) not asked", l, other, lapseFollow{}, "", "Patroni's cluster view was not asked"},
+		{"(ii) no answer", l, other, lapseFollow{at: at}, "", "this node's Patroni does not answer"},
+		{"(ii) timeline unknown, holder claimed", unknownTL, other, streams, "not known", ""},
+		{"(ii) timeline unknown, holder did not claim", unknownTL, otherNoClaim, streams, "", "the timeline this node led on is not known"},
+		{"(ii) own Postgres not asked", l, other, pgUnasked, "", "this node's Postgres does not run in recovery"},
+		{"(ii) own Postgres does not answer", l, other, pgDown, "", "this node's Postgres does not answer"},
+		{"(ii) own walreceiver not streaming", l, other, pgStale, "", "this node's walreceiver does not stream"},
+		{"(ii) own walreceiver on the old timeline", l, other, pgOldTL, "", "this node's walreceiver is on timeline 3, not above 3"},
+		{"(ii) no message since the read began", l, other, pgOldMsg, "", "this node's walreceiver received its last message from the primary before"},
+		{"(ii) no message at all", l, other, pgNoMsg, "", "this node's walreceiver shows no time"},
+		{"(ii) own Postgres asked before the read", l, other, pgAskedBefore, "", "this node's Postgres was asked before"},
+		{"(ii) timeline unknown, walreceiver on none", unknownTL, other, pgUnknownTL, "", "this node's walreceiver is on timeline 0, not above 0"},
+		{"key of another node, record seen", l, otherNoClaim, lapseFollow{}, "", "Patroni's cluster view was not asked"},
 	} {
 		got := lapseResolution("a", c.l, c.sv, c.fw)
 		if (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
+		if got != "" {
+			continue
+		}
+		w := lapseWaiting("a", c.l, c.sv, c.fw)
+		if !strings.HasPrefix(w.why, c.wait) || c.wait == "" {
+			t.Errorf("%s: waiting %q, want %q", c.name, w.why, c.wait)
+		}
+		if strings.ContainsAny(w.why, "0123456789") && !strings.Contains(c.wait, "timeline") && !strings.Contains(w.why, "D36") &&
+			!strings.Contains(w.why, "D45") {
+			t.Errorf("%s: waiting %q carries a figure that is not a timeline", c.name, w.why)
+		}
+	}
+	if w := lapseWaiting("a", l, other, pgOldMsg); w.gap != time.Millisecond {
+		t.Errorf("gap %v, want 1ms", w.gap)
 	}
 }
 

@@ -35,11 +35,12 @@ package e2e
 //  2. `synha switchover` on L: S promotes to timeline N and serves. L
 //     restarts as S's replica, and its walreceiver connects for good: L
 //     never fetches N's history file. S writes rows.
-//  3. S's Postgres container stops. No replica has S's shutdown checkpoint,
-//     so Patroni keeps the leader key until it expires; L is within
-//     maximum_lag_on_failover and takes the lock. Without the reservation L
-//     would promote to N as well; its hook finds N reserved by S, writes a
-//     placeholder for N, and L promotes to N+1. L serves and writes rows.
+//  3. S's Postgres container stops. S's Patroni releases the leader key as
+//     it shuts down. No replica has S's shutdown checkpoint, but L is within
+//     maximum_lag_on_failover and takes the lock within seconds (4 s in the
+//     first run). Without the reservation L would promote to N as well; its
+//     hook finds N reserved by S, writes a placeholder for N, and L promotes
+//     to N+1. L serves and writes rows.
 //  4. The filter goes, and S's Postgres container starts: Patroni rewinds S
 //     onto N+1 (L's history has no line for N), and S streams from L with
 //     L's rows. What S took after the switchover is gone: Patroni promoted a

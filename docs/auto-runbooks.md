@@ -1340,6 +1340,10 @@ Symptoms:
 - The Postgres container on that node is stopped, so Patroni there does not
   answer; status says that this is why. Once another node holds the lock,
   the container runs again and Patroni rewinds it.
+- While the lapse lasts, status ends the message with `Not resolved yet:`
+  and the condition the agent waits for, such as `this node's walreceiver
+  does not stream`. The agent logs `the lapse waits (D36):` each time that
+  condition changes.
 
 ### Before you start
 

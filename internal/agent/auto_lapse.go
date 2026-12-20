@@ -69,6 +69,11 @@ package agent
 // Once a read showed that another node served since (stale), only (ii) and
 // (iv) can end the lapse.
 //
+// While a lapse waits, every tick names the first condition its read, and
+// for (ii) Patroni's cluster view and this node's Postgres, do not meet
+// (lapseWaiting): the agent logs it once per change, with how long and over
+// how many ticks the one before held, and the warning shows it.
+//
 // The lapse, and what is needed to notice one (the deadline, the tenure's
 // lease, the timeline as leader, the highest epoch seen), are in the state
 // file: an agent that starts, in the same boot, after this node's lock
@@ -109,6 +114,33 @@ type lapseState struct {
 	stale string
 	// keysDeleted counts Patroni leader keys deleted.
 	keysDeleted int
+	// wait is what the lapse waits for, from the last tick. Not persisted.
+	wait lapseWait
+}
+
+// lapseWait is the condition a lapse waits for (lapseWaiting's why), since
+// when and over how many ticks; for the last-message clause of (ii), the
+// least and the most time between the walreceiver's last message and the
+// read's start over those ticks.
+type lapseWait struct {
+	why            string
+	since          time.Time
+	ticks          int
+	gapMin, gapMax time.Duration
+}
+
+// logArgs are w's figures for a log line, each key prefixed with p.
+func (w lapseWait) logArgs(p string, now time.Time) []any {
+	if w.why == "" {
+		return nil
+	}
+	args := []any{p + "waited_on", w.why, p + "waited_for", now.Sub(w.since).Round(100 * time.Millisecond).String(),
+		p + "waited_ticks", w.ticks}
+	if w.gapMax > 0 {
+		args = append(args, p+"msg_before_read_min", w.gapMin.Round(time.Millisecond).String(), p+"msg_before_read_max",
+			w.gapMax.Round(time.Millisecond).String())
+	}
+	return args
 }
 
 // lapseDisk is lapseState in the state file.
@@ -130,6 +162,9 @@ type LapseStatus struct {
 	PostgresHeld bool      `json:"postgres_held"`
 	Stale        string    `json:"stale,omitempty"`
 	KeysDeleted  int       `json:"keys_deleted,omitempty"`
+	// Waiting is the condition the lapse waits for, from the agent's last
+	// tick.
+	Waiting string `json:"waiting,omitempty"`
 }
 
 // lapseNotice notices a lapse at the start of a tick, before the poll: the
@@ -402,14 +437,18 @@ func (l lapseState) freshRead(sv storeView) bool { return sv.ok() && !sv.at.Befo
 // lapseFollow is what Patroni's cluster view, asked after the store was read,
 // says of this node following the lock holder (D36 (ii)).
 type lapseFollow struct {
-	// at is when it was asked.
-	at    time.Time
-	asked bool
-	// streaming: this member is a replica in state streaming; leader is
-	// the view's leader, and timeline this member's timeline in the view.
-	streaming bool
-	leader    string
-	timeline  int64
+	// at is when it was asked, asked whether it answered (askErr when not).
+	at     time.Time
+	asked  bool
+	askErr error
+	// member: the view lists this node, with role and state. streaming:
+	// this member is a replica in state streaming; leader is the view's
+	// leader, and timeline this member's timeline in the view.
+	member      bool
+	role, state string
+	streaming   bool
+	leader      string
+	timeline    int64
 	// pgAt is when this node's own Postgres was asked, pgAsked whether it
 	// answered; pgStreaming its walreceiver streams (Status.Streaming),
 	// receivedTLI is the walreceiver's timeline, and lastMsg when it last
@@ -419,6 +458,13 @@ type lapseFollow struct {
 	pgStreaming bool
 	receivedTLI int64
 	lastMsg     time.Time
+	// For lapseWaiting: the query's error, what Postgres showed, its
+	// walreceiver's status and the age of its last message (-1 unknown),
+	// and wal_receiver_timeout.
+	pgErr                   error
+	pgRunning, pgInRecovery bool
+	walStatus               string
+	lastMsgAge, rcvTimeout  time.Duration
 }
 
 // ownFollows reports whether this node's own Postgres, asked after the read,
@@ -488,18 +534,156 @@ func (a *Agent) lapseResolve(ctx context.Context, pc PatroniClient, sv storeView
 		at := a.now()
 		cl, err := a.autoRefreshCluster(ctx, pc, true)
 		m, ok := findMember(cl, self)
-		fw = lapseFollow{at: at, asked: err == nil, streaming: ok && isReplicaRole(m.Role) && m.State == "streaming", leader: cl.Leader,
-			timeline: m.Timeline}
+		fw = lapseFollow{at: at, asked: err == nil, askErr: err, member: ok, role: m.Role, state: m.State,
+			streaming: ok && isReplicaRole(m.Role) && m.State == "streaming", leader: cl.Leader, timeline: m.Timeline}
 		if fw.asked && fw.streaming {
 			fw.pgAt = a.now()
 			st, perr := a.postgres().Status(ctx)
 			fw.pgAsked = perr == nil && st.Running && st.InRecovery
 			fw.pgStreaming, fw.receivedTLI, fw.lastMsg = st.Streaming, int64(st.WalReceiver.ReceivedTLI), st.WalReceiver.LastMsg
+			fw.pgErr, fw.pgRunning, fw.pgInRecovery = perr, st.Running, st.InRecovery
+			fw.walStatus, fw.lastMsgAge, fw.rcvTimeout = st.WalReceiver.Status, st.WalReceiver.LastMsgAge, st.ReceiverTimeout
 		}
 	}
 	if why := lapseResolution(self, cur, sv, fw); why != "" {
 		a.lapseEnd(why)
+		return
 	}
+	a.lapseWaitNote(l, lapseWaiting(self, cur, sv, fw))
+}
+
+// lapseWaitReason is lapseWaiting's answer: why is a text without times, for
+// status and for noticing a change; detail the values behind it, for the
+// log; gap, for the last-message clause of (ii), how long before the read
+// began the walreceiver last received a message.
+type lapseWaitReason struct {
+	why    string
+	detail []any
+	gap    time.Duration
+}
+
+// lapseWaiting names the first condition that keeps what one read, and for
+// (ii) Patroni's cluster view and this node's Postgres asked after it, from
+// resolving the lapse l, in lapseResolution's order. The caller found no
+// resolution.
+func lapseWaiting(self string, l lapseState, sv storeView, fw lapseFollow) lapseWaitReason {
+	r := func(why string, detail ...any) lapseWaitReason { return lapseWaitReason{why: why, detail: detail} }
+	ms := func(d time.Duration) string { return d.Round(time.Millisecond).String() }
+	switch {
+	case sv.at.IsZero():
+		return r("no read of the store this tick")
+	case sv.err != nil:
+		return r("the store cannot be read", "error", sv.err.Error())
+	case !l.freshRead(sv):
+		return r("no read begun after the lapse was noticed has answered yet", "read_began", sv.at.UTC(), "fresh_from", l.fresh.UTC())
+	case !sv.lockFound:
+		return r("the store shows no member holding Patroni's leader lock")
+	}
+	recOK := sv.recFound && sv.recErr == nil
+	served := l.stale != "" || recOK && sv.rec.Epoch > l.seen
+	h := sv.lockHolder
+	if h == self {
+		switch {
+		case served:
+			return r("the lock names this node, but another node served since this node led: only streaming from another lock holder, "+
+				"or the operator's promote, ends the lapse", "stale", l.stale)
+		case !recOK:
+			return r("the lock names this node on a new lease, and the leader record cannot be read")
+		}
+		return r("the lock names this node on a new lease, and nothing shows that nobody served since", "record_epoch", sv.rec.Epoch,
+			"seen_epoch", l.seen)
+	}
+	// (ii): another node holds the lock.
+	switch {
+	case fw.at.IsZero():
+		return r("Patroni's cluster view was not asked")
+	case !fw.asked:
+		detail := []any{}
+		if fw.askErr != nil {
+			detail = append(detail, "error", fw.askErr.Error())
+		}
+		return r("this node's Patroni does not answer for its cluster view", detail...)
+	case fw.at.Before(sv.at):
+		return r("Patroni's cluster view was asked before the read began")
+	case !fw.streaming && !fw.member:
+		return r("Patroni's cluster view does not list this node")
+	case !fw.streaming:
+		return r(fmt.Sprintf("Patroni's cluster view shows this node as %s in state %s, not a replica in state streaming",
+			orUnknown(fw.role), orUnknown(fw.state)))
+	case fw.leader != h:
+		return r(fmt.Sprintf("Patroni's cluster view names %s as leader, not the lock holder %s", orUnknown(fw.leader), h))
+	case fw.timeline <= 0:
+		return r("Patroni's cluster view shows no timeline for this node")
+	case l.timeline > 0 && fw.timeline <= l.timeline:
+		return r(fmt.Sprintf("Patroni's cluster view shows this node on timeline %d, not above %d, the one it led on", fw.timeline,
+			l.timeline))
+	case l.timeline <= 0 && !(recOK && sv.rec.Node == h):
+		return r(fmt.Sprintf("the timeline this node led on is not known, and the leader record is not %s's", h), "record_node",
+			sv.rec.Node)
+	}
+	// (ii): this node's own Postgres (D45).
+	switch {
+	case fw.pgErr != nil:
+		return r("this node's Postgres does not answer", "error", fw.pgErr.Error())
+	case !fw.pgAsked:
+		return r("this node's Postgres does not run in recovery", "running", fw.pgRunning, "in_recovery", fw.pgInRecovery)
+	case fw.pgAt.Before(sv.at):
+		return r("this node's Postgres was asked before the read began")
+	case !fw.pgStreaming:
+		return r("this node's walreceiver does not stream: no row in state streaming with a message within its freshness bound",
+			"status", orUnknown(fw.walStatus), "last_msg_age", ms(fw.lastMsgAge), "wal_receiver_timeout", ms(fw.rcvTimeout))
+	case fw.receivedTLI <= l.timeline:
+		return r(fmt.Sprintf("this node's walreceiver is on timeline %d, not above %d", fw.receivedTLI, l.timeline))
+	case fw.lastMsg.IsZero():
+		return r("this node's walreceiver shows no time for its last message")
+	case fw.lastMsg.Before(sv.at):
+		gap := sv.at.Sub(fw.lastMsg)
+		w := r("this node's walreceiver received its last message from the primary before the read began (D45 needs one after it)",
+			"last_msg", fw.lastMsg.UTC(), "read_began", sv.at.UTC(), "msg_before_read", ms(gap), "postgres_asked_after_read",
+			ms(fw.pgAt.Sub(sv.at)), "last_msg_age", ms(fw.lastMsgAge))
+		w.gap = gap
+		return w
+	}
+	return r("no condition found unmet: lapseResolution and lapseWaiting disagree")
+}
+
+func orUnknown(s string) string {
+	if s == "" {
+		return "(unknown)"
+	}
+	return s
+}
+
+// lapseWaitNote records w as what the lapse l waits for. A change of reason
+// is logged, with how long and over how many ticks the one before held, and
+// the warning is updated.
+func (a *Agent) lapseWaitNote(l *lapseState, w lapseWaitReason) {
+	now := a.now()
+	am := a.am
+	am.mu.Lock()
+	if am.lapse != l {
+		am.mu.Unlock()
+		return
+	}
+	prev := l.wait
+	changed := prev.why != w.why
+	if changed {
+		l.wait = lapseWait{why: w.why, since: now}
+	}
+	l.wait.ticks++
+	if w.gap > 0 {
+		if l.wait.gapMax == 0 || w.gap < l.wait.gapMin {
+			l.wait.gapMin = w.gap
+		}
+		l.wait.gapMax = max(l.wait.gapMax, w.gap)
+	}
+	am.mu.Unlock()
+	if !changed {
+		return
+	}
+	args := append(append([]any{}, w.detail...), prev.logArgs("before_", now)...)
+	a.log.Info("the lapse waits (D36): "+w.why, args...)
+	a.warn.set(wAutoLapse, a.lapseMessage())
 }
 
 // lapseDeleteLock deletes Patroni's leader key, which names this node,
@@ -545,7 +729,8 @@ func (a *Agent) lapseEnd(why string) {
 	if l == nil {
 		return
 	}
-	a.log.Warn("this node's lapsed lock is resolved; the usual rules apply again", "reason", why, "noticed", l.noticed)
+	a.log.Warn("this node's lapsed lock is resolved; the usual rules apply again",
+		append([]any{"reason", why, "noticed", l.noticed}, l.wait.logArgs("", a.now())...)...)
 	a.lapseSave()
 	a.warn.clear(wAutoLapse)
 	a.fenceNote("lapse resolved: " + why)
@@ -599,6 +784,9 @@ func lapseText(l *lapseState) string {
 			"served since); it claims nothing until it streams from the lock holder on a newer timeline, or holds the lock with nobody " +
 			"having served since"
 	}
+	if l.wait.why != "" {
+		msg += ". Not resolved yet: " + l.wait.why
+	}
 	return msg
 }
 
@@ -628,5 +816,5 @@ func (a *Agent) lapseStatus() *LapseStatus {
 		return nil
 	}
 	return &LapseStatus{Noticed: l.noticed, LockEnded: l.deadline, SeenEpoch: l.seen, Timeline: l.timeline,
-		PostgresHeld: l.hold, Stale: l.stale, KeysDeleted: l.keysDeleted}
+		PostgresHeld: l.hold, Stale: l.stale, KeysDeleted: l.keysDeleted, Waiting: l.wait.why}
 }

@@ -468,10 +468,22 @@ The old data stays in the volume, under `/etcd-data` or under the previous
 Use this when the standby's database cannot follow the leader any more. The
 replication slot was invalidated or the WAL it needs is gone.
 
+The WAL can also be gone after a double promotion: during a long network
+fault, Patroni on the standby took the leader lock and promoted its Postgres,
+then lost the lock again, and Patroni rewound the database with `pg_rewind`
+when the link came back. To start, the rewound database needs the WAL from
+the last checkpoint before the two diverged. If neither node kept it, its
+Postgres stays in `starting` and never accepts connections.
+
 Symptoms:
 
 - On the replica, `status` exits with 1 and says `this node is a replica of
   <leader> but does not stream from it`.
+- After a double promotion and rewind: on the replica, `status` exits with 1
+  and says `this node is a replica of <leader>, but Patroni has reported its
+  Postgres starting for <duration>`. `status` reports this after its Postgres
+  has been starting for 2 minutes. `status` also reports `cannot read Postgres
+  status: not asked: Patroni reports Postgres starting`.
 - On the leader, `status` warns that the replica `is N bytes behind ..., more
   than auto.patroni.maximum_lag_on_failover`: Patroni would not promote it, so
   losing the leader stops the homeserver.
@@ -480,7 +492,12 @@ Symptoms:
   creates the slot again, and `auto check` only warns that the slot `is about
   to lose WAL its standby needs (wal_status unreserved)`.
 - The standby's Postgres log (`compose logs postgres`) says `requested WAL
-  segment ... has already been removed`.
+  segment ... has already been removed`. After a double promotion and rewind,
+  the log says this every 5 seconds, and the lines before it show
+  `pg_rewind exit code=0` and `starting backup recovery with redo LSN ...`.
+  If the log instead shows `started streaming WAL from primary` without that
+  error, wait: the replica is catching up, and a large backlog takes longer
+  than 2 minutes.
 
 ### Before you start
 

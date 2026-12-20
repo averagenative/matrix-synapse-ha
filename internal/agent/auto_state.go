@@ -202,7 +202,11 @@ type autoMode struct {
 	// backstop), zero when it does not.
 	diskHold       *diskHoldState
 	diskStuckSince time.Time
-	pcfg           patroniConfigState
+	// startingSince is when the loop's first answer of the run in which
+	// Patroni reports this node's Postgres starting came; zero when the last
+	// answer said something else or did not come (replicaNotStreaming).
+	startingSince time.Time
+	pcfg          patroniConfigState
 	// kick wakes the lease guard.
 	kick chan struct{}
 	// startCancel ends the start of Synapse in flight.

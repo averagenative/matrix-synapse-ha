@@ -18,6 +18,7 @@ import (
 	"github.com/averagenative/matrix-synapse-ha/internal/engine"
 	"github.com/averagenative/matrix-synapse-ha/internal/engine/enginetest"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
+	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
 )
 
 func TestAutoStatusExitRules(t *testing.T) {
@@ -132,6 +133,128 @@ func TestAutoStatusExitRules(t *testing.T) {
 type errorString string
 
 func (e errorString) Error() string { return string(e) }
+
+// TestReplicaStartingTooLong: a replica whose Postgres Patroni reports
+// starting for replicaStartStuck is reported, with the `synha rejoin` hint;
+// not before, not once it streams, and the time counts again from the next
+// run of starting answers.
+func TestReplicaStartingTooLong(t *testing.T) {
+	const stuck = "Patroni has reported its Postgres starting for"
+	aw := newAutoWorld(t)
+	a := aw.addData("a", autoOpts{leader: true})
+	b := aw.addData("b", autoOpts{})
+	serving(t, aw, a)
+	mustAutoTick(t, b)
+	// step advances the world clock and runs both nodes' loops k times.
+	step := func(k int, d time.Duration) {
+		t.Helper()
+		for i := 0; i < k; i++ {
+			aw.clock.advance(d)
+			_ = autoTick(t, a)
+			_ = autoTick(t, b)
+		}
+	}
+	state := func(s string) { aw.pat("b").set(func(p *fakePatroni) { p.state = s }) }
+	problem := func() (string, StatusReport) {
+		t.Helper()
+		r := b.agent().Status(ctx)
+		for _, p := range r.Problems {
+			if strings.Contains(p, stuck) {
+				return p, r
+			}
+		}
+		return "", r
+	}
+
+	// The Postgres of a rewound replica that waits for removed WAL.
+	state("starting")
+	step(1, time.Second)
+	step(11, 10*time.Second) // 110 s of starting answers
+	if p, r := problem(); p != "" || hasText(r.Problems, "does not stream from it") {
+		t.Fatalf("reported after 110s of starting, before the bound %v: %v", replicaStartStuck, r.Problems)
+	}
+	step(1, 10*time.Second) // 120 s
+	p, r := problem()
+	if p == "" || r.Healthy {
+		t.Fatalf("not reported after %v of starting: healthy %v, problems %v", replicaStartStuck, r.Healthy, r.Problems)
+	}
+	for _, want := range []string{"replica of a", "starting for 2m0s", "`synha rejoin`", "a requested WAL segment has already been removed",
+		"runbook \"A replica cannot catch up\""} {
+		if !strings.Contains(p, want) {
+			t.Errorf("the problem does not say %q: %s", want, p)
+		}
+	}
+
+	// Status's own answer must still say starting: Postgres came up and
+	// streams before the loop's next answer.
+	state("streaming")
+	if p, r := problem(); p != "" {
+		t.Fatalf("reported although Patroni now reports Postgres running: %v", r.Problems)
+	}
+	// It streams: cleared.
+	step(1, time.Second)
+	if p, r := problem(); p != "" || hasText(r.Problems, "does not stream from it") {
+		t.Fatalf("still reported after the replica streams again: %v", r.Problems)
+	}
+
+	// The next run of starting answers counts from its own first answer.
+	state("starting")
+	step(7, 10*time.Second) // 60 s
+	if p, r := problem(); p != "" {
+		t.Fatalf("reported 60s into a new run of starting answers: %v", r.Problems)
+	}
+	// An answer that does not come ends the run too.
+	step(6, 10*time.Second) // 120 s
+	aw.pat("b").set(func(p *fakePatroni) { p.err = errorString("connection refused") })
+	step(1, time.Second)
+	aw.pat("b").set(func(p *fakePatroni) { p.err = nil })
+	step(3, 10*time.Second)
+	if p, r := problem(); p != "" {
+		t.Fatalf("reported 20s after Patroni answered again: %v", r.Problems)
+	}
+	step(10, 10*time.Second)
+	if p, _ := problem(); p == "" {
+		t.Fatalf("not reported after %v of starting answers since Patroni answered again", replicaStartStuck)
+	}
+
+	// Not on a node Patroni does not run as a replica.
+	aw.pat("b").set(func(p *fakePatroni) { p.role = "uninitialized" })
+	if p, r := problem(); p != "" {
+		t.Fatalf("reported for a member whose role is not a replica's: %v", r.Problems)
+	}
+}
+
+func hasText(list []string, s string) bool {
+	return strings.Contains(strings.Join(list, "\n"), s)
+}
+
+func TestNextStartingSince(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	view := func(at time.Time, name, state string, err error) patroniView {
+		return patroniView{at: at, asked: true, err: err, status: patroni.NodeStatus{Name: name, State: state}}
+	}
+	cases := []struct {
+		name string
+		prev time.Time
+		v    patroniView
+		want time.Time
+	}{
+		{"first starting answer", time.Time{}, view(t0, "b", "starting", nil), t0},
+		{"later starting answer keeps the first", t0, view(t0.Add(time.Minute), "b", "starting", nil), t0},
+		{"running ends the run", t0, view(t0.Add(time.Minute), "b", "running", nil), time.Time{}},
+		{"no answer ends the run", t0, view(t0.Add(time.Minute), "b", "", errorString("timeout")), time.Time{}},
+		// evalPatroni keeps the status of an answer it rejects (another
+		// cluster's Patroni, say): not this node's word.
+		{"a rejected answer ends the run", t0, view(t0.Add(time.Minute), "b", "starting", errorString("belongs to cluster \"x\"")), time.Time{}},
+		{"not asked ends the run", t0, patroniView{at: t0.Add(time.Minute)}, time.Time{}},
+		{"another member's answer is not this node's", t0, view(t0.Add(time.Minute), "a", "starting", nil), time.Time{}},
+	}
+	for _, tc := range cases {
+		if got := nextStartingSince(tc.prev, tc.v, "b"); !got.Equal(tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
 
 func TestAutoStatusContents(t *testing.T) {
 	aw := newAutoWorld(t)

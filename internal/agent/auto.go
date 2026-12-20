@@ -564,6 +564,7 @@ func (a *Agent) askPatroni(ctx context.Context, pc PatroniClient) patroniView {
 	v := a.evalPatroni(ctx, pc)
 	a.am.mu.Lock()
 	a.am.view = v
+	a.am.startingSince = nextStartingSince(a.am.startingSince, v, a.cfg.NodeID)
 	if v.err == nil && !a.am.pcfg.at.IsZero() && a.am.pcfg.err == nil && v.status.Paused != a.am.pcfg.cfg.Paused {
 		// Pause mode changed: read the dynamic configuration again now
 		// rather than in a few minutes.

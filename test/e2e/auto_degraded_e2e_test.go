@@ -55,9 +55,16 @@ const degradedQuota = 16 << 20
 
 func TestE2EAutoDegraded(t *testing.T) {
 	e := newAutoEnv(t)
+	// Small WAL retention, so that ReplicaTooFarBehind and
+	// ReplicaStuckStarting can outrun it with about 226 MB of WAL. Not
+	// smaller: a rewind needs the WAL from the last common checkpoint's redo
+	// point, which can lie a spread checkpoint before the divergence, and
+	// pg_rewind keeps the rewound node's own copy only from the checkpoint
+	// record on. With 16MB, a double promotion in SlowLink once left node-a
+	// rewound but unable to start: the segment was gone on both nodes.
 	e.clusterConfig = map[string]any{
 		"replication.max_slot_wal_keep_size":    "32MB",
-		"auto.patroni.parameters.wal_keep_size": "16MB",
+		"auto.patroni.parameters.wal_keep_size": "64MB",
 	}
 	// EngineStallOnLeader stalls an agent's engine socket: the data nodes'
 	// agents reach their engine through a proxy for the whole run (made
@@ -113,6 +120,9 @@ func TestE2EAutoDegraded(t *testing.T) {
 		{"SlowDiskOnLeader", c.slowDiskOnLeader},
 		{"EngineStallWithPatroniFrozen", c.engineStallWithPatroniFrozen},
 		{"AgentDiskStallWithPatroniFrozen", c.agentDiskStallWithPatroniFrozen},
+		// Last: it waits out the agent's bound of two minutes and rebuilds
+		// the standby, and a failure here stops no other scenario.
+		{"ReplicaStuckStarting", c.replicaStuckStarting},
 	}
 	selected := scenarioSelector()
 	for _, s := range scenarios {
@@ -565,40 +575,15 @@ func (c *autoCluster) replicaTooFarBehind() {
 	t0 := time.Now()
 	c.e.mon.note("ReplicaTooFarBehind: stop %s's Postgres", sb)
 	sb.composeMust("stop", svcPostgres)
-	startLSN := ld.psqlMust(time.Minute, "postgres", "SELECT pg_current_wal_lsn()")
-	ld.psqlMust(time.Minute, "postgres", "DROP TABLE IF EXISTS e2e_filler; CREATE TABLE e2e_filler (id int, pad text)")
-	// Rows of about 1 KiB stay below the TOAST threshold, so they are
-	// neither compressed nor moved out of line: the WAL is about as large.
-	for i := 0; i < 4; i++ {
-		ld.psqlMust(5*time.Minute, "postgres", fmt.Sprintf(
-			"INSERT INTO e2e_filler SELECT g, repeat(md5(g::text), 32) FROM generate_series(%d, %d) g", i*50000+1, (i+1)*50000))
-	}
-	ld.psqlMust(time.Minute, "postgres", "SELECT pg_switch_wal()")
-	ld.psqlMust(5*time.Minute, "postgres", "CHECKPOINT")
-	ld.psqlMust(5*time.Minute, "postgres", "CHECKPOINT")
-	written := ld.psqlMust(time.Minute, "postgres", fmt.Sprintf("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '%s')", startLSN))
-	rows := ld.psqlMust(time.Minute, "postgres", "SELECT count(*) FROM e2e_filler")
+	written, rows := fillWAL(ld, "e2e_filler")
 	slots := ld.psqlMust(time.Minute, "postgres", "SELECT slot_name, active, coalesce(wal_status, ''), coalesce(restart_lsn::text, '') FROM pg_replication_slots")
 	c.reportf("ReplicaTooFarBehind: with %s's Postgres stopped, %s wrote %s bytes of WAL (%s rows); its slots: %s",
 		sb, ld, written, rows, strings.ReplaceAll(slots, "\n", "; "))
 
 	c.e.mon.note("ReplicaTooFarBehind: start %s's Postgres", sb)
 	sb.composeMust("start", svcPostgres)
-	walGone := ""
-	for deadline := time.Now().Add(2 * time.Minute); walGone == "" && time.Now().Before(deadline); time.Sleep(2 * time.Second) {
-		ctx, cancel := ctxFor(30 * time.Second)
-		r, _ := sb.cli(ctx, "logs", "--since", t0.Format(time.RFC3339), sb.container(svcPostgres))
-		cancel()
-		for _, l := range strings.Split(r.output(), "\n") {
-			if strings.Contains(l, "has already been removed") {
-				walGone = l
-			}
-		}
-	}
-	if walGone == "" {
-		walGone = "(no line saying the WAL was removed in 2m)"
-	}
-	c.reportf("ReplicaTooFarBehind: %s's Postgres log: %s", sb, truncate(strings.TrimSpace(walGone), 300))
+	walGone := postgresLogLine(sb, t0, "has already been removed", 2*time.Minute)
+	c.reportf("ReplicaTooFarBehind: %s's Postgres log: %s", sb, walGone)
 
 	// It stays behind: Patroni runs it in recovery, not streaming.
 	time.Sleep(20 * time.Second)
@@ -684,6 +669,185 @@ func (c *autoCluster) replicaTooFarBehind() {
 	}
 	ld.psqlMust(time.Minute, "postgres", "DROP TABLE e2e_filler")
 	c.assertFullHealth("ReplicaTooFarBehind")
+}
+
+// fillWAL writes about 226 MB of WAL on the leader into a new table, switches
+// the WAL segment and checkpoints twice, so that the leader keeps only the
+// WAL its retention settings hold. It returns the bytes of WAL written and
+// the table's row count.
+func fillWAL(ld *node, table string) (written, rows string) {
+	startLSN := ld.psqlMust(time.Minute, "postgres", "SELECT pg_current_wal_lsn()")
+	ld.psqlMust(time.Minute, "postgres", fmt.Sprintf("DROP TABLE IF EXISTS %s; CREATE TABLE %s (id int, pad text)", table, table))
+	// Rows of about 1 KiB stay below the TOAST threshold, so they are
+	// neither compressed nor moved out of line: the WAL is about as large.
+	for i := 0; i < 4; i++ {
+		ld.psqlMust(5*time.Minute, "postgres", fmt.Sprintf(
+			"INSERT INTO %s SELECT g, repeat(md5(g::text), 32) FROM generate_series(%d, %d) g", table, i*50000+1, (i+1)*50000))
+	}
+	ld.psqlMust(time.Minute, "postgres", "SELECT pg_switch_wal()")
+	ld.psqlMust(5*time.Minute, "postgres", "CHECKPOINT")
+	ld.psqlMust(5*time.Minute, "postgres", "CHECKPOINT")
+	written = ld.psqlMust(time.Minute, "postgres", fmt.Sprintf("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '%s')", startLSN))
+	rows = ld.psqlMust(time.Minute, "postgres", "SELECT count(*) FROM "+table)
+	return written, rows
+}
+
+// postgresLogLine waits up to within for a line of n's Postgres container
+// log since since that contains text, from the engine's log (no exec), and
+// returns it, or a note that none came.
+func postgresLogLine(n *node, since time.Time, text string, within time.Duration) string {
+	for deadline := time.Now().Add(within); time.Now().Before(deadline); time.Sleep(2 * time.Second) {
+		ctx, cancel := ctxFor(30 * time.Second)
+		r, _ := n.cli(ctx, "logs", "--since", since.Format(time.RFC3339), n.container(svcPostgres))
+		cancel()
+		for _, l := range strings.Split(r.output(), "\n") {
+			if strings.Contains(l, text) {
+				return truncate(strings.TrimSpace(l), 300)
+			}
+		}
+	}
+	return fmt.Sprintf("(no line with %q in %v)", text, within)
+}
+
+// --- a replica that cannot reach a consistent state ----------------------------------
+
+// replicaStartStuck mirrors internal/agent's bound: how long Patroni may
+// report a replica's Postgres starting before `synha status` reports it.
+const replicaStartStuck = 2 * time.Minute
+
+// stuckStartingText is what that report says.
+const stuckStartingText = "Patroni has reported its Postgres starting for"
+
+// replicaStuckStarting stops the standby's Postgres, deletes the WAL segments
+// in its data directory, writes more WAL on the leader than the leader keeps,
+// and starts the standby again. To reach a consistent state its Postgres has
+// to stream from the redo point of its last restartpoint, which the leader
+// no longer has: Patroni reports it starting for good. That is the state a
+// double promotion and pg_rewind left node-a in, in SlowLink, when the
+// segment with the last common checkpoint's redo point was gone on both
+// nodes; this scenario makes it on purpose. `synha status` on the standby
+// reports it after replicaStartStuck, not before, with the `synha rejoin`
+// hint, and `synha rejoin` repairs it.
+func (c *autoCluster) replicaStuckStarting() {
+	stopConmon := c.watchConmon("ReplicaStuckStarting")
+	defer stopConmon()
+	t := c.t()
+	ld, sb := c.leader, c.leader.peer
+	sb.waitAutoStandby(time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the fault")
+
+	t0 := time.Now()
+	c.e.mon.note("ReplicaStuckStarting: stop %s's Postgres and delete its WAL segments", sb)
+	sb.composeMust("stop", svcPostgres)
+	removed := c.removeWALSegments(sb)
+	if removed == 0 {
+		t.Fatalf("ReplicaStuckStarting: no WAL segment found in %s's data directory", sb)
+	}
+	written, rows := fillWAL(ld, "e2e_filler_stuck")
+	c.reportf("ReplicaStuckStarting: deleted %d WAL segments of %s's stopped Postgres; %s then wrote %s bytes of WAL (%s rows)",
+		removed, sb, ld, written, rows)
+
+	c.e.mon.note("ReplicaStuckStarting: start %s's Postgres", sb)
+	started := time.Now()
+	sb.composeMust("start", svcPostgres)
+	c.reportf("ReplicaStuckStarting: %s's Postgres log: %s", sb, postgresLogLine(sb, t0, "has already been removed", 2*time.Minute))
+
+	// Polled every 10 s: each `synha status` is an exec into the agent's
+	// container, and on Podman its helpers outlive it by a minute or more.
+	var rep agent.StatusReport
+	var stuckAt time.Duration
+	var early []string
+	for deadline := started.Add(replicaStartStuck + 90*time.Second); ; time.Sleep(10 * time.Second) {
+		r, _, err := sb.status()
+		if err == nil {
+			rep = r
+			if hasProblem(r, stuckStartingText) {
+				stuckAt = time.Since(started)
+				break
+			}
+			if r.Auto != nil && r.Auto.Patroni != nil && r.Auto.Patroni.State != "starting" && time.Since(started) > time.Minute {
+				early = append(early, r.Auto.Patroni.State)
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ReplicaStuckStarting: `synha status` on %s does not report it stuck starting %v after its Postgres started "+
+				"(Patroni states seen after the first minute other than starting: %v): %s", sb, time.Since(started).Round(time.Second),
+				early, describe(rep))
+		}
+	}
+	// The agent counts from its first answer saying starting, which comes
+	// after the start.
+	if stuckAt < replicaStartStuck {
+		t.Errorf("ReplicaStuckStarting: reported %v after the start, before the bound %v", stuckAt.Round(time.Second), replicaStartStuck)
+	}
+	state := ""
+	if rep.Auto != nil && rep.Auto.Patroni != nil {
+		state = rep.Auto.Patroni.State
+	}
+	if rep.Healthy || rep.Node.Postgres.Streaming || state != "starting" {
+		t.Errorf("ReplicaStuckStarting: %s: healthy %v, streaming %v, Patroni state %q; want unhealthy, not streaming, starting",
+			sb, rep.Healthy, rep.Node.Postgres.Streaming, state)
+	}
+	var p string
+	for _, x := range rep.Problems {
+		if strings.Contains(x, stuckStartingText) {
+			p = x
+		}
+	}
+	for _, want := range []string{"replica of " + ld.id, "`synha rejoin`", "a requested WAL segment has already been removed"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("ReplicaStuckStarting: the report does not say %q: %s", want, p)
+		}
+	}
+	st, _, _ := c.degradedReport("ReplicaStuckStarting", sb)
+	if st.code != 1 {
+		t.Errorf("ReplicaStuckStarting: `synha status` on %s exits %d, want 1:\n%s", sb, st.code, st)
+	}
+	c.reportf("ReplicaStuckStarting: `synha status` on %s reported it stuck %v after its Postgres started (bound %v)",
+		sb, stuckAt.Round(time.Second), replicaStartStuck)
+
+	c.e.mon.note("ReplicaStuckStarting: synha rejoin on %s", sb)
+	rj := time.Now()
+	r := sb.synhaOK("rejoin", "--yes")
+	if !strings.Contains(r.stdout, "Rejoined as a streaming standby of "+ld.id) {
+		t.Fatalf("ReplicaStuckStarting: unexpected rejoin output:\n%s", r)
+	}
+	sb.waitAutoStandby(5*time.Minute, c.epoch)
+	if got := sb.psqlMust(time.Minute, "postgres", "SELECT count(*) FROM e2e_filler_stuck"); got != rows {
+		t.Fatalf("ReplicaStuckStarting: %s has %s filler rows after the rebuild, the leader %s", sb, got, rows)
+	}
+	if r, _, err := sb.status(); err != nil || hasProblem(r, stuckStartingText) {
+		t.Errorf("ReplicaStuckStarting: `synha status` on %s still reports it stuck after the rebuild (%v): %s", sb, err, describe(r))
+	}
+	c.reportf("ReplicaStuckStarting: `synha rejoin --yes` on %s rebuilt it; streaming %v later, with the leader's %s filler rows",
+		sb, time.Since(rj).Round(time.Second), rows)
+	if b, _ := c.e.mon.writableSince(sb, t0); len(b) > 0 {
+		t.Errorf("ReplicaStuckStarting: the replica %s became writable at %s", sb, c.e.mon.rel(b[0]))
+	}
+	if s := c.e.mon.synapseStartsSince(sb, t0); len(s) > 0 {
+		t.Errorf("ReplicaStuckStarting: Synapse started on the replica %s at %s", sb, c.e.mon.rel(s[0]))
+	}
+	ld.psqlMust(time.Minute, "postgres", "DROP TABLE e2e_filler_stuck")
+	c.assertFullHealth("ReplicaStuckStarting")
+}
+
+// removeWALSegments deletes the WAL segment files (and .partial ones) in n's
+// Postgres data directory, through a short-lived container of the agent's
+// image, as wipeVolume does. n's Postgres container must be stopped. It
+// returns how many it deleted, and fails the test if any is left.
+func (c *autoCluster) removeWALSegments(n *node) int {
+	vol := n.volumeOf(svcPostgres, diskFullData)
+	image := strings.TrimSpace(n.cliMust(context.Background(), "inspect", "--format", "{{.Config.Image}}", n.container(svcAgent)).stdout)
+	const seg = `'^[0-9A-F]{24}(\.partial)?$'`
+	script := `n=0; for f in /pg/pg_wal/*; do if echo "${f##*/}" | grep -qE ` + seg + `; then rm -f "$f" && n=$((n+1)); fi; done; ` +
+		`echo "$n $(ls /pg/pg_wal | grep -cE ` + seg + `)"`
+	r := n.cliMust(context.Background(), "run", "--rm", "--name", n.prefix+"e2e-walrm", "--user", "0", "--entrypoint", "sh",
+		"-v", vol+":/pg", image, "-c", script)
+	var removed, left int
+	if _, err := fmt.Sscan(strings.TrimSpace(r.stdout), &removed, &left); err != nil || left != 0 {
+		c.t().Fatalf("%s: removing the WAL segments: %v, %d left:\n%s", n, err, left, r)
+	}
+	return removed
 }
 
 // --- etcd runs out of space (D11.2) -------------------------------------------------

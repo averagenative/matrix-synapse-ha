@@ -140,6 +140,7 @@ func TestConmonWatchCatchesLoop(t *testing.T) {
 		{"EngineStallWithPatroniFrozen", 133, 40, 40},
 		{"SlowDiskOnLeader", 272, 10, 60},
 		{"AgentDiskStallWithPatroniFrozen", 130, 0, 40},
+		{"ReplicaStuckStarting", 153, 100, 100},
 		{"PatroniFrozen", 48, 16, 18},
 		{"NoQuorum", 43, 24, 30},
 	} {

@@ -204,6 +204,12 @@ var conmonLimits = map[string]int{
 	// 120 in d43-deg4); d43-deg6, after a fast BringUp, measured +58.
 	// The bound passes the slow clone too.
 	"ReplicaTooFarBehind": 110,
+	// 100 in d44-deg2 (bound then 110), nearly all from execs into the
+	// standby's Postgres while it was starting (2m18s): the monitor's 27
+	// and the agent's 18. The stuck time is fixed by the agent's bound of
+	// two minutes, so the figure should vary little; the room above it is
+	// for a slower rebuild.
+	"ReplicaStuckStarting": 120,
 	// 84 to 86 in three runs. Old: +90 on the growth (+0 to +68).
 	"WholeEtcdLost": 110,
 	// 130 to 152 in four runs with both clones slow (the first onto the

@@ -441,7 +441,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 				f.lockKnown, f.lockHolder = true, cl.Leader
 			}
 			as.PromotionWithheld = a.promotionWithheld(cl, clErr, f)
-			f.replica = replicaNotStreaming(a.cfg.NodeID, view, cl, clErr, snap)
+			f.replica = replicaNotStreaming(a.cfg.NodeID, view, cl, clErr, snap, a.startingFor())
 			if w := replicaLagWarning(a.cfg.NodeID, a.cfg.Auto.Patroni.MaximumLagOnFailover, view, cl, clErr); w != "" {
 				a.warn.set(wAutoReplica, w)
 			} else {
@@ -491,15 +491,66 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 	return r
 }
 
+// replicaStartStuck is how long Patroni may report a replica's Postgres
+// starting before status reports the replica as unable to take over. A
+// replica that needs WAL the leader no longer has before it can accept
+// connections stays starting for good (after a double promotion and
+// pg_rewind, found by the degraded suite's SlowLink). An ordinary start ends
+// far sooner: in the end-to-end suites, 707 starts of Postgres (crash
+// recoveries and rewinds included) accepted connections within 3 s. On a
+// real database, crash recovery replays at most the WAL since the last
+// checkpoint, and a rewound replica the WAL the leader wrote since the two
+// diverged; both take seconds, or a minute for a large backlog.
+const replicaStartStuck = 2 * time.Minute
+
+// nextStartingSince is the start of the run of loop answers in which Patroni
+// reports this node's Postgres starting: the first such answer's time, kept
+// while the answers say starting, and zero after any other answer or none.
+func nextStartingSince(prev time.Time, v patroniView, self string) time.Time {
+	if !v.asked || v.err != nil || v.status.Name != self || v.status.State != "starting" {
+		return time.Time{}
+	}
+	if prev.IsZero() {
+		return v.at
+	}
+	return prev
+}
+
+// startingFor is how long the loop's answers from Patroni have reported this
+// node's Postgres starting, 0 when the last one did not.
+func (a *Agent) startingFor() time.Duration {
+	a.am.mu.Lock()
+	since := a.am.startingSince
+	a.am.mu.Unlock()
+	if since.IsZero() {
+		return 0
+	}
+	return a.now().Sub(since)
+}
+
 // replicaNotStreaming says when this data node is a replica of the leader in
-// Patroni's view whose Postgres runs in recovery without streaming from it.
-// Such a replica cannot take over, and when the WAL it needs was removed from
-// the leader it never catches up by itself, while everything else looks
-// healthy. "" otherwise.
-func replicaNotStreaming(self string, v patroniView, cl patroni.Cluster, clErr error, snap pgSnapshot) string {
+// Patroni's view whose Postgres runs in recovery without streaming from it,
+// or has been starting for replicaStartStuck (startingFor, from the loop's
+// answers; v, this status's own answer, must still say starting). Such a
+// replica cannot take over, and when the WAL it needs was removed from the
+// leader it never catches up by itself, while everything else looks healthy.
+// "" otherwise.
+func replicaNotStreaming(self string, v patroniView, cl patroni.Cluster, clErr error, snap pgSnapshot, startingFor time.Duration) string {
 	if !v.asked || v.err != nil || v.leader || !isReplicaRole(v.status.Role) ||
 		clErr != nil || cl.Leader == "" || cl.Leader == self {
 		return ""
+	}
+	if v.status.State == "starting" {
+		// Postgres does not answer before it reaches a consistent state, so
+		// the agent does not ask it (holdPostgres): only the time tells.
+		if startingFor < replicaStartStuck {
+			return ""
+		}
+		return fmt.Sprintf("this node is a replica of %s, but Patroni has reported its Postgres starting for %s: it does not "+
+			"accept connections and does not stream, so it cannot take over. It may still be replaying WAL. If its Postgres log "+
+			"(`compose logs postgres`) says that a requested WAL segment has already been removed (as after a double promotion "+
+			"and pg_rewind), it never catches up by itself: run `synha rejoin` here (runbook \"A replica cannot catch up\")",
+			cl.Leader, startingFor.Round(time.Second))
 	}
 	s := snap.status
 	if snap.err != nil || !s.Running || !s.InRecovery || s.Streaming {

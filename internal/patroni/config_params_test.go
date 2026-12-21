@@ -12,6 +12,7 @@ func TestRenderParameters(t *testing.T) {
 		"max_wal_senders":        "16",
 		"shared_buffers":         "1GB",
 		"max_slot_wal_keep_size": "8GB",
+		"wal_keep_size":          "1GB",
 	}
 	m := parse(t, mustRender(t, c))
 
@@ -19,6 +20,7 @@ func TestRenderParameters(t *testing.T) {
 	for k, want := range map[string]any{
 		"max_connections": "200", "max_wal_senders": "16", "shared_buffers": "1GB",
 		"max_slot_wal_keep_size": "8GB", "wal_level": "replica", "max_replication_slots": 10,
+		"wal_keep_size": "1GB",
 	} {
 		if dcs[k] != want {
 			t.Errorf("bootstrap.dcs parameter %s = %#v, want %#v", k, dcs[k], want)
@@ -26,8 +28,10 @@ func TestRenderParameters(t *testing.T) {
 	}
 
 	local := sub(t, m, "postgresql", "parameters")
-	if _, ok := local["max_connections"]; ok {
-		t.Errorf("local parameters carry the command-line option max_connections, which Patroni discards there: %v", local)
+	for _, k := range []string{"max_connections", "wal_keep_size"} {
+		if _, ok := local[k]; ok {
+			t.Errorf("local parameters carry the command-line option %s, which Patroni discards there: %v", k, local)
+		}
 	}
 	if local["max_wal_senders"] != 10 {
 		t.Errorf("local max_wal_senders = %#v; a command-line option from Parameters belongs in the DCS only", local["max_wal_senders"])

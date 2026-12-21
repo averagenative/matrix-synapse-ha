@@ -264,7 +264,11 @@ func (c Config) HBALines() []string {
 // defaults when the dynamic configuration has none: max_connections 100,
 // max_worker_processes 8, max_locks_per_transaction 64, max_prepared_transactions 0,
 // wal_keep_size 128MB, track_commit_timestamp off. listen_addresses, port, cluster_name and
-// hot_standby come from Patroni itself.
+// hot_standby come from Patroni itself. wal_keep_size and wal_keep_segments are the exception
+// to the command line (Postgresql.start leaves them out): Patroni writes them into
+// postgresql.conf, so a change in the dynamic configuration applies on reload, and a value set
+// with ALTER SYSTEM wins over them. Automatic mode renders wal_keep_size 1GB unless configured
+// (auto.DefaultWALKeepSize).
 var CommandLineOptions = []string{
 	"listen_addresses", "port", "cluster_name", "wal_level", "hot_standby", "max_connections",
 	"max_wal_senders", "wal_keep_segments", "wal_keep_size", "max_prepared_transactions",

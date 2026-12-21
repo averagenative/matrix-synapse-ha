@@ -210,6 +210,33 @@ certificate has expired. Until you renew that certificate, the cluster runs
 with the other placement. See
 [Renew certificates](auto-runbooks.md#renew-certificates).
 
+## `auto.patroni.parameters`
+
+Postgres parameters for the whole cluster in automatic mode, as strings in
+Postgres syntax. The comments in
+[`auto/config.example.yaml`](../deploy/compose/auto/config.example.yaml)
+describe how they reach Patroni. One of them has a default of synha's own:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `auto.patroni.parameters.wal_keep_size` | `1GB` | The WAL that each data node keeps in `pg_wal`, whatever its replication slots hold. After a failover, Patroni rewinds the old leader with `pg_rewind`, and the rewound node starts by replaying the WAL from the last checkpoint before the two nodes diverged. When neither node still has that WAL, the rewound node stays `starting` until you run `synha rejoin` on it (see [A replica cannot catch up](auto-runbooks.md#a-replica-cannot-catch-up)). Patroni's own default, `128MB`, is WAL that a busy leader writes within minutes. Patroni ignores a value below `16MB` and uses `128MB`. Manual mode does not set it. |
+
+The default costs disk space on both data nodes. Once a node has written 1 GB
+of WAL, its `pg_wal` holds at least the last 1 GB: up to about 900 MB more
+than with Patroni's default. Leave room for it on the Postgres data volume;
+`status` warns when less than 10% of that volume is free. A replication slot
+loses its WAL only when its standby falls further behind than the larger of
+`wal_keep_size` and `replication.max_slot_wal_keep_size`, so with the defaults
+the slot's `8GB` stays the limit.
+
+Patroni takes `wal_keep_size` only from the configuration that it stores in
+etcd, and it writes that configuration from `patroni.yml` when it creates the
+cluster. Set `wal_keep_size` on both data nodes, to the same value, before
+`synha auto bootstrap new` or `synha auto bootstrap adopt`. In a cluster that
+runs already, `synha auto render` does not change it. To change it there, see
+the `wal_keep_size` step in [Rolling
+upgrade](auto-runbooks.md#steps-the-synha-agent).
+
 ## Command-line flags
 
 These flags apply to every `synha` command.

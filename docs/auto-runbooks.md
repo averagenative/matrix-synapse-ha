@@ -475,7 +475,12 @@ fault, Patroni on the standby took the leader lock and promoted its Postgres,
 then lost the lock again, and Patroni rewound the database with `pg_rewind`
 when the link came back. To start, the rewound database needs the WAL from
 the last checkpoint before the two diverged. If neither node kept it, its
-Postgres stays in `starting` and never accepts connections.
+Postgres stays in `starting` and never accepts connections. The leader keeps
+at least the last `wal_keep_size` of WAL (1 GB by default; see
+[`auto.patroni.parameters`](configuration.md#autopatroniparameters)). So a
+rewound node lacks that WAL only when the leader wrote more than that after
+the checkpoint, or when the cluster still runs with Patroni's `128MB` (see
+[Rolling upgrade](#steps-the-synha-agent)).
 
 Symptoms:
 
@@ -1672,6 +1677,38 @@ marker that allows them (`/etc/synha-sshd/receive`), so recreate it after the
 agent, not before. Until both run the new release, the leader's sync cycles to
 that node fail, and the leader's `status` shows why: `refusing to write: this
 node does not take pushes`. The old sidecar with the new agent syncs as before.
+
+When you upgrade to the release in which automatic mode keeps 1 GB of WAL
+(`wal_keep_size`; design D46), your cluster keeps the value it has. Patroni
+reads `wal_keep_size` only from the configuration that it stores in etcd and
+wrote when it created the cluster: Patroni's `128MB`, unless you set another
+value. To use the new default:
+
+1. On each data node, after its agent, run `../synha auto render`. Until then
+   `auto check` warns that the generated files differ. The render changes only
+   `bootstrap.dcs` in `patroni/patroni.yml`, which Patroni uses only when it
+   creates a cluster, so the Patroni restart that it suggests can wait for the
+   next one you do anyway.
+2. Check that each data node has room for up to about 900 MB more in
+   `pg_wal` (see
+   [`auto.patroni.parameters`](configuration.md#autopatroniparameters)).
+3. On either data node, run once:
+
+   ```sh
+   compose exec -T postgres patronictl -c /run/patroni/patroni.yml edit-config --pg wal_keep_size=1GB --force
+   ```
+
+   If `auto.patroni.parameters` in `config.yaml` sets `wal_keep_size`, use
+   that value instead. Patroni on each data node writes the value into
+   `postgresql.conf` and reloads Postgres within `loop_wait` (10 seconds).
+   Postgres does not restart, and none is pending.
+4. On each data node, check the value:
+
+   ```sh
+   compose exec -T postgres psql -U synapse -d postgres -XAtc 'SHOW wal_keep_size'
+   ```
+
+   It prints `1GB`, or the value you set.
 
 ### Steps: Postgres minor version and Patroni
 

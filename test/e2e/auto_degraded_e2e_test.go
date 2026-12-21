@@ -19,7 +19,7 @@ package e2e
 // is frozen past the lock's ttl (auto-mode-failover design D21).
 //
 // The suite uses test-only settings so that the faults can be reached in
-// minutes: replication.max_slot_wal_keep_size 32MB with wal_keep_size 16MB,
+// minutes: replication.max_slot_wal_keep_size 32MB with wal_keep_size 64MB,
 // and an etcd quota of 16 MiB (ETCD_QUOTA_BACKEND_BYTES appended to each
 // member's etcd.env before its container is created).
 //
@@ -196,7 +196,7 @@ func (c *autoCluster) degradedBringUp() {
 			c.t().Fatalf("%s: etcd runs with ETCD_QUOTA_BACKEND_BYTES=%q, want %d: the env_file override did not apply", n, q, degradedQuota)
 		}
 	}
-	c.reportf("BringUp: every etcd member runs with a quota of %d bytes; max_slot_wal_keep_size 32MB, wal_keep_size 16MB", degradedQuota)
+	c.reportf("BringUp: every etcd member runs with a quota of %d bytes; max_slot_wal_keep_size 32MB, wal_keep_size 64MB", degradedQuota)
 }
 
 // --- helpers ----------------------------------------------------------------------

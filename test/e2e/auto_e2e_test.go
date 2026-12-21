@@ -181,6 +181,27 @@ func (n *node) envValue(key string) string {
 // --- bring-up ---------------------------------------------------------------------
 
 // bringUp follows "Bring up a new cluster" in deploy/compose/auto/README.md.
+// assertWALKeepSize checks that both data nodes' Postgres runs with the
+// wal_keep_size synha renders (design D46): 1GB, or the suite's
+// auto.patroni.parameters.wal_keep_size. Patroni takes it only from the
+// dynamic configuration, which it wrote to etcd from bootstrap.dcs when it
+// created the cluster, so this is the check that the value got there.
+func (c *autoCluster) assertWALKeepSize(when string) {
+	want := "1GB"
+	if v, ok := c.e.clusterConfig["auto.patroni.parameters.wal_keep_size"]; ok {
+		want = fmt.Sprint(v)
+	}
+	var got []string
+	for _, n := range []*node{c.a, c.b} {
+		v, err := n.sqlCLI("SHOW wal_keep_size")
+		if err != nil || v != want {
+			c.t().Fatalf("%s: %s's Postgres runs with wal_keep_size %q (%v), want %s", when, n, v, err, want)
+		}
+		got = append(got, n.String()+" "+v)
+	}
+	c.reportf("%s: wal_keep_size %s", when, strings.Join(got, ", "))
+}
+
 func (c *autoCluster) bringUp() {
 	t, a, b, w := c.t(), c.a, c.b, c.w
 
@@ -303,6 +324,7 @@ func (c *autoCluster) bringUp() {
 	if starts := c.e.mon.synapseStartsSince(b, c.e.mon.start); len(starts) > 0 {
 		t.Fatalf("Synapse started on the standby %s during bring-up", b)
 	}
+	c.assertWALKeepSize("BringUp")
 
 	// A Matrix user, a room, messages and media through the leader.
 	hs := a.cliExecMust(svcAgent, "cat", "/data/homeserver.yaml")

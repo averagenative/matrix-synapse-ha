@@ -415,13 +415,20 @@ itself.
   - Patroni passes `max_connections`, `max_worker_processes`,
     `max_wal_senders`, `max_replication_slots`, `max_prepared_transactions`,
     `max_locks_per_transaction`, `track_commit_timestamp`, `wal_level`,
-    `wal_log_hints`, `wal_keep_size` and the listen settings on the
-    postmaster command line, which wins over every file, with its own defaults
-    (`max_connections` 100, for example). `bootstrap adopt` reads the values
-    L runs with and writes the ones that differ into L's `patroni.yml`
+    `wal_log_hints` and the listen settings on the postmaster command line,
+    which wins over every file, with its own defaults (`max_connections` 100,
+    for example). `bootstrap adopt` reads the values L runs with and writes
+    the ones that differ into L's `patroni.yml`
     (`config/auto/adopted-parameters.yaml`), so they stay as they are. It
     prints them. To set one yourself, use `auto.patroni.parameters` in
     `config.yaml` on both data nodes; that wins.
+  - Patroni also sets `wal_keep_size`, in the `postgresql.conf` it writes.
+    synha sets it to `1GB`, so that a node rewound after a failover finds the
+    WAL it needs; manual mode leaves Postgres's default, `0`. A value in
+    `postgresql.base.conf` no longer applies, while one set with `ALTER
+    SYSTEM` still wins. To choose another value, use `auto.patroni.parameters`
+    before step 4. See
+    [`auto.patroni.parameters`](../../../docs/configuration.md#autopatroniparameters).
   - The image removes `synchronous_standby_names` and `max_slot_wal_keep_size`
     from `postgresql.auto.conf` before Patroni starts: Patroni sets both.
     Manual mode's `synchronous_standby_names` names the old standby slot,

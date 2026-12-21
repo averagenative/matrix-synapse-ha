@@ -120,7 +120,8 @@ const FileAdopted = "adopted-parameters.yaml"
 // (max_connections, max_worker_processes, max_wal_senders,
 // max_prepared_transactions, max_locks_per_transaction), so the value that
 // runs today is the safe one. wal_keep_size is not carried: manual mode keeps
-// WAL with a slot, and Patroni's default of 128MB is more than Postgres's 0.
+// WAL with a slot and runs with Postgres's 0, and automatic mode renders its
+// own default, DefaultWALKeepSize (1GB), which a rewound node needs.
 var CarriedParameters = []string{
 	"max_connections", "max_worker_processes", "max_wal_senders", "max_replication_slots",
 	"max_prepared_transactions", "max_locks_per_transaction", "track_commit_timestamp", "wal_level",

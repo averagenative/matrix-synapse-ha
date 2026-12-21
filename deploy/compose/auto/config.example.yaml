@@ -102,10 +102,14 @@ auto:
     # wal_level and the like), into the local parameters. Both data nodes must
     # list the same values. When a manual-mode cluster moves to Patroni,
     # `synha auto bootstrap adopt` carries over the values the leader runs with;
-    # an entry here wins over those.
+    # an entry here wins over those. wal_keep_size defaults to 1GB, the WAL a
+    # node rewound after a failover may need (docs/configuration.md); Patroni
+    # takes it from etcd only, so a change after the cluster exists needs
+    # `patronictl edit-config` (docs/auto-runbooks.md, Rolling upgrade).
     # parameters:
     #   max_connections: "200"
     #   shared_buffers: "1GB"
+    #   wal_keep_size: "1GB"
   # How long one confirmation of the leader record in etcd lets Synapse run.
   # A leader that cannot confirm it again (etcd unreadable from its agent)
   # stops Synapse before the lease ends; a node that takes over from a leader

@@ -262,6 +262,49 @@ type DynamicConfig struct {
 	Paused                      bool
 	// Missing names the fields above that the document did not have.
 	Missing []string
+	// Parameters is postgresql.parameters, each value as its text: a JSON string as it is,
+	// a number or a boolean as written. Nil when the document has none.
+	Parameters map[string]string
+	// ParametersErr says why postgresql.parameters could not be read; the other fields are
+	// read all the same.
+	ParametersErr error
+}
+
+// parameters reads postgresql.parameters from a /config document.
+func parameters(raw map[string]json.RawMessage) (map[string]string, error) {
+	pg, ok := raw["postgresql"]
+	if !ok || string(pg) == "null" {
+		return nil, nil
+	}
+	var section map[string]json.RawMessage
+	if err := json.Unmarshal(pg, &section); err != nil {
+		return nil, fmt.Errorf("postgresql is not an object: %w", err)
+	}
+	ps, ok := section["parameters"]
+	if !ok || string(ps) == "null" {
+		return nil, nil
+	}
+	var vals map[string]json.RawMessage
+	if err := json.Unmarshal(ps, &vals); err != nil {
+		return nil, fmt.Errorf("postgresql.parameters is not an object: %w", err)
+	}
+	out := make(map[string]string, len(vals))
+	for k, v := range vals {
+		v = bytes.TrimSpace(v)
+		switch {
+		case string(v) == "null":
+			continue
+		case len(v) > 0 && v[0] == '"':
+			var s string
+			if err := json.Unmarshal(v, &s); err != nil {
+				return nil, fmt.Errorf("postgresql.parameters.%s: %w", k, err)
+			}
+			out[k] = s
+		default:
+			out[k] = string(v)
+		}
+	}
+	return out, nil
 }
 
 // Config returns Patroni's dynamic configuration as stored in the DCS (GET /config).
@@ -329,6 +372,7 @@ func (c *Client) Config(ctx context.Context) (DynamicConfig, error) {
 	out.MaximumLagOnFailover = num("maximum_lag_on_failover")
 	out.SynchronousMode = flag("synchronous_mode", true)
 	out.Paused = flag("pause", false)
+	out.Parameters, out.ParametersErr = parameters(raw)
 	return out, nil
 }
 

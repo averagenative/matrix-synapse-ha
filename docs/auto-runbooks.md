@@ -1708,7 +1708,8 @@ value. To use the new default:
    compose exec -T postgres psql -U synapse -d postgres -XAtc 'SHOW wal_keep_size'
    ```
 
-   It prints `1GB`, or the value you set.
+   It prints `1GB`, or the value you set, and the `wal_keep_size` row of
+   `../synha auto check --patroni` is `ok`.
 
 ### Steps: Postgres minor version and Patroni
 

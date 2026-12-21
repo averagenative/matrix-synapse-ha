@@ -235,7 +235,9 @@ cluster. Set `wal_keep_size` on both data nodes, to the same value, before
 `synha auto bootstrap new` or `synha auto bootstrap adopt`. In a cluster that
 runs already, `synha auto render` does not change it. To change it there, see
 the `wal_keep_size` step in [Rolling
-upgrade](auto-runbooks.md#steps-the-synha-agent).
+upgrade](auto-runbooks.md#steps-the-synha-agent). `synha auto check` warns in
+its `wal_keep_size` row while the value in etcd differs from the one the node
+renders, and prints the command.
 
 ## Command-line flags
 

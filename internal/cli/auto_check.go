@@ -48,7 +48,8 @@ func (a *app) autoCheckCommand() *cobra.Command {
 			"the database size against the quota, clock skew and version skew between the nodes; where etcd's " +
 			"leadership is and what the local agent's placement makes of it (skipped when the agent does not " +
 			"answer); whether the " +
-			"cluster exists in etcd or who is designated to create it; and on a data node Patroni, the Patroni and " +
+			"cluster exists in etcd or who is designated to create it; and on a data node Patroni, the wal_keep_size " +
+			"in Patroni's dynamic configuration against this node's (warn only), the Patroni and " +
 			"Postgres versions of both data nodes, the rewind and replication roles, md5 passwords and the " +
 			"replication slots. Prints a table and exits with status 1 when something FAILs. Patroni is only " +
 			"required with --patroni, because before the Patroni container is started it cannot answer. Nothing is changed.",
@@ -581,7 +582,8 @@ func lapseRow(cfg config.Config) checkRow {
 }
 
 // patroniChecks asks the local Patroni and, through its cluster view, the
-// other data node's for their versions.
+// other data node's for their versions, and compares the wal_keep_size in
+// Patroni's dynamic configuration with this node's (walKeepCheck).
 func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needPatroni bool) []checkRow {
 	var rows []checkRow
 	pc := &patroni.Client{BaseURL: cfg.PatroniURL(), Username: s.PatroniRESTUser, Password: s.PatroniRESTPassword}
@@ -600,6 +602,7 @@ func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needP
 	default:
 		return append(rows, checkRow{"patroni", resSkip, fmt.Sprintf("%s does not answer yet (%v); start the Patroni container, then run again with --patroni", pc.BaseURL, err)})
 	}
+	rows = append(rows, walKeepCheck(ctx, cfg, pc))
 
 	cctx, cancel := context.WithTimeout(ctx, 2*patroniCheckTimeout)
 	defer cancel()

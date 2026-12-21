@@ -509,6 +509,9 @@ same on the witness only if its `.env` already exists; it has no manual file.
 - You know the witness's address, and you have read the placement section.
 - Plan for about one minute without Synapse in step 4, and do steps 4 to 6 in
   one sitting.
+- `bootstrap adopt` does not carry `wal_keep_size` (a known limit): L gets
+  `1GB` under Patroni. If L's `postgresql.conf` sets more, put that value in
+  `auto.patroni.parameters.wal_keep_size` on both data nodes before step 4.
 - Both data nodes' Synapse containers run synha's start gate, which
   `auto init` and `auto join` require. A container created from an older
   `compose.yaml` does not: recreate it from `../compose.yaml` of this release

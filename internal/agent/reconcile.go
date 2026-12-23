@@ -173,7 +173,8 @@ func (a *Agent) reconcileLeader(ctx context.Context, st leadership.State) error 
 	if gerr != nil {
 		errs = append(errs, gerr)
 	}
-	if cond.Allowed() && gst.Running && gst.Healthy {
+	// Routable, not Healthy (D48): see autoTick.
+	if cond.Allowed() && gst.Routable {
 		a.announce(ctx, st)
 	} else {
 		a.withdraw(ctx)

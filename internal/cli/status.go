@@ -158,6 +158,9 @@ func synapseLine(s agent.SynapseStatus) string {
 		return "MISCONFIGURED: " + s.Misconfigured
 	case s.Running && s.Healthy:
 		return fmt.Sprintf("running, healthy (restarts %d)", s.Restarts)
+	case s.Running && s.Routable:
+		return fmt.Sprintf("running, last health probe failed (%d of %d before a restart), still routable%s",
+			s.FailedProbes, s.FailureLimit, prefixed(": ", s.LastError))
 	case s.Running:
 		return fmt.Sprintf("running, not healthy (%d failed checks)%s", s.ConsecutiveFailures, prefixed(": ", s.LastError))
 	}

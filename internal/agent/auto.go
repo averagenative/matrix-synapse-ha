@@ -481,7 +481,11 @@ func (a *Agent) autoTick(ctx context.Context) error {
 		return err
 	}
 	st := a.serveStatus()
-	if st.Serving && gst.Running && gst.Healthy {
+	// Routable, not Healthy (D48): one failed probe of a Synapse that has
+	// answered since its start does not withdraw the leader; the restart
+	// after HealthFailures failures does. The lease is checked on every
+	// request by the traffic backend and ends the announcement at once.
+	if st.Serving && gst.Routable {
 		a.autoAnnounce(ctx, st.Epoch)
 	} else {
 		a.autoWithdraw(ctx)

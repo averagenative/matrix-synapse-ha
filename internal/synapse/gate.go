@@ -76,6 +76,22 @@ type Status struct {
 	Misconfigured string
 	// Reason says why Synapse is not running, when it is not.
 	Reason string
+	// Routable is whether the traffic backend may keep sending requests to
+	// this Synapse: it is running and either healthy, or it has passed a
+	// health check since its last start and fewer than HealthFailures checks
+	// have failed since that pass. The announcement follows it, not Healthy
+	// (D48): one failed probe of a Synapse that answers requests must not
+	// withdraw the leader, while a Synapse that never answered, or whose
+	// restart is due, is withdrawn.
+	Routable bool
+	// Passed is whether a health check has passed since the last start.
+	Passed bool
+	// FailedSincePass counts failed health checks since the last pass, also
+	// inside StartupGrace (ConsecutiveFailures does not count there). It is
+	// zero until a check has passed since the last start.
+	FailedSincePass int
+	// FailureLimit is Options.HealthFailures, for status texts.
+	FailureLimit int
 	// ConsecutiveFailures counts failed health checks since the last pass.
 	ConsecutiveFailures int
 	// Restarts counts in-place restarts after health failures.
@@ -182,9 +198,17 @@ func (g *Gate) Status() Status {
 }
 
 func (g *Gate) publish(st Status) {
+	st = g.fill(st)
 	g.smu.Lock()
 	g.status = st
 	g.smu.Unlock()
+}
+
+// fill derives the fields that follow from the others.
+func (g *Gate) fill(st Status) Status {
+	st.FailureLimit = g.opts.HealthFailures
+	st.Routable = st.Running && (st.Healthy || (st.Passed && st.FailedSincePass < g.opts.HealthFailures))
+	return st
 }
 
 // MarkStopped records that something other than the gate stopped Synapse, so
@@ -193,7 +217,9 @@ func (g *Gate) MarkStopped(reason string) {
 	g.smu.Lock()
 	defer g.smu.Unlock()
 	g.status.Running, g.status.Healthy, g.status.ConsecutiveFailures = false, false, 0
+	g.status.Passed, g.status.FailedSincePass = false, 0
 	g.status.Reason = reason
+	g.status = g.fill(g.status)
 }
 
 // start asks the engine to start the container, under cond's start guard,
@@ -223,6 +249,11 @@ var ErrStartRefused = errors.New("start refused at the last check")
 // container is confirmed not running, or with an error if that could not be
 // achieved.
 func (g *Gate) Reconcile(ctx context.Context, cond Conditions) (Status, error) {
+	st, err := g.reconcile(ctx, cond)
+	return g.fill(st), err
+}
+
+func (g *Gate) reconcile(ctx context.Context, cond Conditions) (Status, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -303,6 +334,7 @@ func (g *Gate) Reconcile(ctx context.Context, cond Conditions) (Status, error) {
 		}
 		st.Running = true
 		st.Healthy = false
+		st.Passed, st.FailedSincePass = false, 0
 		st.ConsecutiveFailures = 0
 		st.LastStart = g.now()
 		g.lastCheck = time.Time{}
@@ -326,12 +358,16 @@ func (g *Gate) Reconcile(ctx context.Context, cond Conditions) (Status, error) {
 			g.log.Info("Synapse is healthy")
 		}
 		st.Healthy = true
+		st.Passed, st.FailedSincePass = true, 0
 		st.ConsecutiveFailures = 0
 		return st, nil
 	} else if ctx.Err() != nil {
 		return st, ctx.Err()
 	} else {
 		st.Healthy = false
+		if st.Passed {
+			st.FailedSincePass++
+		}
 		st.LastError = "health check: " + err.Error()
 	}
 
@@ -357,6 +393,7 @@ func (g *Gate) Reconcile(ctx context.Context, cond Conditions) (Status, error) {
 		return fail(fmt.Errorf("restart Synapse: %w", err))
 	}
 	st.Running = true
+	st.Passed, st.FailedSincePass = false, 0
 	st.Restarts++
 	st.ConsecutiveFailures = 0
 	st.LastStart = g.now()

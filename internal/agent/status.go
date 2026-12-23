@@ -2,11 +2,13 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/api"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
 	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
+	"github.com/averagenative/matrix-synapse-ha/internal/synapse"
 	"github.com/averagenative/matrix-synapse-ha/internal/version"
 )
 
@@ -58,9 +60,17 @@ type FenceStatus struct {
 
 // SynapseStatus is the Synapse container as the gate last saw it.
 type SynapseStatus struct {
-	Found               bool      `json:"found"`
-	Running             bool      `json:"running"`
-	Healthy             bool      `json:"healthy"`
+	Found   bool `json:"found"`
+	Running bool `json:"running"`
+	Healthy bool `json:"healthy"`
+	// Routable is true while the traffic backend may still send requests
+	// here: healthy, or a Synapse that answered since its start and has
+	// failed fewer than FailureLimit probes since (D48).
+	Routable bool `json:"routable,omitempty"`
+	// FailedProbes counts the failed probes since the last pass.
+	FailedProbes int `json:"failed_probes,omitempty"`
+	// FailureLimit is how many failures end routability and restart Synapse.
+	FailureLimit        int       `json:"failure_limit,omitempty"`
 	Misconfigured       string    `json:"misconfigured,omitempty"`
 	Reason              string    `json:"reason,omitempty"`
 	LastError           string    `json:"last_error,omitempty"`
@@ -195,6 +205,7 @@ func (a *Agent) Status(ctx context.Context) StatusReport {
 		Found: gs.Found, Running: gs.Running, Healthy: gs.Running && gs.Healthy, Misconfigured: gs.Misconfigured,
 		Reason: gs.Reason, LastError: gs.LastError, ConsecutiveFailures: gs.ConsecutiveFailures,
 		Restarts: gs.Restarts, LastStart: gs.LastStart,
+		Routable: gs.Routable, FailedProbes: gs.FailedSincePass, FailureLimit: gs.FailureLimit,
 	}
 	n.Postgres = postgresStatus(snap)
 	n.Postgres.Disk = a.diskReport()
@@ -276,7 +287,7 @@ func (a *Agent) problems(st leadership.State, synRunning, synHealthy bool, ps po
 		case !synRunning:
 			add("Synapse is not running")
 		case !synHealthy:
-			add("Synapse is not healthy")
+			add(unhealthyText(a.gate.Status(), announced))
 		}
 		if synRunning && synHealthy && !announced {
 			add("not announced to the traffic backend")
@@ -338,4 +349,27 @@ func postgresStatus(snap pgSnapshot) PostgresStatus {
 		p.Slots = append(p.Slots, SlotInfo{Name: sl.Name, Active: sl.Active, WALStatus: sl.WALStatus, RetainedBytes: sl.RetainedBytes})
 	}
 	return p
+}
+
+// unhealthyText is the problem for a running Synapse whose last health probe
+// failed. While the gate still counts it routable (D48) it says so, and says
+// that it stays announced, rather than look healthy or look withdrawn.
+func unhealthyText(gs synapse.Status, announced bool) string {
+	if !gs.Running || !gs.Routable {
+		return "Synapse is not healthy"
+	}
+	s := fmt.Sprintf("Synapse failed its last health probe (%d of %d before it is restarted)", gs.FailedSincePass, gs.FailureLimit)
+	if announced {
+		s += "; it is still announced to the traffic backend"
+	}
+	return s
+}
+
+// probeText is unhealthyText for a Synapse that is running, unhealthy and
+// still routable; empty for any other state.
+func probeText(gs synapse.Status, announced bool) string {
+	if !gs.Running || gs.Healthy || !gs.Routable {
+		return ""
+	}
+	return unhealthyText(gs, announced)
 }

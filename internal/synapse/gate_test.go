@@ -415,3 +415,108 @@ func TestMarkStopped(t *testing.T) {
 		t.Fatalf("status %+v", st)
 	}
 }
+
+// Routable (D48) is what the announcement follows: a Synapse that has passed
+// a health check since its last start stays routable through
+// HealthFailures-1 failed checks and is not at the HealthFailures-th, which
+// is also when the gate restarts it.
+func TestRoutableThroughFewerThanHealthFailuresFailures(t *testing.T) {
+	f := newFixture(t, engine.Container{})
+	f.reconcile(t, allowed) // start
+	if st := f.gate.Status(); st.Routable {
+		t.Fatalf("routable before any check passed: %+v", st)
+	}
+	f.clock.advance(2 * time.Minute)
+	if st := f.reconcile(t, allowed); !st.Healthy || !st.Routable || st.FailureLimit != 3 {
+		t.Fatalf("after a pass: %+v", st)
+	}
+	f.health.err = errors.New("timeout")
+	for i := 1; i <= 2; i++ {
+		f.clock.advance(10 * time.Second)
+		st := f.reconcile(t, allowed)
+		if st.Healthy || !st.Routable || st.FailedSincePass != i {
+			t.Fatalf("after %d failed checks: %+v", i, st)
+		}
+		if got := f.gate.Status(); got.Routable != st.Routable || got.FailedSincePass != i {
+			t.Fatalf("Status() differs from what Reconcile returned: %+v", got)
+		}
+	}
+	// A pass resets the count.
+	f.health.err = nil
+	f.clock.advance(10 * time.Second)
+	if st := f.reconcile(t, allowed); !st.Healthy || !st.Routable || st.FailedSincePass != 0 {
+		t.Fatalf("after the pass: %+v", st)
+	}
+	f.health.err = errors.New("timeout")
+	for range 2 {
+		f.clock.advance(10 * time.Second)
+		if st := f.reconcile(t, allowed); !st.Routable {
+			t.Fatalf("not routable after two failures following the reset: %+v", st)
+		}
+	}
+	// The third failure restarts Synapse, which is not routable until a
+	// check passes again.
+	f.clock.advance(10 * time.Second)
+	st := f.reconcile(t, allowed)
+	if st.Restarts != 1 || st.Routable || st.Passed || st.FailedSincePass != 0 {
+		t.Fatalf("after the third failure: %+v", st)
+	}
+}
+
+func TestNeverPassedIsNotRoutable(t *testing.T) {
+	f := newFixture(t, engine.Container{})
+	f.health.err = errors.New("not ready")
+	f.reconcile(t, allowed) // start
+	for range 3 {
+		f.clock.advance(10 * time.Second) // inside the startup grace
+		if st := f.reconcile(t, allowed); st.Routable || st.Healthy {
+			t.Fatalf("a Synapse that never answered is routable: %+v", st)
+		}
+	}
+}
+
+// Failures inside StartupGrace are not counted for the restart
+// (ConsecutiveFailures), but they end routability after a pass, so a hung
+// Synapse is not announced for the whole grace.
+func TestRoutableEndsInsideStartupGrace(t *testing.T) {
+	f := newFixture(t, engine.Container{})
+	f.reconcile(t, allowed) // start
+	f.clock.advance(10 * time.Second)
+	if st := f.reconcile(t, allowed); !st.Routable {
+		t.Fatalf("passed but not routable: %+v", st)
+	}
+	f.health.err = errors.New("hung")
+	var st Status
+	for i := 1; i <= 3; i++ {
+		f.clock.advance(10 * time.Second) // 40 s in all, inside the 1 m grace
+		st = f.reconcile(t, allowed)
+		if st.ConsecutiveFailures != 0 || st.Restarts != 0 {
+			t.Fatalf("failures counted for the restart inside the grace: %+v", st)
+		}
+		if want := i < 3; st.Routable != want {
+			t.Fatalf("after %d failures inside the grace routable = %v, want %v: %+v", i, st.Routable, want, st)
+		}
+	}
+}
+
+// A start resets what an earlier run passed, and a container that is not
+// running is never routable, whatever the last check said.
+func TestRoutableResetByStartAndStop(t *testing.T) {
+	f := newFixture(t, engine.Container{})
+	f.reconcile(t, allowed)
+	f.clock.advance(2 * time.Minute)
+	f.reconcile(t, allowed)
+	if st := f.reconcile(t, Conditions{}); st.Running || st.Routable {
+		t.Fatalf("stopped by the gate: %+v", st)
+	}
+	st := f.reconcile(t, allowed) // started again
+	if !st.Running || st.Routable || st.Passed {
+		t.Fatalf("after the new start: %+v", st)
+	}
+	f.clock.advance(2 * time.Minute)
+	f.reconcile(t, allowed)
+	f.gate.MarkStopped("stopped by the lease watcher")
+	if st := f.gate.Status(); st.Routable || st.Passed {
+		t.Fatalf("MarkStopped: %+v", st)
+	}
+}

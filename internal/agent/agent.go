@@ -287,10 +287,7 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Agent, erro
 	if err != nil {
 		return nil, err
 	}
-	backend, err := traffic.New(cfg.Traffic.Backend, traffic.Deps{Healthy: func() bool {
-		st := gate.Status()
-		return st.Running && st.Healthy
-	}})
+	backend, err := traffic.New(cfg.Traffic.Backend, traffic.Deps{Healthy: routableFunc(gate)})
 	if err != nil {
 		return nil, err
 	}
@@ -860,4 +857,11 @@ func (a *Agent) announce(ctx context.Context, st leadership.State) {
 	if !was {
 		a.log.Info("announced as leader", "epoch", st.Epoch)
 	}
+}
+
+// routableFunc is what the traffic backend asks on every request whether the
+// local Synapse may receive traffic: the gate's Routable, not its Healthy
+// (D48). Tests build their backends with it too.
+func routableFunc(g *synapse.Gate) func() bool {
+	return func() bool { return g.Status().Routable }
 }

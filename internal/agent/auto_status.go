@@ -198,7 +198,10 @@ type autoFacts struct {
 	epochWhy   string
 	synRunning bool
 	synHealthy bool
-	announced  bool
+	// synProbe is the problem text of a Synapse that failed its last probe
+	// and is still routable (unhealthyText); empty otherwise.
+	synProbe  string
+	announced bool
 	// quorum is known when the endpoints were asked.
 	quorumKnown bool
 	quorum      etcdgw.Quorum
@@ -265,6 +268,8 @@ func autoProblems(f autoFacts) []string {
 				f.waitLeft.Round(time.Second))
 		case leader && !f.synRunning:
 			add("this node holds the leader lock but Synapse is not running")
+		case leader && !f.synHealthy && f.synProbe != "":
+			add("this node holds the leader lock; %s", f.synProbe)
 		case leader && !f.synHealthy:
 			add("this node holds the leader lock but Synapse is not healthy")
 		case leader && !f.announced:
@@ -311,7 +316,7 @@ func (a *Agent) autoCachedFacts() autoFacts {
 	tlHold, tlHeld := tlProblemOf(&am.disk, wall, patroniState(am.view))
 	return autoFacts{witness: am.witness, materialErr: am.loadErr, view: am.view,
 		confirmed: st.Standing == "active", epochWhy: st.Why, waitLeft: st.WaitLeft,
-		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, announced: announced, disk: a.diskProblem(),
+		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, synProbe: probeText(gs, announced), announced: announced, disk: a.diskProblem(),
 		lapseHeld: am.lapse != nil && am.lapse.hold, lapse: lapseText(am.lapse), diskHold: diskHoldText(am.diskHold),
 		diskGaveUp: diskGaveUpText(am.disk.DiskGaveUp), tlHold: tlHold, tlHeld: tlHeld}
 }
@@ -449,8 +454,10 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 			Found: gs.Found, Running: gs.Running, Healthy: gs.Running && gs.Healthy, Misconfigured: gs.Misconfigured,
 			Reason: gs.Reason, LastError: gs.LastError, ConsecutiveFailures: gs.ConsecutiveFailures,
 			Restarts: gs.Restarts, LastStart: gs.LastStart,
+			Routable: gs.Routable, FailedProbes: gs.FailedSincePass, FailureLimit: gs.FailureLimit,
 		}
 		f.synRunning, f.synHealthy = gs.Running, gs.Running && gs.Healthy
+		f.synProbe = probeText(gs, announced)
 		n.Postgres = postgresStatus(snap)
 		n.Postgres.Disk = a.diskReport()
 		n.Sync = SyncStatus{Active: why == "" && syncer != nil, Inactive: why}

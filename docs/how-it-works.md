@@ -91,14 +91,22 @@ On a leader, each tick does this:
    fails, Synapse is not started, `status` warns, and the next tick tries
    again. If any of these conditions stops being true, the agent stops
    Synapse. Synapse is the last thing to start and the first to stop.
-5. It announces the node to the traffic backend once Synapse is healthy, and
-   withdraws the announcement when Synapse is not.
+5. It announces the node to the traffic backend once Synapse has passed a
+   health check, and keeps the announcement through failed checks until
+   `synapse.health_failures` of them have failed in a row since the last pass:
+   a Synapse that answered requests and misses one check is not withdrawn. It
+   withdraws at once when Synapse is not running, when the node may not serve
+   (in automatic mode the serving lease has ended: `/leader` answers `503` at
+   that moment, whatever the agent has done), and when Synapse is restarted.
+   While a check has failed and the node is still announced, `synha status`
+   says so (design D48).
 6. It keeps the standby's replication slot in place, and turns on synchronous
    replication when you configure it and the standby is streaming. When you
    configure it off, it clears any synchronous setting left in Postgres.
 7. It checks Synapse's health endpoint every `synapse.health_interval`. After
    `synapse.health_failures` failed checks in a row, it restarts Synapse in
-   place. The agent never fails over on its own.
+   place, which also ends the announcement until the new Synapse passes a
+   check. The agent never fails over on its own.
 
 On a standby, each tick keeps Synapse stopped, keeps Postgres running as a
 replica, and adopts a higher epoch that the peer reports. A standby whose

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -123,27 +124,40 @@ func spread(n, secs int) []float64 {
 // earlier scenarios do not count however many there are, each scenario's
 // measured figures (conmonLimits) pass its bound, and a loop of one exec a
 // second for a minute (for the whole scenario if it is shorter) on top of
-// the least it measured fails it.
+// the least of the product's share it measured fails it. The bound is on the
+// product's share, without the test monitor's helpers (monitorHelpers).
 func TestConmonWatchCatchesLoop(t *testing.T) {
 	// secs: about how long the scenario ran; least and most: the fewest and
 	// the most exec helpers created during it alive at once in the runs
-	// conmonLimits names (two per exec), where most is under today's
-	// conditions (clones are fast).
+	// conmonLimits names (two per exec, the monitor's included), where most
+	// is under today's conditions (clones are fast). productLeast: the
+	// least of the product's share in the run that measured least, where
+	// the runs' exec tallies say how much of it was the monitor's; 0 where
+	// they do not say, which is the hardest case (the loop alone must fail
+	// the bound). It matters only where the loop alone (2 helpers a second
+	// for min(60, secs) s) does not exceed the bound.
 	for _, p := range []struct {
-		name              string
-		secs, least, most int
+		name                            string
+		secs, least, most, productLeast int
 	}{
-		{"EtcdMemberLosesData", 109, 36, 36},
-		{"ReplicaTooFarBehind", 197, 64, 102},
-		{"WholeEtcdLost", 194, 84, 86},
-		{"LeaderDiskFullStaysUp", 139, 130, 152},
-		{"LeaderDiskFullCrashes", 45, 56, 58},
-		{"EngineStallWithPatroniFrozen", 133, 40, 40},
-		{"SlowDiskOnLeader", 272, 10, 60},
-		{"AgentDiskStallWithPatroniFrozen", 130, 0, 40},
-		{"ReplicaStuckStarting", 153, 100, 100},
-		{"PatroniFrozen", 48, 16, 18},
-		{"NoQuorum", 43, 24, 30},
+		{"EtcdMemberLosesData", 109, 36, 36, 0},
+		{"ReplicaTooFarBehind", 197, 64, 102, 0},
+		{"WholeEtcdLost", 194, 84, 86, 0},
+		// 130 with the monitor's helpers (about 30 of them): 100. The loop
+		// alone, 120, is under the bound 160.
+		{"LeaderDiskFullStaysUp", 139, 130, 152, 100},
+		{"LeaderDiskFullCrashes", 45, 56, 58, 0},
+		{"EngineStallWithPatroniFrozen", 133, 40, 40, 0},
+		{"SlowDiskOnLeader", 272, 10, 60, 0},
+		{"AgentDiskStallWithPatroniFrozen", 130, 0, 40, 0},
+		// 100 in d44-deg2, 27 of the monitor's execs (54 helpers) among
+		// them: the product's share was 46. The loop alone, 120, is not
+		// above the bound 120.
+		{"ReplicaStuckStarting", 153, 100, 100, 46},
+		{"PatroniFrozen", 48, 16, 18, 0},
+		// 24 to 30 with the monitor's in d43-auto5 to d46-auto; the loop
+		// alone through the 43 s scenario, 86, is above the bound 44.
+		{"NoQuorum", 43, 24, 30, 0},
 	} {
 		limit, ok := conmonLimits[p.name]
 		if !ok {
@@ -154,13 +168,13 @@ func TestConmonWatchCatchesLoop(t *testing.T) {
 			t.Errorf("%s: measured %d counts as %d, bound %d", p.name, p.most, w.peak, limit)
 		}
 		loop := min(60, p.secs)
-		execs := spread(p.least/2, p.secs)
+		execs := spread(p.productLeast/2, p.secs)
 		for s := range loop {
 			execs = append(execs, float64(s)+0.25)
 		}
 		if w := watchPeak(p.secs, execs); w.peak <= limit {
 			t.Errorf("%s: a loop of one exec a second for %d s on top of %d helpers counts %d, not above the bound %d",
-				p.name, loop, p.least, w.peak, limit)
+				p.name, loop, p.productLeast, w.peak, limit)
 		} else {
 			t.Logf("%s: bound %d; measured %d to %d; with the loop %d", p.name, limit, p.least, p.most, w.peak)
 		}
@@ -296,5 +310,63 @@ func TestCountingStreamerCountsStarted(t *testing.T) {
 	}
 	if n != 4 {
 		t.Errorf("%d execs counted, want the 4 started", n)
+	}
+}
+
+// TestMonitorHelpers: the subtraction of the monitor's own helpers. A
+// session that ended counts two helpers for five minutes after it began, an
+// open one counts one, the test's execs none, and the watch never takes the
+// count below zero.
+func TestMonitorHelpers(t *testing.T) {
+	t0 := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	harnessExecs.mu.Lock()
+	saved := harnessExecs.recs
+	harnessExecs.recs = nil
+	harnessExecs.mu.Unlock()
+	t.Cleanup(func() {
+		harnessExecs.mu.Lock()
+		harnessExecs.recs = saved
+		harnessExecs.mu.Unlock()
+	})
+	open, ended := &atomic.Bool{}, &atomic.Bool{}
+	open.Store(true)
+	add := func(at time.Time, who string, o *atomic.Bool) {
+		harnessExecs.mu.Lock()
+		harnessExecs.recs = append(harnessExecs.recs, execRec{at, "c", who, "psql", o})
+		harnessExecs.mu.Unlock()
+	}
+	add(t0.Add(10*time.Second), "monitor", ended)  // finished: 2
+	add(t0.Add(20*time.Second), "monitor", open)   // open: 1
+	add(t0.Add(30*time.Second), "monitor", nil)    // one-shot, finished: 2
+	add(t0.Add(40*time.Second), "test", nil)       // the test's: 0
+	add(t0.Add(-10*time.Minute), "monitor", ended) // older than the linger: 0
+	add(t0.Add(-10*time.Minute), "monitor", open)  // still open, however old: 1
+	now := t0.Add(60 * time.Second)
+	if got := monitorHelpers(now, 3600); got != 2+1+2+1 {
+		t.Errorf("monitorHelpers = %d, want 6", got)
+	}
+	// maxAge keeps only the sessions created within that many seconds.
+	if got := monitorHelpers(now, 55); got != 2+1+2 {
+		t.Errorf("monitorHelpers(maxAge 55) = %d, want 5", got)
+	}
+	// A session that ends counts two instead of one.
+	open.Store(false)
+	if got := monitorHelpers(now, 55); got != 2+2+2 {
+		t.Errorf("after the open session ended: %d, want 6", got)
+	}
+	// The product's peak is the helpers minus the monitor's, and never below
+	// zero: the monitor's count can exceed the listing's at the edge of the
+	// window (a session is noted just before the engine creates it).
+	start := time.Date(2026, 12, 19, 21, 0, 0, 0, time.UTC)
+	listing := conmonListing(10, spread(10, 10)) // 20 helpers
+	for _, c := range []struct {
+		mon, peak, peakMon, raw int
+	}{{0, 20, 0, 20}, {6, 14, 6, 20}, {20, 0, 0, 20}, {50, 0, 0, 20}} {
+		w := &conmonWatch{start: start, monitor: func(time.Time, int) int { return c.mon }}
+		w.sample(listing, start.Add(10*time.Second))
+		if w.peak != c.peak || w.peakMon != c.peakMon || w.rawPeak != c.raw {
+			t.Errorf("monitor %d: peak %d (%d monitor's), raw %d; want %d (%d), %d",
+				c.mon, w.peak, w.peakMon, w.rawPeak, c.peak, c.peakMon, c.raw)
+		}
 	}
 }

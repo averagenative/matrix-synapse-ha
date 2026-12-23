@@ -12,11 +12,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/engine"
@@ -27,7 +29,14 @@ type execRec struct {
 	container string
 	who       string // "test" or "monitor"
 	what      string // the command's first word
+	// open, for a session the monitor opened, is true until the session
+	// ends (its output ends or it is closed); nil for a one-shot exec.
+	open *atomic.Bool
 }
+
+// conmonLinger is how long Podman keeps the two conmon helpers of an exec
+// made through its API after the exec ends (the exit command's delay).
+const conmonLinger = 5 * time.Minute
 
 var harnessExecs struct {
 	mu    sync.Mutex
@@ -73,7 +82,7 @@ func noteExecAt(at time.Time, container, who string, cmd []string) {
 		what = filepath.Base(cmd[0])
 	}
 	harnessExecs.mu.Lock()
-	harnessExecs.recs = append(harnessExecs.recs, execRec{at, container, who, what})
+	harnessExecs.recs = append(harnessExecs.recs, execRec{at, container, who, what, nil})
 	harnessExecs.mu.Unlock()
 }
 
@@ -120,10 +129,75 @@ type countingStreamer struct {
 func (s countingStreamer) ExecStream(ctx context.Context, id string, opts engine.ExecOptions) (engine.StreamSession, error) {
 	at := time.Now()
 	sess, err := s.Streamer.ExecStream(ctx, id, opts)
-	if err == nil {
-		noteExecAt(at, s.container, "monitor", opts.Cmd)
+	if err != nil {
+		return sess, err
 	}
-	return sess, err
+	open := &atomic.Bool{}
+	open.Store(true)
+	what := "?"
+	if len(opts.Cmd) > 0 {
+		what = filepath.Base(opts.Cmd[0])
+	}
+	harnessExecs.mu.Lock()
+	harnessExecs.recs = append(harnessExecs.recs, execRec{at, s.container, "monitor", what, open})
+	harnessExecs.mu.Unlock()
+	return countedSession{sess, open}, nil
+}
+
+// countedSession marks its record ended when its output ends or it is
+// closed: from then on its exec has two conmon helpers instead of one.
+type countedSession struct {
+	engine.StreamSession
+	open *atomic.Bool
+}
+
+func (s countedSession) Stdout() io.Reader { return endReader{s.StreamSession.Stdout(), s.open} }
+
+func (s countedSession) Close() error {
+	s.open.Store(false)
+	return s.StreamSession.Close()
+}
+
+type endReader struct {
+	r    io.Reader
+	open *atomic.Bool
+}
+
+func (e endReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil {
+		e.open.Store(false)
+	}
+	return n, err
+}
+
+// monitorHelpers is how many of the conmon exec helpers alive at now and at
+// most maxAge whole seconds old the invariant monitor's psql sessions made:
+// two for each that ended (for conmonLinger after it), one for each still
+// open. Only the monitor's are known by session; the test's own execs go
+// through the CLI and the agents' are what the watch is for. A session is
+// noted just before the engine creates it, so at the edge of the window a
+// helper can count while its note does not, by less than a second.
+func monitorHelpers(now time.Time, maxAge int) int {
+	harnessExecs.mu.Lock()
+	defer harnessExecs.mu.Unlock()
+	n := 0
+	for _, r := range harnessExecs.recs {
+		if r.who != "monitor" {
+			continue
+		}
+		age := now.Sub(r.at)
+		if age < 0 || int(age/time.Second) > maxAge {
+			continue
+		}
+		switch {
+		case r.open != nil && r.open.Load():
+			n++
+		case age < conmonLinger:
+			n += 2
+		}
+	}
+	return n
 }
 
 type execEvent struct {

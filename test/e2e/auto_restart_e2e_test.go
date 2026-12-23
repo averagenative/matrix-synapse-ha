@@ -100,9 +100,9 @@ func (c *autoCluster) agentRestartOnLeader() {
 	if len(claims) == 0 || epochs[0] != c.epoch {
 		t.Errorf("%s did not claim epoch %d again after the restart (claims %v)", ld, c.epoch, epochs)
 	}
-	if rec := c.w.mustStatus().Auto.LeaderRecord; rec == nil || rec.Node != ld.id || rec.Epoch != c.epoch || rec.Released {
-		t.Fatalf("the leader record is %+v, want %s at epoch %d, not released", rec, ld.id, c.epoch)
-	}
+	c.waitLeaderRecord(time.Minute, fmt.Sprintf("%s at epoch %d, not released", ld.id, c.epoch), func(rec *agent.LeaderRecordStatus) bool {
+		return rec != nil && rec.Node == ld.id && rec.Epoch == c.epoch && !rec.Released
+	})
 	c.assertLeaderEndpoints()
 	c.verifyServes(ld, "AgentRestartOnLeader", nil)
 	_, failed := c.wl.window(t0, time.Now())
@@ -168,9 +168,9 @@ func (c *autoCluster) takeoverWaitAgentRestart() {
 		c.reportf("TakeoverWaitAgentRestart: the restarted agent claimed epoch %d %s and its Synapse started %v after that claim",
 			againEpochs[0], since(killed, again[0]), after.Round(100*time.Millisecond))
 	}
-	if rec := c.w.mustStatus().Auto.LeaderRecord; rec == nil || rec.Node != nw.id || rec.Epoch != c.epoch {
-		t.Fatalf("the leader record is %+v, want %s at epoch %d", rec, nw.id, c.epoch)
-	}
+	c.waitLeaderRecord(time.Minute, fmt.Sprintf("%s at epoch %d", nw.id, c.epoch), func(rec *agent.LeaderRecordStatus) bool {
+		return rec != nil && rec.Node == nw.id && rec.Epoch == c.epoch
+	})
 	c.assertLeaderEndpoints()
 	c.noKills("TakeoverWaitAgentRestart", killed, nw)
 	lost := c.verifyServes(nw, "TakeoverWaitAgentRestart", func(s wlSend) bool { return s.via == old.id && s.seq > lastSeq })

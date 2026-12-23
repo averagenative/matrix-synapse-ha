@@ -811,6 +811,52 @@ func (n *node) waitAutoStandby(timeout time.Duration, epoch uint64) agent.Status
 	})
 }
 
+// waitPatroniStreaming waits until Patroni's cluster view, as this node's agent
+// reports it, lists this node as a streaming replica with a known lag. A
+// switchover asks that view (handoverBlocker), not the replica's own
+// pg_stat_wal_receiver that waitAutoStandby reads, and the view lags: Patroni
+// writes a member's state to the store once a loop, so a replica that began
+// streaming a moment ago can still be listed "stopped" from its demotion.
+// CI run 51414724623 (docker, StreamPositionsAfterSwitchback) asked 1 s after
+// the old leader's waitAutoStandby passed, while Patroni on that node waited
+// out a 3.3 s etcd read timeout, and was refused with "it is stopped, not
+// streaming". Nothing about the announcement is read here or there.
+func (n *node) waitPatroniStreaming(timeout time.Duration) agent.StatusReport {
+	n.e.t.Helper()
+	return n.waitStatus(timeout, "Patroni lists "+n.id+" as a streaming replica", func(r agent.StatusReport) (bool, string) {
+		if r.Auto == nil {
+			return false, "no auto status"
+		}
+		for _, m := range r.Auto.Patroni.Members {
+			if m.Name == n.id {
+				return m.State == "streaming" && m.LagBytes >= 0, fmt.Sprintf("Patroni lists it %q, lag %d", m.State, m.LagBytes)
+			}
+		}
+		return false, "Patroni does not list it"
+	})
+}
+
+// waitLeaderRecord waits until the witness's status shows the leader record
+// that ok accepts, and fails with the record and the status's own reason for
+// showing none (LeaderRecordError). One status call reads the store within 5 s
+// (autoStatusTimeout); with a data node's etcd member down, a call can end with
+// no record because the read timed out, as in CI run 51414724623 (podman,
+// TakeoverWaitAgentRestart: a 9 s status call, then "the leader record is
+// <nil>" while node-a had claimed epoch 8). The record is the question, not
+// one call's luck, so the call is asked again until timeout.
+func (c *autoCluster) waitLeaderRecord(timeout time.Duration, what string, ok func(*agent.LeaderRecordStatus) bool) {
+	c.t().Helper()
+	c.w.waitStatus(timeout, "the leader record is "+what, func(r agent.StatusReport) (bool, string) {
+		if r.Auto == nil {
+			return false, "no auto status"
+		}
+		if !ok(r.Auto.LeaderRecord) {
+			return false, fmt.Sprintf("the leader record is %+v (read error %q)", r.Auto.LeaderRecord, r.Auto.LeaderRecordError)
+		}
+		return true, ""
+	})
+}
+
 // waitQuorum waits until the node's status shows healthy of 3 etcd members.
 func (n *node) waitQuorum(timeout time.Duration, healthy int) agent.StatusReport {
 	n.e.t.Helper()

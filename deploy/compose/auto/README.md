@@ -36,6 +36,14 @@ it; `SYNHA_ENGINE='sudo podman' ../synha ...` names the engine). Where
 aliases work as they are. Rootful and rootless Podman keep separate
 containers and volumes: use the same one for every command on a node.
 
+On Docker the agent container runs as root, so `config/auto/` belongs to
+root. synha gives it mode 0711: `compose`, run as your user, can read the
+etcd service's `env_file` (`config/auto/etcd.env`) but cannot list the
+directory, and every file in it that holds a key or a password is 0600. If
+`config/auto/` has exactly mode 0700, which earlier synha versions created,
+`../synha auto render` (or `auto init`, `auto join`, `witness init`) changes it
+to 0711 and says so. synha never changes any other mode you set.
+
 On Podman, every command run in a container through its API (an exec)
 leaves two `conmon` helper processes alive for five minutes after it ends.
 The agent therefore keeps its commands in the Postgres container running
@@ -118,6 +126,7 @@ container):
 
 | File | Nodes | Mode | Used by |
 | --- | --- | --- | --- |
+| `config/auto/` itself | all | 0711 | compose, to read `etcd.env` as a user who does not own the directory |
 | `ca.crt` | all | 0644 | everything |
 | `ca.key` | first data node only | 0600 | enrolling members; never leaves the node. Back it up (see the runbooks) |
 | `enrolment.yaml` | first data node only | 0600 | join tokens (as hashes) and past enrolments |
@@ -127,7 +136,10 @@ container):
 | `etcd.env` | all | 0644 | `env_file` of the etcd container, rendered from config.yaml and `etcd-state.yaml` |
 | `secrets.yaml` | data nodes | 0600 | the passwords of the data nodes |
 | `adopted-parameters.yaml` | the migrated leader only | 0644 | Postgres settings carried over by `synha auto bootstrap adopt` |
-| `patroni/patroni.yml`, `patroni/tls/*` | data nodes | 0600 | the Patroni container |
+| `patroni/patroni.yml`, `patroni/tls/*` | data nodes | 0600; `tls/*.crt` 0644 | the Patroni container |
+
+The directories `etcd/`, `patroni/` and `patroni/tls/` are 0700: only the
+engine reads them, for the bind mounts.
 
 The etcd container mounts only the directory `etcd/`, at `/etc/synha-etcd`.
 It never sees `ca.key` or `secrets.yaml`. A directory is mounted, not single

@@ -178,6 +178,7 @@ func (a *app) autoInitCommand() *cobra.Command {
 			if force && !newSecrets {
 				out.f("The passwords in %s were kept.\n", auto.FileSecrets)
 			}
+			raiseAutoDir(out, cfg)
 			out.f("%s", roleNote)
 			out.warnings(warnings)
 			if created {
@@ -382,6 +383,22 @@ func enrolFlags(cmd *cobra.Command, peer, token, pin *string) {
 	cmd.Flags().StringVar(pin, "ca-hash", "", "the CA pin from `synha auto init` (sha256:...)")
 }
 
+// raiseAutoDir gives an auto.dir that an older synha created with 0700 the
+// mode compose needs (auto.RaiseAutoDirMode, design D47) and says so. A
+// failure only warns: the command's own work is done.
+func raiseAutoDir(out *printer, cfg config.Config) bool {
+	raised, err := auto.RaiseAutoDirMode(cfg.Auto.Dir)
+	switch {
+	case err != nil:
+		out.warnings([]string{fmt.Sprintf("the mode of %s was not changed to %04o: %v; compose run by a user who does not own it "+
+			"cannot read etcd.env there (README, Docker)", cfg.Auto.Dir, auto.AutoDirMode, err)})
+	case raised:
+		out.f("Changed the mode of %s from 0700 to %04o, so that compose, run by a user who does not own it (on Docker the "+
+			"agent writes it as root), can read etcd.env; the keys and passwords in it stay 0600.\n", cfg.Auto.Dir, auto.AutoDirMode)
+	}
+	return raised
+}
+
 // enroll runs the enrolment shared by `auto join` and `witness init`.
 func (a *app) enroll(cmd *cobra.Command, cfg config.Config, peer, token, pin string) error {
 	tok, err := readToken(token)
@@ -411,6 +428,7 @@ func (a *app) enroll(cmd *cobra.Command, cfg config.Config, peer, token, pin str
 		out.f("%s", note)
 	}
 	out.f("Enrolled %s as the %s of the cluster, with material from %s, in %s.\n", res.NodeID, res.Role, res.Issuer, cfg.Auto.Dir)
+	raiseAutoDir(out, cfg)
 	for _, n := range res.Notes {
 		out.f("%s\n", n)
 	}

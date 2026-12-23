@@ -589,6 +589,14 @@ A node that Patroni rewinds after a failover replays WAL from the last checkpoin
 
 **Manual mode** keeps Postgres's 0 and its slot, unchanged. Its `synha rejoin` also rewinds with pg_rewind and needs the same WAL, so the same window exists there in principle; it is not covered by this decision.
 
+### D47. auto.dir is 0711 so that compose can read etcd.env
+
+The etcd service reads `etcd.env` as its `env_file`, and compose reads an `env_file` itself, on the host, as the user who runs compose; only the bind mounts (`etcd/`, `patroni/`, the configuration directory) are opened by the engine. On rootful Docker the agent container runs as root and `synha auto init`, `auto join` and `witness init` run in it through an exec, so `config/auto/` is root's; with 0700 a user who runs `docker compose` through the docker group gets "permission denied" for `etcd.env` and cannot create the etcd container. Under rootless Podman the container's root is the user, who owns the directory, so 0700 worked there. auto.dir is therefore created with 0711, whatever the umask: others may enter it and open a file they know the name of, but not list it. The directories under it stay 0700 because only the engine reads them, and so does the directory of the cluster token and replication password files (the configuration directory, which compose mounts and never reads). Every file with a key or a password is 0600, so 0711 exposes only the 0644 files: certificates, `etcd.env`, `etcd-state.yaml` and `adopted-parameters.yaml`.
+
+**The initial-cluster token may be world-readable.** `ETCD_INITIAL_CLUSTER_TOKEN` in `etcd.env` (and `etcd-state.yaml`, 0644 from the start) is an identity value, not a credential: etcd uses it only at bootstrap to keep members of different clusters from joining each other, and it grants nothing, because etcd requires a certificate from this cluster's CA on every client and peer connection (`ETCD_CLIENT_CERT_AUTH`, `ETCD_PEER_CLIENT_CERT_AUTH`). Do not move it to a 0600 file: compose could no longer read `etcd.env`.
+
+**Existing nodes.** An auto.dir that an earlier version created has mode 0700. `synha auto init`, `auto join`, `witness init` and `auto render` change exactly 0700 to 0711 and print a line that says so; the README tells an operator on Docker to run `auto render`. Any other mode was set by the operator and stays, and the agent never changes a mode: a mode change is something the operator asks for by running a command.
+
 ## Risks / Trade-offs
 
 - **Witness shares a failure domain with a data node** → One outage removes quorum from the surviving node and service stops. Mitigation: placement rule in docs and in `witness init`, which warns when the witness and a data node have addresses in the same network.

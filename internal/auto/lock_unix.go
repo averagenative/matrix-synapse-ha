@@ -11,7 +11,7 @@ import (
 // enrolment lock file in dir. The agent and the CLI run in the same
 // container, so they see the same lock.
 func withEnrolmentLock(dir string, fn func() error) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := MkdirAuto(dir); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(Path(dir, fileEnrolmentLock), os.O_CREATE|os.O_RDWR, 0o600)

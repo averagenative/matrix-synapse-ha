@@ -25,13 +25,15 @@
 //	  tls/ca.crt tls/node.crt tls/node.key
 //	                  copies for Patroni's etcd client (data nodes)
 //
-// Files that hold keys or passwords are written with mode 0600.
+// Files that hold keys or passwords are written with mode 0600. auto.dir
+// itself is AutoDirMode (0711); etcd/, patroni/ and patroni/tls/ are 0700.
 package auto
 
 import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -66,6 +68,71 @@ const (
 // Path joins a file name onto auto.dir.
 func Path(dir string, elem ...string) string {
 	return filepath.Join(append([]string{dir}, elem...)...)
+}
+
+// AutoDirMode is auto.dir's mode (design D47): its owner reads and writes
+// it, everyone else may only enter it, not list it. compose reads etcd.env,
+// the etcd service's env_file, on the host as the user who runs compose. On
+// Docker the agent writes auto.dir as root, so with 0700 a user in the docker
+// group could not; under rootless Podman the user owns it anyway. Every file
+// in it that holds a key or a password is 0600, and its subdirectories, which
+// only the engine reads (bind mounts), stay 0700.
+const AutoDirMode fs.FileMode = 0o711
+
+// legacyAutoDirMode is the mode synha created auto.dir with before
+// AutoDirMode.
+const legacyAutoDirMode fs.FileMode = 0o700
+
+// specialBits are the mode bits a chmod to AutoDirMode keeps.
+const specialBits = fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky
+
+// MkdirAuto creates auto.dir, and each of its parents that does not exist,
+// with AutoDirMode whatever the umask. A directory that exists keeps its
+// mode: only RaiseAutoDirMode changes one.
+func MkdirAuto(dir string) error {
+	dir = filepath.Clean(dir)
+	if _, err := os.Stat(dir); err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if parent := filepath.Dir(dir); parent != dir {
+		if err := MkdirAuto(parent); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(dir, AutoDirMode); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return nil // made by someone else meanwhile: theirs
+		}
+		return err
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	return os.Chmod(dir, fi.Mode()&specialBits|AutoDirMode)
+}
+
+// RaiseAutoDirMode gives auto.dir AutoDirMode when it has exactly the mode
+// an older synha created it with (0700), and reports whether it did. Any
+// other mode is the operator's and stays, and a missing directory is no
+// error. Only the commands an operator runs call it (auto init, auto join,
+// witness init, auto render), and they say so in their output; the agent
+// never does.
+func RaiseAutoDirMode(dir string) (bool, error) {
+	fi, err := os.Stat(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !fi.IsDir() || fi.Mode().Perm() != legacyAutoDirMode {
+		return false, nil
+	}
+	if err := os.Chmod(dir, fi.Mode()&specialBits|AutoDirMode); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Secrets are the passwords the two data nodes share. The first node

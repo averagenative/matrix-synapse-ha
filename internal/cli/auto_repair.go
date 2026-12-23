@@ -36,6 +36,12 @@ func (a *app) autoRenderCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// An auto.dir raised to 0711 with nothing else changed is not
+			// "Nothing changed".
+			out := &printer{w: cmd.OutOrStdout()}
+			if raiseAutoDir(out, cfg) && len(changed) == 0 || out.err != nil {
+				return out.err
+			}
 			return printRendered(cmd, changed)
 		},
 	}

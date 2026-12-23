@@ -163,6 +163,7 @@ func TestE2EAutoDegraded(t *testing.T) {
 		}{"TimelineCollision", c.timelineCollision})
 	}
 	selected := scenarioSelector()
+	c.execsReported = true
 	for _, s := range scenarios {
 		if !selected(s.name) {
 			c.reportf("%s: not selected (SYNHA_E2E_SCENARIOS)", s.name)

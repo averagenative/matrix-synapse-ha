@@ -158,6 +158,10 @@ type autoCluster struct {
 	// in a cgroup's io.max when the suite began.
 	throttles  []*ioThrottle
 	ioBaseline map[string]string
+	// execsReported is set where every scenario's execs are reported
+	// (reportExecs, the degraded suite), so the conmon watch does not
+	// report them again when its bound trips.
+	execsReported bool
 }
 
 func (c *autoCluster) t() *testing.T { return c.e.t }

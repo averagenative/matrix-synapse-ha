@@ -179,15 +179,30 @@ func (c *autoCluster) postgresKilledSince(n *node, t time.Time) []time.Time {
 // same scenario measured +19 after a slow clone in BringUp and +58 after a
 // fast one (runs d43-deg4 and d43-deg6, peak 139 and 140).
 //
-// conmonLimits holds each scenario's bound. The figures are the most such
-// helpers alive at once in earlier runs, from the engine's exec events (two
-// helpers per exec into a Postgres container, which is how they grew where
-// nothing expired: EtcdMemberLosesData, 18 execs and +36 in four runs). Runs:
+// The helpers of the test's invariant monitor do not count: its psql
+// session to each data node's Postgres reopens after 1 s doubling to 5 s
+// while Postgres is down in its running container, so its share grows with
+// how long that lasts, and the watch is for what the product does. The
+// harness knows each of its sessions (countingStreamer): two helpers for one
+// that ended, one for one still open (monitorHelpers). In run 51399547773
+// (CI, Podman) that was 26 of NoQuorum's 51.
+//
+// conmonLimits holds each scenario's bound on the rest. The figures are the
+// most such helpers alive at once in earlier runs, from the engine's exec
+// events (two helpers per exec into a Postgres container, which is how they
+// grew where nothing expired: EtcdMemberLosesData, 18 execs and +36 in four
+// runs), measured with the monitor's helpers included: without them a count
+// can only be lower, so the bounds stay, and each still fails the loop
+// below. NoQuorum's bound is derived from the agents' back-offs instead
+// (its comment). Runs:
 // d43-deg, d43-deg2 to 6, d43-abc, d43-abc2, d43-b (degraded suite),
 // d43-auto, d43-auto3, d43-auto4 (automatic suite). Every bound still fails
 // a loop of one exec a second for a minute (120 helpers) on top of the least
-// the scenario measured (TestConmonWatchCatchesLoop). The old limits were on
-// the growth, which in effect allowed the new figure's excess over the
+// the scenario measured without the monitor's helpers, taken as none where
+// the runs' exec tallies do not say (TestConmonWatchCatchesLoop; where the
+// loop alone is not above the bound, ReplicaStuckStarting and
+// LeaderDiskFullStaysUp, the tallies' product share is used). The old
+// limits were on the growth, which in effect allowed the new figure's excess over the
 // growth on top (up to the helpers of the previous scenarios still alive);
 // where a bound below is above the old number, its comment says why.
 var conmonLimits = map[string]int{
@@ -230,15 +245,31 @@ var conmonLimits = map[string]int{
 	"AgentDiskStallWithPatroniFrozen": 55,
 	// 16 to 18 in three runs. Old: +40 on the growth.
 	"PatroniFrozen": 30,
-	// 25 by this watch in d43-auto5 (at +41 s of 43 s); the engine's
-	// events over the whole scenario show 14 and 15 execs into Postgres
-	// (28 and 30 helpers) in d43-auto5 and d43-auto4. The 18 to 20 the
-	// first bound (30) was set from counted only the first 36 s: the last
-	// scenario's window ended at the timeline's last line. Old: +40 on the
-	// growth (+25 in d43-auto4). The bound is above the old figure to
-	// leave room for a status wait that runs a few checks longer; a loop of
-	// one exec a second through the 43 s scenario adds 86 and still fails.
-	"NoQuorum": 45,
+	// Derived, not measured: what the agents' back-offs allow. Each data
+	// node has one window in which its Postgres container runs without a
+	// server: the leader's from its demotion, or from the watchdog's kill
+	// when Patroni does not demote in time (run 51399547773: 25 s, from the
+	// kill until Patroni had started Postgres again after quorum returned),
+	// the standby's from its boot until its Postgres accepts connections
+	// (12 s to 17 s). Take 60 s for each. In it the agent makes at most:
+	//   - psql (postgres/session.go): the session's shared back-off, 1 s
+	//     doubling to 30 s, from the first attempt: at 0, 1, 3, 7, 15 and
+	//     31 s, so 5 that fail (2 helpers each) and 1 that stays open (1):
+	//     11. The sequence write before a Synapse start goes through the
+	//     same session first, so it adds none.
+	//   - the data volume's shell (D37, postgres/disk.go): reopened at once,
+	//     then 10 s doubling: at 0, 10 and 30 s, 2 failed and 1 open: 5.
+	//   - the watchdog's one-shot probe (agent/auto_fence.go), only on the
+	//     node whose agent saw it lead (an agent that did not uses the
+	//     session alone), at most once per fenceProbeReuse (10 s): 6 execs,
+	//     12.
+	// The leader's node 28, the standby's 16: 44. The scenario's `synha
+	// status` calls ask the daemon and open no session. Measured without
+	// the monitor's: about 25 in run 51399547773 (51 with them; the leader
+	// was killed by the watchdog); 24 to 30 with them in d43-auto5 to
+	// d46-auto (Patroni demoted the leader itself). A loop of one exec a
+	// second through a 43 s scenario adds 86 and fails.
+	"NoQuorum": 44,
 }
 
 // conmonDefaultLimit is the bound of a scenario conmonLimits does not name.
@@ -290,10 +321,17 @@ func countConmon(out string, maxAge int) (newExec, all int) {
 
 // conmonWatch is one scenario's watch, fed one listing per sample.
 type conmonWatch struct {
-	start                  time.Time
+	start time.Time
+	// monitor, when set, is how many of the exec helpers at most maxAge
+	// seconds old at now the invariant monitor made (monitorHelpers): they
+	// are the test's, and the bound is on the rest.
+	monitor                func(now time.Time, maxAge int) int
 	allStart, allPeak, all int
-	peak                   int // exec helpers created since start, alive at once
-	peakAt                 time.Time
+	// peak is the most exec helpers created since start alive at once,
+	// without the monitor's (peakMon of them were the monitor's then);
+	// rawPeak is the most with them.
+	peak, peakMon, rawPeak int
+	peakAt, rawPeakAt      time.Time
 	samples                int
 }
 
@@ -303,13 +341,20 @@ type conmonWatch struct {
 func (w *conmonWatch) sample(out string, now time.Time) bool {
 	elapsed := int((now.Sub(w.start) + time.Second - 1) / time.Second)
 	n, all := countConmon(out, elapsed)
+	mon := 0
+	if w.monitor != nil {
+		mon = min(w.monitor(now, elapsed), n)
+	}
 	if w.samples == 0 {
 		w.allStart, w.allPeak = all, all
 	}
 	w.samples++
 	w.all, w.allPeak = all, max(w.allPeak, all)
-	if n > w.peak {
-		w.peak, w.peakAt = n, now
+	if n > w.rawPeak {
+		w.rawPeak, w.rawPeakAt = n, now
+	}
+	if n-mon > w.peak {
+		w.peak, w.peakMon, w.peakAt = n-mon, mon, now
 		return true
 	}
 	return false
@@ -320,7 +365,7 @@ func (c *autoCluster) watchConmonLimit(scenario string, limit int) func() {
 	if c.e.a.h.cli != "podman" {
 		return func() {}
 	}
-	w := &conmonWatch{start: time.Now()}
+	w := &conmonWatch{start: time.Now(), monitor: monitorHelpers}
 	w.sample(conmonPS(), w.start)
 	// The new helpers at the peak, by container and command: taken at a
 	// new peak, at most every 10 s unless the count grew by 10 since the
@@ -350,12 +395,15 @@ func (c *autoCluster) watchConmonLimit(scenario string, limit int) func() {
 		<-done
 		out, now := conmonPS(), time.Now()
 		w.sample(out, now)
-		at := "-"
-		if !w.peakAt.IsZero() {
-			at = "+" + w.peakAt.Sub(w.start).Round(time.Second).String()
+		rel := func(at time.Time) string {
+			if at.IsZero() {
+				return "-"
+			}
+			return "+" + at.Sub(w.start).Round(time.Second).String()
 		}
-		c.reportf("%s: conmon exec helpers created during the scenario: at most %d alive at once (%s; limit %d); all conmon processes: %d at the start, peak %d, %d at the end",
-			scenario, w.peak, at, limit, w.allStart, w.allPeak, w.all)
+		c.reportf("%s: conmon exec helpers created during the scenario: at most %d alive at once (%s); without the test "+
+			"monitor's, at most %d (%s, when %d were the monitor's; limit %d); all conmon processes: %d at the start, peak %d, %d at the end",
+			scenario, w.rawPeak, rel(w.rawPeakAt), w.peak, rel(w.peakAt), w.peakMon, limit, w.allStart, w.allPeak, w.all)
 		if atPeak != nil {
 			c.reportf("%s: those helpers near the peak (%d at %s): %s", scenario, atPeakN, atPeakT.Format("15:04:05"),
 				describeConmon(atPeak, 12))
@@ -363,8 +411,12 @@ func (c *autoCluster) watchConmonLimit(scenario string, limit int) func() {
 		if w.peak > limit {
 			n, groups := groupConmon(out, os.ReadFile, int(now.Sub(w.start).Seconds())+1)
 			c.reportf("%s: the scenario's exec helpers at the end (%d): %s", scenario, n, describeConmon(groups, 12))
-			c.t().Errorf("%s: %d conmon exec helpers created during the scenario were alive at once, more than %d; something execs into containers in a loop",
-				scenario, w.peak, limit)
+			if !c.execsReported {
+				// Who made them: the engine's exec events, split.
+				c.reportExecs(scenario, w.start, now)
+			}
+			c.t().Errorf("%s: %d conmon exec helpers created during the scenario besides the test monitor's were alive at once, "+
+				"more than %d; something execs into containers in a loop", scenario, w.peak, limit)
 		}
 	}
 }

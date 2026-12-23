@@ -42,7 +42,9 @@ package e2e
 //	SYNHA_E2E_SSHD_IMAGE   sidecar image (default: compose.yaml's default)
 //	SYNHA_E2E_LOG_DIR      if set, every container's log, the command
 //	                       transcript and the invariant timeline are written
-//	                       there at the end of the run
+//	                       there at the end of the run, and the log of a
+//	                       container the suite removes or recreates is
+//	                       written there before (<container>.kept-<n>.log)
 //	SYNHA_E2E_TOPOLOGY     link (default) or host
 //	SYNHA_E2E_HOST_ADDR    host address for the host topology
 //	SYNHA_E2E_MIXED        "docker-podman": node A on Docker, node B on
@@ -104,6 +106,27 @@ type engineHandle struct {
 	compose []string
 	socket  string
 	svc     *exec.Cmd
+	// logConf is, on Podman, a containers.conf that sets the log driver
+	// k8s-file for every container the CLI or compose creates
+	// (CONTAINERS_CONF_OVERRIDE); "" otherwise.
+	logConf string
+}
+
+// podmanLogConf writes, for Podman, a containers.conf that makes the
+// containers log to files (k8s-file) instead of journald, and returns its
+// path. Podman's default log driver here is journald, whose rate limit
+// dropped container log lines during the error floods of the degraded
+// suite (user@1000.service: "Suppressed 2099 messages"), Postgres's PANIC
+// among them. An operator's own CONTAINERS_CONF_OVERRIDE is left alone.
+func podmanLogConf(dir string) string {
+	if os.Getenv("CONTAINERS_CONF_OVERRIDE") != "" {
+		return ""
+	}
+	p := filepath.Join(dir, "containers-k8s-file.conf")
+	if err := os.WriteFile(p, []byte("[containers]\nlog_driver = \"k8s-file\"\n"), 0o644); err != nil {
+		return ""
+	}
+	return p
 }
 
 type env struct {
@@ -121,9 +144,24 @@ type env struct {
 	// etcdClientPort and etcdPeerPort are shared by every member in
 	// automatic mode, as auto.etcd requires.
 	etcdClientPort, etcdPeerPort int
+	// clusterConfig are configuration keys (as nodeConfig takes them) that
+	// an automatic-mode suite sets on every member.
+	clusterConfig map[string]any
+
+	// pollEvery is how often waitFor looks (0: every half second), and
+	// beforePoll, when set, runs before each look; the time it takes is
+	// added to the wait's timeout. The upgrade rehearsal sets both: its
+	// waits last a sync interval of 30 s, and on Podman every exec leaves
+	// helper processes behind for five minutes (test/tools/guarded-run.sh).
+	pollEvery  time.Duration
+	beforePoll func()
 
 	transcriptMu sync.Mutex
 	transcript   bytes.Buffer
+
+	// kept counts the logs keepLogs saved, per container.
+	keptMu sync.Mutex
+	kept   map[string]int
 }
 
 func newEnv(t *testing.T) *env {
@@ -248,6 +286,11 @@ func (e *env) openEngine(want, socket string) *engineHandle {
 		if path, lookErr := exec.LookPath("podman"); lookErr == nil {
 			sock := filepath.Join(e.dir, "podman.sock")
 			svc := exec.Command(path, "system", "service", "--time=0", "unix://"+sock)
+			if conf := podmanLogConf(e.dir); conf != "" {
+				// Containers created through this API service (compose
+				// providers that use the socket) log to files too.
+				svc.Env = append(os.Environ(), "CONTAINERS_CONF_OVERRIDE="+conf)
+			}
 			if startErr := svc.Start(); startErr != nil {
 				t.Fatalf("start podman service: %v", startErr)
 			}
@@ -271,6 +314,9 @@ func (e *env) openEngine(want, socket string) *engineHandle {
 	h.eng = eng
 	h.cli = eng.Info().Kind
 	h.socket = eng.Info().Socket
+	if h.cli == engine.KindPodman {
+		h.logConf = podmanLogConf(e.dir)
+	}
 	if _, err := exec.LookPath(h.cli); err != nil {
 		t.Skipf("%s CLI not found", h.cli)
 	}
@@ -374,7 +420,9 @@ type node struct {
 	envFile string
 	envVars []string
 	h       *engineHandle
-	peer    *node
+	// poweredOff is when powerCut last killed the node's containers.
+	poweredOff time.Time
+	peer       *node
 	// composeFile is the shipped compose file the node is made from,
 	// relative to the repository root.
 	composeFile string
@@ -394,6 +442,9 @@ type node struct {
 	linkIPs     map[string]string
 	addrIPs     map[string]string
 	addrNet     string
+	// engineProxy, when set, stands between the agent and its engine
+	// socket (automatic mode; the degraded suite's data nodes).
+	engineProxy *stallProxy
 }
 
 // Services of a node, by compose service name.
@@ -625,9 +676,14 @@ func nodeConfig(example []byte, set map[string]any) ([]byte, error) {
 }
 
 // processEnv is the environment for compose and the CLI: the test's own,
-// plus the node's variables (later entries win).
+// plus the node's variables (later entries win), plus on Podman the
+// containers.conf that logs to files (podmanLogConf).
 func (n *node) processEnv() []string {
-	return append(os.Environ(), n.envVars...)
+	env := append(os.Environ(), n.envVars...)
+	if n.h != nil && n.h.logConf != "" {
+		env = append(env, "CONTAINERS_CONF_OVERRIDE="+n.h.logConf)
+	}
+	return env
 }
 
 // compose runs a compose subcommand for this node's project.
@@ -640,6 +696,18 @@ func (n *node) compose(ctx context.Context, args ...string) (cmdResult, error) {
 		}
 	}
 	full = append(full, args...)
+	if len(args) > 0 && args[0] == "exec" {
+		if svc, cmd := execTarget(args[1:]); svc != "" {
+			noteExec(n.container(svc), "test", cmd)
+		}
+	}
+	if len(args) > 0 && args[0] == "up" && slices.Contains(args, "--force-recreate") {
+		var names []string
+		for _, svc := range recreatedServices(args[1:], n.services) {
+			names = append(names, n.container(svc))
+		}
+		n.keepLogs(ctx, "compose up --force-recreate", names...)
+	}
 	env := n.processEnv()
 	if len(n.envVars) == 0 {
 		// Teardown of a project from an earlier run: compose needs the
@@ -664,7 +732,84 @@ func (n *node) composeMust(args ...string) cmdResult {
 
 // cli runs the engine CLI.
 func (n *node) cli(ctx context.Context, args ...string) (cmdResult, error) {
-	return run(ctx, os.Environ(), n.h.cli, args...)
+	env := os.Environ()
+	if n.h.logConf != "" {
+		env = append(env, "CONTAINERS_CONF_OVERRIDE="+n.h.logConf)
+	}
+	if len(args) > 0 && args[0] == "exec" {
+		if ct, cmd := execTarget(args[1:]); ct != "" {
+			noteExec(ct, "test", cmd)
+		}
+	}
+	if len(args) > 0 && args[0] == "rm" {
+		n.keepLogs(ctx, "rm", n.ownContainers(args[1:])...)
+	}
+	return run(ctx, env, n.h.cli, args...)
+}
+
+// recreatedServices are the services `compose up` args (after "up") name,
+// or all of them when the args name none.
+func recreatedServices(args, all []string) []string {
+	var out []string
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			out = append(out, a)
+		}
+	}
+	if len(out) == 0 {
+		return all
+	}
+	return out
+}
+
+// ownContainers are the args (of `engine rm`) that name one of the node's
+// service containers; IDs and other containers are left out.
+func (n *node) ownContainers(args []string) []string {
+	var out []string
+	for _, a := range args {
+		for _, svc := range n.services {
+			if a == n.container(svc) {
+				out = append(out, a)
+			}
+		}
+	}
+	return out
+}
+
+// keepLogs writes the log of each named container that exists to the log
+// directory before a command removes or recreates it: the engine keeps a
+// container's log only as long as the container, and captureLogs at the end
+// sees only the last one (a Postgres container recreated mid-suite takes
+// its walreceiver's account of the earlier scenarios with it). The copies
+// are <container>.kept-<n>.log, numbered per container in the order they
+// were kept. Nothing happens without a log directory.
+func (n *node) keepLogs(ctx context.Context, why string, names ...string) {
+	if n.e.logDir == "" || len(names) == 0 {
+		return
+	}
+	if err := os.MkdirAll(n.e.logDir, 0o755); err != nil {
+		n.e.logf("%s: keep logs: %v", n, err)
+		return
+	}
+	for _, name := range names {
+		r, err := n.cli(ctx, "logs", "-t", name)
+		if err != nil || r.code != 0 {
+			continue
+		}
+		n.e.keptMu.Lock()
+		if n.e.kept == nil {
+			n.e.kept = map[string]int{}
+		}
+		n.e.kept[name]++
+		file := fmt.Sprintf("%s.kept-%d.log", name, n.e.kept[name])
+		n.e.keptMu.Unlock()
+		text := r.stdout + r.stderr
+		if err := os.WriteFile(filepath.Join(n.e.logDir, file), []byte(text), 0o644); err != nil {
+			n.e.logf("%s: keep the log of %s: %v", n, name, err)
+			continue
+		}
+		n.e.logf("%s: kept the log of %s (%d lines) as %s before %s", n, name, strings.Count(text, "\n"), file, why)
+	}
 }
 
 // setRestart changes a container's restart policy in place. It reports
@@ -715,7 +860,11 @@ func (n *node) synhaLog(log bool, args ...string) cmdResult {
 	ctx, cancel := ctxFor(10 * time.Minute)
 	defer cancel()
 	env := append(os.Environ(), "SYNHA_CONTAINER="+n.container(svcAgent), "SYNHA_ENGINE="+n.h.cli)
+	// The wrapper execs into the agent container.
+	noteExec(n.container(svcAgent), "test", append([]string{"synha"}, args...))
+	began := time.Now()
 	r, err := run(ctx, env, filepath.Join(n.e.root, "deploy/compose/synha"), args...)
+	noteSynha(n.container(svcAgent), began, time.Now())
 	if err != nil {
 		n.e.t.Fatalf("%s: synha %s: %v\n%s", n, strings.Join(args, " "), err, r)
 	}
@@ -792,6 +941,7 @@ func (n *node) exec(ctx context.Context, svc string, cmd ...string) (engine.Resu
 	if !ct.Running {
 		return engine.Result{}, fmt.Errorf("%s is not running", ct.Name)
 	}
+	noteExec(ct.Name, "test", cmd)
 	return n.h.eng.Exec(ctx, ct.ID, engine.ExecOptions{Cmd: cmd})
 }
 
@@ -940,8 +1090,17 @@ func (n *node) waitAgent() {
 func (e *env) waitFor(timeout time.Duration, what string, cond func() (bool, string)) {
 	e.t.Helper()
 	deadline := time.Now().Add(timeout)
+	every := e.pollEvery
+	if every == 0 {
+		every = 500 * time.Millisecond
+	}
 	var detail string
 	for {
+		if e.beforePoll != nil {
+			t0 := time.Now()
+			e.beforePoll()
+			deadline = deadline.Add(time.Since(t0))
+		}
 		var ok bool
 		ok, detail = cond()
 		if ok {
@@ -950,7 +1109,7 @@ func (e *env) waitFor(timeout time.Duration, what string, cond func() (bool, str
 		if time.Now().After(deadline) {
 			e.t.Fatalf("timed out after %v waiting for %s; last: %s", timeout, what, detail)
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(every)
 	}
 }
 

@@ -18,6 +18,8 @@ import (
 	"github.com/averagenative/matrix-synapse-ha/internal/engine"
 	"github.com/averagenative/matrix-synapse-ha/internal/engine/enginetest"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
+	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
+	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
 )
 
 func TestAutoStatusExitRules(t *testing.T) {
@@ -80,6 +82,14 @@ func TestAutoStatusExitRules(t *testing.T) {
 				c.b.fake.SetRunning("synapse", true)
 			},
 			healthy: [3]bool{true, false, true}, problem: "Synapse is running on a node that does not hold the leader lock"},
+		{name: "replica does not stream and is too far behind",
+			change: func(t *testing.T, c world3) {
+				// The WAL it needs was removed: Patroni runs it in recovery,
+				// not streaming, ever further behind.
+				c.aw.pat("b").set(func(p *fakePatroni) { p.state, p.lag = "running", 400<<20 })
+			},
+			healthy: [3]bool{true, false, true}, problem: "replica of a but does not stream from it (Patroni state running, 419430400 bytes behind)",
+			warning: "b is 419430400 bytes behind (state running), more than auto.patroni.maximum_lag_on_failover"},
 		{name: "promotion withheld",
 			change: func(t *testing.T, c world3) {
 				c.aw.makeReplica("a")
@@ -124,6 +134,128 @@ func TestAutoStatusExitRules(t *testing.T) {
 type errorString string
 
 func (e errorString) Error() string { return string(e) }
+
+// TestReplicaStartingTooLong: a replica whose Postgres Patroni reports
+// starting for replicaStartStuck is reported, with the `synha rejoin` hint;
+// not before, not once it streams, and the time counts again from the next
+// run of starting answers.
+func TestReplicaStartingTooLong(t *testing.T) {
+	const stuck = "Patroni has reported its Postgres starting for"
+	aw := newAutoWorld(t)
+	a := aw.addData("a", autoOpts{leader: true})
+	b := aw.addData("b", autoOpts{})
+	serving(t, aw, a)
+	mustAutoTick(t, b)
+	// step advances the world clock and runs both nodes' loops k times.
+	step := func(k int, d time.Duration) {
+		t.Helper()
+		for i := 0; i < k; i++ {
+			aw.clock.advance(d)
+			_ = autoTick(t, a)
+			_ = autoTick(t, b)
+		}
+	}
+	state := func(s string) { aw.pat("b").set(func(p *fakePatroni) { p.state = s }) }
+	problem := func() (string, StatusReport) {
+		t.Helper()
+		r := b.agent().Status(ctx)
+		for _, p := range r.Problems {
+			if strings.Contains(p, stuck) {
+				return p, r
+			}
+		}
+		return "", r
+	}
+
+	// The Postgres of a rewound replica that waits for removed WAL.
+	state("starting")
+	step(1, time.Second)
+	step(11, 10*time.Second) // 110 s of starting answers
+	if p, r := problem(); p != "" || hasText(r.Problems, "does not stream from it") {
+		t.Fatalf("reported after 110s of starting, before the bound %v: %v", replicaStartStuck, r.Problems)
+	}
+	step(1, 10*time.Second) // 120 s
+	p, r := problem()
+	if p == "" || r.Healthy {
+		t.Fatalf("not reported after %v of starting: healthy %v, problems %v", replicaStartStuck, r.Healthy, r.Problems)
+	}
+	for _, want := range []string{"replica of a", "starting for 2m0s", "`synha rejoin`", "a requested WAL segment has already been removed",
+		"runbook \"A replica cannot catch up\""} {
+		if !strings.Contains(p, want) {
+			t.Errorf("the problem does not say %q: %s", want, p)
+		}
+	}
+
+	// Status's own answer must still say starting: Postgres came up and
+	// streams before the loop's next answer.
+	state("streaming")
+	if p, r := problem(); p != "" {
+		t.Fatalf("reported although Patroni now reports Postgres running: %v", r.Problems)
+	}
+	// It streams: cleared.
+	step(1, time.Second)
+	if p, r := problem(); p != "" || hasText(r.Problems, "does not stream from it") {
+		t.Fatalf("still reported after the replica streams again: %v", r.Problems)
+	}
+
+	// The next run of starting answers counts from its own first answer.
+	state("starting")
+	step(7, 10*time.Second) // 60 s
+	if p, r := problem(); p != "" {
+		t.Fatalf("reported 60s into a new run of starting answers: %v", r.Problems)
+	}
+	// An answer that does not come ends the run too.
+	step(6, 10*time.Second) // 120 s
+	aw.pat("b").set(func(p *fakePatroni) { p.err = errorString("connection refused") })
+	step(1, time.Second)
+	aw.pat("b").set(func(p *fakePatroni) { p.err = nil })
+	step(3, 10*time.Second)
+	if p, r := problem(); p != "" {
+		t.Fatalf("reported 20s after Patroni answered again: %v", r.Problems)
+	}
+	step(10, 10*time.Second)
+	if p, _ := problem(); p == "" {
+		t.Fatalf("not reported after %v of starting answers since Patroni answered again", replicaStartStuck)
+	}
+
+	// Not on a node Patroni does not run as a replica.
+	aw.pat("b").set(func(p *fakePatroni) { p.role = "uninitialized" })
+	if p, r := problem(); p != "" {
+		t.Fatalf("reported for a member whose role is not a replica's: %v", r.Problems)
+	}
+}
+
+func hasText(list []string, s string) bool {
+	return strings.Contains(strings.Join(list, "\n"), s)
+}
+
+func TestNextStartingSince(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	view := func(at time.Time, name, state string, err error) patroniView {
+		return patroniView{at: at, asked: true, err: err, status: patroni.NodeStatus{Name: name, State: state}}
+	}
+	cases := []struct {
+		name string
+		prev time.Time
+		v    patroniView
+		want time.Time
+	}{
+		{"first starting answer", time.Time{}, view(t0, "b", "starting", nil), t0},
+		{"later starting answer keeps the first", t0, view(t0.Add(time.Minute), "b", "starting", nil), t0},
+		{"running ends the run", t0, view(t0.Add(time.Minute), "b", "running", nil), time.Time{}},
+		{"no answer ends the run", t0, view(t0.Add(time.Minute), "b", "", errorString("timeout")), time.Time{}},
+		// evalPatroni keeps the status of an answer it rejects (another
+		// cluster's Patroni, say): not this node's word.
+		{"a rejected answer ends the run", t0, view(t0.Add(time.Minute), "b", "starting", errorString("belongs to cluster \"x\"")), time.Time{}},
+		{"not asked ends the run", t0, patroniView{at: t0.Add(time.Minute)}, time.Time{}},
+		{"another member's answer is not this node's", t0, view(t0.Add(time.Minute), "a", "starting", nil), time.Time{}},
+	}
+	for _, tc := range cases {
+		if got := nextStartingSince(tc.prev, tc.v, "b"); !got.Equal(tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
 
 func TestAutoStatusContents(t *testing.T) {
 	aw := newAutoWorld(t)
@@ -186,6 +318,7 @@ func newTestWitness(t *testing.T, aw *autoWorld) *Agent {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { a.autoStateClose(false) })
 	if err := a.AutoOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +335,8 @@ func witnessConfig(t *testing.T) config.Config {
 	cfg := config.Default()
 	cfg.NodeID = "w"
 	cfg.StateDir = filepath.Join(dir, "state")
+	cfg.Synapse.StartTokenDir = filepath.Join(dir, "synapse-start")
+	cfg.Synapse.LeaseDir = filepath.Join(dir, "synha-lease")
 	cfg.ClusterTokenFile = filepath.Join(dir, "cluster-token")
 	cfg.Listen.Control = filepath.Join(dir, "ctl.sock")
 	autoConfig(&cfg, config.ModeWitness)
@@ -221,6 +356,7 @@ func TestWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { w.autoStateClose(false) })
 	for i := 0; i < 3; i++ {
 		if err := w.AutoOnce(ctx); err != nil {
 			t.Fatal(err)
@@ -394,6 +530,7 @@ func TestWitnessRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { w.autoStateClose(false) })
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- w.Run(runCtx) }()
@@ -417,5 +554,40 @@ func TestWitnessRun(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not return after cancel")
+	}
+}
+
+// TestReplicaNotStreamingStaleWalreceiver: a walreceiver that says streaming
+// but has heard nothing from the leader for longer than 1.25 times
+// wal_receiver_timeout is reported, although Patroni's member state, which
+// comes from the same status flag, says streaming; a fresh one is not.
+func TestReplicaNotStreamingStaleWalreceiver(t *testing.T) {
+	v := patroniView{asked: true, status: patroni.NodeStatus{Role: "replica", State: "running"}}
+	cl := patroni.Cluster{Leader: "a", Members: []patroni.Member{
+		{Name: "a", Role: "leader", State: "running"},
+		{Name: "b", Role: "replica", State: "streaming", LagBytes: 0},
+	}}
+	snap := func(age time.Duration, timeout time.Duration) pgSnapshot {
+		st := postgres.Status{Running: true, InRecovery: true, ReceiverTimeout: timeout,
+			WalReceiver: postgres.WalReceiver{PID: 812, Status: "streaming", ReceivedTLI: 3, LastMsgAge: age}}
+		st.Streaming = age <= postgres.StreamFreshness(timeout) || timeout == 0
+		st.StreamingByFlag = timeout == 0
+		return pgSnapshot{status: st}
+	}
+	if p := replicaNotStreaming("b", v, cl, nil, snap(20*time.Second, time.Minute), 0); p != "" {
+		t.Fatalf("a fresh walreceiver is reported: %s", p)
+	}
+	p := replicaNotStreaming("b", v, cl, nil, snap(3*time.Minute, time.Minute), 0)
+	for _, want := range []string{"replica of a but does not stream from it", "has received nothing from the primary for 3m0s",
+		"at least every 30s"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("the problem does not say %q: %q", want, p)
+		}
+	}
+	if p := replicaNotStreaming("b", v, cl, nil, snap(3*time.Minute, 0), 0); p != "" {
+		t.Fatalf("reported with wal_receiver_timeout 0, where only the flag counts: %s", p)
+	}
+	if n := snap(3*time.Minute, 0).status.StreamingNote(); !strings.Contains(n, "wal_receiver_timeout is 0") {
+		t.Fatalf("the note does not say streaming rests on the flag: %q", n)
 	}
 }

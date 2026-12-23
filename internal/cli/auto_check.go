@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -43,8 +45,11 @@ func (a *app) autoCheckCommand() *cobra.Command {
 		Long: "Checks the configuration; the cluster material and that the generated files match config.yaml; the " +
 			"certificates (FAIL within 30 days of expiry, warn within 90); every member's etcd over mutual TLS, " +
 			"quorum, that the etcd member list is exactly auto.members, one cluster ID, alarms (NOSPACE, CORRUPT), " +
-			"the database size against the quota, clock skew and version skew between the nodes; whether the " +
-			"cluster exists in etcd or who is designated to create it; and on a data node Patroni, the Patroni and " +
+			"the database size against the quota, clock skew and version skew between the nodes; where etcd's " +
+			"leadership is and what the local agent's placement makes of it (skipped when the agent does not " +
+			"answer); whether the " +
+			"cluster exists in etcd or who is designated to create it; and on a data node Patroni, the wal_keep_size " +
+			"in Patroni's dynamic configuration against this node's (warn only), the Patroni and " +
 			"Postgres versions of both data nodes, the rewind and replication roles, md5 passwords and the " +
 			"replication slots. Prints a table and exits with status 1 when something FAILs. Patroni is only " +
 			"required with --patroni, because before the Patroni container is started it cannot answer. Nothing is changed.",
@@ -76,6 +81,19 @@ func (a *app) autoCheckCommand() *cobra.Command {
 
 // etcdCheckTimeout bounds the wait for each etcd member; a variable for tests.
 var etcdCheckTimeout = 5 * time.Second
+
+// etcdMemberTimeout bounds one membership change (member add or remove). etcd
+// answers it only once the change is committed and applied, which needs a
+// disk sync on a majority and can take longer than a read: on a slow disk
+// the end-to-end suite saw a removal answered after more than 5 s, which
+// etcdCheckTimeout had already given up on. etcd's own wait for a proposal
+// is 5 s plus two election timeouts (15 s with auto.etcd's 5 s); this is
+// longer, so that the answer, not a guess, decides. A variable for tests.
+var etcdMemberTimeout = 30 * time.Second
+
+// etcdLeaderCheckTimeout bounds the wait for the local agent's status, which
+// the row "etcd leadership" shows; a variable for tests.
+var etcdLeaderCheckTimeout = 5 * time.Second
 
 // patroniCheckTimeout bounds the wait for Patroni's REST API; a variable for tests.
 var patroniCheckTimeout = 5 * time.Second
@@ -119,6 +137,8 @@ func (a *app) runChecks(ctx context.Context, needPatroni bool) []checkRow {
 		return rows
 	}
 	add("configuration", resOK, "mode %s%s, node %s (%s) at %s, cluster %q", cfg.Mode, note, self.NodeID, self.Role, self.Address, cfg.Auto.Cluster)
+	// Asked now, answered alongside the etcd checks.
+	leaderRow := a.etcdLeaderRowAsync(ctx)
 
 	broken := false
 	for _, f := range auto.CheckMaterial(cfg, time.Now()) {
@@ -144,12 +164,23 @@ func (a *app) runChecks(ctx context.Context, needPatroni bool) []checkRow {
 
 	cl := etcdgw.New(cfg.EtcdEndpoints(), rt.TLS, etcdCheckTimeout)
 	rows = append(rows, etcdChecks(ctx, cfg, cl)...)
+	rows = append(rows, etcdReadRow(ctx, cfg, func(ep string, timeout time.Duration) *etcdgw.Client {
+		return etcdgw.New([]string{ep}, rt.TLS, timeout)
+	}))
+	rows = append(rows, leaderRow())
 	if self.Role != config.RoleData {
 		return rows
 	}
 
+	if cfg.Mode == config.ModeAuto {
+		rows = append(rows, lapseRow(cfg))
+	}
 	rows = append(rows, patroniChecks(ctx, cfg, rt.Secrets, needPatroni)...)
+	if cfg.Mode == config.ModeAuto {
+		rows = append(rows, timelineRow(ctx, cfg, cl, rt.Secrets))
+	}
 	rows = append(rows, postgresChecks(ctx, cfg, rt.Secrets, manual)...)
+	rows = append(rows, startGateRow(ctx, cfg, manual))
 	return rows
 }
 
@@ -202,6 +233,13 @@ func etcdChecks(ctx context.Context, cfg config.Config, cl *etcdgw.Client) []che
 	versions, clusterIDs := map[string][]string{}, map[string][]string{}
 	for _, d := range details {
 		name := "etcd " + strings.TrimPrefix(d.Endpoint, "https://")
+		// The node's own member: the operator is on the machine that can
+		// say why it does not answer.
+		own := ""
+		if eps := cfg.EtcdEndpoints(); len(eps) > 0 && d.Endpoint == eps[0] {
+			own = "; this is this node's own member: `compose logs etcd` says why. A member that lost its data " +
+				"refuses to start (\"cannot fetch cluster info from peer urls\"): see \"An etcd member lost its data\" in the runbooks"
+		}
 		switch {
 		case d.Reachable:
 			add(name, resOK, "member %s, etcd %s, leader %s, database %s (%s in use)", d.MemberID, d.Version, d.LeaderID,
@@ -211,9 +249,9 @@ func etcdChecks(ctx context.Context, cfg config.Config, cl *etcdgw.Client) []che
 				clusterIDs[d.ClusterID] = append(clusterIDs[d.ClusterID], d.Endpoint)
 			}
 		case q.HasQuorum:
-			add(name, resWarn, "not reachable: %s; the cluster works but cannot lose another member", d.Err)
+			add(name, resWarn, "not reachable: %s; the cluster works but cannot lose another member%s", d.Err, own)
 		default:
-			add(name, resFail, "not reachable: %s", d.Err)
+			add(name, resFail, "not reachable: %s%s", d.Err, own)
 		}
 	}
 
@@ -242,6 +280,7 @@ func etcdChecks(ctx context.Context, cfg config.Config, cl *etcdgw.Client) []che
 
 	switch len(clusterIDs) {
 	case 0:
+		add("etcd cluster ID", resSkip, "no member answered with a cluster ID")
 	case 1:
 		for id := range clusterIDs {
 			add("etcd cluster ID", resOK, "every member that answers reports cluster %s", id)
@@ -334,8 +373,15 @@ func etcdStorageRows(ctx context.Context, cl *etcdgw.Client, details []etcdgw.St
 		rows = append(rows, checkRow{"etcd alarms", resOK, "none"})
 	}
 	var largest int64
+	measured := 0
 	for _, d := range details {
-		largest = max(largest, d.DBSize)
+		if d.Reachable {
+			measured++
+			largest = max(largest, d.DBSize)
+		}
+	}
+	if measured == 0 {
+		return append(rows, checkRow{"etcd database size", resSkip, "no member answered, so no size was read"})
 	}
 	pct := int(largest * 100 / auto.EtcdQuotaBackendBytes)
 	detail := fmt.Sprintf("largest database %s of the %s quota (%d%%)", bytesText(largest), bytesText(auto.EtcdQuotaBackendBytes), pct)
@@ -421,11 +467,123 @@ func bootstrapRow(ctx context.Context, cfg config.Config, cl *etcdgw.Client) che
 	if err != nil {
 		return checkRow{"cluster in etcd", resSkip, err.Error()}
 	}
-	return checkRow{"cluster in etcd", resOK, describeBootstrap(st, time.Now())}
+	_, _, lock, err := cl.Get(cctx, auto.PatroniLeaderKey(cfg.Auto.Cluster))
+	if err != nil {
+		return checkRow{"cluster in etcd", resSkip, "read Patroni's leader key: " + err.Error()}
+	}
+	return assessBootstrap(st, lock, time.Now())
+}
+
+// assessBootstrap turns the bootstrap state into a check row. lock is whether
+// Patroni's leader key exists.
+func assessBootstrap(st bootstrapState, lock bool, now time.Time) checkRow {
+	desc := describeBootstrap(st, now)
+	initialized := st.initFound && auto.ValidSysID(st.initialized)
+	switch {
+	case initialized && st.desig != nil:
+		return checkRow{"cluster in etcd", resWarn, desc + " The designation is left over: it is ignored while the cluster " +
+			"exists, and the agents remove it; `synha auto bootstrap clear` removes it now"}
+	case initialized:
+		return checkRow{"cluster in etcd", resOK, desc}
+	case lock:
+		return checkRow{"cluster in etcd", resWarn, desc + " But Patroni's leader key exists: a Patroni leads a cluster that " +
+			"is not registered (was `patronictl remove` run?). Do not designate a node before you know why"}
+	case st.desig != nil && st.desigErr == nil && st.desig.Expired(now):
+		return checkRow{"cluster in etcd", resWarn, desc + " Designate again if a node waits for it"}
+	case st.desig != nil && st.desigErr != nil:
+		return checkRow{"cluster in etcd", resWarn, desc}
+	}
+	return checkRow{"cluster in etcd", resOK, desc}
+}
+
+// etcdLeaderRowAsync asks the local agent for its status in the background
+// and returns a function that makes the row "etcd leadership" from the
+// answer. That function returns at the latest etcdLeaderCheckTimeout after
+// the question, with a skip when the agent has not answered by then, so a
+// slow or hung agent adds no more than that to `auto check`, and one that
+// is not running adds nothing.
+func (a *app) etcdLeaderRowAsync(ctx context.Context) func() checkRow {
+	deadline := time.Now().Add(etcdLeaderCheckTimeout)
+	ch := make(chan checkRow, 1)
+	go func() {
+		var rep agent.StatusReport
+		err := a.call(ctx, http.MethodGet, agent.RouteStatus, etcdLeaderCheckTimeout, nil, &rep)
+		ch <- etcdLeaderRow(rep, err)
+	}()
+	return func() checkRow {
+		// An answer that is in counts, even when the other checks took
+		// longer than the timeout.
+		select {
+		case r := <-ch:
+			return r
+		default:
+		}
+		t := time.NewTimer(time.Until(deadline))
+		defer t.Stop()
+		select {
+		case r := <-ch:
+			return r
+		case <-t.C:
+			return etcdLeaderRow(agent.StatusReport{}, fmt.Errorf("no answer within %v", etcdLeaderCheckTimeout))
+		}
+	}
+}
+
+// etcdLeaderRow says where etcd's leadership is and what this node's
+// placement (D43) makes of it, as `synha status` does (etcdLeaderLine),
+// from the local agent's status or the error asking for it. It warns when
+// the placement backs off, cannot place or failed to move, and never fails:
+// it is skipped when the agent does not answer, so `auto check` exits as it
+// would without it.
+func etcdLeaderRow(rep agent.StatusReport, err error) checkRow {
+	const name = "etcd leadership"
+	switch {
+	case err != nil:
+		return checkRow{name, resSkip, fmt.Sprintf("the local agent does not answer (%v); `synha status` on the serving node shows "+
+			"where etcd's leadership is kept", err)}
+	case rep.Auto == nil || rep.Auto.EtcdLeader == nil:
+		return checkRow{name, resSkip, "the local agent's status has no etcd leadership (not in automatic mode yet); `synha status` " +
+			"on the serving node shows where it is kept"}
+	}
+	l := rep.Auto.EtcdLeader
+	line := etcdLeaderLine(l)
+	// The placement's states (agent.EtcdLeaderStatus.Placement).
+	switch l.Placement {
+	case "backing off":
+		return checkRow{name, resWarn, line + `. It ends by itself (runbook "Steps: etcd")`}
+	case "cannot place", "move failed":
+		return checkRow{name, resWarn, line}
+	}
+	return checkRow{name, resOK, line}
+}
+
+// lapseRow says whether this node's leader lock lapsed while it stood still
+// and is not resolved (D36), from the agent's state file, and warns when the
+// agent does not watch the lock at all.
+func lapseRow(cfg config.Config) checkRow {
+	const name = "lock lapse"
+	if !cfg.Auto.FencePostgres {
+		return checkRow{name, resWarn, agent.FenceOffWarning}
+	}
+	l, err := agent.LapseFromStateFile(cfg)
+	switch {
+	case err != nil:
+		return checkRow{name, resSkip, "the agent's state file is not readable here: " + err.Error()}
+	case l == nil:
+		return checkRow{name, resOK, "none: the agent watches this node's leader lock"}
+	}
+	msg := fmt.Sprintf("this node's leader lock ended at %s while the node stood still (noticed %s); the agent keeps its Postgres "+
+		"container, and with it Patroni, stopped unless another node holds the lock, and claims nothing until it is resolved",
+		l.LockEnded.UTC().Format(time.RFC3339), l.Noticed.UTC().Format(time.RFC3339))
+	if l.Stale != "" {
+		msg += "; since then " + l.Stale
+	}
+	return checkRow{name, resFail, msg + " (runbook \"A node frozen longer than the lock\")"}
 }
 
 // patroniChecks asks the local Patroni and, through its cluster view, the
-// other data node's for their versions.
+// other data node's for their versions, and compares the wal_keep_size in
+// Patroni's dynamic configuration with this node's (walKeepCheck).
 func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needPatroni bool) []checkRow {
 	var rows []checkRow
 	pc := &patroni.Client{BaseURL: cfg.PatroniURL(), Username: s.PatroniRESTUser, Password: s.PatroniRESTPassword}
@@ -436,10 +594,15 @@ func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needP
 	case err == nil:
 		rows = append(rows, checkRow{"patroni", resOK, fmt.Sprintf("%s answers: role %s, state %s", pc.BaseURL, ps.Role, ps.State)})
 	case needPatroni:
-		return append(rows, checkRow{"patroni", resFail, fmt.Sprintf("%s: %v", pc.BaseURL, err)})
+		why := fmt.Sprintf("%s: %v", pc.BaseURL, err)
+		if l, _ := agent.LapseFromStateFile(cfg); l != nil {
+			why += " (the agent keeps the Postgres container Patroni runs in stopped after a lapsed lock: see the row \"lock lapse\")"
+		}
+		return append(rows, checkRow{"patroni", resFail, why})
 	default:
 		return append(rows, checkRow{"patroni", resSkip, fmt.Sprintf("%s does not answer yet (%v); start the Patroni container, then run again with --patroni", pc.BaseURL, err)})
 	}
+	rows = append(rows, walKeepCheck(ctx, cfg, pc))
 
 	cctx, cancel := context.WithTimeout(ctx, 2*patroniCheckTimeout)
 	defer cancel()
@@ -462,13 +625,17 @@ func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needP
 		return append(rows, checkRow{"patroni versions", resSkip, "the other data node's Patroni is not reachable or not a member yet"})
 	}
 	pv, majors, minors := map[string][]string{}, map[int64][]string{}, map[string][]string{}
+	var noPostgres []string
 	for name, in := range infos {
 		pv[in.PatroniVersion] = append(pv[in.PatroniVersion], name)
 		if in.ServerVersion > 0 {
 			majors[in.ServerVersion/10000] = append(majors[in.ServerVersion/10000], name)
 			minors[in.PostgresVersion()] = append(minors[in.PostgresVersion()], name)
+		} else {
+			noPostgres = append(noPostgres, name)
 		}
 	}
+	slices.Sort(noPostgres)
 	describe := func(m map[string][]string) string {
 		var parts []string
 		for v, names := range m {
@@ -484,6 +651,10 @@ func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needP
 			"; streaming replication needs the same major version"})
 	case len(minors) > 1:
 		rows = append(rows, checkRow{"postgres versions", resWarn, "different Postgres minor versions: " + describe(minors) + "; finish the rolling upgrade"})
+	case len(noPostgres) > 0:
+		// One version seen is not "the same version": the other was not read.
+		rows = append(rows, checkRow{"postgres versions", resSkip, fmt.Sprintf("Patroni on %s reports no running Postgres, "+
+			"so its version was not compared", strings.Join(noPostgres, ", "))})
 	case len(minors) == 1:
 		rows = append(rows, checkRow{"postgres versions", resOK, describe(minors)})
 	}
@@ -495,22 +666,67 @@ func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needP
 	return rows
 }
 
+// timelineRow shows timeline numbers (D45): the number promotions reserved,
+// the leader's timeline, and whether every data node's Patroni reserves one.
+func timelineRow(ctx context.Context, cfg config.Config, cl *etcdgw.Client, s auto.Secrets) checkRow {
+	cctx, cancel := context.WithTimeout(ctx, etcdCheckTimeout+time.Second)
+	kvs, _, err := cl.GetKeysAt(cctx, agent.TimelineCheckKeys(cfg)...)
+	cancel()
+	pc := &patroni.Client{BaseURL: cfg.PatroniURL(), Username: s.PatroniRESTUser, Password: s.PatroniRESTPassword}
+	pctx, cancel := context.WithTimeout(ctx, patroniCheckTimeout)
+	cluster, clErr := pc.Cluster(pctx)
+	cancel()
+	a := agent.TimelineCheck(cfg, kvs, err, cluster, clErr)
+	res := resOK
+	switch a.Level {
+	case auto.TimelineWarn:
+		res = resWarn
+	case auto.TimelineProblem:
+		res = resFail
+	}
+	return checkRow{"timelines", res, a.Message}
+}
+
+// postgresDiskRow looks at the local Postgres data volume (D37): free space,
+// and whether the database's user can write a new block there.
+func postgresDiskRow(ctx context.Context, cfg config.Config, s auto.Secrets) checkRow {
+	const name = "postgres disk"
+	d, state, err := agent.LocalPostgresDisk(ctx, cfg, s)
+	switch {
+	case state == agent.LocalPostgresNoEngine:
+		return checkRow{name, resSkip, "no container engine reachable from here"}
+	case err != nil:
+		return checkRow{name, resWarn, "could not look at the data volume: " + err.Error()}
+	case state != agent.LocalPostgresRunning:
+		return checkRow{name, resSkip, "the local Postgres container is " + state}
+	}
+	res, why := agent.DiskRow(d)
+	switch res {
+	case "fail":
+		return checkRow{name, resFail, why + "; free space before anything else (runbook \"Disk full on the leader\")"}
+	case "warn":
+		return checkRow{name, resWarn, why}
+	}
+	return checkRow{name, resOK, why}
+}
+
 // postgresChecks inspects the local Postgres: the roles Patroni uses, md5
 // passwords and replication slots; on a node still in manual mode also what
 // adoption would carry over.
 func postgresChecks(ctx context.Context, cfg config.Config, s auto.Secrets, manual bool) []checkRow {
 	pctx, cancel := context.WithTimeout(ctx, postgresCheckTimeout)
 	defer cancel()
+	disk := postgresDiskRow(pctx, cfg, s)
 	in, state, err := agent.InspectLocalPostgres(pctx, cfg, s)
 	switch {
 	case state == agent.LocalPostgresNoEngine:
 		return []checkRow{{"postgres roles", resSkip, "no container engine reachable from here, so the local Postgres was not inspected"}}
 	case err != nil:
-		return []checkRow{{"postgres roles", resWarn, "could not inspect the local Postgres: " + err.Error()}}
+		return []checkRow{disk, {"postgres roles", resWarn, "could not inspect the local Postgres: " + err.Error()}}
 	case state != agent.LocalPostgresRunning:
 		return []checkRow{{"postgres roles", resSkip, "the local Postgres container is " + state}}
 	}
-	var rows []checkRow
+	rows := []checkRow{disk}
 	roleRow := func(name, role string, rc postgres.RoleCheck, repl bool) {
 		if p := rc.Problems(role, repl); len(p) > 0 {
 			rows = append(rows, checkRow{name, resFail, strings.Join(p, "; ") + "; fix it on the primary (the README says how)"})
@@ -621,4 +837,71 @@ func bytesText(n int64) string {
 		exp++
 	}
 	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+// etcdReadRow times a linearizable read through each member, as the agent
+// reads the leader record and Patroni's lock, on a connection already made,
+// against the agent's read budget (config.StoreReadBudget; design.md, D35).
+// The agent asks the members in turn and takes the first answer, so the
+// fastest member counts: no member within the budget fails the check, and
+// the fastest at half the budget or more warns, since the lease then rides
+// on a link that a little more latency or loss stops.
+func etcdReadRow(ctx context.Context, cfg config.Config, client func(ep string, timeout time.Duration) *etcdgw.Client) checkRow {
+	budget := cfg.StoreReadBudget()
+	eps := cfg.EtcdEndpoints()
+	took := make([]time.Duration, len(eps))
+	errs := make([]error, len(eps))
+	var wg sync.WaitGroup
+	for i, ep := range eps {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cl := client(ep, 2*budget)
+			key := auto.PatroniLeaderKey(cfg.Auto.Cluster)
+			read := func() (time.Duration, error) {
+				rctx, cancel := context.WithTimeout(ctx, 2*budget)
+				defer cancel()
+				start := time.Now()
+				_, err := cl.GetKeys(rctx, key)
+				return time.Since(start), err
+			}
+			// The first read makes the connection, as the agent's did long ago.
+			if _, err := read(); err != nil {
+				errs[i] = err
+				return
+			}
+			for range 2 {
+				d, err := read()
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				took[i] = max(took[i], d)
+			}
+		}()
+	}
+	wg.Wait()
+	var parts []string
+	best := time.Duration(-1)
+	for i, ep := range eps {
+		name := strings.TrimPrefix(ep, "https://")
+		if errs[i] != nil {
+			parts = append(parts, fmt.Sprintf("%s failed (%v)", name, errs[i]))
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s %s", name, took[i].Round(time.Millisecond)))
+		if best < 0 || took[i] < best {
+			best = took[i]
+		}
+	}
+	detail := fmt.Sprintf("%s; the agent counts a read that takes %s as failed", strings.Join(parts, ", "), budget)
+	switch {
+	case best < 0 || best >= budget:
+		return checkRow{"etcd read time", resFail, detail + ": no member answers within it, so the leader cannot renew its serving " +
+			"lease. Check the links between the sites and etcd's health"}
+	case 2*best >= budget:
+		return checkRow{"etcd read time", resWarn, detail + ": the fastest member takes half of that or more. A little more latency " +
+			"or loss on the link and Synapse stops (see \"Slow links\" in the README)"}
+	}
+	return checkRow{"etcd read time", resOK, detail}
 }

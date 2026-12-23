@@ -5,25 +5,30 @@ package agent
 //
 // Every poll asks the local Patroni once (GET /leader) and reads, in one
 // linearizable etcd transaction, synha's leader record and Patroni's leader
-// key. A node starts Synapse only when Patroni says, in that poll, that it
-// holds the lock AND is the primary AND its state is running, and the store
-// does not name another lock holder.
+// key. A node starts Synapse only when Patroni has said, within the last 3 s,
+// that it holds the lock AND is the primary AND its state is running, Postgres
+// has answered within 3 s that it accepts writes, and the node serves under a
+// record it claimed itself while a fresh read showed Patroni's lock held by
+// this node (asked again right before the start when an answer would be too
+// old).
 //
-// What stops Synapse (D20, D23):
-//   - An explicit "no": Patroni answers that this node does not hold the lock
-//     or is not a running primary, or the store shows the lock held by another
-//     node or by none, or the leader record names another node or epoch.
-//     Synapse is stopped at once.
-//   - The serving lease: every read that finds the record naming this node at
-//     its epoch extends a deadline to the read's start plus auto.serve_lease.
-//     A guard goroutine, independent of the tick, stops Synapse before the
-//     deadline when no further read confirms it. A Patroni or store error is
-//     "unknown" and rides on the lease, so a blip does not restart Synapse.
-//
-// A node that takes the record over from another node that did not release
-// it waits a lease plus two seconds before it starts Synapse: the old leader
-// can only have extended its lease with a read that began before the claim
-// was acknowledged, so its Synapse is stopped by then (D20).
+// Whether Synapse may run is decided by one pure state machine
+// (internal/serve, D32), which holds the leader record this node wrote, its
+// wait, its lease and the doubt over writes and starts. This loop only
+// translates: Patroni's answers, the store's reads, Postgres's answers and
+// what the gate finds become its events, and its actions (claim, release,
+// read, start, stop, persist) are carried out (auto_serve.go). In short:
+//   - An explicit "no" (Patroni, or the store's lock held by another node or
+//     by none, or the record replaced) gives the record up: Synapse stops at
+//     once, and the record is released when that is safe.
+//   - The serving lease: every read that shows this node's record extends a
+//     deadline to the read's start plus auto.serve_lease; the lease guard, a
+//     goroutine of its own, stops Synapse before it when nothing renews it. A
+//     Patroni or store error is "unknown" and rides on the lease.
+//   - A claim over a record that was not released waits a lease plus two
+//     seconds (D20), also over this node's own record of an earlier process.
+//   - A lost store (auto_store.go) holds Synapse and Postgres down until an
+//     operator acknowledges the restored store.
 //
 // The loop never promotes or reconfigures Postgres: Patroni does that. It
 // asks Postgres whether it accepts writes, and as the database's software
@@ -32,7 +37,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -41,10 +45,12 @@ import (
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/api"
+	"github.com/averagenative/matrix-synapse-ha/internal/auto"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
 	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
 	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
+	"github.com/averagenative/matrix-synapse-ha/internal/serve"
 	"github.com/averagenative/matrix-synapse-ha/internal/synapse"
 	"github.com/averagenative/matrix-synapse-ha/internal/version"
 )
@@ -53,15 +59,13 @@ import (
 // The manual-mode leadership state file is never written in auto mode.
 const AutoStateFileName = "auto-state.json"
 
-const autoStateSchemaVersion = 1
+const autoStateSchemaVersion = 2
 
 // autoQueryTimeout bounds one question to the local Patroni or Postgres. A
 // variable so tests of a hanging Patroni need not wait.
 var autoQueryTimeout = 2 * time.Second
 
 const (
-	// autoStoreTimeout bounds one read or write of the store.
-	autoStoreTimeout = 2 * time.Second
 	// autoTrafficTimeout bounds an announcement or a withdrawal.
 	autoTrafficTimeout = 5 * time.Second
 	// autoClusterEvery is how often a leader refreshes Patroni's view of
@@ -75,11 +79,13 @@ const (
 	// Patroni moves the lock.
 	autoHandoverBackoff = 5 * time.Minute
 	autoHandoverWait    = time.Minute
-	// etcdRequestTimeout bounds one request to one etcd endpoint.
-	etcdRequestTimeout = time.Second
 	// autoYesFresh is how old Patroni's last yes may be when the engine is
 	// asked to start Synapse (P2).
 	autoYesFresh = 3 * time.Second
+	// watchRenewAfter is how old the serving lease's last confirmation may
+	// be, at the least, before the tick's watcher reads the store itself
+	// (autoTickWatched, renewAfter).
+	watchRenewAfter = 2 * time.Second
 )
 
 // Roles in auto and witness modes, as status and the peer API report them.
@@ -106,6 +112,10 @@ func (a *Agent) runAuto(ctx context.Context) error {
 	witness := a.am.witness
 	a.log.Info("agent starting", "version", version.Version, "mode", a.cfg.Mode, "cluster", a.cfg.Auto.Cluster,
 		"epoch", a.lead.Current().Epoch)
+	if !witness && a.cfg.Auto.Etcd.PlaceLeader != config.PlaceOff {
+		// Before any goroutine that may read it (status).
+		a.am.place = a.newPlacer()
+	}
 
 	var wg sync.WaitGroup
 	errc := make(chan error, 3)
@@ -132,6 +142,8 @@ func (a *Agent) runAuto(ctx context.Context) error {
 		// whatever the tick is doing.
 		wg.Add(1)
 		go func() { defer wg.Done(); a.autoGuard(ctx) }()
+		wg.Add(1)
+		go func() { defer wg.Done(); a.diskLoop(ctx) }()
 	}
 
 	wg.Add(1)
@@ -139,6 +151,12 @@ func (a *Agent) runAuto(ctx context.Context) error {
 	if !witness {
 		wg.Add(1)
 		go func() { defer wg.Done(); a.syncLoop(ctx) }()
+		wg.Add(1)
+		go func() { defer wg.Done(); a.rescueLoop(ctx) }()
+		if p := a.am.place; p != nil {
+			wg.Add(1)
+			go func() { defer wg.Done(); p.run(ctx) }()
+		}
 	}
 
 	var err error
@@ -177,10 +195,45 @@ func (a *Agent) autoLoop(ctx context.Context) {
 }
 
 // autoTickWatched runs one tick while, on a node that serves or claims, a
-// watcher keeps asking Patroni every interval. A tick can take seconds (a
-// hanging health check, a slow store); if Patroni says no meanwhile, the
-// watcher ends the lease, which makes the guard stop Synapse at once, and
-// cancels the tick. It reports whether that happened.
+// watcher keeps asking Patroni every interval and keeps the serving lease
+// confirmed. A tick can take seconds (a hanging health check, an engine that
+// answers slowly while a container restarts in a loop, a slow store, a slow
+// state file write); if Patroni says no meanwhile, the watcher ends the
+// lease, which makes the guard stop Synapse at once, and cancels the tick. It
+// reports whether that happened.
+//
+// The lease's timing budget (design.md, D35), with the defaults
+// (auto.serve_lease L = 20 s, synapse.stop_timeout 5 s: the guard begins the
+// stop ceil(5 s) + 2 s = 7 s before the lease's end, so one confirmation lets
+// Synapse run M = 13 s; poll interval I = 1 s):
+//   - The tick reads the store every poll interval, at the same time as it
+//     asks Patroni. A read has the budget B = (M - 2I - 0.5 s) / 3 = 3.5 s
+//     (config.StoreReadBudget), so that a read that answers at the end of
+//     its budget, then one that fails after its whole budget, then one that
+//     answers at the end of its budget, each a poll interval after the last,
+//     still renew the lease before the stop: 3B + 2I + 0.5 s <= M. The lease
+//     counts from the read's start (D20), so a slow read never lengthens it.
+//   - Within a read the client overlaps its attempts (etcdgw): the next
+//     member is asked when none has answered within B/4 (875 ms), or at once
+//     when one fails, and an attempt that is still waiting is never
+//     abandoned before B. A member that refuses costs nothing, one that
+//     hangs costs B/4, and one that answers slowly is not cut short. The
+//     client asks the member that answered last first and one that failed in
+//     the last 10 s last.
+//   - The renewal does not wait for a slow tick. Once the last confirmation
+//     is renewAfter (max(2I, 2 s) = 2 s) old the watcher reads the store
+//     itself, at the same time as it asks Patroni, and a read that shows this
+//     node's record confirms the lease as the tick's own would (the machine
+//     takes reads out of order). On a slow link that is often beside the
+//     tick's own read, a second chance against a lost packet. A watcher
+//     round is at most max(Patroni's answer (autoQueryTimeout, 2 s), B),
+//     started at least every I, so the inequality above holds for its reads
+//     too (renewAfter <= B + I).
+//     What is left beyond one failed read is for an unreadable store: an
+//     etcd leader election (linearizable reads fail until it ends, up to
+//     2 x the 5 s election timeout) is ridden out with the reads' answers.
+//   - A read that shows the record replaced or the lock elsewhere is an
+//     explicit no, acted on at once like Patroni's.
 func (a *Agent) autoTickWatched(ctx context.Context, interval time.Duration) (lost bool) {
 	tctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -188,6 +241,7 @@ func (a *Agent) autoTickWatched(ctx context.Context, interval time.Duration) (lo
 	done := make(chan struct{})
 	var wg sync.WaitGroup
 	if !a.am.witness {
+		renewAfter := a.renewAfter(interval)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -200,15 +254,42 @@ func (a *Agent) autoTickWatched(ctx context.Context, interval time.Duration) (lo
 				case <-t.C:
 				}
 				a.am.mu.Lock()
-				active, pc := a.am.term.active, a.am.patroni
+				active, pc, ec := a.am.role == autoRoleLeader, a.am.patroni, a.am.etcd
 				a.am.mu.Unlock()
 				if !active || pc == nil {
 					continue
 				}
+				// The renewal's read and Patroni's question at the same
+				// time, as in the tick: neither waits for the other.
+				var renewLost atomic.Bool
+				var rw sync.WaitGroup
+				if ec != nil {
+					rw.Add(1)
+					go func() {
+						defer rw.Done()
+						renewLost.Store(a.watchRenew(ctx, tctx, ec, renewAfter))
+					}()
+				}
 				if v := a.evalPatroni(tctx, pc); v.no && tctx.Err() == nil {
 					a.log.Warn("Patroni stopped reporting this node as the lock-holding primary during a tick; stopping Synapse",
 						"reason", v.why)
-					a.leaseRevoke("Patroni: " + v.why)
+					a.serveStep(ctx, a.patroniEvent(v))
+					// The role becomes Patroni's, as the tick would set it,
+					// so that this watcher rests until a tick finds this node
+					// the lock holder again. Otherwise, while the tick is
+					// slower than the interval (an unreadable store takes the
+					// whole read budget), every tick would be interrupted
+					// here before its watchdog and its role, and the node
+					// would report itself the leader for as long (run auto2,
+					// LeaderIsolated).
+					a.setRole(v.role, v.why)
+					interrupted.Store(true)
+					cancel()
+					rw.Wait()
+					return
+				}
+				rw.Wait()
+				if renewLost.Load() {
 					interrupted.Store(true)
 					cancel()
 					return
@@ -227,6 +308,73 @@ func (a *Agent) autoTickWatched(ctx context.Context, interval time.Duration) (lo
 		a.log.Warn("auto tick", "error", err)
 	}
 	return lost && ctx.Err() == nil
+}
+
+// watchRenew is the watcher's renewal: when this node holds its record
+// active and the last confirmation is at least after old (the tick has not
+// read the store since: a slow step holds it), it reads the store, with
+// rctx, and gives the read to the machine, which renews the lease on a read
+// that shows the record and acts on one that shows it replaced or the lock
+// elsewhere. A read that fails changes nothing (the lease rides on, as it
+// does for the tick's). It reports whether the read took the record from
+// this node, so that the watcher interrupts the tick.
+func (a *Agent) watchRenew(ctx, rctx context.Context, ec EtcdClient, after time.Duration) (lost bool) {
+	if st := a.serveStatus(); st.Standing != "active" || st.ConfirmedAgo < after {
+		return false
+	}
+	sv := a.readStore(rctx, ec)
+	if !sv.ok() || rctx.Err() != nil {
+		return false
+	}
+	a.serveRead(ctx, sv)
+	// The read's own word, not just the standing: the tick may have given
+	// the record up meanwhile for a reason of its own.
+	why := sv.notHolder(a.cfg.NodeID)
+	if st := a.serveStatus(); why != "" || st.Standing == "gone" {
+		if why == "" {
+			why = st.Why
+		}
+		a.log.Warn("the store took the leader record from this node during a tick; stopping Synapse", "reason", why)
+		return true
+	}
+	a.log.Debug("renewed the serving lease while the tick is held up")
+	return false
+}
+
+// tickTrace times the steps of one tick, on the real clock, so that a slow
+// tick says in the log where its time went.
+type tickTrace struct {
+	start, last time.Time
+	slow        []string
+}
+
+const (
+	// slowTick is how long a tick may take before the log says so, and
+	// slowStep how long a step must take to be named.
+	slowTick = 3 * time.Second
+	slowStep = 300 * time.Millisecond
+)
+
+func newTickTrace() *tickTrace {
+	now := time.Now()
+	return &tickTrace{start: now, last: now}
+}
+
+// step ends the step called name.
+func (t *tickTrace) step(name string) {
+	now := time.Now()
+	if d := now.Sub(t.last); d >= slowStep {
+		t.slow = append(t.slow, name+" "+d.Round(10*time.Millisecond).String())
+	}
+	t.last = now
+}
+
+func (t *tickTrace) done(a *Agent) {
+	if d := time.Since(t.start); d >= slowTick {
+		st := a.serveStatus()
+		a.log.Warn("a tick took long; the watcher keeps the serving lease confirmed meanwhile", "took", d.Round(10*time.Millisecond),
+			"slow_steps", strings.Join(t.slow, ", "), "lease_confirmed_ago", st.ConfirmedAgo.Round(100*time.Millisecond))
+	}
 }
 
 // AutoOnce runs one tick of the auto loop (or the witness loop), waiting for
@@ -251,46 +399,149 @@ func (a *Agent) AutoOnce(ctx context.Context) error {
 
 // autoTick is one tick on a data node. The caller holds the semaphore.
 func (a *Agent) autoTick(ctx context.Context) error {
+	tr := newTickTrace()
+	defer tr.done(a)
 	a.autoReloadPeer()
+	// A lapse is noticed before the poll: this tick's answer from Patroni
+	// must not count as a yes (D36).
+	a.lapseNotice()
 	a.autoFenceRestartPending(ctx)
 	pc, ec, err := a.autoClients()
+	tr.step("setup")
 	if err != nil {
-		return a.autoNotLeader(ctx, nil, storeView{}, autoRoleUnknown, "the cluster material is not usable: "+err.Error())
+		a.setRole(autoRoleUnknown, "the cluster material is not usable: "+err.Error())
+		_, gerr := a.serveSynapse(ctx)
+		return gerr
 	}
 	v, sv := a.autoPoll(ctx, pc, ec)
+	a.lapseNoteLeader(v)
+	a.lapseResolve(ctx, pc, sv)
+	v = a.lapseFilter(v)
+	tr.step("poll")
 	if err := ctx.Err(); err != nil {
 		// The agent is stopping, which leaves every container as it is; or
 		// the watcher interrupted this tick and the next one acts.
 		return err
 	}
-	notHolder := sv.notHolder(a.cfg.NodeID)
-	if notHolder != "" {
-		// Wake the guard first: it stops Synapse while the watchdog below
-		// looks at Postgres.
-		a.leaseRevoke(notHolder)
+	// The store's read, then Patroni's answer: an explicit no from either
+	// gives the record up and wakes the lease guard before the watchdog
+	// below looks at Postgres. The store's word comes first: a hung Patroni
+	// can still answer yes after its lock has gone (D24).
+	a.serveRead(ctx, sv)
+	a.serveStep(ctx, a.patroniEvent(v))
+	tr.step("serving machine")
+	if v.leader && sv.notHolder(a.cfg.NodeID) != "" {
+		a.log.Error("Patroni answers that this node holds the leader lock, but the store says otherwise",
+			"store", sv.notHolder(a.cfg.NodeID))
 	}
 	// The watchdog acts on what this poll saw, whoever serves.
 	a.autoFence(ctx, v, sv, "poll")
-	a.autoCheckPatroniConfig(ctx, pc)
-	if why := notHolder; why != "" {
-		// The store's word overrides Patroni's: a hung Patroni can still
-		// answer yes after its lock has gone (D20, finding 2).
-		role := autoRoleStandby
-		if v.leader {
-			a.log.Error("Patroni answers that this node holds the leader lock, but the store says otherwise", "store", why)
-		}
-		// The lock has left this node: a handover from here is over.
-		a.autoHandoverDone()
-		return a.autoNotLeader(ctx, ec, sv, role, why)
+	tr.step("database watchdog")
+	// A container killed for a full data volume (D37): kept stopped until
+	// another node holds the lock; and the backstop for a stop that hangs.
+	a.diskHoldStep(ctx, sv)
+	a.diskBackstop(ctx, v)
+	tr.step("data volume hold")
+	// A timeline collision the reservation did not prevent (D45).
+	a.tlHoldTick(ctx, pc, v, sv)
+	tr.step("timeline hold")
+	// A hung walreceiver here, a replica that does not stream from here
+	// (D45).
+	a.walrcvTick(ctx, pc, v)
+	a.replicaStreamTick(ctx, pc, v)
+	tr.step("streams")
+	if why := a.storeLostWhy(); why != "" {
+		// The store is not the one this node confirmed (auto_store.go).
+		return a.autoStoreLost(ctx, why)
 	}
 	switch {
+	case sv.notHolder(a.cfg.NodeID) != "":
+		a.setRole(autoRoleStandby, sv.notHolder(a.cfg.NodeID))
 	case v.leader:
-		return a.autoLeader(ctx, pc, ec, sv)
-	case v.no:
-		a.autoHandoverDone()
-		return a.autoNotLeader(ctx, ec, sv, v.role, v.why)
+		a.setRole(autoRoleLeader, "")
+		a.autoNote(func(s *autoStateDisk) { s.Role = autoRoleLeader })
+	default:
+		a.setRole(v.role, v.why)
+		a.autoNote(func(s *autoStateDisk) { s.Role = v.role })
 	}
-	return a.autoUnknown(ctx, ec, v, sv)
+	a.autoCheckPatroniConfig(ctx, pc)
+	tr.step("Patroni configuration")
+	// Postgres is asked while this node holds a record it may serve under:
+	// a start needs its "accepts writes", a running Synapse stops on its
+	// explicit "read-only" (D23).
+	if a.serveStatus().Standing == "active" {
+		a.serveWritable(ctx)
+		tr.step("Postgres accepts writes")
+	}
+	gst, gerr := a.serveSynapse(ctx)
+	tr.step("Synapse gate")
+	if err := ctx.Err(); err != nil {
+		// Interrupted (Patroni said no mid-tick) or stopping: announce
+		// nothing on what this tick saw.
+		return err
+	}
+	st := a.serveStatus()
+	if st.Serving && gst.Running && gst.Healthy {
+		a.autoAnnounce(ctx, st.Epoch)
+	} else {
+		a.autoWithdraw(ctx)
+	}
+	tr.step("traffic")
+	a.serveWarnings(st, sv)
+	if v.leader {
+		// File sync follows from mayPush; the cluster view gates it.
+		_, _ = a.autoRefreshCluster(ctx, pc, false)
+		tr.step("Patroni cluster")
+	}
+	if st.Serving {
+		a.autoHandover(ctx, pc, gst)
+		if a.serveStatus().Serving {
+			a.autoDiskStepDown(ctx, pc)
+		}
+		tr.step("handover")
+	}
+	a.syncWarnings()
+	return gerr
+}
+
+// setRole records the role and why for status.
+func (a *Agent) setRole(role, why string) {
+	a.am.mu.Lock()
+	was := a.am.role
+	a.am.role, a.am.why = role, why
+	a.am.mu.Unlock()
+	if was == autoRoleLeader && role != autoRoleLeader {
+		a.log.Warn("this node is no longer the lock-holding primary", "reason", why)
+	} else if was != autoRoleLeader && role == autoRoleLeader {
+		a.log.Info("Patroni reports this node holds the leader lock as the running primary")
+		// A new term: Patroni's dynamic configuration is checked now.
+		a.am.mu.Lock()
+		a.am.pcfg.due = true
+		a.am.mu.Unlock()
+	}
+}
+
+// serveWarnings shows the machine's view in status.
+func (a *Agent) serveWarnings(st serve.Status, sv storeView) {
+	a.waitWarning(st.WaitLeft)
+	a.am.mu.Lock()
+	leader := a.am.role == autoRoleLeader
+	a.am.mu.Unlock()
+	switch {
+	case st.Standing == "active" && !sv.ok():
+		a.warn.set(wAutoEpoch, fmt.Sprintf("the leader record cannot be read (%v); this node keeps serving at epoch %d "+
+			"only until its serving lease ends", sv.err, st.Epoch))
+	case st.Serving || !leader:
+		a.warn.clear(wAutoEpoch)
+	default:
+		a.warn.set(wAutoEpoch, "this node holds the leader lock but does not serve: "+st.Why)
+	}
+	if st.Standing != "active" {
+		a.warn.clear(wAutoPGAccepts)
+	}
+	if !st.Serving {
+		a.warn.clear(wSync)
+	}
 }
 
 // autoPoll asks Patroni and reads the store, in parallel.
@@ -302,11 +553,17 @@ func (a *Agent) autoPoll(ctx context.Context, pc PatroniClient, ec EtcdClient) (
 	go func() { defer wg.Done(); sv = a.readStore(ctx, ec) }()
 	v = a.askPatroni(ctx, pc)
 	wg.Wait()
+	if mm := (*etcdgw.ClusterMismatchError)(nil); errors.As(sv.err, &mm) && !a.am.witness {
+		a.clusterChanged(ctx, ec, mm)
+	} else if sv.ok() {
+		a.warn.clear(wAutoStoreOther)
+	}
 	a.am.mu.Lock()
+	sv.seenBefore = a.am.disk.Seen
 	a.am.store = sv
 	a.am.mu.Unlock()
 	if sv.err == nil && sv.recFound && sv.recErr == nil {
-		a.autoNoteHighest(sv.rec.Epoch)
+		a.autoNoteSeen(sv.rec.Epoch)
 	}
 	return v, sv
 }
@@ -317,9 +574,7 @@ func (a *Agent) askPatroni(ctx context.Context, pc PatroniClient) patroniView {
 	v := a.evalPatroni(ctx, pc)
 	a.am.mu.Lock()
 	a.am.view = v
-	if v.leader {
-		a.am.lastYes = v.at
-	}
+	a.am.startingSince = nextStartingSince(a.am.startingSince, v, a.cfg.NodeID)
 	if v.err == nil && !a.am.pcfg.at.IsZero() && a.am.pcfg.err == nil && v.status.Paused != a.am.pcfg.cfg.Paused {
 		// Pause mode changed: read the dynamic configuration again now
 		// rather than in a few minutes.
@@ -361,7 +616,11 @@ func (a *Agent) holdPostgres(v patroniView) {
 		pg.Resume()
 		return
 	}
-	pg.Hold(fmt.Sprintf("Patroni reports Postgres %s", v.status.State))
+	why := fmt.Sprintf("Patroni reports Postgres %s", v.status.State)
+	if a.diskIsFull() {
+		why += "; its data volume is full, and Postgres needs room to start (D37)"
+	}
+	pg.Hold(why)
 }
 
 // evalPatroni asks Patroni once (GET /leader) and judges the answer, without
@@ -397,6 +656,12 @@ func (a *Agent) evalPatroni(ctx context.Context, pc PatroniClient) patroniView {
 	case !st.IsPrimary():
 		no(fmt.Sprintf("Patroni reports that this node holds the leader lock but its role is %s, not primary",
 			orDefault(st.Role, "unknown")))
+	case st.State == "unknown":
+		// HTTP 200 with state "unknown": Patroni holds the lock, but its REST
+		// thread could not query Postgres (D32). Not an answer about the
+		// lock: a running Synapse rides its lease, a start waits for a yes.
+		v.err = errors.New("the Patroni API holds the leader lock but could not query Postgres (state unknown)")
+		v.why = "Patroni does not answer: " + v.err.Error()
 	case st.State != "running":
 		no(fmt.Sprintf("Patroni reports that this node holds the leader lock as primary but its state is %q, not running",
 			st.State))
@@ -413,23 +678,36 @@ func (a *Agent) evalPatroni(ctx context.Context, pc PatroniClient) patroniView {
 type storeView struct {
 	// at is when the read began: a lease counts from there.
 	at  time.Time
+	clk serve.Clock
 	err error
 	// The leader record. recErr is errBadRecord for a value that is not a
-	// record.
+	// record; recVal is the value exactly as read (a claim compares it, D34).
 	rec      leaderRecord
 	recRev   int64
 	recFound bool
 	recErr   error
-	// Patroni's leader key.
+	recVal   []byte
+	// Patroni's leader key, with its mod revision (D36 deletes it by
+	// compare-and-swap).
 	lockFound  bool
 	lockHolder string
 	lockLease  int64
+	lockRev    int64
 	// lockTTL is the lock's remaining life, read after the key when this
 	// node holds it, -1 when the lease has expired; ttlErr when it could not
 	// be read.
 	ttlKnown bool
 	ttl      time.Duration
 	ttlErr   error
+	// The timeline reservation (auto.TimelineKey, D45), read in the same
+	// transaction: a revision this node has not seen that names it is its
+	// own hook's reservation (auto_tlhold.go).
+	counterFound bool
+	counterVal   []byte
+	counterRev   int64
+	// seenBefore is the highest leader-record epoch this node knew before
+	// this read (autoPoll; 0 for reads outside the loop).
+	seenBefore uint64
 }
 
 func (sv storeView) ok() bool { return !sv.at.IsZero() && sv.err == nil }
@@ -448,30 +726,71 @@ func (sv storeView) notHolder(self string) string {
 	return ""
 }
 
-// recordNames reports whether the record names self at epoch, not released.
-func (sv storeView) recordNames(self string, epoch uint64) bool {
-	return sv.ok() && sv.recFound && sv.recErr == nil && sv.rec.Node == self && sv.rec.Epoch == epoch && !sv.rec.Released
-}
-
 func (a *Agent) readStore(ctx context.Context, ec EtcdClient) storeView {
+	// Only the confirmed store's answers count (auto_store.go), unless an
+	// acknowledgement of another store is reading it.
+	a.am.mu.Lock()
+	accepting := a.am.accepting
+	a.am.mu.Unlock()
+	if !accepting {
+		ec.SetCluster(a.acceptedCluster())
+	}
 	sv := storeView{at: a.now()}
+	if !a.am.witness {
+		sv.clk = a.serveClockAt(sv.at)
+	}
 	recKey, lockKey := leaderKey(a.cfg.Auto.Cluster), patroniLeaderKey(a.cfg.Auto.Cluster)
-	rctx, cancel := context.WithTimeout(ctx, autoStoreTimeout)
+	rctx, cancel := context.WithTimeout(ctx, a.storeBudget())
 	defer cancel()
-	kvs, err := ec.GetKeys(rctx, recKey, lockKey)
+	// The time-to-live of the lock's lease, when the last read showed this
+	// node holding it, is asked at the same time as the keys: on a slow
+	// link the two round trips overlap. It counts only if the keys show the
+	// same lease. Asked after the read's start, it can only make the
+	// deadline earlier than the lease's real end, never later.
+	type ttlAnswer struct {
+		ttl int64
+		err error
+	}
+	var ttlCh chan ttlAnswer
+	lease := a.am.lockLease.Load()
+	if lease != 0 {
+		ttlCh = make(chan ttlAnswer, 1)
+		go func() {
+			ttl, err := ec.LeaseTimeToLive(rctx, lease)
+			ttlCh <- ttlAnswer{ttl, err}
+		}()
+	}
+	start := time.Now()
+	counterKey := auto.TimelineKey(a.cfg.Auto.Cluster)
+	kvs, hdr, err := ec.GetKeysAt(rctx, recKey, lockKey, counterKey)
+	a.recordRead(start, err)
 	if err != nil {
 		sv.err = err
 		return sv
 	}
 	if kv, ok := kvs[recKey]; ok {
-		sv.recFound, sv.recRev = true, kv.ModRevision
+		sv.recFound, sv.recRev, sv.recVal = true, kv.ModRevision, kv.Value
 		sv.rec, sv.recErr = parseLeaderRecord(kv.Value)
 	}
 	if kv, ok := kvs[lockKey]; ok {
-		sv.lockFound, sv.lockHolder, sv.lockLease = true, strings.TrimSpace(string(kv.Value)), kv.Lease
+		sv.lockFound, sv.lockHolder, sv.lockLease, sv.lockRev = true, strings.TrimSpace(string(kv.Value)), kv.Lease, kv.ModRevision
+	}
+	if kv, ok := kvs[counterKey]; ok {
+		sv.counterFound, sv.counterVal, sv.counterRev = true, kv.Value, kv.ModRevision
+	}
+	if a.storeIdentity(&sv, hdr); sv.err != nil {
+		return sv
 	}
 	if sv.lockFound && sv.lockHolder == a.cfg.NodeID && sv.lockLease != 0 {
-		ttl, err := ec.LeaseTimeToLive(rctx, sv.lockLease)
+		a.am.lockLease.Store(sv.lockLease)
+		var ttl int64
+		var err error
+		if ttlCh != nil && lease == sv.lockLease {
+			r := <-ttlCh
+			ttl, err = r.ttl, r.err
+		} else {
+			ttl, err = ec.LeaseTimeToLive(rctx, sv.lockLease)
+		}
 		switch {
 		case err != nil:
 			sv.ttlErr = err
@@ -480,45 +799,13 @@ func (a *Agent) readStore(ctx context.Context, ec EtcdClient) storeView {
 		default:
 			sv.ttlKnown, sv.ttl = true, time.Duration(ttl)*time.Second
 		}
+	} else {
+		a.am.lockLease.Store(0)
 	}
 	return sv
 }
 
-// --- not leader ------------------------------------------------------------------
-
-// autoNotLeader makes sure a node that is not the lock-holding primary does
-// not serve: end the lease, stop Synapse and withdraw (at the same time),
-// stop pushing files; then mark the record released. It never touches
-// Postgres.
-func (a *Agent) autoNotLeader(ctx context.Context, ec EtcdClient, sv storeView, role, why string) error {
-	am := a.am
-	am.mu.Lock()
-	was := am.term
-	am.term = autoTerm{}
-	am.role, am.why = role, why
-	am.mu.Unlock()
-	if was.active {
-		a.log.Warn("this node is no longer the lock-holding primary; stopping Synapse",
-			"reason", why, "epoch", was.epoch, "confirmed", was.confirmed)
-	}
-	a.leaseRevoke(why)
-	a.cancelSync()
-	gst, gerr := a.autoStopAndWithdraw(ctx, why)
-	a.synapseWarnings(gst, gerr)
-	a.warn.clear(wAutoEpoch)
-	a.warn.clear(wAutoHandover)
-	a.warn.clear(wAutoPGAccepts)
-	a.warn.clear(wSync)
-	a.warn.clear(wAutoWait)
-	_ = a.autoSave(func(s *autoStateDisk) { s.Role = role })
-	if gerr != nil {
-		return fmt.Errorf("stop Synapse: %w", gerr)
-	}
-	if ec != nil && !gst.Running {
-		a.autoRelease(ctx, ec, sv)
-	}
-	return nil
-}
+// --- stopping and traffic ---------------------------------------------------------
 
 // autoStopAndWithdraw stops Synapse and withdraws from the traffic backend at
 // the same time (finding 13). The stop does not end with ctx.
@@ -531,232 +818,25 @@ func (a *Agent) autoStopAndWithdraw(ctx context.Context, why string) (synapse.St
 	return gst, gerr
 }
 
-// autoRelease marks the record released when it names this node at an epoch
-// that is not released yet, Synapse is stopped, and no earlier holder's lease
-// can still run (ownWaitDone): the next claimant then needs no wait.
-func (a *Agent) autoRelease(ctx context.Context, ec EtcdClient, sv storeView) {
-	self := a.cfg.NodeID
-	if !sv.ok() || !sv.recFound || sv.recErr != nil || sv.rec.Node != self || sv.rec.Released {
-		return
-	}
-	am := a.am
-	am.mu.Lock()
-	done := am.released == sv.rec.Epoch
-	am.mu.Unlock()
-	if done {
-		return
-	}
-	if !a.ownWaitDone(sv.rec.Epoch) {
-		// A claim's wait is not over: an earlier holder's Synapse may still
-		// run, and a release would let the next claimant start at once.
-		return
-	}
-	if err := a.releaseRecord(ctx, ec, sv.rec, sv.recRev); err != nil {
-		a.log.Warn("could not mark the leader record released; the next leader waits a serving lease before it starts Synapse",
-			"epoch", sv.rec.Epoch, "error", err)
-	}
-}
-
-// releaseRecord writes rec as released, compared on its revision. The caller
-// has confirmed that Synapse is stopped.
-func (a *Agent) releaseRecord(ctx context.Context, ec EtcdClient, rec leaderRecord, rev int64) error {
-	rec.Released = true
-	val, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	key := leaderKey(a.cfg.Auto.Cluster)
-	wctx, cancel := context.WithTimeout(ctx, autoStoreTimeout)
-	ok, err := ec.PutIf(wctx, key, val, etcdgw.ModIs(key, rev))
-	cancel()
-	switch {
-	case err != nil:
-		return err
-	case !ok:
-		return errors.New("the record changed before it could be marked released")
-	}
-	a.am.mu.Lock()
-	a.am.released = rec.Epoch
-	a.am.mu.Unlock()
-	a.log.Info("marked the leader record released: Synapse is stopped here", "epoch", rec.Epoch)
-	return nil
-}
-
-// autoUnknown is a tick in which Patroni gave no answer. A serving leader
-// keeps serving on its lease, which the store read renews when the record and
-// Patroni's lock still name this node; nothing is started.
-func (a *Agent) autoUnknown(ctx context.Context, ec EtcdClient, v patroniView, sv storeView) error {
-	am := a.am
-	am.mu.Lock()
-	t := am.term
-	am.mu.Unlock()
-	if !t.active || !t.confirmed {
-		// Not serving under a confirmed epoch: as for a no, but quietly.
-		return a.autoNotLeader(ctx, ec, sv, autoRoleUnknown, v.why)
-	}
-	switch {
-	case sv.recordNames(a.cfg.NodeID, t.epoch):
-		a.leaseRenew(t.epoch, sv.at)
-	case sv.ok():
-		// The record moved on: an explicit no.
-		return a.autoNotLeader(ctx, ec, sv, autoRoleUnknown, "the leader record now names "+describeRecord(sv.rec, sv.recFound))
-	}
-	am.mu.Lock()
-	am.role, am.why = autoRoleUnknown, v.why
-	am.mu.Unlock()
-	if !a.leaseValid() {
-		// The guard stops Synapse at the end of the lease; the tick does
-		// too, whichever comes first.
-		a.cancelSync()
-		_, why := a.leaseOver()
-		gst, gerr := a.autoStopAndWithdraw(ctx, "Patroni does not answer and the serving lease has ended: "+why)
-		a.synapseWarnings(gst, gerr)
-		return gerr
-	}
-	return nil
-}
-
-// --- leader ---------------------------------------------------------------------
-
-// autoLeader runs a tick on a node that Patroni reports as the lock-holding
-// running primary.
-func (a *Agent) autoLeader(ctx context.Context, pc PatroniClient, ec EtcdClient, sv storeView) error {
-	am := a.am
-	gs := a.gate.Status()
-	am.mu.Lock()
-	begun := !am.term.active
-	if begun {
-		am.term = autoTerm{active: true, since: a.now(), restartBase: gs.Restarts, why: "not confirmed yet"}
-		am.pcfg.due = true
-	}
-	am.role, am.why = autoRoleLeader, ""
-	am.mu.Unlock()
-	if begun {
-		a.log.Info("Patroni reports this node holds the leader lock as the running primary")
-	}
-	_ = a.autoSave(func(s *autoStateDisk) { s.Role = autoRoleLeader })
-
-	// 1. The epoch and the serving lease (D14, D20).
-	epoch, confirmed := a.autoConfirmEpoch(ctx, ec, sv)
-	now := a.now()
-	am.mu.Lock()
-	pending := now.Before(am.handover.pendingUntil)
-	waitLeft := am.lease.waitLeft(now)
-	am.mu.Unlock()
-	a.waitWarning(waitLeft)
-
-	// 2. Postgres: a start needs an explicit "accepts writes"; a running
-	// Synapse is stopped only on an explicit "read-only" (D23).
-	running := gs.Running
-	writable := false
-	if confirmed {
-		w, known := a.autoWritable(ctx)
-		writable = w || (running && !known)
-	}
-	cond := synapse.Conditions{Leader: true, FencePassed: confirmed && !pending && waitLeft == 0 && a.leaseValid(),
-		PostgresWritable: writable, StartGuard: a.autoStartGuard}
-	if !cond.Allowed() {
-		cond.Why = a.notServingWhy(confirmed, pending, waitLeft, writable)
-	}
-
-	if cond.Allowed() {
-		// The gate may start Synapse now. The steps above can take seconds,
-		// so ask Patroni once more first.
-		if now := a.gate.Status(); !now.Running || !now.Healthy {
-			// An unknown answer changes nothing: the start guard requires a
-			// fresh yes, and a running Synapse rides on its lease.
-			if v := a.askPatroni(ctx, pc); v.no {
-				return a.autoNotLeader(ctx, ec, a.storeNow(), v.role, v.why)
-			}
-		}
-	}
-	if !cond.Allowed() {
-		a.cancelSync()
-		a.autoWithdraw(ctx)
-	}
-	// 3. Synapse, with the manual leader's health supervision.
-	gctx, cancel := context.WithTimeout(ctx, a.gateBudget())
-	gst, gerr := a.gate.Reconcile(gctx, cond)
-	cancel()
-	if errors.Is(gerr, synapse.ErrStartRefused) {
-		a.log.Info("Synapse not started", "reason", gerr)
-		gerr = nil
-	}
-	a.synapseWarnings(gst, gerr)
-	if err := ctx.Err(); err != nil {
-		// Interrupted (Patroni said no mid-tick) or stopping: announce
-		// nothing on what this tick saw.
-		return err
-	}
-	// 4. Announce only once Synapse is healthy.
-	if cond.Allowed() && gst.Running && gst.Healthy && a.leaseValid() {
-		a.autoAnnounce(ctx, epoch)
-	} else {
-		a.autoWithdraw(ctx)
-	}
-	// 5. File sync follows from mayPush; the cluster view gates it.
-	_, _ = a.autoRefreshCluster(ctx, pc, false)
-	if cond.Allowed() {
-		a.autoHandover(ctx, pc, ec, gst)
-	}
-	a.syncWarnings()
-	return gerr
-}
-
-// notServingWhy says, for the log and status, why a lock-holding primary does
-// not run Synapse in this tick.
-func (a *Agent) notServingWhy(confirmed, pending bool, waitLeft time.Duration, writable bool) string {
-	am := a.am
-	am.mu.Lock()
-	why := am.term.why
-	am.mu.Unlock()
-	switch {
-	case !confirmed:
-		return "this node's epoch is not confirmed in the store: " + orDefault(why, "not checked yet")
-	case pending:
-		return "a handover to the other data node is in progress"
-	case waitLeft > 0:
-		return fmt.Sprintf("waiting %s more for the previous leader's serving lease to end", waitLeft.Round(time.Second))
-	}
-	if over, lwhy := a.leaseOver(); over {
-		return "the serving lease has ended: " + lwhy
-	}
-	if !writable {
-		return "Postgres answers that it does not accept writes, or could not be checked while Synapse is down"
-	}
-	return "not allowed"
-}
-
-// leaseOver reports whether the lease is over now, and why.
-func (a *Agent) leaseOver() (bool, string) {
-	a.am.mu.Lock()
-	l := a.am.lease
-	a.am.mu.Unlock()
-	if l.epoch == 0 && l.revoked == "" {
-		return true, "no serving lease"
-	}
-	return l.over(a.now(), a.stopBudget())
-}
-
-// storeNow is the last store read.
-func (a *Agent) storeNow() storeView {
-	a.am.mu.Lock()
-	defer a.am.mu.Unlock()
-	return a.am.store
-}
-
 // gateBudget bounds a gate call: a stop and its verification, plus a start or
 // a health check.
 func (a *Agent) gateBudget() time.Duration {
 	return a.cfg.Synapse.StopTimeout + 20*time.Second
 }
 
-// autoStopSynapse stops Synapse through the gate, which logs why. The stop
-// does not end with ctx (finding 10): it is bounded by the gate's own budget.
+// autoStopSynapse stops Synapse through the gate, which logs why, and tells
+// the machine what it found. The stop does not end with ctx (finding 10): it
+// is bounded by the gate's own budget.
 func (a *Agent) autoStopSynapse(ctx context.Context, why string) (synapse.Status, error) {
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.gateBudget())
 	defer cancel()
-	return a.gate.Reconcile(sctx, synapse.Conditions{Why: why})
+	s := a.serveState()
+	seq := s.StartSeq()
+	gst, gerr := a.gate.Reconcile(sctx, synapse.Conditions{Why: why, StopAnyway: s.InDoubt(a.serveClock())})
+	if gst.Found {
+		a.serveStep(ctx, serve.Synapse{Running: gst.Running, Seq: seq})
+	}
+	return gst, gerr
 }
 
 func (a *Agent) autoWithdraw(ctx context.Context) {
@@ -787,242 +867,10 @@ func (a *Agent) autoWritable(ctx context.Context) (writable, known bool) {
 		return false, true
 	}
 	a.am.mu.Lock()
-	a.am.writableYes = a.now()
 	a.am.fence.sawPrimary = true
 	a.am.mu.Unlock()
 	a.warn.clear(wAutoPGAccepts)
 	return true, true
-}
-
-// autoConfirmEpoch returns the epoch this node serves under and whether it is
-// confirmed in the store in this term, from this tick's read of the store.
-//
-// A confirmed leader renews its serving lease when the record still names it
-// at its epoch. If the store cannot be read it keeps serving on the lease it
-// has, which the guard ends in time. If the record has changed (another node,
-// another epoch, released), this term's confirmation is void: Synapse is
-// stopped first, and then the node claims a new epoch.
-func (a *Agent) autoConfirmEpoch(ctx context.Context, ec EtcdClient, sv storeView) (uint64, bool) {
-	am := a.am
-	self := a.cfg.NodeID
-	am.mu.Lock()
-	t := am.term
-	pending := a.now().Before(am.handover.pendingUntil)
-	am.mu.Unlock()
-
-	if t.confirmed {
-		switch {
-		case !sv.ok():
-			a.warn.set(wAutoEpoch, fmt.Sprintf("the leader record cannot be read (%v); this node keeps serving at epoch %d "+
-				"only until its serving lease ends", sv.err, t.epoch))
-			return t.epoch, true
-		case sv.recordNames(self, t.epoch):
-			a.leaseRenew(t.epoch, sv.at)
-			a.warn.clear(wAutoEpoch)
-			return t.epoch, true
-		}
-		// Changed: stop first, then persist and claim (finding 11).
-		a.log.Error("the leader record changed while this node served; stopping Synapse",
-			"record", describeRecord(sv.rec, sv.recFound), "error", errString(sv.recErr), "epoch", t.epoch)
-		a.leaseRevoke("the leader record changed to " + describeRecord(sv.rec, sv.recFound))
-		am.mu.Lock()
-		am.term.confirmed = false
-		am.mu.Unlock()
-		a.cancelSync()
-		if gst, gerr := a.autoStopAndWithdraw(ctx, "the leader record changed to "+describeRecord(sv.rec, sv.recFound)); gerr != nil {
-			a.synapseWarnings(gst, gerr)
-			return a.autoUnconfirmed("Synapse could not be stopped after the leader record changed: " + gerr.Error())
-		}
-		if sv.rec.Node == self && sv.rec.Released {
-			// Released by an operation of this node (a switchover or a
-			// handover); the next claim needs no wait.
-			a.log.Info("the leader record is released; claiming a new epoch")
-		}
-	}
-	if pending {
-		return a.autoUnconfirmed("a handover to the other data node is in progress; no new epoch is claimed until it ends")
-	}
-	return a.autoClaim(ctx, ec, sv)
-}
-
-// autoClaim confirms this node's epoch from the store read sv: adopt the
-// record when it names this node at or above the floor and is not released,
-// otherwise stop Synapse and claim {self, epoch+1} in one transaction that
-// compares the record's revision and that Patroni's leader key names this
-// node (finding 7).
-func (a *Agent) autoClaim(ctx context.Context, ec EtcdClient, sv storeView) (uint64, bool) {
-	am := a.am
-	self := a.cfg.NodeID
-	key := leaderKey(a.cfg.Auto.Cluster)
-	rec, valid := sv.rec, sv.recFound && sv.recErr == nil
-	switch {
-	case !sv.ok():
-		return a.autoUnconfirmed(fmt.Sprintf("the leader record cannot be read (%v); Synapse is not started "+
-			"until this node's epoch is confirmed in the store", sv.err))
-	case errors.Is(sv.recErr, errBadRecord):
-		a.log.Warn("the leader record is not valid; it is replaced", "error", sv.recErr)
-	}
-	am.mu.Lock()
-	floor := am.floorLocked()
-	pc := am.pendingClaim
-	am.mu.Unlock()
-
-	if valid && rec.Node == self && rec.Epoch >= floor && !rec.Released {
-		// This node's own record: an agent restart, or a write whose outcome
-		// was unknown.
-		a.autoAdopt(ctx, rec.Epoch, sv.at, pc)
-		return rec.Epoch, true
-	}
-
-	// A new term. Whatever runs now must not carry on under the new epoch.
-	a.leaseRevoke("claiming a new epoch")
-	a.cancelSync()
-	if gst, gerr := a.autoStopAndWithdraw(ctx, "a new epoch is claimed over "+describeRecord(rec, sv.recFound)+
-		", and nothing that ran before may carry on under it"); gerr != nil {
-		a.synapseWarnings(gst, gerr)
-		return a.autoUnconfirmed("Synapse could not be stopped before claiming a new epoch: " + gerr.Error())
-	}
-	next := max(rec.Epoch, floor) + 1
-	val, merr := json.Marshal(leaderRecord{Node: self, Epoch: next})
-	if merr != nil {
-		return a.autoUnconfirmed("encode the leader record: " + merr.Error())
-	}
-	// The claimant waits unless nothing can be serving under the record it
-	// replaces: none, released, or this node's own with its wait over.
-	released := valid && rec.Released
-	ownDone := valid && rec.Node == self && a.ownWaitDone(rec.Epoch)
-	needWait := sv.recFound && !released && !ownDone
-	expect := int64(0)
-	if sv.recFound {
-		expect = sv.recRev
-	}
-	// A write whose outcome is unknown may have used this epoch.
-	a.autoNoteHighest(next)
-	am.mu.Lock()
-	am.pendingClaim = &pendingClaim{epoch: next, needWait: needWait}
-	am.mu.Unlock()
-	begin := a.now()
-	wctx, cancel := context.WithTimeout(ctx, autoStoreTimeout)
-	ok, err := ec.PutIf(wctx, key, val, etcdgw.ModIs(key, expect),
-		etcdgw.ValueIs(patroniLeaderKey(a.cfg.Auto.Cluster), []byte(self)))
-	cancel()
-	acked := a.now()
-	switch {
-	case err != nil:
-		return a.autoUnconfirmed(fmt.Sprintf("writing epoch %d to the leader record failed and its outcome is unknown (%v); "+
-			"the record is read again on the next tick", next, err))
-	case !ok:
-		am.mu.Lock()
-		am.pendingClaim = nil
-		am.mu.Unlock()
-		return a.autoUnconfirmed(fmt.Sprintf("the leader record changed, or Patroni's leader key no longer names this node, "+
-			"before epoch %d could be written; both are read again on the next tick", next))
-	}
-	var waitUntil time.Time
-	if needWait {
-		waitUntil = acked.Add(a.cfg.Auto.ServeLease + config.ServeLeaseSlack)
-	}
-	a.autoConfirmed(next, begin, waitUntil)
-	a.log.Info("claimed the leader record", "epoch", next, "previous", describeRecord(rec, valid),
-		"wait", a.durationUntil(waitUntil))
-	if needWait {
-		a.log.Warn("the previous leader did not release the record: Synapse is started only after its serving lease has certainly ended",
-			"previous", describeRecord(rec, valid), "wait", a.durationUntil(waitUntil))
-	}
-	return next, true
-}
-
-// autoAdopt confirms the record that already names this node at epoch,
-// read at readAt. A record this process did not write or adopt before may
-// stem from a claim whose wait an earlier agent process had not finished,
-// so unless Synapse already runs, it is not started before a lease plus two
-// seconds after this process began.
-func (a *Agent) autoAdopt(ctx context.Context, epoch uint64, readAt time.Time, pc *pendingClaim) {
-	am := a.am
-	am.mu.Lock()
-	until, known := am.claims[epoch]
-	am.mu.Unlock()
-	if !known {
-		switch {
-		case pc != nil && pc.epoch == epoch:
-			// This process's own write, whose answer was lost: it took
-			// effect before this read began.
-			if pc.needWait {
-				until = a.now().Add(a.cfg.Auto.ServeLease + config.ServeLeaseSlack)
-			}
-		case !a.synapseRunningNow(ctx):
-			until = am.procStart.Add(a.cfg.Auto.ServeLease + config.ServeLeaseSlack)
-			if !a.now().Before(until) {
-				until = time.Time{}
-			}
-		}
-		a.log.Info("the leader record names this node", "epoch", epoch, "wait", a.durationUntil(until))
-	}
-	a.autoConfirmed(epoch, readAt, until)
-}
-
-// synapseRunningNow asks the engine, not the gate's last look: the gate has
-// not looked yet when a new agent process adopts its record.
-func (a *Agent) synapseRunningNow(ctx context.Context) bool {
-	fctx, cancel := context.WithTimeout(ctx, autoQueryTimeout)
-	defer cancel()
-	ct, err := a.eng.Find(fctx, a.synapseRef)
-	return err == nil && ct.Running
-}
-
-// autoConfirmed records the confirmed epoch and starts its lease from begin;
-// waitUntil is when Synapse may start. A failure to write the local state
-// file after the store holds the epoch is a warning (finding 12): the file is
-// only a floor against the store losing its data.
-func (a *Agent) autoConfirmed(epoch uint64, begin, waitUntil time.Time) {
-	if err := a.autoSave(func(s *autoStateDisk) {
-		s.Role, s.Epoch, s.Highest = autoRoleLeader, epoch, max(s.Highest, epoch)
-	}); err != nil {
-		a.log.Error("the confirmed epoch could not be written to the local state file; serving anyway", "epoch", epoch, "error", err)
-		a.warn.set(wAutoState, fmt.Sprintf("epoch %d is confirmed in the store but could not be written to the local state file (%v); "+
-			"this node serves, but if the store lost its data the next epoch could repeat one used before", epoch, err))
-	}
-	am := a.am
-	am.mu.Lock()
-	am.term.confirmed, am.term.epoch, am.term.verifiedAt, am.term.why = true, epoch, begin, ""
-	am.claims[epoch] = waitUntil
-	am.pendingClaim = nil
-	am.mu.Unlock()
-	a.leaseStart(epoch, begin, waitUntil)
-	a.warn.clear(wAutoEpoch)
-}
-
-func (a *Agent) autoUnconfirmed(why string) (uint64, bool) {
-	am := a.am
-	am.mu.Lock()
-	am.term.confirmed, am.term.why = false, why
-	am.mu.Unlock()
-	a.warn.set(wAutoEpoch, why)
-	return 0, false
-}
-
-// ownWaitDone reports whether no holder before this node's record at epoch
-// can still be serving: this process claimed or adopted it and its wait is
-// over, or it is older than this process and a lease plus two seconds have
-// passed since this process started.
-func (a *Agent) ownWaitDone(epoch uint64) bool {
-	am := a.am
-	now := a.now()
-	am.mu.Lock()
-	until, known := am.claims[epoch]
-	start := am.procStart
-	am.mu.Unlock()
-	if known {
-		return !now.Before(until)
-	}
-	return !now.Before(start.Add(a.cfg.Auto.ServeLease + config.ServeLeaseSlack))
-}
-
-func (a *Agent) durationUntil(t time.Time) time.Duration {
-	if t.IsZero() {
-		return 0
-	}
-	return max(t.Sub(a.now()), 0).Round(100 * time.Millisecond)
 }
 
 // autoRefreshCluster returns Patroni's view of the cluster, asking again when

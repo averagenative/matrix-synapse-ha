@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,11 +15,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 )
 
 const (
 	testBaseImage = "docker.io/library/postgres:17-alpine"
-	testEtcdImage = "quay.io/coreos/etcd:v3.5.21"
+	testEtcdImage = "quay.io/coreos/etcd:v3.5.37"
 )
 
 // engine runs the container engine CLI. Only the CLI is used (never the engine API) so no exec
@@ -100,7 +103,9 @@ func TestIntegrationPatroniFailover(t *testing.T) {
 			}
 		}
 		for _, c := range containers {
-			_, _ = e.run(60*time.Second, "rm", "-f", "-t", "0", "-v", c)
+			// kill, then rm: docker rm has no -t, and podman rm -f would wait its stop timeout.
+			_, _ = e.run(30*time.Second, "kill", c)
+			_, _ = e.run(60*time.Second, "rm", "-f", "-v", c)
 		}
 		for _, v := range []string{vol1, vol2} {
 			_, _ = e.run(30*time.Second, "volume", "rm", "-f", v)
@@ -122,11 +127,24 @@ func TestIntegrationPatroniFailover(t *testing.T) {
 	e.must(time.Minute, "volume", "create", vol1)
 	e.must(time.Minute, "volume", "create", vol2)
 
-	// One plain-HTTP etcd member.
+	// One plain-HTTP etcd member, published so that the test can designate n1.
 	e.must(2*time.Minute, "run", "-d", "--name", etcdName, "--network", network, "--network-alias", "etcd",
-		"--pids-limit", "512", testEtcdImage, "/usr/local/bin/etcd",
+		"--pids-limit", "512", "-p", "127.0.0.1::2379", testEtcdImage, "/usr/local/bin/etcd",
 		"--name", "etcd0", "--data-dir", "/tmp/etcd-data",
 		"--listen-client-urls", "http://0.0.0.0:2379", "--advertise-client-urls", "http://etcd:2379")
+	etcdPort := strings.Fields(strings.ReplaceAll(e.must(30*time.Second, "port", etcdName, "2379/tcp"), "\n", " "))[0]
+	kv := etcdgw.New([]string{"http://" + etcdPort}, nil, 5*time.Second)
+	waitFor(t, "etcd to answer", time.Minute, func() (bool, string) {
+		_, _, _, err := kv.Get(context.Background(), "/probe")
+		return err == nil, fmt.Sprint(err)
+	})
+	// The image's start guard runs Patroni on an empty etcd only on the node
+	// designated to create the cluster: n1, as `synha auto bootstrap new`
+	// designates it (guard_integration_test.go covers the guard itself).
+	desig, _ := json.Marshal(map[string]any{"node": "n1", "mode": "new", "expires_unix": time.Now().Add(time.Hour).Unix(), "by": "test"})
+	if err := kv.Put(context.Background(), "/synha/synha-test/bootstrap", desig); err != nil {
+		t.Fatalf("designate n1: %v", err)
+	}
 
 	cfgFor := func(name string) Config {
 		return Config{
@@ -163,7 +181,7 @@ func TestIntegrationPatroniFailover(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Node 1: empty volume, nothing in etcd, so Patroni runs initdb and takes the leader lock.
+	// Node 1: empty volume, no cluster in etcd and the designation, so Patroni runs initdb and takes the leader lock.
 	c1 := startNode(n1Name, "n1", vol1)
 	d := waitFor(t, "n1 to be a running primary holding the leader lock", 3*time.Minute, func() (bool, string) {
 		st, err := c1.Status(ctx)

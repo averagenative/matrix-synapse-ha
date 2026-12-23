@@ -22,9 +22,12 @@ Runbooks in this page:
 - [Planned switchover](#planned-switchover)
 - [Fail over after losing the leader](#fail-over-after-losing-the-leader)
 - [Bring the old leader back with rejoin](#bring-the-old-leader-back-with-rejoin)
+- [Restore media that a push deleted](#restore-media-that-a-push-deleted)
 - [Start a leader that waits for confirmation](#start-a-leader-that-waits-for-confirmation)
 - [Recover from a failed switchover](#recover-from-a-failed-switchover)
+- [Repair stream positions after a switchover and back](#repair-stream-positions-after-a-switchover-and-back)
 - [Roll back to a single node](#roll-back-to-a-single-node)
+- [The container engine does not answer](#the-container-engine-does-not-answer)
 
 ## Planned switchover
 
@@ -184,7 +187,7 @@ If the leader is still reachable and you want to move leadership, use a
 3. Tell your users that some clients can need to re-sync or log in again.
    See [stream positions and one-time keys](failure-modes.md#asynchronous-failover-can-lose-the-last-seconds-of-writes).
 4. Check for missing media. Files uploaded after the last sync are not on
-   the new leader.
+   the new leader. After you rejoin the old leader, it keeps the files that the first pushes delete. See [Restore media that a push deleted](#restore-media-that-a-push-deleted).
 
 You now have no standby. Until the old leader is back and rejoined, you have
 no failover target. The new leader keeps WAL for the old leader's slot, up to
@@ -241,8 +244,11 @@ changes, back up this node's Postgres volume and media first.
    The command shows what it will discard and asks you to type `yes`. To skip
    the prompt, pass `--yes`. It then stops Synapse, rewinds the database with
    `pg_rewind` or, if the rewind fails, replaces it with a full copy of the
-   leader's database. It waits for streaming to start. When it finishes, it
-   prints a line like this:
+   leader's database. If this node's database is on the leader's current
+   timeline, or the command cannot read the leader's, it copies the leader's
+   database without a rewind: `pg_rewind` sees no divergence between two
+   databases on one timeline. It waits for streaming to start. When it
+   finishes, it prints a line like this:
 
    ```text
    Rejoined as a streaming standby of vps at epoch 2 (method: rewind).
@@ -257,6 +263,7 @@ changes, back up this node's Postgres volume and media first.
    epoch, `healthy`, Synapse `stopped`, and Postgres `replica, streaming`.
 2. On the leader, run `synha status`. Expect the rejoined node as a `standby`
    under `Peer`, and a `replica` line with state `streaming`.
+3. If the rejoined node was the leader before, its `synha status` shows the warning `sync.rescued` once a push from the leader has deleted or replaced files on it. The node keeps those files for `sync.rescue_keep`. After an unplanned failover, see [Restore media that a push deleted](#restore-media-that-a-push-deleted).
 
 ### What can go wrong
 
@@ -265,11 +272,74 @@ changes, back up this node's Postgres volume and media first.
 - **The peer is not the leader, or its epoch is lower than this node's.** The
   command refuses. Check `synha status` on both nodes. If neither is leader,
   use [Fail over after losing the leader](#fail-over-after-losing-the-leader).
-- **The rewind fails.** The command falls back to a full base backup. This
-  takes longer and needs space for a second copy of the database.
+- **The rewind fails, or cannot be trusted.** The command falls back to a
+  full base backup. This takes longer and needs space for a second copy of the
+  database. Its log names the reason.
 - **Streaming does not start.** The command reports a timeout after 2 minutes.
   Check the Postgres logs and that the leader's Postgres port is reachable on
   the private link.
+
+## Restore media that a push deleted
+
+### When to use it
+
+Use this after an unplanned failover, once the old leader is rejoined, when media uploaded in the last seconds before the failover does not load. The new leader's database has those uploads, but their files were only on the old leader. The new leader's first pushes deleted them there, and the old leader kept them in its rescue directory: `.synha-rescue` under `sync.root`. Its `synha status` shows the warning `sync.rescued` with the number of kept files and the directory.
+
+The commands use `docker`. With Podman, use `podman` (or `sudo podman`) instead. They assume `sync.root` is `/data`.
+
+### Steps
+
+1. On the rejoined node, list the media files it kept:
+
+   ```sh
+   docker exec synha-agent find /data/.synha-rescue -path '*/media_store/local_content/*' -type f
+   ```
+
+   Each path ends in `local_content/<2 characters>/<2 characters>/<rest>`. The media ID is the three parts joined: `local_content/ab/cd/efghij` is `abcdefghij`. The directory after `.synha-rescue/` is the push that kept the file, named by its UTC time. The leader's agent log also names the files that each push deleted, in lines that start with `this push deletes files on the other node`.
+
+2. On the leader, check which of these media IDs its database has:
+
+   ```sh
+   docker exec synapse-postgres psql -U synapse -d synapse -c "SELECT media_id FROM local_media_repository WHERE media_id IN ('abcdefghij', 'klmnopqrst')"
+   ```
+
+   Restore only the media IDs that the query returns. A kept file whose media ID the leader does not have was deleted there on purpose, or its upload never reached the leader's database.
+
+3. On the rejoined node, pack the files to restore, with their thumbnails. Replace `<stamp>` with the push's directory from step 1, and leave out a `local_thumbnails` path that does not exist:
+
+   ```sh
+   docker exec synha-agent tar -C /data/.synha-rescue/<stamp> -cf - media_store/local_content/ab/cd/efghij media_store/local_thumbnails/ab/cd/efghij > restore.tar
+   ```
+
+4. Copy `restore.tar` to the leader, for example with `scp`.
+
+5. On the leader, unpack it into the sync root:
+
+   ```sh
+   docker exec -i synha-agent tar -C /data -xf - < restore.tar
+   ```
+
+6. On the leader, give the restored files, and the directories that `tar` created for them, the owner of the media store. `tar` creates a directory that the leader did not have with the owner `root`, and Synapse cannot add media to a directory it does not own. Leave out a `local_thumbnails` path that does not exist:
+
+   ```sh
+   docker exec synha-agent sh -c 'chown -R "$(stat -c %u:%g /data/media_store)" /data/media_store/local_content/ab /data/media_store/local_thumbnails/ab'
+   docker exec synha-agent ls -lnR /data/media_store/local_content/ab
+   ```
+
+   Expect the restored files, and the directories, with the same owner as `/data/media_store`. The next push copies them to the standby.
+
+7. On the rejoined node, remove the kept files you do not need, or leave them: the agent removes each push's kept files `sync.rescue_keep` after the push. See [Deletions on the new leader stay on the old leader for a while](failure-modes.md#deletions-on-the-new-leader-stay-on-the-old-leader-for-a-while).
+
+### Verify
+
+1. In a client, open a message whose media did not load. Expect the media to load.
+2. On the standby, run `docker exec synha-agent ls -ln /data/media_store/local_content/ab/cd` after the next sync cycle. Expect the restored files.
+
+### What can go wrong
+
+- **The rescue directory does not have the file.** The rescue window may have ended early at `sync.rescue_max` (`status` shows `sync.rescue.cap`), the old leader's sidecar or agent may predate the rescue window, or the file may never have been written before the failover. Nothing can be restored from this node.
+- **`tar` reports a missing path.** Leave that path out. Some uploads have no thumbnails.
+- **The media still does not load.** Check that the leader's Synapse can read the file: its owner and mode must match the other media files.
 
 ## Start a leader that waits for confirmation
 
@@ -373,6 +443,107 @@ stopped after a clean shutdown, and it holds every committed transaction.
   asks the peer for its state. If the peer cannot be reached, it asks you to
   confirm that the peer is down. Be sure before you confirm.
 
+## Repair stream positions after a switchover and back
+
+### When to use it
+
+Use this on a cluster that switched over and back, or failed over and back
+after a rejoin, with a synha version that did not yet write Synapse's
+sequences to the WAL before each start, when clients stop getting to-device
+messages or new room keys. Synapse's log on the
+leader shows lines such as:
+
+```text
+Got to-device.since from the future. since token: 77 is ahead of our current to_device stream position: 48
+Bounding token from the future 'StreamKeyType.TO_DEVICE': token: 77, bound: 48
+```
+
+Some of the leader's sequences are below the positions that Synapse on the
+other node gave clients. The current version prevents this; see
+[Stream positions and sequences](how-it-works.md#stream-positions-and-sequences).
+It does not repair positions that are already behind.
+
+A stream is behind when the leader took values from its sequence before the
+first switchover, and Synapse on the other node took none while it led. These
+are the sequences that Synapse 1.130 reads as stream positions when it starts:
+
+| Sequence | Stream |
+| --- | --- |
+| `device_inbox_sequence` | to-device messages, which carry room keys |
+| `events_stream_seq`, `events_backfill_stream_seq` | room events |
+| `account_data_sequence` | account data |
+| `receipts_sequence` | read receipts |
+| `presence_stream_sequence` | presence |
+| `device_lists_sequence` | device list changes |
+| `e2e_cross_signing_keys_sequence` | cross-signing keys |
+| `push_rules_stream_sequence`, `pushers_sequence` | push rules and pushers |
+| `cache_invalidation_stream_seq` | cache invalidation (internal) |
+| `un_partial_stated_event_stream_sequence`, `un_partial_stated_room_stream_sequence` | partial-state joins |
+
+In the end-to-end tests, a switchover and back left `device_inbox_sequence`
+behind in both modes, and `events_stream_seq` too on a cluster without other
+traffic. Other sequences, such as `state_group_id_seq` and
+`event_auth_chain_id`, can be behind as well. That is harmless: Synapse takes
+values from them only with `nextval` and never gives them to clients. The step
+below raises every sequence.
+
+### Steps
+
+Run these on the leader. Synapse is down while they run, usually for less than
+a minute. Use `podman` instead of `docker` if that is your engine, and put
+`CONTAINER_PREFIX` in front of the container names if you set it.
+
+1. Stop the agent, so that nothing starts Synapse, and then stop Synapse.
+   Stopping the agent leaves Postgres running:
+
+   ```sh
+   docker stop synha-agent
+   docker stop synapse
+   ```
+
+2. Raise every sequence of the Synapse database that has handed out a value
+   by 64. Use your database name instead of `synapse` after `-d` if it
+   differs. The output is the number of sequences raised:
+
+   ```sh
+   docker exec synapse-postgres psql -U synapse -d synapse -c "SELECT count(setval(c.oid, pg_sequence_last_value(c.oid) + 64, true)) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND c.relpersistence = 'p' AND n.nspname NOT IN ('pg_catalog', 'information_schema')"
+   ```
+
+3. Start the agent. It starts Synapse, which reads the raised positions:
+
+   ```sh
+   docker start synha-agent
+   ```
+
+### Verify
+
+1. On the leader, run `synha status`. Expect Synapse `running, healthy`.
+2. Synapse's log shows no new `from the future` lines. A client that was stuck
+   receives the next to-device message.
+3. On the standby, `docker exec synapse-postgres psql -U synapse -d synapse -At
+   -c "SELECT last_value FROM device_inbox_sequence"` is at least the
+   leader's value.
+
+### Why the gaps are harmless
+
+Synapse's stream positions only need to grow. Synapse already expects gaps: a
+transaction that rolls back leaves one, and Postgres skips up to 32 values
+after every crash. Clients compare positions and never count them. A sequence
+can be behind by at most 32, so 64 is enough, and Synapse's sequences are
+64-bit, so the values skipped do not matter.
+
+### What can go wrong
+
+- **Messages written before the repair stay missed.** A message that the
+  leader wrote at a position at or below a client's token never reaches that
+  client. For room keys, clients fall back to key backup or ask the user's
+  other devices; until then, some messages show as unable to decrypt. A
+  client whose timeline stays stuck needs a fresh sync: clear its cache.
+- **Raising one sequence with Synapse running.** This also works for that
+  stream: Synapse takes the raised value at its next write there, and clients
+  waiting on that stream continue from then. Stopping Synapse makes it read
+  every raised position at once.
+
 ## Roll back to a single node
 
 ### When to use it
@@ -426,10 +597,12 @@ stale node.
    compose stop synha sync-sshd
    ```
 
-6. In your Compose file, remove the `synha` and `sync-sshd` services, and
-   restore the restart policy you used before for Synapse and Postgres, such as
-   `restart: unless-stopped`. Then recreate the two containers. This restarts
-   them once:
+6. In your Compose file, remove the `synha` and `sync-sshd` services and
+   synha's start gate from the Synapse service (the `entrypoint:` line and the
+   two `synapse-start` mounts; without the agent no token is ever written, and
+   the gate would refuse every start), and restore the restart policy you used
+   before for Synapse and Postgres, such as `restart: unless-stopped`. Then
+   recreate the two containers. This restarts them once:
 
    ```sh
    compose up -d synapse postgres
@@ -464,3 +637,48 @@ The replication settings that `init` applied to Postgres, such as
 - **You kept the standby's data by mistake.** The standby is behind the leader.
   Do not point users at it unless you accept the loss described in
   [Failure modes](failure-modes.md#data-loss-caveats).
+
+## The container engine does not answer
+
+### When to use it
+
+Use this when the agent cannot reach the container engine: Docker's or
+Podman's API accepts requests but does not answer them, or the socket is gone.
+`synha status` shows the warning `engine.unresponsive`, which names the call
+that waits (`... has waited 5s or longer (since <time> UTC)`) or that ended
+without an answer. While it lasts the agent cannot start, stop or restart
+Synapse or Postgres. Both keep running as they are.
+
+### Before you start
+
+1. Check the engine on the host, as the user that runs the stack:
+   `timeout 10 podman info` or `timeout 10 docker info`.
+2. Look for the cause: `uptime`, free disk space, and the kernel log
+   (`journalctl -k --since -30min`) for a disk or file system that hangs.
+
+### Steps
+
+1. Fix the cause on the host: free the disk, or wait for the storage to
+   recover.
+2. If the engine still does not answer, restart its service:
+   `systemctl --user restart podman.socket` for rootless Podman,
+   `sudo systemctl restart podman.socket` for rootful Podman, or
+   `sudo systemctl restart docker` for Docker. Restarting Docker's daemon
+   stops every container unless `live-restore` is on.
+3. Wait a minute and run `synha status`.
+
+Do not promote the standby because the leader looks stuck. In manual mode
+nothing stops the leader's Synapse without its engine: promoting the standby
+while it runs gives two writers. If you must fail over, power the leader off
+first, then follow [Fail over after losing the leader](#fail-over-after-losing-the-leader).
+
+### Verify
+
+`synha status` no longer shows `engine.unresponsive`.
+
+### What can go wrong
+
+- **The warning stays although the engine answers on the host.** The agent
+  reaches the engine through the socket mounted into its container
+  (`ENGINE_SOCKET`). A restarted engine may have a new socket file: recreate
+  the agent with `compose up -d --force-recreate synha`.

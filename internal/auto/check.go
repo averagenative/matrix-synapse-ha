@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
@@ -157,20 +158,27 @@ func CheckMaterial(cfg config.Config, now time.Time) []Finding {
 		out = append(out, Finding{Check: c.name, OK: f.OK, Detail: f.Detail, Warn: f.Warn})
 	}
 
-	// The copies the etcd container reads must be the files above.
+	// The copies the etcd and Patroni containers read must be the files
+	// above.
+	copyDirs := []string{DirEtcd}
+	if self.Role == config.RoleData {
+		copyDirs = append(copyDirs, Path(DirPatroni, DirPatroniTLS))
+	}
 	var stale []string
-	for _, f := range []string{FileCACert, FileCert, FileKey} {
-		a, _ := os.ReadFile(Path(dir, f))
-		b, _ := os.ReadFile(Path(dir, DirEtcd, f))
-		if string(a) != string(b) {
-			stale = append(stale, Path(DirEtcd, f))
+	for _, d := range copyDirs {
+		for _, f := range []string{FileCACert, FileCert, FileKey} {
+			a, _ := os.ReadFile(Path(dir, f))
+			b, _ := os.ReadFile(Path(dir, d, f))
+			if string(a) != string(b) {
+				stale = append(stale, Path(d, f))
+			}
 		}
 	}
-	add("etcd copies", len(stale) == 0, "%s/ holds the current certificates%s", DirEtcd, func() string {
+	add("certificate copies", len(stale) == 0, "%s hold the current certificates%s", strings.Join(copyDirs, "/ and ")+"/", func() string {
 		if len(stale) == 0 {
 			return ""
 		}
-		return fmt.Sprintf("; %v differ: run `synha auto render`", stale)
+		return fmt.Sprintf("; %v differ: run `synha auto render`, then restart as it says", stale)
 	}())
 	return out
 }

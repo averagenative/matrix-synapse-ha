@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -324,6 +325,31 @@ func TestStatusOneDown(t *testing.T) {
 	}
 }
 
+// A member on a slow link answers a status probe after the client's request
+// timeout: it is reachable, not down.
+func TestStatusOutlastsTheRequestTimeout(t *testing.T) {
+	b := strings.Replace(strings.Replace(statusBody, "%s", "100", 1), "%s", "100", 1)
+	slow := newFake(t, func(w http.ResponseWriter, _ string, _ []byte) {
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, b)
+	})
+	c := New([]string{slow.URL}, nil, 100*time.Millisecond)
+	if st := c.Status(context.Background()); !st[0].Reachable {
+		t.Fatalf("a member that answers after 300ms is reported unreachable: %+v", st[0])
+	}
+	// The caller's deadline still bounds it.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if st := c.Status(ctx); st[0].Reachable {
+		t.Fatalf("the probe outlived its caller's deadline: %+v", st[0])
+	}
+	// Other requests keep the client's timeout.
+	if _, _, _, err := c.Get(context.Background(), "k"); err == nil {
+		t.Fatal("a read outlived the client's request timeout")
+	}
+}
+
 func TestSummarise(t *testing.T) {
 	ok := func(leader string) EndpointStatus { return EndpointStatus{Reachable: true, LeaderID: leader} }
 	down := EndpointStatus{}
@@ -443,5 +469,55 @@ func TestLeaseTimeToLive(t *testing.T) {
 	gone := newFake(t, fixed(404, `{"error":"etcdserver: requested lease not found","code":5,"message":"etcdserver: requested lease not found"}`))
 	if ttl, err := New([]string{gone.URL}, nil, time.Second).LeaseTimeToLive(context.Background(), 1); err != nil || ttl != -1 {
 		t.Fatalf("not found: ttl %d err %v", ttl, err)
+	}
+}
+
+// A client told its cluster takes no answer from another: a read tries the
+// next endpoint and fails with ClusterMismatchError when only other clusters
+// answer; a write fails at once. The header and every status carry the ID.
+func TestClusterID(t *testing.T) {
+	txn := func(id string) func(http.ResponseWriter, string, []byte) {
+		return fixed(200, `{"header":{"cluster_id":"`+id+`","member_id":"5","revision":"9"},"succeeded":true,"responses":[{"response_range":{"kvs":[]}}]}`)
+	}
+	other, mine := newFake(t, txn("222")), newFake(t, txn("111"))
+	c := New([]string{other.URL, mine.URL}, nil, time.Second)
+	ctx := context.Background()
+	if _, h, err := c.GetKeysAt(ctx, "k"); err != nil || h.ClusterID != 222 || h.MemberID != 5 || h.Revision != 9 {
+		t.Fatalf("header %+v, err %v", h, err)
+	}
+	if id, err := c.ClusterID(ctx); err != nil || id != 222 {
+		t.Fatalf("ClusterID = %d, %v", id, err)
+	}
+	c.SetCluster(111)
+	if _, h, err := c.GetKeysAt(ctx, "k"); err != nil || h.ClusterID != 111 {
+		t.Fatalf("read did not move to the endpoint of cluster 111: %+v, %v", h, err)
+	}
+	c2 := New([]string{other.URL}, nil, time.Second)
+	c2.SetCluster(111)
+	var mm *ClusterMismatchError
+	if _, _, err := c2.GetKeysAt(ctx, "k"); !errors.As(err, &mm) || mm.Got != 222 || mm.Want != 111 {
+		t.Fatalf("read from another cluster only: %v", err)
+	}
+	if _, _, err := c2.PutIfAt(ctx, "k", []byte("v")); !errors.As(err, &mm) || !strings.Contains(err.Error(), "may have been applied") {
+		t.Fatalf("write answered by another cluster: %v", err)
+	}
+	st := newFake(t, fixed(200, `{"header":{"cluster_id":"333","member_id":"7"},"leader":"7","version":"3.5.21"}`))
+	if s := New([]string{st.URL}, nil, time.Second).Status(ctx); s[0].ClusterID != 333 {
+		t.Fatalf("status %+v", s[0])
+	}
+}
+
+// F4 of the third review (R5): a 1 s read with one hung member and one
+// healthy member succeeds when each attempt gets half of it.
+func TestShortReadTriesTwoMembers(t *testing.T) {
+	hung := newFake(t, func(w http.ResponseWriter, _ string, _ []byte) { time.Sleep(3 * time.Second) })
+	good := newFake(t, fixed(200, `{"succeeded":true,"responses":[{"response_range":{"kvs":[]}},{"response_range":{"kvs":[]}}]}`))
+	c := New([]string{hung.URL, good.URL}, nil, time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := c.GetKeys(WithAttemptTimeout(ctx, 450*time.Millisecond), "/synha/synha/leader", "/service/synha/leader"); err != nil {
+		t.Fatalf("a 1 s read with one hung member failed after %s: %v (healthy member hits: %d)",
+			time.Since(start).Round(10*time.Millisecond), err, good.count())
 	}
 }

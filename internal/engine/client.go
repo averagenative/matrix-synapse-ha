@@ -227,6 +227,20 @@ func (c *Client) list(ctx context.Context, filters map[string][]string) ([]listE
 
 func cleanName(n string) string { return strings.TrimPrefix(n, "/") }
 
+// stringList decodes an entrypoint or command: a list of strings, one string
+// (some Podman versions), or null.
+func stringList(raw json.RawMessage) []string {
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		return list
+	}
+	var one string
+	if err := json.Unmarshal(raw, &one); err == nil && one != "" {
+		return []string{one}
+	}
+	return nil
+}
+
 // Find implements Engine.
 func (c *Client) Find(ctx context.Context, ref Ref) (Container, error) {
 	var filters map[string][]string
@@ -306,9 +320,19 @@ func (c *Client) Inspect(ctx context.Context, id string) (Container, error) {
 			StartedAt string `json:"StartedAt"`
 		} `json:"State"`
 		Config struct {
-			Image  string            `json:"Image"`
-			Labels map[string]string `json:"Labels"`
+			Image      string            `json:"Image"`
+			Labels     map[string]string `json:"Labels"`
+			Entrypoint json.RawMessage   `json:"Entrypoint"`
+			Cmd        json.RawMessage   `json:"Cmd"`
+			Env        []string          `json:"Env"`
 		} `json:"Config"`
+		Mounts []struct {
+			Type        string `json:"Type"`
+			Name        string `json:"Name"`
+			Source      string `json:"Source"`
+			Destination string `json:"Destination"`
+			RW          bool   `json:"RW"`
+		} `json:"Mounts"`
 		HostConfig struct {
 			RestartPolicy struct {
 				Name string `json:"Name"`
@@ -346,6 +370,15 @@ func (c *Client) Inspect(ctx context.Context, id string) (Container, error) {
 		ct.Networks = append(ct.Networks, n)
 	}
 	sort.Strings(ct.Networks)
+	ct.Entrypoint, ct.Cmd = stringList(raw.Config.Entrypoint), stringList(raw.Config.Cmd)
+	for _, m := range raw.Mounts {
+		ct.Mounts = append(ct.Mounts, Mount{Type: m.Type, Name: m.Name, Source: m.Source, Destination: m.Destination, RW: m.RW})
+	}
+	for _, e := range raw.Config.Env {
+		if strings.HasPrefix(e, "SYNHA_") {
+			ct.Env = append(ct.Env, e)
+		}
+	}
 	return ct, nil
 }
 
@@ -614,6 +647,10 @@ func (c *Client) Events(ctx context.Context) (<-chan Event, <-chan error) {
 				Action:      raw.Action,
 				ContainerID: raw.Actor.ID,
 				Name:        raw.Actor.Attributes["name"],
+				ExitCode:    -1,
+			}
+			if c, err := strconv.Atoi(raw.Actor.Attributes["exitCode"]); err == nil {
+				ev.ExitCode = c
 			}
 			if ev.Action == "" {
 				ev.Action = raw.Status

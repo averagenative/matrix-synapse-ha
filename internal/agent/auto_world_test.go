@@ -6,17 +6,21 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/averagenative/matrix-synapse-ha/internal/auto"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
 	"github.com/averagenative/matrix-synapse-ha/internal/engine"
 	"github.com/averagenative/matrix-synapse-ha/internal/engine/enginetest"
 	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
+	"github.com/averagenative/matrix-synapse-ha/internal/filesync"
 	"github.com/averagenative/matrix-synapse-ha/internal/leadership"
 	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
 	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
@@ -46,10 +50,46 @@ type autoWorld struct {
 	patroni map[string]*fakePatroni
 	// hangHealth makes a node's Synapse health check wait for its context.
 	hangHealth map[string]*atomic.Bool
+	// healthDelay is how long a failing health check takes on the world
+	// clock, as the HTTP client's timeout does when Synapse does not answer.
+	healthDelay atomic.Int64
+	// bootID is the machines' boot ID (one for all nodes; a test changes it
+	// for a reboot), and bootAt when that boot began on the world clock.
+	bootID string
+	bootAt time.Time
 	// dcs is Patroni's dynamic configuration in the store, and patches the
 	// changes the agents wrote.
 	dcs     patroni.DynamicConfig
 	patches []string
+	// peers, by node, answer that node's agent for its peer; otherwise the
+	// peer is unreachable.
+	peers map[string]PeerClient
+
+	// wallStep, by node, is how far that node's wall clock was stepped
+	// (stepWall); its monotonic and boot clocks were not.
+	wallMu   sync.Mutex
+	wallStep map[string]time.Duration
+}
+
+func (aw *autoWorld) newPeer(id string) func(string, string) PeerClient {
+	return func(string, string) PeerClient {
+		aw.mu.Lock()
+		defer aw.mu.Unlock()
+		if p := aw.peers[id]; p != nil {
+			return p
+		}
+		return &scriptPeer{err: unreachable}
+	}
+}
+
+// setPeer makes id's peer client p; it takes effect when id's agent starts.
+func (aw *autoWorld) setPeer(id string, p PeerClient) {
+	aw.mu.Lock()
+	defer aw.mu.Unlock()
+	if aw.peers == nil {
+		aw.peers = map[string]PeerClient{}
+	}
+	aw.peers[id] = p
 }
 
 func newAutoWorld(t *testing.T) *autoWorld {
@@ -57,7 +97,49 @@ func newAutoWorld(t *testing.T) *autoWorld {
 	aw := &autoWorld{world: newWorld(t), patroni: map[string]*fakePatroni{}, hangHealth: map[string]*atomic.Bool{},
 		dcs: patroni.DynamicConfig{TTL: 30, LoopWait: 10, RetryTimeout: 10, MaximumLagOnFailover: 16 << 20}}
 	aw.etcd = newFakeEtcd(aw)
+	aw.bootID, aw.bootAt = "boot-1", aw.clock.now().Add(-time.Hour)
+	aw.wallStep = map[string]time.Duration{}
 	return aw
+}
+
+// nowOf is node id's clock: the world clock, with the node's wall-clock step
+// (stepWall) on its wall reading only.
+func (aw *autoWorld) nowOf(id string) func() time.Time {
+	return func() time.Time {
+		now := aw.clock.now()
+		aw.wallMu.Lock()
+		d := aw.wallStep[id]
+		aw.wallMu.Unlock()
+		if d == 0 {
+			return now
+		}
+		return withWallStep(now, d)
+	}
+}
+
+// stepWall steps node id's wall clock by d, as an NTP correction or a
+// `date -s` does; its monotonic and boot clocks go on as before. Only a world
+// whose clock has a monotonic reading (monoClock) can tell that from time
+// passing on every clock.
+func (aw *autoWorld) stepWall(id string, d time.Duration) {
+	aw.wallMu.Lock()
+	aw.wallStep[id] += d
+	aw.wallMu.Unlock()
+}
+
+// bootClock is the agents' boot clock on the world clock.
+func (aw *autoWorld) bootClock() (string, time.Duration, error) {
+	aw.mu.Lock()
+	id, at := aw.bootID, aw.bootAt
+	aw.mu.Unlock()
+	return id, aw.clock.now().Sub(at), nil
+}
+
+// reboot gives the machines a new boot: the boot clock starts again.
+func (aw *autoWorld) reboot() {
+	aw.mu.Lock()
+	defer aw.mu.Unlock()
+	aw.bootID, aw.bootAt = aw.bootID+"'", aw.clock.now()
 }
 
 // autoConfig makes cfg an auto-mode (or witness) node of the test cluster.
@@ -86,6 +168,8 @@ type autoOpts struct {
 	token  string
 	// load replaces the injected Patroni and etcd with a loader.
 	load func() (PatroniClient, EtcdClient, error)
+	// rescue turns the rescue window on (D42), in a sync root of its own.
+	rescue bool
 }
 
 func (aw *autoWorld) addData(id string, o autoOpts) *node {
@@ -100,6 +184,8 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 	cfg.Listen.Control = filepath.Join(dir, "control.sock")
 	cfg.Postgres.AdvertiseAddress = "pg-" + id + ":5432"
 	cfg.Sync.AdvertiseAddress = "sync-" + id + ":2222"
+	cfg.Synapse.StartTokenDir = filepath.Join(dir, "synapse-start")
+	cfg.Synapse.LeaseDir = filepath.Join(dir, "synha-lease")
 	autoConfig(&cfg, config.ModeAuto)
 	if o.configure != nil {
 		o.configure(&cfg)
@@ -107,14 +193,31 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 
 	n := &node{w: aw.world, id: id, cfg: cfg, logs: &syncBuffer{}}
 	n.fake = enginetest.New(engine.KindDocker)
-	n.fake.Add(engine.Container{Name: "synapse", Running: o.synapseRunning})
-	n.fake.Add(engine.Container{Name: "synapse-postgres", Running: true, RestartPolicy: "unless-stopped"})
+	// Synapse runs synha's start gate (D33), which watches the serving
+	// lease (D39).
+	n.fake.Add(engine.Container{Name: "synapse", Running: o.synapseRunning,
+		Entrypoint: []string{"/bin/sh", "/synha/" + startGateScript},
+		Mounts: []engine.Mount{{Type: "volume", Name: "synapse-start", Destination: cfg.Synapse.StartTokenDir},
+			{Type: "volume", Name: "synha-lease", Destination: cfg.Synapse.LeaseDir}},
+		Env: []string{leaseEnv + "=" + filepath.Join(cfg.Synapse.LeaseDir, leaseFileName)}})
+	// The Patroni image reserves timeline numbers (D45).
+	n.fake.Add(engine.Container{Name: "synapse-postgres", Running: true, RestartPolicy: "unless-stopped",
+		Labels: map[string]string{auto.TimelineLabel: "1"}})
 	n.eng = &recEngine{Fake: n.fake, n: n}
-	n.pg = &fakePG{w: aw.world, id: id, addr: cfg.Postgres.AdvertiseAddress, running: true, primary: o.leader,
+	n.pg = &fakePG{w: aw.world, id: id, eng: n.eng, addr: cfg.Postgres.AdvertiseAddress, running: true, primary: o.leader,
 		slots: map[string]bool{}, timeline: 1, control: "in production"}
 	// The Postgres container under Patroni: a kill ends the database at
 	// once; a start brings Patroni back, which follows the store's lock.
 	n.eng.hook = func(cid, verb string) {
+		if cid == "synapse" && verb == "start" {
+			// The start gate: without a token whose time has not passed on
+			// the (world's) wall clock, the container exits before Synapse.
+			if !n.startTokenValid(aw.clock.now()) {
+				n.fake.SetRunning("synapse", false)
+				aw.record(id, "synapse.gate-refused")
+			}
+			return
+		}
 		if cid != "synapse-postgres" {
 			return
 		}
@@ -130,6 +233,7 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 			if p := aw.pat(id); p != nil {
 				p.set(func(p *fakePatroni) {
 					p.hang, p.err = false, nil
+					p.pgStarted = aw.clock.now()
 					switch {
 					case cut:
 						p.holds, p.role, p.state = false, "replica", "stopped"
@@ -143,6 +247,13 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 	}
 	n.sync = &fakeSyncer{n: n}
 	n.cred = &fakeCreds{n: n}
+	n.recvDir = mkRecvDir(aw.t, dir)
+	if o.rescue {
+		if err := os.MkdirAll(filepath.Join(dir, "data"), 0o755); err != nil {
+			aw.t.Fatal(err)
+		}
+		n.rescueDir = filepath.Join(dir, "data", filesync.RescueDirName)
+	}
 	if o.manual != nil {
 		st := *o.manual
 		st.NodeID = id
@@ -178,6 +289,22 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 	return n
 }
 
+// startTokenValid is the start gate's test (D33): a token exists in n's
+// token directory and its time is after now.
+func (n *node) startTokenValid(now time.Time) bool {
+	data, err := os.ReadFile(filepath.Join(n.cfg.Synapse.StartTokenDir, startTokenFile))
+	if err != nil {
+		return false
+	}
+	var tok startToken
+	if json.Unmarshal(data, &tok) != nil {
+		return false
+	}
+	id, up, err := n.agent().boot()
+	return err == nil && tok.BootID == id && up.Seconds() >= tok.BootWritten && up.Seconds() < tok.BootUntil &&
+		float64(now.UnixNano())/1e9 < tok.NotAfter
+}
+
 // startAuto builds a fresh agent process for n from its durable state.
 func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, error)) {
 	aw.t.Helper()
@@ -194,6 +321,7 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 		if n.fake.Running("synapse") && !n.unhealthy.Load() {
 			return nil
 		}
+		aw.clock.advance(time.Duration(aw.healthDelay.Load()))
 		return errors.New("synapse is not answering")
 	}), synapse.Options{
 		Ref:            engine.Ref{Name: "synapse"},
@@ -202,7 +330,7 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 		HealthFailures: 3,
 		VerifyTimeout:  20 * time.Millisecond,
 		Logger:         log,
-		Now:            aw.clock.now,
+		Now:            aw.nowOf(n.id),
 	})
 	gate := n.gate
 	n.traffic = &recTraffic{Proxy: traffic.NewProxy(func() bool {
@@ -212,25 +340,37 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 	d := Deps{
 		Config:      n.cfg,
 		Logger:      log,
-		Now:         aw.clock.now,
+		Now:         aw.nowOf(n.id),
+		BootClock:   aw.bootClock,
 		Leadership:  n.lead,
 		Engine:      n.eng,
 		Gate:        n.gate,
-		Postgres:    &strictPG{fakePG: n.pg, t: aw.t},
+		Postgres:    &strictPG{fakePG: n.pg, t: aw.t, aw: aw},
 		Traffic:     n.traffic,
-		NewPeer:     func(string, string) PeerClient { return &scriptPeer{err: unreachable} },
+		NewPeer:     aw.newPeer(n.id),
 		NewSyncer:   func(PeerInfo) (Syncer, error) { return n.sync, nil },
 		Credentials: n.cred,
+		ReceiveDir:  n.recvDir,
+		RescueDir:   n.rescueDir,
 	}
 	if load != nil {
 		d.LoadAuto = load
 	} else {
 		d.Patroni, d.Etcd = aw.pat(n.id), aw.etcd.client(n.id)
 	}
+	// The process before this one, if any, has written its state file and
+	// writes no more: two writers must not share the file.
+	if old := n.agentP.Load(); old != nil {
+		old.autoStateClose(true)
+	}
 	a, err := NewWithDeps(d)
 	if err != nil {
 		aw.t.Fatal(err)
 	}
+	if a.am != nil && a.am.leaseW != nil {
+		aw.t.Cleanup(a.am.leaseW.close)
+	}
+	aw.t.Cleanup(func() { a.autoStateClose(false) })
 	n.agentP.Store(a)
 }
 
@@ -256,10 +396,25 @@ func (aw *autoWorld) makeReplica(id string) {
 	aw.node(id).pg.set(func(p *fakePG) { p.primary = false })
 }
 
-// makeLeader gives id the lock and makes its database the primary.
+// makeLeader gives id the lock and makes its database the primary. A
+// promotion of a node that is not the primary already takes a timeline above
+// every one the world's members report, as Postgres does.
 func (aw *autoWorld) makeLeader(id string) {
+	var top int64 = 1
+	for _, m := range []string{"a", "b"} {
+		if q := aw.pat(m); q != nil {
+			q.mu.Lock()
+			top = max(top, q.timeline)
+			q.mu.Unlock()
+		}
+	}
 	aw.node(id).pg.set(func(p *fakePG) { p.primary, p.running = true, true })
-	aw.pat(id).set(func(p *fakePatroni) { p.holds, p.role, p.state = true, "primary", "running" })
+	aw.pat(id).set(func(p *fakePatroni) {
+		if !p.holds || (p.role != "primary" && p.role != "master") {
+			p.timeline = top + 1
+		}
+		p.holds, p.role, p.state = true, "primary", "running"
+	})
 }
 
 // lockHolder is the member whose Patroni holds the lock, as the store has it.
@@ -286,6 +441,19 @@ func autoTick(t *testing.T, n *node) error {
 	return n.agent().AutoOnce(context.Background())
 }
 
+// stateOnDisk waits until n's agent has written every change to its state
+// file (auto_state_writer.go).
+func stateOnDisk(t *testing.T, n *node) {
+	t.Helper()
+	a := n.agent()
+	a.am.mu.Lock()
+	seq := a.am.sw.want
+	a.am.mu.Unlock()
+	if err := a.autoFlush(seq, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func mustAutoTick(t *testing.T, n *node) {
 	t.Helper()
 	if err := autoTick(t, n); err != nil {
@@ -308,8 +476,77 @@ func (aw *autoWorld) ticks(t *testing.T, n *node, k int, step time.Duration) {
 // change. Any changing call fails the test.
 type strictPG struct {
 	*fakePG
-	t *testing.T
+	t  *testing.T
+	aw *autoWorld
 }
+
+// Status is the fake's, with a replica's walreceiver as its node's Patroni
+// shows it: streaming on Patroni's timeline with a message just received
+// while Patroni reports the member streaming, none otherwise; and a
+// primary's replicas as Patroni names them, each other node whose Patroni
+// reports it a streaming replica, answering and caught up. walrcv, when set
+// on the node's Patroni, changes either.
+func (p *strictPG) Status(ctx context.Context) (postgres.Status, error) {
+	st, err := p.fakePG.Status(ctx)
+	if err != nil || !st.Running {
+		return st, err
+	}
+	if !st.InRecovery {
+		st.WALTimeline = st.Timeline
+		st.Replicas = nil
+		for _, id := range []string{"a", "b"} {
+			q := p.aw.pat(id)
+			if id == p.id || q == nil {
+				continue
+			}
+			q.mu.Lock()
+			if q.role != "primary" && q.role != "master" && q.state == "streaming" {
+				st.Replicas = append(st.Replicas, postgres.Replica{Name: id, State: "streaming", SyncState: "async",
+					FlushLSN: st.CurrentLSN, ReplyAge: time.Second})
+			}
+			q.mu.Unlock()
+		}
+		if q := p.aw.pat(p.id); q != nil {
+			q.mu.Lock()
+			walrcv := q.walrcv
+			q.mu.Unlock()
+			if walrcv != nil {
+				st = walrcv(st)
+			}
+		}
+		return st, nil
+	}
+	st.Streaming, st.WalReceiver, st.ReceiverTimeout = false, postgres.WalReceiver{LastMsgAge: -1}, time.Minute
+	var walrcv func(postgres.Status) postgres.Status
+	if q := p.aw.pat(p.id); q != nil {
+		q.mu.Lock()
+		if q.role != "primary" && q.role != "master" && q.state == "streaming" {
+			now := p.aw.clock.now()
+			st.Streaming = true
+			// The walreceiver started with the postmaster (or, for a
+			// node that never started one here, at the world's start), and
+			// connected to the other data node, as Patroni wrote it into
+			// primary_conninfo.
+			other := "a"
+			if p.id == "a" {
+				other = "b"
+			}
+			st.WalReceiver = postgres.WalReceiver{PID: 100, Status: "streaming", ReceivedTLI: int(max(q.timeline, 1)), LastMsg: now,
+				LastMsgAge: 0, ProcPID: 100, ProcStart: q.pgStarted, SenderHost: fakePGHost(other), SenderPort: 5432}
+		}
+		walrcv = q.walrcv
+		st.StartTime = q.pgStarted
+		q.mu.Unlock()
+	}
+	if walrcv != nil {
+		st = walrcv(st)
+	}
+	return st, nil
+}
+
+// fakePGHost is a data node's Postgres host in the fake cluster view and
+// in its replica's primary_conninfo.
+func fakePGHost(id string) string { return "site-" + id + ".e2e" }
 
 var errForbidden = errors.New("auto mode must not change Postgres")
 
@@ -379,6 +616,13 @@ func (p *strictPG) InRecovery(ctx context.Context) (bool, error) {
 	return p.fakePG.InRecovery(ctx)
 }
 
+func (p *strictPG) WALPositions(ctx context.Context) (postgres.WALPositions, error) {
+	if err := p.isHeld(); err != nil {
+		return postgres.WALPositions{}, err
+	}
+	return p.fakePG.WALPositions(ctx)
+}
+
 func (p *strictPG) Writable(ctx context.Context) (bool, error) {
 	if err := p.isHeld(); err != nil {
 		return false, err
@@ -403,8 +647,18 @@ type fakePatroni struct {
 	err, statusErr, lockErr error
 	// hang makes every call wait for its context.
 	hang bool
+	// askDelay is how long GET /leader takes on the world clock.
+	askDelay time.Duration
 	// lag is how far behind this member is when it is a replica.
 	lag int64
+	// timeline is the timeline it reports (0: 1).
+	timeline int64
+	// walrcv, when set, changes what the node's Postgres status says of
+	// its walreceiver (strictPG.Status).
+	walrcv func(postgres.Status) postgres.Status
+	// pgStarted is when the node's postmaster last started: a start of
+	// the container, or a reinitialization.
+	pgStarted time.Time
 	// absent leaves the member out of every cluster view.
 	absent     bool
 	clusterErr error
@@ -454,7 +708,9 @@ func (p *fakePatroni) Leader(ctx context.Context) (patroni.LeaderAnswer, error) 
 	if which == nil {
 		which = p.lockErr
 	}
+	delay := p.askDelay
 	p.mu.Unlock()
+	p.aw.clock.advance(delay)
 	if err := p.enter(ctx, which); err != nil {
 		return patroni.LeaderAnswer{}, err
 	}
@@ -467,7 +723,7 @@ func (p *fakePatroni) Leader(ctx context.Context) (patroni.LeaderAnswer, error) 
 		state = "running"
 	}
 	return patroni.LeaderAnswer{Holds: p.holds, Status: patroni.NodeStatus{Name: orDefault(p.name, p.node), Scope: orDefault(p.scope, "synha"),
-		Role: p.role, State: state, Timeline: 1, Paused: p.paused, WatchdogFailed: p.watchdogFailed}}, nil
+		Role: p.role, State: state, Timeline: max(p.timeline, 1), Paused: p.paused, WatchdogFailed: p.watchdogFailed}}, nil
 }
 
 // Config is the store's dynamic configuration, shared by both fakes.
@@ -511,6 +767,7 @@ func (p *fakePatroni) Reinitialize(ctx context.Context, force bool) error {
 	p.mu.Lock()
 	p.reinits++
 	hook := p.onReinit
+	p.pgStarted = p.aw.clock.now()
 	p.mu.Unlock()
 	p.aw.record(p.node, "patroni.reinitialize")
 	if hook != nil {
@@ -534,7 +791,7 @@ func (p *fakePatroni) Cluster(ctx context.Context) (patroni.Cluster, error) {
 			continue
 		}
 		q.mu.Lock()
-		m := patroni.Member{Name: id, Timeline: 1, LagBytes: q.lag}
+		m := patroni.Member{Name: id, Timeline: max(q.timeline, 1), LagBytes: q.lag, Host: fakePGHost(id), Port: 5432}
 		switch {
 		case q.holds && (q.role == "primary" || q.role == "master"):
 			m.Role, m.State, m.LagBytes = "leader", q.state, 0
@@ -563,13 +820,11 @@ func (p *fakePatroni) Switchover(_ context.Context, leader, candidate string) er
 	err, hook := p.switchoverErr, p.onSwitchover
 	p.mu.Unlock()
 	p.aw.record(p.node, "patroni.switchover:"+leader+"->"+candidate)
-	if err != nil {
-		return err
-	}
 	if hook != nil {
+		// What Patroni does, also when its answer is then lost (err).
 		hook(leader, candidate)
 	}
-	return nil
+	return err
 }
 
 func (p *fakePatroni) Failover(_ context.Context, candidate string) error {
@@ -612,8 +867,15 @@ type fakeEtcd struct {
 	clientDown map[string]bool
 	// putFaults are consumed one per write by the node: "condfail" (the
 	// compare fails), "unknown-applied" (written, but the answer is lost),
-	// "unknown-lost" (not written, answer lost), "down" (not sent).
+	// "unknown-lost" (not written, answer lost), "unknown-held" (not
+	// written yet, answer lost: the write is kept in held, and landHeld
+	// applies it later, compares and all), "down" (not sent).
 	putFaults map[string][]string
+	held      []heldTxn
+	// noSpace: etcd's NOSPACE alarm is on, and every write is refused (not
+	// applied); writesTried counts the writes asked for, refused or not.
+	noSpace     bool
+	writesTried int
 	// memberDown: that member's etcd does not answer status.
 	memberDown map[string]bool
 	// beforePut runs before every write, and beforeGet before every read,
@@ -631,11 +893,46 @@ type fakeEtcd struct {
 	lockHolderOv string
 	lockExpiry   time.Time
 	lockTTL      time.Duration
+	// lockLeaseOv and lockModOv are the key's lease and mod revision (0:
+	// fakeLockLease and 1); lockDeletes counts deletes of the key (D36).
+	lockLeaseOv, lockModOv int64
+	lockDeletes            []string
 	// ttlDown makes lease time-to-live requests fail.
 	ttlDown map[string]bool
 	// patroniCut: the node's Patroni cannot reach the store (clientDown is
 	// the agent's own access).
 	patroniCut map[string]bool
+	// clusterID is the etcd cluster's ID; memberCluster overrides it for a
+	// member's status, and answers for the cluster that answers a node's
+	// requests (a member of another cluster). expect is what each node's
+	// client was told to accept (SetCluster).
+	clusterID     uint64
+	memberCluster map[string]uint64
+	answers       map[string]uint64
+	expect        map[string]uint64
+	// certs is the NotAfter of each member's server certificate as a new
+	// connection shows it; absent: not known.
+	certs map[string]time.Time
+}
+
+// recreate is etcd coming back empty as a new cluster with ID id.
+func (e *fakeEtcd) recreate(id uint64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.kv, e.clusterID = map[string]fakeKV{}, id
+}
+
+// answering is the cluster that answers node, and mismatch the error of a
+// client told to expect another one. e.mu is held.
+func (e *fakeEtcd) mismatchLocked(node string) (uint64, error) {
+	got := e.clusterID
+	if id, ok := e.answers[node]; ok {
+		got = id
+	}
+	if want := e.expect[node]; want != 0 && want != got {
+		return got, &etcdgw.ClusterMismatchError{Endpoint: "https://10.0.0.3:2379", Want: want, Got: got}
+	}
+	return got, nil
 }
 
 // setLock makes the store's Patroni lock name holder ("" for none) until
@@ -644,6 +941,27 @@ func (e *fakeEtcd) setLock(holder string, expiry time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.lockOverride, e.lockHolderOv, e.lockExpiry = true, holder, expiry
+}
+
+// setLockLease is setLock with the key's lease and mod revision.
+func (e *fakeEtcd) setLockLease(holder string, lease, mod int64, expiry time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lockOverride, e.lockHolderOv, e.lockExpiry, e.lockLeaseOv, e.lockModOv = true, holder, expiry, lease, mod
+}
+
+func (e *fakeEtcd) lockLeaseLocked() int64 {
+	if e.lockLeaseOv != 0 {
+		return e.lockLeaseOv
+	}
+	return fakeLockLease
+}
+
+func (e *fakeEtcd) lockModLocked() int64 {
+	if e.lockModOv != 0 {
+		return e.lockModOv
+	}
+	return 1
 }
 
 // followPatroni makes the store's lock follow the Patroni fakes again.
@@ -674,7 +992,8 @@ func (e *fakeEtcd) lockLocked() (string, time.Duration) {
 func newFakeEtcd(aw *autoWorld) *fakeEtcd {
 	return &fakeEtcd{aw: aw, kv: map[string]fakeKV{}, clientDown: map[string]bool{},
 		putFaults: map[string][]string{}, memberDown: map[string]bool{}, lockTTL: 25 * time.Second, ttlDown: map[string]bool{},
-		patroniCut: map[string]bool{}}
+		patroniCut: map[string]bool{}, clusterID: 7001, memberCluster: map[string]uint64{}, answers: map[string]uint64{},
+		expect: map[string]uint64{}}
 }
 
 func (e *fakeEtcd) client(node string) EtcdClient { return etcdFor{e: e, node: node} }
@@ -689,6 +1008,19 @@ func (e *fakeEtcd) setMemberDown(node string, down bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.memberDown[node] = down
+}
+
+// setNoSpace turns etcd's NOSPACE alarm on or off.
+func (e *fakeEtcd) setNoSpace(on bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.noSpace = on
+}
+
+func (e *fakeEtcd) triedWrites() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.writesTried
 }
 
 func (e *fakeEtcd) fault(node string, faults ...string) {
@@ -719,8 +1051,15 @@ func (e *fakeEtcd) wipe() {
 	e.kv = map[string]fakeKV{}
 }
 
-// record returns the leader record, or a zero one.
+// record returns the leader record without its nonce, or a zero one.
 func (e *fakeEtcd) record() leaderRecord {
+	r := e.recordNonce()
+	r.Nonce = ""
+	return r
+}
+
+// recordNonce returns the leader record, or a zero one.
+func (e *fakeEtcd) recordNonce() leaderRecord {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var r leaderRecord
@@ -744,7 +1083,7 @@ type etcdFor struct {
 var errStoreDown = errors.New("etcd /v3/kv/range: all 3 endpoints failed: connection refused")
 
 func (c etcdFor) Get(ctx context.Context, key string) ([]byte, int64, bool, error) {
-	kvs, err := c.GetKeys(ctx, key)
+	kvs, _, err := c.GetKeysAt(ctx, key)
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -755,28 +1094,38 @@ func (c etcdFor) Get(ctx context.Context, key string) ([]byte, int64, bool, erro
 // lockLease is the lease ID the fake lock carries.
 const fakeLockLease = 4242
 
-func (c etcdFor) GetKeys(ctx context.Context, keys ...string) (map[string]etcdgw.KV, error) {
+func (c etcdFor) SetCluster(id uint64) {
+	c.e.mu.Lock()
+	defer c.e.mu.Unlock()
+	c.e.expect[c.node] = id
+}
+
+func (c etcdFor) GetKeysAt(ctx context.Context, keys ...string) (map[string]etcdgw.KV, etcdgw.Header, error) {
 	if hook := c.e.beforeGet; hook != nil {
 		hook(c.node)
 	}
-	out, err := c.getKeys(keys)
+	out, h, err := c.getKeys(keys)
 	if hook := c.e.afterGet; hook != nil && err == nil {
 		hook(c.node)
 	}
-	return out, err
+	return out, h, err
 }
 
-func (c etcdFor) getKeys(keys []string) (map[string]etcdgw.KV, error) {
+func (c etcdFor) getKeys(keys []string) (map[string]etcdgw.KV, etcdgw.Header, error) {
 	c.e.mu.Lock()
 	defer c.e.mu.Unlock()
 	if c.e.clientDown[c.node] {
-		return nil, errStoreDown
+		return nil, etcdgw.Header{}, errStoreDown
+	}
+	id, err := c.e.mismatchLocked(c.node)
+	if err != nil {
+		return nil, etcdgw.Header{}, err
 	}
 	out := map[string]etcdgw.KV{}
 	for _, key := range keys {
 		if key == patroniLeaderKey("synha") {
 			if h, _ := c.e.lockLocked(); h != "" {
-				out[key] = etcdgw.KV{Value: []byte(h), ModRevision: 1, Lease: fakeLockLease}
+				out[key] = etcdgw.KV{Value: []byte(h), ModRevision: c.e.lockModLocked(), Lease: c.e.lockLeaseLocked()}
 			}
 			continue
 		}
@@ -784,7 +1133,7 @@ func (c etcdFor) getKeys(keys []string) (map[string]etcdgw.KV, error) {
 			out[key] = etcdgw.KV{Value: append([]byte(nil), kv.val...), ModRevision: kv.mod}
 		}
 	}
-	return out, nil
+	return out, etcdgw.Header{ClusterID: id, Revision: c.e.rev}, nil
 }
 
 func (c etcdFor) LeaseTimeToLive(_ context.Context, id int64) (int64, error) {
@@ -793,18 +1142,62 @@ func (c etcdFor) LeaseTimeToLive(_ context.Context, id int64) (int64, error) {
 	if c.e.clientDown[c.node] || c.e.ttlDown[c.node] {
 		return 0, errStoreDown
 	}
+	if _, err := c.e.mismatchLocked(c.node); err != nil {
+		return 0, err
+	}
 	h, left := c.e.lockLocked()
-	if id != fakeLockLease || h == "" {
+	if id != c.e.lockLeaseLocked() || h == "" {
 		return -1, nil
 	}
 	return int64(left / time.Second), nil
+}
+
+// DeleteIf deletes Patroni's leader key only (the agent deletes nothing
+// else): the lock then has no holder until a test sets one.
+func (c etcdFor) DeleteIf(_ context.Context, key string, compares ...etcdgw.Compare) (bool, error) {
+	c.e.mu.Lock()
+	defer c.e.mu.Unlock()
+	if c.e.clientDown[c.node] {
+		return false, errStoreDown
+	}
+	if key != patroniLeaderKey("synha") {
+		return false, fmt.Errorf("fake etcd: unexpected delete of %s", key)
+	}
+	h, _ := c.e.lockLocked()
+	for _, cmp := range compares {
+		switch {
+		case cmp.ModRevision != nil && (h == "" || *cmp.ModRevision != c.e.lockModLocked()):
+			return false, nil
+		case cmp.Value != nil && h != string(cmp.Value):
+			return false, nil
+		}
+	}
+	if h == "" {
+		return false, nil
+	}
+	c.e.lockOverride, c.e.lockHolderOv = true, ""
+	c.e.lockDeletes = append(c.e.lockDeletes, c.node+":"+h)
+	c.e.aw.record(c.node, "delete-lock:"+h)
+	return true, nil
 }
 
 func (c etcdFor) PutIfRevision(ctx context.Context, key string, value []byte, modRevision int64) (bool, error) {
 	return c.PutIf(ctx, key, value, etcdgw.ModIs(key, modRevision))
 }
 
-func (c etcdFor) PutIf(_ context.Context, key string, value []byte, compares ...etcdgw.Compare) (bool, error) {
+func (c etcdFor) PutIf(ctx context.Context, key string, value []byte, compares ...etcdgw.Compare) (bool, error) {
+	ok, _, err := c.PutIfAt(ctx, key, value, compares...)
+	return ok, err
+}
+
+func (c etcdFor) PutIfAt(_ context.Context, key string, value []byte, compares ...etcdgw.Compare) (bool, etcdgw.Header, error) {
+	ok, err := c.putIf(key, value, compares...)
+	c.e.mu.Lock()
+	defer c.e.mu.Unlock()
+	return ok, etcdgw.Header{ClusterID: c.e.clusterID, Revision: c.e.rev}, err
+}
+
+func (c etcdFor) putIf(key string, value []byte, compares ...etcdgw.Compare) (bool, error) {
 	if hook := c.e.beforePut; hook != nil {
 		hook(c.node)
 	}
@@ -812,6 +1205,13 @@ func (c etcdFor) PutIf(_ context.Context, key string, value []byte, compares ...
 	defer c.e.mu.Unlock()
 	if c.e.clientDown[c.node] {
 		return false, errors.New("etcd /v3/kv/txn: all 3 endpoints failed: connection refused")
+	}
+	if _, err := c.e.mismatchLocked(c.node); err != nil {
+		return false, fmt.Errorf("etcd /v3/kv/txn: %w; the write may have been applied in that cluster", err)
+	}
+	c.e.writesTried++
+	if c.e.noSpace {
+		return false, etcdgw.MarkNotApplied(errors.New("etcd /v3/kv/txn via https://10.0.0.1:2379: etcd returned HTTP 429: etcdserver: mvcc: database space exceeded"))
 	}
 	var fault string
 	if q := c.e.putFaults[c.node]; len(q) > 0 {
@@ -824,20 +1224,67 @@ func (c etcdFor) PutIf(_ context.Context, key string, value []byte, compares ...
 		return false, nil
 	case "unknown-lost":
 		return false, errors.New("etcd /v3/kv/txn via https://10.0.0.1:2379: outcome unknown, the write may or may not have been applied (re-read the key): EOF")
+	case "unknown-held":
+		c.e.held = append(c.e.held, heldTxn{node: c.node, key: key, value: append([]byte(nil), value...),
+			compares: slices.Clone(compares)})
+		return false, errors.New("etcd /v3/kv/txn via https://10.0.0.1:2379: outcome unknown, the write may or may not have been applied (re-read the key): EOF")
 	}
+	if !c.e.txnLocked(c.node, key, value, compares...) {
+		return false, nil
+	}
+	if fault == "unknown-applied" {
+		return false, errors.New("etcd /v3/kv/txn via https://10.0.0.1:2379: outcome unknown, the write may or may not have been applied (re-read the key): EOF")
+	}
+	return true, nil
+}
+
+// heldTxn is a write whose answer was lost and that has not landed yet: a
+// stray write (the model's write-stray).
+type heldTxn struct {
+	node     string
+	key      string
+	value    []byte
+	compares []etcdgw.Compare
+}
+
+// heldWrites is the stray writes not landed yet.
+func (e *fakeEtcd) heldWrites() []heldTxn {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.held)
+}
+
+// landHeld applies node's oldest stray write now, with the compares it was
+// sent with, and reports whether they held.
+func (e *fakeEtcd) landHeld(node string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i, h := range e.held {
+		if h.node == node {
+			e.held = slices.Delete(e.held, i, i+1)
+			return e.txnLocked(h.node, h.key, h.value, h.compares...)
+		}
+	}
+	panic("no held write of " + node)
+}
+
+// txnLocked applies one compare-and-swap: the put happens when every compare
+// holds. e.mu is held.
+func (e *fakeEtcd) txnLocked(node, key string, value []byte, compares ...etcdgw.Compare) bool {
+	c := etcdFor{e: e, node: node}
 	for _, cmp := range compares {
 		switch {
 		case cmp.Key == patroniLeaderKey("synha") && cmp.Value != nil:
 			if h, _ := c.e.lockLocked(); h == "" || h != string(cmp.Value) {
-				return false, nil
+				return false
 			}
 		case cmp.ModRevision != nil:
 			if c.e.kv[cmp.Key].mod != *cmp.ModRevision {
-				return false, nil
+				return false
 			}
 		case cmp.Value != nil:
 			if kv, ok := c.e.kv[cmp.Key]; !ok || string(kv.val) != string(cmp.Value) {
-				return false, nil
+				return false
 			}
 		}
 	}
@@ -853,10 +1300,24 @@ func (c etcdFor) PutIf(_ context.Context, key string, value []byte, compares ...
 			c.e.aw.record(c.node, fmt.Sprintf("epoch@%d", r.Epoch))
 		}
 	}
-	if fault == "unknown-applied" {
-		return false, errors.New("etcd /v3/kv/txn via https://10.0.0.1:2379: outcome unknown, the write may or may not have been applied (re-read the key): EOF")
+	return true
+}
+
+// ServerCerts reports the members' certificates (fakeEtcd.certs).
+func (c etcdFor) ServerCerts(context.Context) []etcdgw.ServerCert {
+	c.e.mu.Lock()
+	defer c.e.mu.Unlock()
+	var out []etcdgw.ServerCert
+	for _, m := range autoMembers {
+		sc := etcdgw.ServerCert{Endpoint: "https://" + m.Address + ":2379"}
+		if na, ok := c.e.certs[m.NodeID]; ok && !c.e.memberDown[m.NodeID] {
+			sc.NotAfter = na
+		} else {
+			sc.Err = "not known"
+		}
+		out = append(out, sc)
 	}
-	return true, nil
+	return out
 }
 
 // Status reports every member's endpoint; members that are down do not
@@ -887,6 +1348,10 @@ func (c etcdFor) Status(context.Context) []etcdgw.EndpointStatus {
 		} else {
 			id := strconv.Itoa(i + 1)
 			ep.Reachable, ep.MemberID, ep.LeaderID, ep.Version = true, id, leader, "3.6.0"
+			ep.ClusterID = c.e.clusterID
+			if cid, ok := c.e.memberCluster[m.NodeID]; ok {
+				ep.ClusterID = cid
+			}
 			ep.IsLeader = id == leader
 		}
 		out = append(out, ep)

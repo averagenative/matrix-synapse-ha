@@ -294,3 +294,34 @@ func TestRecordEtcdBootstrapSealsARejoinedMember(t *testing.T) {
 		t.Fatalf("rejoined member not sealed, or its data directory lost: %+v", got)
 	}
 }
+
+func TestHousekeepingIsFrequentUntilSealed(t *testing.T) {
+	f := &recGateway{leader: "1", members: recMembers("home", "vps", "witness")}
+	cfg := startRecGateway(t, f, "127.0.0.1", "127.0.0.2", "127.0.0.3")
+	now := time.Now()
+	if !housekeepingDue(cfg, time.Time{}, now) {
+		t.Fatal("the first round is not due")
+	}
+	if !housekeepingDue(cfg, now.Add(-housekeepingUnsealed), now) {
+		t.Fatal("a round is not due at once while the state is not sealed")
+	}
+	if err := RecordEtcdBootstrap(context.Background(), cfg, recClient(cfg), now); err != nil {
+		t.Fatal(err)
+	}
+	if housekeepingDue(cfg, now.Add(-housekeepingUnsealed), now) {
+		t.Fatal("a sealed member runs a round more often than every housekeepingInterval")
+	}
+	if !housekeepingDue(cfg, now.Add(-housekeepingInterval), now) {
+		t.Fatal("the periodic round is not due after housekeepingInterval")
+	}
+	// `member rejoin` writes the whole member list again, between two
+	// periodic rounds: the next look runs a round.
+	st, _ := auto.LoadEtcdState(cfg.Auto.Dir)
+	st.InitialCluster = auto.EtcdInitialCluster(cfg)
+	if err := auto.SaveEtcdState(cfg.Auto.Dir, st); err != nil {
+		t.Fatal(err)
+	}
+	if !housekeepingDue(cfg, now.Add(-housekeepingUnsealed), now) {
+		t.Fatal("after a rejoin no round is due until the next periodic one")
+	}
+}

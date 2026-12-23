@@ -29,11 +29,26 @@ deployment, not a track record. Treat it accordingly and keep backups.
 | End-to-end test suite with two full nodes | Built, still growing |
 | Automatic failover with a witness (Patroni and etcd) | Planned |
 | Three data nodes | Planned |
+| Kubernetes: a cluster as a node, with manifests and k3s examples | Planned |
 | DNS traffic backend | Planned |
 | Release packaging | Planned |
 
 Not covered yet: Synapse workers, Redis, bridges, and Matrix Authentication
 Service.
+
+### Kubernetes
+
+Docker and Podman come first because that is where most small homeservers
+run, not because the project is against Kubernetes. Support for homelab
+clusters (k3s, Talos, microk8s) is planned: the agent will control Synapse and
+Postgres through the Kubernetes API, so a cluster can be one node of a
+matrix-synapse-ha pair, next to another cluster or next to a Docker or Podman
+host. The plan is in
+[`openspec/changes/kubernetes-support`](openspec/changes/kubernetes-support/proposal.md).
+
+This project is about surviving the loss of a site. For high availability
+inside a single Kubernetes cluster, a Postgres operator or Element's ESS is
+the better fit, and the two approaches combine well.
 
 ## Why it exists
 

@@ -103,8 +103,9 @@ func TestAutoBecomesLockHoldingPrimary(t *testing.T) {
 	if b.synapseRunning() || hasEvent(ev, "b:synapse.start") {
 		t.Fatal("the replica started Synapse")
 	}
+	stateOnDisk(t, a)
 	s, err := loadAutoState(filepath.Join(a.cfg.StateDir, AutoStateFileName), "a")
-	if err != nil || s.Epoch != 1 || s.Role != autoRoleLeader {
+	if err != nil || s.Serve.Epoch != 1 || s.Role != autoRoleLeader {
 		t.Fatalf("auto state = %+v, %v", s, err)
 	}
 	assertManualStateUntouched(t, aw, "a", "b")
@@ -389,14 +390,13 @@ func TestAutoEpochWriteFailures(t *testing.T) {
 		aw := newAutoWorld(t)
 		a := aw.addData("a", autoOpts{leader: true})
 		aw.etcd.fault("a", "unknown-applied")
+		// The answer is lost; the read that follows finds the claim's nonce
+		// (D32 rule 2), and the claim stands, without a second write.
 		mustAutoTick(t, a)
-		if a.synapseRunning() {
-			t.Fatal("started Synapse although the write's outcome is unknown")
-		}
 		aw.clock.advance(time.Second)
 		mustAutoTick(t, a)
 		if r := aw.etcd.record(); r != (leaderRecord{Node: "a", Epoch: 1}) || aw.etcd.putCount() != 1 {
-			t.Fatalf("record = %+v after %d writes; the applied write should be adopted", r, aw.etcd.putCount())
+			t.Fatalf("record = %+v after %d writes; the applied write should be found", r, aw.etcd.putCount())
 		}
 		if !a.synapseRunning() {
 			t.Fatal("Synapse not started after the record was read back")
@@ -406,10 +406,9 @@ func TestAutoEpochWriteFailures(t *testing.T) {
 		aw := newAutoWorld(t)
 		a := aw.addData("a", autoOpts{leader: true})
 		aw.etcd.fault("a", "unknown-lost")
+		// The read after the lost answer does not show the claim; the next
+		// claim, on the same revision, settles it (D32 rule 2).
 		mustAutoTick(t, a)
-		if a.synapseRunning() {
-			t.Fatal("started Synapse although the write's outcome is unknown")
-		}
 		aw.clock.advance(time.Second)
 		mustAutoTick(t, a)
 		if r := aw.etcd.record(); r != (leaderRecord{Node: "a", Epoch: 2}) || !a.synapseRunning() {
@@ -516,8 +515,17 @@ func TestAutoEpochNeverGoesBackwards(t *testing.T) {
 		}
 		aw.etcd.wipe()
 		aw.ticks(t, a, 2, time.Second)
+		// A store that lost the record is held as lost until an operator
+		// acknowledges it (auto_store.go); then the epoch goes on above 3.
+		if r := aw.etcd.record(); r != (leaderRecord{}) || a.agent().storeLostWhy() == "" {
+			t.Fatalf("record after a wiped store = %+v, lost %q", r, a.agent().storeLostWhy())
+		}
+		acceptStore(t, aw, a, 0)
+		_ = a.fake.Start(ctx, "synapse-postgres") // the runbook starts it again
+		aw.makeLeader("a")
+		servingWithin(t, aw, a, 25)
 		if r := aw.etcd.record(); r != (leaderRecord{Node: "a", Epoch: 4}) {
-			t.Fatalf("record after a wiped store = %+v, want a at 4", r)
+			t.Fatalf("record after the acknowledgement = %+v, want a at 4", r)
 		}
 	})
 	t.Run("standby remembers what it saw", func(t *testing.T) {
@@ -526,8 +534,8 @@ func TestAutoEpochNeverGoesBackwards(t *testing.T) {
 		b := aw.addData("b", autoOpts{})
 		val, _ := json.Marshal(leaderRecord{Node: "a", Epoch: 9})
 		aw.etcd.put(leaderKey("synha"), val)
-		// A record naming a that this process did not write: it may come
-		// from a claim whose wait an earlier process had not finished.
+		// A record naming a that this process did not write: a claims over
+		// it, a@10, with a full wait (D32 rules 1 and 3).
 		servingWithin(t, aw, a, 20)
 		mustAutoTick(t, b)
 		aw.etcd.wipe()
@@ -536,8 +544,31 @@ func TestAutoEpochNeverGoesBackwards(t *testing.T) {
 		mustAutoTick(t, a)
 		aw.makeLeader("b")
 		aw.ticks(t, b, 2, time.Second)
-		if r := aw.etcd.record(); r != (leaderRecord{Node: "b", Epoch: 10}) {
-			t.Fatalf("record = %+v, want b at 10", r)
+		if r := aw.etcd.record(); r != (leaderRecord{}) || b.agent().storeLostWhy() == "" {
+			t.Fatalf("record = %+v, lost %q: b claimed in a store that lost its record", r, b.agent().storeLostWhy())
+		}
+		acceptStore(t, aw, b, 0)
+		_ = b.fake.Start(ctx, "synapse-postgres") // the runbook starts it again
+		aw.makeLeader("b")
+		aw.ticks(t, b, 2, time.Second)
+		if r := aw.etcd.record(); r != (leaderRecord{Node: "b", Epoch: 11}) {
+			t.Fatalf("record = %+v, want b at 11, above a's 10 that it saw", r)
+		}
+	})
+	t.Run("the acknowledgement carries the other node's floor", func(t *testing.T) {
+		// Finding 17: after the store's loss the epoch goes on above the
+		// highest any data node knew, not only above the claimant's own.
+		aw := newAutoWorld(t)
+		a := aw.addData("a", autoOpts{leader: true})
+		serving(t, aw, a)
+		aw.etcd.wipe()
+		aw.ticks(t, a, 2, time.Second)
+		acceptStore(t, aw, a, 9)
+		_ = a.fake.Start(ctx, "synapse-postgres") // the runbook starts it again
+		aw.makeLeader("a")
+		aw.ticks(t, a, 2, time.Second)
+		if r := aw.etcd.record(); r != (leaderRecord{Node: "a", Epoch: 10}) {
+			t.Fatalf("record = %+v, want a at 10, above the other node's 9", r)
 		}
 	})
 	t.Run("migrated from manual mode", func(t *testing.T) {
@@ -559,8 +590,15 @@ func TestAutoEpochNeverGoesBackwards(t *testing.T) {
 		aw.etcd.put(leaderKey("synha"), old)
 		aw.restartAuto(a)
 		aw.ticks(t, a, 2, time.Second)
-		if r := aw.etcd.record(); r != (leaderRecord{Node: "a", Epoch: 6}) {
-			t.Fatalf("record = %+v, want a at 6, not the restored 2", r)
+		if r := aw.etcd.record(); r != (leaderRecord{Node: "a", Epoch: 2}) || a.agent().storeLostWhy() == "" {
+			t.Fatalf("record = %+v, lost %q: the restored record was used", r, a.agent().storeLostWhy())
+		}
+		acceptStore(t, aw, a, 0)
+		_ = a.fake.Start(ctx, "synapse-postgres") // the runbook starts it again
+		aw.makeLeader("a")
+		aw.ticks(t, a, 2, time.Second)
+		if r := aw.etcd.record(); r != (leaderRecord{Node: "a", Epoch: 7}) {
+			t.Fatalf("record = %+v, want a at 7 (above its 6 over the seeded 5), not the restored 2", r)
 		}
 	})
 }
@@ -570,11 +608,13 @@ func TestAutoAgentRestartKeepsServing(t *testing.T) {
 	a := aw.addData("a", autoOpts{leader: true})
 	serving(t, aw, a)
 	mark := aw.mark()
+	before := aw.etcd.recordNonce()
 	aw.restartAuto(a)
 	aw.ticks(t, a, 3, time.Second)
 	ev := aw.eventsSince(mark)
-	if hasEvent(ev, "a:synapse.stop") || firstWithPrefix(ev, "a:epoch@") >= 0 {
-		t.Fatalf("an agent restart restarted Synapse or claimed a new epoch:\n%s", strings.Join(ev, "\n"))
+	// Rule 5: the record is claimed again under a new nonce, the same epoch.
+	if hasEvent(ev, "a:synapse.stop") || firstWithPrefix(ev, "a:epoch@2") >= 0 || aw.etcd.recordNonce().Nonce == before.Nonce {
+		t.Fatalf("an agent restart restarted Synapse, claimed a new epoch, or did not claim again:\n%s", strings.Join(ev, "\n"))
 	}
 	if !a.synapseRunning() || !a.traffic.isAnnounced() {
 		t.Fatal("not serving after the agent restarted")

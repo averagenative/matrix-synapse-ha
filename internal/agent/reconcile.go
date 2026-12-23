@@ -41,7 +41,9 @@ func (a *Agent) reconcile(ctx context.Context) error {
 		if err := a.lead.LoadError(); err != nil {
 			// Possibly a former member whose state was lost: never serve.
 			a.warn.set(wState, "the state file is unusable, so Synapse is kept down: "+err.Error())
+			a.receiveSet(0, false, 0)
 			a.withdraw(ctx)
+			a.dropStartToken("the state file is unusable")
 			gst, gerr := a.gate.Reconcile(ctx, synapse.Conditions{})
 			a.synapseWarnings(gst, gerr)
 			return gerr
@@ -86,6 +88,10 @@ func (a *Agent) noteState(st leadership.State) {
 func (a *Agent) reconcileLeader(ctx context.Context, st leadership.State) error {
 	var errs []error
 	a.warn.clear(wRole)
+	// D40: a leader takes no pushes (its start guard waits for one to end).
+	a.receiveSet(0, false, 0)
+	// D42: once it takes pushes again, it keeps what they delete.
+	a.rescueServed(true)
 
 	running, err := a.synapseRunning(ctx)
 	if err != nil {
@@ -155,10 +161,12 @@ func (a *Agent) reconcileLeader(ctx context.Context, st leadership.State) error 
 		writable = w
 	}
 
-	cond := synapse.Conditions{Leader: true, FencePassed: pass, PostgresWritable: writable}
+	cond := synapse.Conditions{Leader: true, FencePassed: pass, PostgresWritable: writable, StartGuard: a.manualStartGuard(st.Epoch)}
 	if !cond.Allowed() {
-		// Withdraw before the gate stops Synapse.
+		// Withdraw before the gate stops Synapse, and no token (D33).
 		a.withdraw(ctx)
+		a.dropStartToken("Synapse may not run here")
+		a.warn.clear(wSequences)
 	}
 	gst, gerr := a.gate.Reconcile(ctx, cond)
 	a.synapseWarnings(gst, gerr)
@@ -190,6 +198,7 @@ func (a *Agent) selfDemote(ctx context.Context, epoch uint64, reason string) err
 	a.log.Warn("superseded: giving up leadership", "higher_epoch", epoch, "reason", reason)
 	st, _, err := a.lead.Observe(epoch)
 	a.cancelSync()
+	a.dropStartToken("superseded")
 	if err != nil {
 		// The demotion is not durable, but this node must still stop
 		// serving now. The next tick tries to persist again.
@@ -324,11 +333,16 @@ func (a *Agent) reconcileStandby(ctx context.Context, st leadership.State) error
 	var errs []error
 	a.warn.clear(wRole)
 	a.clearLeaderState(ctx)
+	a.dropStartToken("this node is a standby")
+	recvGen := a.receiveGen()
 	gst, gerr := a.gate.Reconcile(ctx, synapse.Conditions{})
 	a.synapseWarnings(gst, gerr)
 	if gerr != nil {
 		errs = append(errs, gerr)
 	}
+	// D40: a standby whose Synapse is known stopped takes the leader's
+	// pushes; a start guard closes them again.
+	a.receiveSet(recvGen, gerr == nil && !gst.Running, st.Epoch)
 	if err := a.adoptHigherEpoch(ctx, st); err != nil {
 		errs = append(errs, err)
 	}
@@ -343,6 +357,9 @@ func (a *Agent) reconcileDemoting(ctx context.Context, st leadership.State) erro
 	a.warn.set(wRole, "this node is demoting: it has given up leadership and is not yet a standby; "+
 		"run `synha rejoin` to make it a standby, or `synha promote` to make it leader again")
 	a.clearLeaderState(ctx)
+	a.dropStartToken("this node is demoting")
+	a.receiveSet(0, false, 0)
+	a.rescueServed(true) // D42: it was leader
 	gst, gerr := a.gate.Reconcile(ctx, synapse.Conditions{})
 	a.synapseWarnings(gst, gerr)
 	if gerr != nil {
@@ -440,7 +457,8 @@ func (a *Agent) keepReplica(ctx context.Context, snap pgSnapshot) error {
 	}
 	a.warn.clear(wAnomaly)
 	if snap.status.Running && !snap.status.Streaming {
-		a.warn.set(wReplication, "this standby is not streaming from the leader and is falling behind")
+		a.warn.set(wReplication, "this standby is not streaming from the leader and is falling behind"+
+			prefixedWith(": ", snap.status.StreamingNote()))
 	} else {
 		a.warn.clear(wReplication)
 	}

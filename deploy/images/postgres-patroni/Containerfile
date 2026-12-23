@@ -37,9 +37,22 @@ COPY entrypoint.sh /usr/local/bin/synha-patroni-entrypoint
 # The start guard: Patroni starts only when etcd holds this node's cluster or an operator
 # designated this node to create or adopt it. See the comment at its top.
 COPY synha-guard.py /usr/local/lib/synha/guard.py
-RUN chmod 0755 /usr/local/bin/synha-patroni-entrypoint; \
-    chmod 0644 /usr/local/lib/synha/guard.py; \
-    /opt/patroni/bin/python -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' /usr/local/lib/synha/guard.py
+# Unique timeline numbers (synha design D45): the guard adds the pre_promote hook (in
+# synha_timeline.py) and the postgres wrapper to patroni.yml. The wrapper replaces itself with
+# the postgres named in postgres.path.
+COPY synha_timeline.py /usr/local/lib/synha/synha_timeline.py
+COPY synha-postgres.py /usr/local/lib/synha/postgres
+RUN chmod 0755 /usr/local/bin/synha-patroni-entrypoint /usr/local/lib/synha/postgres; \
+    chmod 0644 /usr/local/lib/synha/guard.py /usr/local/lib/synha/synha_timeline.py; \
+    real=$(command -v postgres); \
+    test -x "$real"; \
+    printf '%s\n' "$real" > /usr/local/lib/synha/postgres.path; \
+    chmod 0644 /usr/local/lib/synha/postgres.path; \
+    for f in guard.py synha_timeline.py postgres; do \
+        /opt/patroni/bin/python -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "/usr/local/lib/synha/$f"; \
+    done; \
+    /usr/local/lib/synha/postgres --version
+LABEL io.github.averagenative.synha.timeline-reservation="1"
 
 # Patroni REST API and Postgres. Patroni, not this image, decides whether Postgres is a primary.
 EXPOSE 8008 5432

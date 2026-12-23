@@ -159,6 +159,9 @@ func Init(cfg config.Config, now time.Time, opts ...InitOption) error {
 		return err
 	}
 	dir := cfg.Auto.Dir
+	if err := MkdirAuto(dir); err != nil {
+		return err
+	}
 	if err := WriteFile(Path(dir, FileCAKey), ca.KeyPEM, 0o600); err != nil {
 		return err
 	}
@@ -181,6 +184,9 @@ func Init(cfg config.Config, now time.Time, opts ...InitOption) error {
 // non-empty etcdToken is recorded in FileEtcdState first.
 func writeMember(cfg config.Config, caCert []byte, leaf *pki.Leaf, secrets *Secrets, etcdToken string) error {
 	dir := cfg.Auto.Dir
+	if err := MkdirAuto(dir); err != nil {
+		return err
+	}
 	if etcdToken != "" {
 		st, err := LoadEtcdState(dir)
 		if err != nil {

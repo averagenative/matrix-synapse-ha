@@ -58,6 +58,12 @@ auto:
   etcd:
     client_port: 2379
     peer_port: 2380
+    # Where the serving node keeps etcd's raft leadership: standby (the
+    # default; the shorter failover), serving (when the standby is the less
+    # reliable node, such as a home server), or off. See
+    # docs/configuration.md. Left commented out because an agent from before
+    # this key refuses a config that names it.
+    # place_leader: standby
   patroni:
     # The agent reaches Patroni through the container network. Empty means
     # http://<postgres.container>:8008.
@@ -96,10 +102,14 @@ auto:
     # wal_level and the like), into the local parameters. Both data nodes must
     # list the same values. When a manual-mode cluster moves to Patroni,
     # `synha auto bootstrap adopt` carries over the values the leader runs with;
-    # an entry here wins over those.
+    # an entry here wins over those. wal_keep_size defaults to 1GB, the WAL a
+    # node rewound after a failover may need (docs/configuration.md); Patroni
+    # takes it from etcd only, so a change after the cluster exists needs
+    # `patronictl edit-config` (docs/auto-runbooks.md, Rolling upgrade).
     # parameters:
     #   max_connections: "200"
     #   shared_buffers: "1GB"
+    #   wal_keep_size: "1GB"
   # How long one confirmation of the leader record in etcd lets Synapse run.
   # A leader that cannot confirm it again (etcd unreadable from its agent)
   # stops Synapse before the lease ends; a node that takes over from a leader
@@ -121,7 +131,9 @@ synapse:
   # auto.serve_lease (20s above): a leader begins to stop Synapse this long
   # plus 2s before its lease ends. What is left of the lease (here 13s) is
   # how long the agent rides out etcd being unreadable before it stops
-  # Synapse; a shorter stop_timeout or a longer lease leaves more.
+  # Synapse; a shorter stop_timeout or a longer lease leaves more. Synapse's
+  # lease watcher stops it at the same point without the agent or the
+  # container engine, and kills it 2s before the lease ends (design D39).
   stop_timeout: 5s
   health_interval: 10s
   health_failures: 3

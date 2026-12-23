@@ -19,6 +19,17 @@ package e2e
 // shorter than the poll interval, so the monitor complements, and does not
 // replace, the ordering the agents' own tests check.
 //
+// The Synapse container runs synha's start gate (design D33,
+// deploy/compose/synapse-start.sh), which exits with status 77 before Synapse
+// runs when synha did not authorise the start. Such a container never ran
+// Synapse: an interval from its start to a die with that status, shorter
+// than gateRefusalMax, is recorded as a refused start, not as Synapse
+// running. So is a short one that ended otherwise (the agent stopped or
+// killed the container while the gate was still deciding) when the
+// container's log for it lacks the gate's "start authorised" line, which
+// the gate writes before it hands over to Synapse. Anything else counts as
+// Synapse running.
+//
 // In automatic mode the same monitor follows the two data nodes; the
 // witness's containers only appear on the timeline. The automatic suite
 // declares no expected windows, so any overlap above pgResolution fails.
@@ -55,6 +66,13 @@ const pgPollEvery = 50 * time.Millisecond
 // failed; the order of a handover is proven by the agent's simulation tests
 // and, where Postgres is stopped, by the engine's own event times.
 const pgResolution = 2 * pgPollEvery
+
+const (
+	// gateRefused is the start gate's exit status when it refuses a start,
+	// and gateRefusalMax the longest a refused container can have run.
+	gateRefused    = 77
+	gateRefusalMax = 10 * time.Second
+)
 
 type interval struct {
 	from, to time.Time
@@ -129,8 +147,16 @@ type monitor struct {
 	// engine reported stopped): the database became writable after that.
 	notBefore map[string][]time.Time
 	pgRunning map[string]bool
+	// answering holds the intervals in which a node's Postgres answered
+	// the monitor's query (primary or replica), and pgStopped those in
+	// which its container was stopped (from a die event to a start):
+	// reportExecs tells an agent's execs while Postgres is up from those
+	// while it is down.
+	answering map[string]*track
+	pgStopped map[string]*track
 	starts    map[string][]time.Time // container name -> start events
 	dies      map[string][]time.Time // container name -> die events
+	refused   map[string][]time.Time // container name -> starts the gate refused
 	expected  []*window
 	reported  map[string]bool
 	blind     []string
@@ -144,10 +170,13 @@ func newMonitor(e *env) *monitor {
 		e: e, start: time.Now(),
 		synapse: map[string]*track{}, writable: map[string]*track{}, notBefore: map[string][]time.Time{},
 		pgRunning: map[string]bool{}, starts: map[string][]time.Time{}, dies: map[string][]time.Time{}, reported: map[string]bool{},
+		refused: map[string][]time.Time{}, answering: map[string]*track{}, pgStopped: map[string]*track{},
 	}
 	for _, n := range e.dataNodes() {
 		m.synapse[n.name] = &track{}
 		m.writable[n.name] = &track{}
+		m.answering[n.name] = &track{}
+		m.pgStopped[n.name] = &track{}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
@@ -202,6 +231,31 @@ func (m *monitor) follow(ctx context.Context, events <-chan engine.Event, errs <
 			continue
 		}
 		m.mu.Lock()
+		short := false
+		var from time.Time
+		if tr := m.synapse[n.name]; n.data && svc == svcSynapse && ev.Action == "die" && tr.cur != nil &&
+			ev.Time.Sub(tr.cur.from) < gateRefusalMax {
+			short, from = true, tr.cur.from
+		}
+		refused := short && ev.ExitCode == gateRefused
+		if short && !refused {
+			// Stopped while the gate decided? Only the log can tell.
+			m.mu.Unlock()
+			refused = !m.gateAuthorised(n, from, ev.Time)
+			m.mu.Lock()
+		}
+		if tr := m.synapse[n.name]; refused && tr.cur != nil && tr.cur.from.Equal(from) {
+			// synha's start gate refused the start: Synapse never ran.
+			tr.cur = nil
+			if st := m.starts[ev.Name]; len(st) > 0 && st[len(st)-1].Equal(from) {
+				m.starts[ev.Name] = st[:len(st)-1]
+			}
+			m.refused[ev.Name] = append(m.refused[ev.Name], from)
+			m.addLocked(ev.Time, "%s %s start refused by synha's start gate (exit %d, %v after the start)", n.id, svc,
+				ev.ExitCode, ev.Time.Sub(from).Round(time.Millisecond))
+			m.mu.Unlock()
+			continue
+		}
 		m.addLocked(ev.Time, "%s %s %s", n.id, svc, ev.Action)
 		switch {
 		case !n.data:
@@ -214,6 +268,10 @@ func (m *monitor) follow(ctx context.Context, events <-chan engine.Event, errs <
 			if ev.Action == "die" {
 				// A stopped Postgres is not writable, as of the event.
 				m.writable[n.name].endExact(ev.Time)
+				m.answering[n.name].endExact(ev.Time)
+				m.pgStopped[n.name].begin(ev.Time)
+			} else {
+				m.pgStopped[n.name].end(ev.Time)
 			}
 		}
 		if ev.Action == "start" {
@@ -245,7 +303,7 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 			sess.Close()
 		}
 	}()
-	writable := false
+	writable, answering := false, false
 	var lastNot time.Time
 	for {
 		select {
@@ -257,7 +315,7 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 		running, known := m.pgRunning[n.name]
 		m.mu.Unlock()
 		began := time.Now()
-		w := false
+		w, answered := false, false
 		certain := known && !running
 		if !known || running {
 			if id == "" {
@@ -274,7 +332,7 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 					if !ok {
 						panic("e2e monitor: the engine cannot stream exec")
 					}
-					sess = postgres.NewSession(st, "synapse", "postgres")
+					sess = postgres.NewSession(countingStreamer{st, n.container(svcPostgres)}, "synapse", "postgres")
 					// The monitor keeps the short ceiling it was designed
 					// with (the agent's default is 30 s): a Postgres that
 					// comes up writable is seen at most 5 s late.
@@ -291,7 +349,7 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 					// not held read-only.
 					f := strings.FieldsFunc(strings.TrimSpace(out), func(r rune) bool { return r == '\x1f' || r == '|' })
 					w = len(f) == 2 && f[0] == "f" && f[1] == "off"
-					certain = true
+					certain, answered = true, true
 				} else {
 					// The container may have been recreated; look it up again.
 					id = ""
@@ -299,6 +357,16 @@ func (m *monitor) poll(ctx context.Context, n *node) {
 			}
 		}
 		ended := time.Now()
+		if answered != answering {
+			answering = answered
+			m.mu.Lock()
+			if answered {
+				m.answering[n.name].begin(began)
+			} else {
+				m.answering[n.name].end(ended)
+			}
+			m.mu.Unlock()
+		}
 		if !w && certain {
 			lastNot = began
 		}
@@ -438,6 +506,35 @@ func (m *monitor) startsSince(container string, since time.Time) []time.Time {
 	return out
 }
 
+// gateAuthorised reports whether n's Synapse container's log shows the start
+// gate authorising a start between from and to (with a second of slack each
+// way, which can only make a refused start count as Synapse running). When
+// the log cannot be read, it counts as authorised.
+func (m *monitor) gateAuthorised(n *node, from, to time.Time) bool {
+	ctx, cancel := ctxFor(10 * time.Second)
+	defer cancel()
+	r, err := n.cli(ctx, "logs", "--since", from.Add(-time.Second).Format(time.RFC3339Nano), "--until",
+		to.Add(time.Second).Format(time.RFC3339Nano), n.container(svcSynapse))
+	if err != nil || r.code != 0 {
+		return true
+	}
+	return strings.Contains(r.stdout+r.stderr, "synha-start: start authorised")
+}
+
+// refusedSince returns the starts of n's Synapse container since t that the
+// start gate refused.
+func (m *monitor) refusedSince(n *node, since time.Time) []time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []time.Time
+	for _, at := range m.refused[n.container(svcSynapse)] {
+		if !at.Before(since) {
+			out = append(out, at)
+		}
+	}
+	return out
+}
+
 // diesSince returns the die events of a container since t.
 func (m *monitor) diesSince(container string, since time.Time) []time.Time {
 	m.mu.Lock()
@@ -537,6 +634,33 @@ func (m *monitor) writableBeganSince(n *node, since time.Time) []writableBegan {
 		out = append(out, writableBegan{from: iv.from, notBefore: nb[i]})
 	}
 	return out
+}
+
+// pgStates returns, for the node's Postgres between from and to, the
+// intervals in which it answered the monitor and those in which its
+// container was stopped, clipped to the window.
+func (m *monitor) pgStates(n *node, from, to time.Time) (answering, stopped []interval) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clip := func(tr *track) []interval {
+		if tr == nil {
+			return nil
+		}
+		var out []interval
+		for _, iv := range tr.all(to) {
+			if iv.from.Before(from) {
+				iv.from = from
+			}
+			if iv.to.After(to) {
+				iv.to = to
+			}
+			if iv.from.Before(iv.to) {
+				out = append(out, iv)
+			}
+		}
+		return out
+	}
+	return clip(m.answering[n.name]), clip(m.pgStopped[n.name])
 }
 
 // writableEndedAt returns when the node's Postgres last stopped being

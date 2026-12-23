@@ -50,6 +50,10 @@ type Manager struct {
 
 	mu       sync.Mutex
 	sessions map[string]*Session // by database
+	// disk is the data volume probe's shell (Disk).
+	disk *diskSession
+	// backoff is shared by the sessions: one Postgres for all of them.
+	backoff sharedBackoff
 	// held, when set, says why queries are not attempted now (see Hold).
 	held string
 }
@@ -256,18 +260,35 @@ func (m *Manager) session(st engine.Streamer, db string) *Session {
 	s := m.sessions[db]
 	if s == nil {
 		s = NewSession(st, m.opts.Superuser, db)
+		// One Postgres: while one session cannot connect, the others do not
+		// try either (each attempt is an exec).
+		s.shared = &m.backoff
 		m.sessions[db] = s
 	}
 	return s
 }
 
-// Close ends the persistent psql sessions. The Manager remains usable; the
-// next query opens a new session.
+// closeSession ends the persistent psql session to db, if there is one.
+func (m *Manager) closeSession(db string) {
+	m.mu.Lock()
+	s := m.sessions[db]
+	delete(m.sessions, db)
+	m.mu.Unlock()
+	if s != nil {
+		s.Close()
+	}
+}
+
+// Close ends the persistent psql sessions and the disk probe's shell. The
+// Manager remains usable; the next query or look opens a new session.
 func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, s := range m.sessions {
 		s.Close()
+	}
+	if m.disk != nil {
+		m.disk.close()
 	}
 }
 

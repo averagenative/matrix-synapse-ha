@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -55,6 +56,10 @@ type Deps struct {
 	Logger *slog.Logger
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
+	// BootClock reads the machine's boot ID and its boot clock, which every
+	// process of one boot shares (auto mode keeps a claim's wait across agent
+	// restarts with it); nil reads them from /proc.
+	BootClock func() (bootID string, uptime time.Duration, err error)
 	// TickInterval is the reconcile period; zero means DefaultTickInterval.
 	TickInterval time.Duration
 	// DeclareDownWindow is how long promote keeps trying to reach a peer
@@ -77,6 +82,15 @@ type Deps struct {
 	// NewSyncer builds the file syncer once the peer is known.
 	NewSyncer   func(PeerInfo) (Syncer, error)
 	Credentials Credentials
+	// ReceiveDir is where the agent keeps the marker that lets the other
+	// node push files to this one (D40): the directory the sidecar sees as
+	// /etc/synha-sshd. Empty: no marker is kept (the witness, and tests that
+	// do not look at it).
+	ReceiveDir string
+	// RescueDir is where pushes keep what they delete during a rescue
+	// window (D42): .synha-rescue under the sync root. Empty: no rescue
+	// (the witness, and tests that do not look at it).
+	RescueDir string
 	// LingerWarning is shown in status when the engine is rootless Podman
 	// without lingering.
 	LingerWarning string
@@ -95,6 +109,7 @@ type Agent struct {
 	cfg  config.Config
 	log  *slog.Logger
 	now  func() time.Time
+	boot func() (string, time.Duration, error)
 	tick time.Duration
 	// downWindow: see Deps.DeclareDownWindow.
 	downWindow time.Duration
@@ -111,6 +126,16 @@ type Agent struct {
 	synapseRef  engine.Ref
 	postgresRef engine.Ref
 	warn        *warnings
+	// recvDir and recv: the receive marker (D40, receive.go).
+	recvDir string
+	recv    receiveState
+	// rescueDir and rescue: the rescue window (D42, rescue.go).
+	rescueDir string
+	rescue    rescueState
+	// guardWait, when set (tests), is how long the lease guard waits for
+	// the engine in one look; guardWaitFor otherwise. fenceWait, when set
+	// (tests), bounds one check of the watchdog; fenceBudget otherwise.
+	guardWait, fenceWait time.Duration
 	// am is automatic mode's state; nil in manual mode.
 	am *autoMode
 
@@ -119,8 +144,25 @@ type Agent struct {
 	// opsWaiting counts operations waiting for sem; the reconcile loop
 	// yields to them.
 	opsWaiting atomic.Int32
+	// placeMu is held while a move of etcd's leadership is sent (D43);
+	// operations wait for it once they hold the node.
+	placeMu sync.Mutex
 
 	peerSrv atomic.Pointer[api.Server]
+
+	// housekeepSoon asks the etcd housekeeping loop for a round at its next
+	// tick (within housekeepingUnsealed) instead of at its interval: set when
+	// this node claims the leader record, so that a spent restore
+	// designation is removed seconds after the designated node leads.
+	housekeepSoon atomic.Bool
+	// nodeRec is what the housekeeping loop last put in the node record
+	// that the auto loop cannot know (its start, the hook state), for a
+	// publish outside the loop (publishNodeRecord).
+	nodeRec struct {
+		sync.Mutex
+		started time.Time
+		hook    string
+	}
 
 	// cycleMu is held while a sync cycle runs.
 	cycleMu sync.Mutex
@@ -154,6 +196,9 @@ type Agent struct {
 	pgHold string
 	// lastSyncTarget is the target the current syncer was built for.
 	lastSyncTarget string
+
+	// disk is the Postgres data volume (D37); it has its own lock.
+	disk diskWatch
 }
 
 // fenceState is the cached result of looking for a higher epoch.
@@ -215,7 +260,11 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Agent, erro
 	if err != nil {
 		return nil, err
 	}
-	gate := synapse.NewGate(eng, synapse.HTTPHealth{URL: cfg.Synapse.HealthURL}, synapse.Options{
+	// The agent and the gate see the engine through a watch that reports
+	// one that does not answer (D39). Postgres keeps the engine itself: its
+	// sessions stream, and its queries are not lifecycle calls.
+	weng := newEngineWatch(nil).wrap(eng)
+	gate := synapse.NewGate(weng, synapse.HTTPHealth{URL: cfg.Synapse.HealthURL}, synapse.Options{
 		Ref:            ref(cfg.Synapse.ContainerRef),
 		StopTimeout:    cfg.Synapse.StopTimeout,
 		HealthInterval: cfg.Synapse.HealthInterval,
@@ -262,7 +311,7 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Agent, erro
 		Logger:      log,
 		LoadAuto:    loadAuto,
 		Leadership:  leadership.NewManual(leadership.NewStore(stateDir), cfg.NodeID),
-		Engine:      eng,
+		Engine:      weng,
 		Gate:        gate,
 		Postgres:    newPG(pw),
 		NewPostgres: newPG,
@@ -287,8 +336,29 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Agent, erro
 			})
 		},
 		Credentials:   creds,
+		ReceiveDir:    receiveDir(cfg, creds.AuthorizedKeysFile),
+		RescueDir:     rescueDir(cfg),
 		LingerWarning: engine.LingerWarning(eng.Info()),
 	})
+}
+
+// receiveDir is where the receive marker is kept (D40): beside the
+// authorized_keys file the agent writes for the sidecar, which mounts that
+// directory at /etc/synha-sshd. The witness takes no pushes.
+func receiveDir(cfg config.Config, authorizedKeysFile string) string {
+	if cfg.Mode == config.ModeWitness {
+		return ""
+	}
+	return filepath.Dir(authorizedKeysFile)
+}
+
+// rescueDir is where pushes keep what they delete during a rescue window
+// (D42). The witness takes no pushes.
+func rescueDir(cfg config.Config) string {
+	if cfg.Mode == config.ModeWitness {
+		return ""
+	}
+	return filepath.Join(cfg.Sync.Root, filesync.RescueDirName)
 }
 
 func knownHostsFile(cfg config.Config) string {
@@ -336,6 +406,10 @@ func NewWithDeps(d Deps) (*Agent, error) {
 	if now == nil {
 		now = time.Now
 	}
+	boot := d.BootClock
+	if boot == nil {
+		boot = procBootClock
+	}
 	tick := d.TickInterval
 	if tick <= 0 {
 		tick = DefaultTickInterval
@@ -348,6 +422,7 @@ func NewWithDeps(d Deps) (*Agent, error) {
 		cfg:         d.Config,
 		log:         log.With("node", d.Config.NodeID),
 		now:         now,
+		boot:        boot,
 		tick:        tick,
 		downWindow:  downWindow,
 		lead:        d.Leadership,
@@ -362,9 +437,28 @@ func NewWithDeps(d Deps) (*Agent, error) {
 		synapseRef:  ref(d.Config.Synapse.ContainerRef),
 		postgresRef: ref(d.Config.Postgres.ContainerRef),
 		warn:        newWarnings(now),
+		recvDir:     d.ReceiveDir,
+		rescueDir:   d.RescueDir,
+		rescue:      rescueState{kick: make(chan struct{}, 1)},
 		sem:         make(chan struct{}, 1),
 		pg:          d.Postgres,
 		am:          am,
+	}
+	// D42: the rescue window's record, read now rather than by a tick.
+	a.rescueLoad()
+	// D39: a container engine that does not answer is shown in status.
+	if d.Engine != nil {
+		we, ok := d.Engine.(*watchedEngine)
+		if !ok {
+			we = newEngineWatch(now).wrap(d.Engine)
+		}
+		a.eng = we
+		we.w.setReport(func(msg string) { a.warn.set(wEngine, msg) })
+	}
+	if ms, ok := d.Traffic.(interface{ SetMayServe(func() bool) }); ok && am != nil && !am.witness {
+		// D39: /leader answers 200 only while the serving lease lets
+		// Synapse run, whatever the tick and the guard are waiting for.
+		ms.SetMayServe(func() bool { return a.serveState().MayRun(a.queryClock()) })
 	}
 	a.warn.set(wLinger, d.LingerWarning)
 	if (am == nil || !am.witness) && config.IsWildcardHost(d.Config.Listen.Peer) && d.Config.Listen.Advertise == "" {
@@ -386,8 +480,14 @@ func NewWithDeps(d Deps) (*Agent, error) {
 	a.peerLoadErr = err
 	a.mu.Unlock()
 	a.setCluster(tok, info)
+	if am != nil && !am.witness && d.Config.Synapse.LeaseDir != "" {
+		am.leaseW = newLeaseWriter(d.Config.Synapse.LeaseDir, func(msg string) { a.warn.set(wLeaseFile, msg) })
+	}
 	if am != nil {
 		a.autoStart()
+	} else if a.lead.Current().Role != leadership.RoleUninitialized {
+		// D33: no start token outlives the process that wrote it.
+		a.dropStartToken("the agent starts")
 	}
 	return a, nil
 }
@@ -493,6 +593,9 @@ func (a *Agent) acquire(ctx context.Context, op string) error {
 		a.mu.Lock()
 		a.op = op
 		a.mu.Unlock()
+		// No move of etcd's leadership starts now (placeGate sees the
+		// operation); one in flight ends within placeMoveTimeout.
+		a.waitPlacement()
 	}
 	return nil
 }
@@ -542,9 +645,11 @@ func (a *Agent) Run(ctx context.Context) error {
 		serve("traffic endpoint", func() error { return s.Serve(ctx, a.cfg.Traffic.Proxy.Listen) })
 	}
 
-	wg.Add(2)
+	wg.Add(4)
 	go func() { defer wg.Done(); a.reconcileLoop(ctx) }()
 	go func() { defer wg.Done(); a.syncLoop(ctx) }()
+	go func() { defer wg.Done(); a.diskLoop(ctx) }()
+	go func() { defer wg.Done(); a.rescueLoop(ctx) }()
 
 	var err error
 	select {

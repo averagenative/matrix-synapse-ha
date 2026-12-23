@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -67,11 +68,33 @@ type Member struct {
 }
 
 // AutoEtcd are the ports every member's etcd is published on, on its
-// private address.
+// private address, and where its raft leadership is kept.
 type AutoEtcd struct {
 	ClientPort int `yaml:"client_port"`
 	PeerPort   int `yaml:"peer_port"`
+	// PlaceLeader is where the serving node's agent keeps etcd's raft
+	// leadership (design D43): PlaceStandby, PlaceServing or PlaceOff.
+	PlaceLeader string `yaml:"place_leader"`
 }
+
+// The choices of auto.etcd.place_leader (design D43). With either of the
+// first two, the serving node's agent never leaves leadership on the
+// witness's member while a data node's member can lead, so the loss of the
+// witness costs no etcd election.
+const (
+	// PlaceStandby keeps leadership on the standby's member while it is
+	// healthy and caught up, else on the serving node's own: the loss of
+	// the serving node costs no election (the shorter failover), and the
+	// loss of the standby does.
+	PlaceStandby = "standby"
+	// PlaceServing keeps leadership on the serving node's own member while
+	// it is healthy and caught up, else on the standby's: the loss of the
+	// standby costs no election, and the loss of the serving node does
+	// (the longer failover).
+	PlaceServing = "serving"
+	// PlaceOff leaves leadership wherever etcd's elections put it.
+	PlaceOff = "off"
+)
 
 // AutoPatroni configures Patroni and how the agent follows it.
 type AutoPatroni struct {
@@ -120,7 +143,7 @@ func defaultAuto() Auto {
 	return Auto{
 		Cluster: "synha",
 		Dir:     "/etc/synha/auto",
-		Etcd:    AutoEtcd{ClientPort: 2379, PeerPort: 2380},
+		Etcd:    AutoEtcd{ClientPort: 2379, PeerPort: 2380, PlaceLeader: PlaceStandby},
 		Patroni: AutoPatroni{
 			RESTPort:              8009,
 			TTL:                   30 * time.Second,
@@ -198,6 +221,46 @@ func (c Config) PatroniURL() string {
 // up to a whole second, at least one) plus ServeLeaseSlack.
 func (c Config) SynapseStopBudget() time.Duration {
 	return CeilSecond(c.Synapse.StopTimeout) + ServeLeaseSlack
+}
+
+// StoreReadBudgetMin and StoreReadBudgetMax bound StoreReadBudget. The
+// maximum is etcd's election timeout: a read that takes longer is answered
+// by a cluster that is electing a leader, not by a slow link.
+// StoreReadSlack is what the budget leaves for scheduling.
+const (
+	StoreReadBudgetMin = time.Second
+	StoreReadBudgetMax = 5 * time.Second
+	StoreReadSlack     = 500 * time.Millisecond
+)
+
+// StoreReadBudget is how long the agent lets one read of the store (etcd)
+// take before it counts it as failed, and so how long each attempt on one
+// member may wait (design "Timing budget"). One confirmation of the leader
+// record lets Synapse run auto.serve_lease minus SynapseStopBudget; the tick
+// reads every auto.patroni.poll_interval. The budget is a third of that run
+// after two poll intervals and StoreReadSlack, so that a read that fails
+// after its whole budget, between two that take theirs, still renews the
+// serving lease before the stop begins:
+//
+//	budget + interval + budget + interval + budget + slack <= lease - stop budget
+//
+// With the defaults (20 s, 5 s stop timeout so a 7 s stop budget, 1 s):
+// (13 s - 2 s - 0.5 s) / 3 = 3.5 s. A slow read never lengthens the lease,
+// which counts from the read's start (D20). Below 5.5 s of lease after the
+// stop budget, the minimum (1 s) applies and one failed read can stop
+// Synapse. The witness runs no Synapse, so nothing of its lease goes to a
+// stop: its reads get the maximum with the default lease.
+func (c Config) StoreReadBudget() time.Duration {
+	poll := c.Auto.Patroni.PollInterval
+	if poll <= 0 {
+		poll = time.Second
+	}
+	stop := c.SynapseStopBudget()
+	if c.Mode == ModeWitness {
+		stop = 0
+	}
+	b := (c.Auto.ServeLease - stop - 2*poll - StoreReadSlack) / 3
+	return min(max(b, StoreReadBudgetMin), StoreReadBudgetMax).Truncate(10 * time.Millisecond)
 }
 
 // CeilSecond rounds d up to a whole second, with a minimum of one second, as
@@ -319,12 +382,21 @@ func (c Config) validateAuto(add func(format string, args ...any)) {
 	default:
 		add("auto.patroni.watchdog %q must be %s, %s or %s", p.Watchdog, WatchdogOff, WatchdogAutomatic, WatchdogRequired)
 	}
+	switch a.Etcd.PlaceLeader {
+	case PlaceStandby, PlaceServing, PlaceOff:
+	default:
+		add("auto.etcd.place_leader %q must be %s, %s or %s", a.Etcd.PlaceLeader, PlaceStandby, PlaceServing, PlaceOff)
+	}
 	if a.ServeLease%time.Second != 0 || a.ServeLease < 5*time.Second {
 		add("auto.serve_lease %s must be a whole number of seconds, at least 5s", a.ServeLease)
 	}
 	// The serving lease (D20): a leader begins to stop Synapse the stop
 	// timeout plus two seconds before its lease ends, and that point has to
 	// leave at least two seconds after the confirmation that began the lease.
+	if c.Mode == ModeAuto && (c.Synapse.LeaseDir == "" || !path.IsAbs(c.Synapse.LeaseDir)) {
+		add("synapse.lease_dir (%q) must be an absolute path: in automatic mode the agent writes Synapse's serving lease there "+
+			"for the lease watcher in the Synapse container (design D39)", c.Synapse.LeaseDir)
+	}
 	if c.Mode == ModeAuto && c.SynapseStopBudget()+2*time.Second >= a.ServeLease {
 		add("synapse.stop_timeout (%s, %s as the engine applies it) + 4s must be shorter than auto.serve_lease (%s): "+
 			"a leader that cannot confirm its leadership has to stop Synapse before its lease ends. "+

@@ -51,6 +51,10 @@ type Postgres interface {
 	Rejoin(ctx context.Context, primary postgres.Primary, slot string) (postgres.RejoinMethod, error)
 	EnsureSlot(ctx context.Context, slot string) error
 	SetSynchronous(ctx context.Context, standbySlot string) error
+	// LogSequences writes the value of every sequence of the Synapse
+	// database to the WAL, unchanged, and returns how many it wrote of how
+	// many (D38).
+	LogSequences(ctx context.Context) (logged, total int, err error)
 	CheckPrereqs(ctx context.Context, opts postgres.CheckOptions) (postgres.Prereqs, error)
 	ApplyPrereqs(ctx context.Context, p postgres.Prereqs) (bool, error)
 	EnsureReplicationRole(ctx context.Context) error
@@ -108,13 +112,21 @@ type PatroniClient interface {
 type EtcdClient interface {
 	Get(ctx context.Context, key string) (value []byte, modRevision int64, found bool, err error)
 	PutIfRevision(ctx context.Context, key string, value []byte, modRevision int64) (bool, error)
-	// PutIf writes key in one transaction if every compare holds.
+	// PutIf writes key in one transaction if every compare holds; PutIfAt
+	// also returns the answer's header (the new revision).
 	PutIf(ctx context.Context, key string, value []byte, compares ...etcdgw.Compare) (bool, error)
-	// GetKeys reads several keys in one linearizable transaction.
-	GetKeys(ctx context.Context, keys ...string) (map[string]etcdgw.KV, error)
+	PutIfAt(ctx context.Context, key string, value []byte, compares ...etcdgw.Compare) (bool, etcdgw.Header, error)
+	// GetKeysAt reads several keys in one linearizable transaction, with the
+	// answer's header (the etcd cluster's ID).
+	GetKeysAt(ctx context.Context, keys ...string) (map[string]etcdgw.KV, etcdgw.Header, error)
+	// SetCluster makes the client take answers from that etcd cluster only
+	// (0: any); see etcdgw.ClusterMismatchError.
+	SetCluster(id uint64)
 	// LeaseTimeToLive is a lease's remaining life in whole seconds, -1 when
 	// it has expired.
 	LeaseTimeToLive(ctx context.Context, id int64) (int64, error)
+	// DeleteIf deletes key in one transaction if every compare holds.
+	DeleteIf(ctx context.Context, key string, compares ...etcdgw.Compare) (bool, error)
 	Status(ctx context.Context) []etcdgw.EndpointStatus
 }
 

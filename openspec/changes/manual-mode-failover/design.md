@@ -39,7 +39,7 @@ The agent converges the node to its role on every tick and on every state change
 Synapse is always the last thing up and the first thing down.
 
 ### D4. The agent owns the Synapse container lifecycle
-The Synapse Compose service must have `restart: "no"`. The agent starts and stops the existing container through the Docker API, identified by a configured container name or label (see D12). `synha init` refuses to proceed if the restart policy is anything else. It only checks: it never edits the operator's compose file, and prints the exact change needed instead. While leader, the agent polls Synapse's `/health` and restarts it in place on failure; it never fails over on its own.
+The Synapse Compose service must have `restart: "no"`. The agent starts and stops the existing container through the Docker API, identified by a configured container name or label (see D12). `synha init` refuses to proceed if the restart policy is anything else. It only checks: it never edits the operator's compose file, and prints the exact change needed instead. While leader, the agent polls Synapse's `/health` and restarts it in place on failure; it never fails over on its own. Before every start it writes Synapse's sequences to the WAL, unchanged, and then the start token; a failed write refuses the start (auto-mode design D38: a promoted standby's sequences are logged ahead of the old primary's pages, and Synapse reads its stream positions from them).
 *Alternative:* have the agent create the container itself from a template. Rejected: operators already have a Compose file with volumes, networks and labels they understand.
 
 ### D5. Manual-mode fencing rules

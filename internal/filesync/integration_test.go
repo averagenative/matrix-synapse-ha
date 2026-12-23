@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -106,7 +107,9 @@ func newSidecar(t *testing.T) *sidecar {
 	itRun(t, engine, "volume", "create", vol)
 	itRun(t, engine, "volume", "create", keysVol)
 	t.Cleanup(func() {
-		_, _ = itRunErr(engine, "rm", "-f", "-t", "0", s.name)
+		// kill, then rm: docker rm has no -t, and podman rm -f would wait its stop timeout.
+		_, _ = itRunErr(engine, "kill", s.name)
+		_, _ = itRunErr(engine, "rm", "-f", s.name)
 		_, _ = itRunErr(engine, "volume", "rm", "-f", vol)
 		_, _ = itRunErr(engine, "volume", "rm", "-f", keysVol)
 	})
@@ -126,6 +129,9 @@ func newSidecar(t *testing.T) *sidecar {
 	s.waitForSSH(t)
 	// The destination's own sentinel, as synha join creates it.
 	s.exec(t, "touch", "/data/"+SentinelName)
+	// The lock file and marker the agent writes while its node takes pushes
+	// (design D40): the forced command refuses every push without them.
+	s.allowPushes(t)
 
 	hostKey := strings.Fields(itRun(t, engine, "exec", s.name, "cat", "/etc/synha-sshd/ssh_host_ed25519_key.pub"))
 	s.hosts = filepath.Join(dir, "known_hosts")
@@ -193,6 +199,17 @@ func write(t *testing.T, path, content string, mode os.FileMode) {
 	must(t, os.MkdirAll(filepath.Dir(path), 0o755))
 	must(t, os.WriteFile(path, []byte(content), mode))
 	must(t, os.Chmod(path, mode))
+}
+
+// allowPushes writes the receive lock and marker into the sidecar's
+// /etc/synha-sshd as the agent's OpenReceive does.
+func (s *sidecar) allowPushes(t *testing.T) {
+	t.Helper()
+	m, err := json.Marshal(Receive{Accept: true, Node: "integration-test", Epoch: 1, Since: time.Now().UTC(), Nonce: s.name})
+	must(t, err)
+	d := "/etc/synha-sshd/"
+	s.exec(t, "sh", "-c", "touch "+d+ReceiveLock+" && printf '%s' '"+string(m)+"' > "+d+ReceiveMarker+".tmp && mv "+
+		d+ReceiveMarker+".tmp "+d+ReceiveMarker)
 }
 
 func (s *sidecar) exec(t *testing.T, args ...string) string {
@@ -361,6 +378,23 @@ func TestIntegrationMissingDestinationSentinelRefusesWrites(t *testing.T) {
 	}
 	if got := s.files(t); len(got) != 0 {
 		t.Fatalf("files written to the unmounted destination: %v", got)
+	}
+}
+
+// TestIntegrationPushNeedsTheReceiveMarker: without the marker the agent
+// writes while its node may take pushes (design D40), the forced command
+// refuses the push and the destination stays as it was.
+func TestIntegrationPushNeedsTheReceiveMarker(t *testing.T) {
+	s := newSidecar(t)
+	s.seed(t)
+	s.exec(t, "rm", "-f", "/etc/synha-sshd/"+ReceiveMarker)
+	before := s.files(t)
+	err := s.syncer(t, 10).Cycle(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "design D40") {
+		t.Fatalf("a push without the receive marker: %v; want a refusal that names design D40", err)
+	}
+	if got := s.files(t); strings.Join(got, " ") != strings.Join(before, " ") {
+		t.Fatalf("the refused push changed the destination: %v, before %v", got, before)
 	}
 }
 

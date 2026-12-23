@@ -1,0 +1,793 @@
+"""Unit tests of synha_timeline.py (unique timeline numbers, design D45) and
+of the postgres wrapper synha-postgres.py. Run with: python3 -I
+timeline_test.py (the hook tests need PyYAML). The Go test
+internal/patroni/guard_script_test.go runs it as part of `go test`.
+
+The shared logic is tested table by table. The hook runs against a fake etcd
+gateway that implements the compare/put transactions it uses; the wrapper runs
+as a real process in front of a fake postgres that reports its arguments,
+environment, process ID and ignored signals."""
+
+import sys
+sys.dont_write_bytecode = True
+
+import base64
+import json
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import synha_timeline as tl  # noqa: E402
+
+SCOPE, NAME = "synha", "node-b"
+LEADER_KEY = "/service/synha/leader"
+COUNTER_KEY = "/synha/synha/timeline"
+NODE_KEY = "/synha/synha/nodes/node-b"
+
+
+# --- the shared logic --------------------------------------------------------
+
+
+class LogicTest(unittest.TestCase):
+    def test_chain_and_next_timeline(self):
+        cases = [
+            # base, present, chain, next
+            (1, set(), [], 2),
+            (1, {2}, [2], 3),
+            (1, {2, 3, 4}, [2, 3, 4], 5),
+            (1, {3}, [], 2),             # a gap: findNewestTimeLine stops at 2
+            (1, {2, 4, 5}, [2], 3),
+            (3, {2, 3, 4}, [4], 5),      # files below the base do not count
+            (5, set(), [], 6),
+        ]
+        for base, present, want_chain, want_next in cases:
+            with self.subTest(base=base, present=present):
+                self.assertEqual(tl.chain(base, present), want_chain)
+                self.assertEqual(tl.next_timeline(base, present), want_next)
+
+    def test_plan_reservation(self):
+        cases = [
+            # base, present, counter, t, placeholders
+            (1, set(), 0, 2, []),                  # first promotion, nothing reserved
+            (1, set(), 1, 2, []),
+            (1, {2}, 2, 3, []),                    # this node knows the last promotion
+            (1, set(), 2, 3, [2]),                 # tlc1: node-a took 2 unseen; node-b skips it
+            (1, set(), 5, 6, [2, 3, 4, 5]),
+            (1, {3}, 3, 4, [2]),                   # a file above the gap joins the chain
+            (1, {2}, 0, 3, []),                    # counter behind what this node knows
+            (1, {4}, 2, 3, [2]),                   # an island above the target stays out of the chain
+            (1, {3}, 1, 2, []),                    # the island is not reached: 2 is free
+            (1, {2, 3}, 2, 4, []),                 # the chain is already past the counter
+            (1, {4, 5}, 3, 6, [2, 3]),             # counter+1 has a file (taken unreserved): skip it
+            (2, {2, 3}, 4, 5, [4]),
+        ]
+        for base, present, counter, want_t, want_add in cases:
+            with self.subTest(base=base, present=present, counter=counter):
+                t, add = tl.plan_reservation(base, present, counter)
+                self.assertEqual((t, add), (want_t, want_add))
+                # Postgres, with the placeholders written, takes t, and t is
+                # above everything reserved and known on the chain.
+                self.assertEqual(tl.next_timeline(base, present | set(add)), t)
+                self.assertGreater(t, counter)
+                self.assertNotIn(t, present)
+
+    def test_plan_cleanup(self):
+        cases = [
+            # base, present, placeholders, remove
+            (1, set(), set(), []),
+            (1, {2}, {2}, [2]),                    # a promotion that did not happen
+            (1, {2, 3}, {2, 3}, [3, 2]),
+            (1, {2, 3}, {2}, []),                  # a real file on top: the placeholder below stays
+            (1, {2, 3, 4}, {2, 4}, [4]),
+            (1, {2, 3}, set(), []),
+            (1, {3}, {3}, []),                     # above a gap: a starting standby never reaches it
+            (3, {2, 4}, {2, 4}, [4]),              # below the base: not on the chain
+            (1, {2, 3, 5}, {3, 5}, [3]),
+        ]
+        for base, present, placeholders, want in cases:
+            with self.subTest(base=base, present=present, placeholders=placeholders):
+                got = tl.plan_cleanup(base, present, placeholders)
+                self.assertEqual(got, want)
+                left = present - set(got)
+                top = tl.chain(base, left)
+                self.assertTrue(not top or top[-1] not in placeholders)
+
+    def test_is_placeholder_is_byte_exact(self):
+        good = tl.placeholder_content(7)
+        self.assertTrue(good.startswith(b"# synha: timeline 7 "))
+        self.assertTrue(good.endswith(b"\n"))
+        self.assertEqual(good.count(b"\n"), 1)
+        cases = [
+            (good, True),
+            (tl.placeholder_content(8), False),          # another number's
+            (good + b"\n", False),
+            (good[:-1], False),
+            (good.replace(b"\n", b"\r\n"), False),
+            (b" " + good, False),
+            (good + b"1\t0/3000000\tno recovery target specified\n", False),
+            (b"# a comment only\n", False),
+            (b"", False),
+            (b"1\t0/33FF920\tno recovery target specified\n", False),
+        ]
+        for content, want in cases:
+            with self.subTest(content=content):
+                self.assertEqual(tl.is_placeholder(7, content), want)
+
+    def test_control_timeline(self):
+        def out(lines):
+            return tl.parse_controldata("".join("%s:%s%s\n" % (k, " " * (38 - len(k) - 1), v) for k, v in lines))
+
+        cases = [
+            ([("Latest checkpoint's TimeLineID", "1"), ("Min recovery ending loc's timeline", "0")], 1),
+            ([("Latest checkpoint's TimeLineID", "1"), ("Min recovery ending loc's timeline", "3")], 3),
+            ([("Latest checkpoint's TimeLineID", "4"), ("Min recovery ending loc's timeline", "2")], 4),
+            ([("Latest checkpoint's TimeLineID", "2")], 2),
+        ]
+        for lines, want in cases:
+            with self.subTest(lines=lines):
+                self.assertEqual(tl.control_timeline(out(lines)), want)
+        for bad in ([], [("Latest checkpoint's TimeLineID", "0")], [("Latest checkpoint's TimeLineID", "x")]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                tl.control_timeline(out(bad))
+
+    def test_record_hold(self):
+        hold = {"timeline": 2, "leader": "node-a", "epoch": 5, "since": "2026-12-20T12:00:00Z"}
+        for raw, want in [
+            (None, (None, False)),
+            ('{"node":"node-b","led":{"timeline":2}}', (None, False)),
+            ('{"node":"node-b","timeline_hold":null}', (None, False)),
+            ('{"node":"node-b","timeline_hold":{}}', (None, False)),
+            ('{"node":"node-b","timeline_hold":false}', (None, False)),
+            (json.dumps({"node": "node-b", "timeline_hold": hold}), (hold, False)),
+            ('{"timeline_hold":true}', (True, False)),
+            ("garbage", (None, True)),
+            ("[1,2]", (None, True)),
+            ('"text"', (None, True)),
+        ]:
+            self.assertEqual(tl.record_hold(raw), want, raw)
+
+    def test_server_data_dir(self):
+        d = "/var/lib/postgresql/data"
+        cases = [
+            # How Patroni 4.1.5 calls postgres (postmaster.py, rewind.py, __init__.py, config.py).
+            (["-D", d, "--config-file=%s/postgresql.conf" % d, "--listen_addresses=0.0.0.0", "--port=5432"], {}, d),
+            (["-D" + d, "--config-file=x"], {}, d),
+            (["--config-file=x"], {"PGDATA": d}, d),
+            (["--config-file=x"], {}, None),
+            (["--single", "-D", d, "-c", "archive_mode=on", "postgres"], {}, None),
+            (["-D", d, "-C", "data_directory", "--config-file=x"], {}, None),
+            (["-D", d, "-Cdata_directory"], {}, None),
+            (["--describe-config"], {"PGDATA": d}, None),
+            (["--version"], {"PGDATA": d}, None),
+            (["-V"], {}, None),
+            (["--boot", "-D", d], {}, None),
+            (["--check", "-D", d], {}, None),
+            (["-D"], {}, None),
+            (["-c", "config_file=x", "-D", d], {}, d),   # -c (a setting) is not -C
+        ]
+        for args, env, want in cases:
+            with self.subTest(args=args):
+                self.assertEqual(tl.server_data_dir(args, env), want)
+
+
+# --- files -------------------------------------------------------------------
+
+
+def controldata_script(bin_dir, tli, min_tli=0, fail=False):
+    os.makedirs(bin_dir, exist_ok=True)
+    path = os.path.join(bin_dir, "pg_controldata")
+    log = os.path.join(bin_dir, "pg_controldata.calls")
+    body = "echo \"$@\" >> %s\n" % log
+    if fail:
+        body += "echo 'pg_controldata: fatal: could not open file' >&2\nexit 1\n"
+    else:
+        body += ("cat <<'EOF'\n"
+                 "pg_control version number:            1700\n"
+                 "Latest checkpoint's TimeLineID:       %d\n"
+                 "Latest checkpoint's PrevTimeLineID:   %d\n"
+                 "Minimum recovery ending location:     0/0\n"
+                 "Min recovery ending loc's timeline:   %d\n"
+                 "EOF\n") % (tli, tli, min_tli)
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\n" + body)
+    os.chmod(path, 0o755)
+    return path, log
+
+
+def calls(log):
+    try:
+        with open(log) as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+class FilesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data = os.path.join(self.tmp.name, "data")
+        self.wal = os.path.join(self.data, "pg_wal")
+        os.makedirs(self.wal)
+
+    def put(self, tli, content):
+        with open(tl.history_path(self.wal, tli), "wb") as f:
+            f.write(content)
+
+    def real(self, tli, parent=None):
+        self.put(tli, b"%d\t0/33FF920\tno recovery target specified\n" % (parent or tli - 1))
+
+    def read(self, tli):
+        with open(tl.history_path(self.wal, tli), "rb") as f:
+            return f.read()
+
+    def test_write_placeholder(self):
+        self.assertTrue(tl.write_placeholder(self.wal, 2))
+        self.assertEqual(self.read(2), tl.placeholder_content(2))
+        self.assertEqual(sorted(os.listdir(self.wal)), ["00000002.history"])
+        self.assertEqual(os.stat(tl.history_path(self.wal, 2)).st_mode & 0o777, 0o600)
+
+    def test_write_placeholder_never_replaces_a_file(self):
+        self.real(3)
+        before = self.read(3)
+        self.assertFalse(tl.write_placeholder(self.wal, 3))
+        self.assertEqual(self.read(3), before)
+        self.assertFalse(tl.write_placeholder(self.wal, 3))
+        self.assertEqual(sorted(os.listdir(self.wal)), ["00000003.history"])  # no temporary file left
+
+    def test_scan_wal(self):
+        self.real(2)
+        tl.write_placeholder(self.wal, 3)
+        self.put(4, tl.placeholder_content(4) + b"# more\n")
+        open(os.path.join(self.wal, "000000020000000000000003"), "w").close()
+        open(os.path.join(self.wal, "00000005.history.partial"), "w").close()
+        open(os.path.join(self.wal, "0000000a.history"), "w").close()   # Postgres names are upper case
+        self.assertEqual(tl.scan_wal(self.wal), {2: False, 3: True, 4: False})
+
+    def test_cleanup_removes_only_placeholders_on_top(self):
+        bin_dir = os.path.join(self.tmp.name, "bin")
+        cd, log = controldata_script(bin_dir, tli=1)
+        self.real(2)
+        tl.write_placeholder(self.wal, 3)
+        tl.write_placeholder(self.wal, 4)
+        tl.write_placeholder(self.wal, 6)   # above a gap
+        self.assertEqual(tl.cleanup(self.data, cd), [4, 3])
+        self.assertEqual(tl.scan_wal(self.wal), {2: False, 6: True})
+        self.assertEqual(calls(log), ["-D " + self.data])
+
+    def test_cleanup_keeps_placeholders_below_a_real_file(self):
+        cd, _ = controldata_script(os.path.join(self.tmp.name, "bin"), tli=1)
+        tl.write_placeholder(self.wal, 2)
+        self.real(3, parent=1)
+        self.assertEqual(tl.cleanup(self.data, cd), [])
+        self.assertEqual(tl.scan_wal(self.wal), {2: True, 3: False})
+
+    def test_cleanup_never_removes_a_file_that_is_not_exactly_a_placeholder(self):
+        cd, _ = controldata_script(os.path.join(self.tmp.name, "bin"), tli=1)
+        tl.write_placeholder(self.wal, 2)
+        for content in (tl.placeholder_content(3) + b"\n", b"# a comment only\n", tl.placeholder_content(4), b""):
+            with self.subTest(content=content):
+                self.put(3, content)
+                self.assertEqual(tl.cleanup(self.data, cd), [])
+                self.assertEqual(self.read(3), content)
+                self.assertTrue(os.path.exists(tl.history_path(self.wal, 2)))
+
+    def test_cleanup_starts_from_the_control_timeline(self):
+        cd, _ = controldata_script(os.path.join(self.tmp.name, "bin"), tli=1, min_tli=3)
+        self.real(2)
+        self.real(3)
+        tl.write_placeholder(self.wal, 4)
+        self.assertEqual(tl.cleanup(self.data, cd), [4])
+
+    def test_cleanup_without_placeholders_runs_nothing(self):
+        cd, log = controldata_script(os.path.join(self.tmp.name, "bin"), tli=1, fail=True)
+        self.real(2)
+        self.assertEqual(tl.cleanup(self.data, cd), [])
+        self.assertEqual(calls(log), [])
+
+    def test_cleanup_without_pg_wal(self):
+        self.assertEqual(tl.cleanup(os.path.join(self.tmp.name, "empty"), "/nonexistent"), [])
+
+    def test_cleanup_fails_when_pg_controldata_fails(self):
+        cd, _ = controldata_script(os.path.join(self.tmp.name, "bin"), tli=1, fail=True)
+        tl.write_placeholder(self.wal, 2)
+        with self.assertRaises(RuntimeError):
+            tl.cleanup(self.data, cd)
+        self.assertTrue(os.path.exists(tl.history_path(self.wal, 2)))
+
+
+# --- the hook ----------------------------------------------------------------
+
+
+class FakeEtcd:
+    """The part of etcd's v3 JSON gateway the hook uses: txn with VALUE, MOD
+    and CREATE compares, request_range and request_put. before_txn(body) runs
+    before each transaction; drop_reply makes the next put apply and then fail
+    with 503, as a reply lost on the way."""
+
+    def __init__(self):
+        self.kv = {}          # key -> (value, create_revision, mod_revision)
+        self.rev = 10
+        self.fail = False
+        self.drop_reply = False
+        self.delay = 0
+        self.before_txn = None
+        self.txns = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if outer.delay:
+                    time.sleep(outer.delay)
+                if outer.fail or self.path != "/v3/kv/txn":
+                    self.send_response(503)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"etcdserver: no leader"}')
+                    return
+                if outer.before_txn:
+                    outer.before_txn(body)
+                outer.txns.append(body)
+                reply, dropped = outer.apply(body)
+                if dropped:
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                out = json.dumps(reply).encode()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(out)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass   # the client was killed while waiting
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def put(self, key, value):
+        self.rev += 1
+        old = self.kv.get(key)
+        self.kv[key] = (value, old[1] if old else self.rev, self.rev)
+
+    def value(self, key):
+        return self.kv[key][0] if key in self.kv else None
+
+    def apply(self, body):
+        ok = True
+        for c in body.get("compare", []):
+            key = base64.b64decode(c["key"]).decode()
+            cur = self.kv.get(key)
+            if c["target"] == "VALUE":
+                ok = ok and cur is not None and cur[0] == base64.b64decode(c["value"]).decode()
+            elif c["target"] == "MOD":
+                ok = ok and cur is not None and cur[2] == int(c["mod_revision"])
+            elif c["target"] == "CREATE":
+                ok = ok and (cur[1] if cur else 0) == int(c["create_revision"])
+            else:
+                raise AssertionError("unexpected compare %r" % c)
+        responses, put = [], False
+        for op in body.get("success" if ok else "failure", []):
+            if "request_range" in op:
+                key = base64.b64decode(op["request_range"]["key"]).decode()
+                rr = {}
+                if key in self.kv:
+                    v, cr, mr = self.kv[key]
+                    rr = {"kvs": [{"key": op["request_range"]["key"], "value": base64.b64encode(v.encode()).decode(),
+                                   "create_revision": str(cr), "mod_revision": str(mr)}], "count": "1"}
+                responses.append({"response_range": rr})
+            elif "request_put" in op:
+                self.put(base64.b64decode(op["request_put"]["key"]).decode(),
+                         base64.b64decode(op["request_put"]["value"]).decode())
+                responses.append({"response_put": {}})
+                put = True
+        reply = {"header": {"revision": str(self.rev)}, "responses": responses}
+        if ok:
+            reply["succeeded"] = True    # like the gateway, false is left out
+        dropped = put and self.drop_reply
+        if dropped:
+            self.drop_reply = False
+        return reply, dropped
+
+    @property
+    def host(self):
+        return "127.0.0.1:%d" % self.server.server_address[1]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class HookTest(unittest.TestCase):
+    def setUp(self):
+        self.etcd = FakeEtcd()
+        self.addCleanup(self.etcd.close)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data = os.path.join(self.tmp.name, "data")
+        self.wal = os.path.join(self.data, "pg_wal")
+        os.makedirs(self.wal)
+        self.cd, _ = controldata_script(os.path.join(self.tmp.name, "bin"), tli=1)
+        self.conf = {"scope": SCOPE, "name": NAME, "etcd3": {"hosts": [self.etcd.host]},
+                     "postgresql": {"data_dir": self.data}}
+        self.etcd.put(LEADER_KEY, NAME)
+        self.logs = []
+
+    def counter(self, t, node="node-a", nonce="x"):
+        self.etcd.put(COUNTER_KEY, json.dumps({"timeline": t, "node": node, "nonce": nonce, "at": 1}))
+
+    def run_hook(self):
+        return tl.pre_promote(self.conf, controldata=self.cd, now=lambda: 1797000000, out=self.logs.append)
+
+    def reserved(self):
+        return json.loads(self.etcd.value(COUNTER_KEY))
+
+    def test_first_reservation(self):
+        self.assertEqual(self.run_hook(), 2)
+        rec = self.reserved()
+        self.assertEqual((rec["timeline"], rec["node"], rec["at"]), (2, NAME, 1797000000))
+        self.assertEqual(tl.scan_wal(self.wal), {})
+        self.assertIn("reserved timeline 2 for node-b", self.logs[-1])
+
+    def test_skips_a_number_another_node_took(self):
+        # tlc1: node-a re-promoted itself on 2 while node-b never saw it.
+        self.counter(2)
+        self.assertEqual(self.run_hook(), 3)
+        self.assertEqual(self.reserved()["timeline"], 3)
+        self.assertEqual(tl.scan_wal(self.wal), {2: True})
+        self.assertEqual(tl.next_timeline(1, set(tl.scan_wal(self.wal))), 3)
+        self.assertIn("placeholders for 2", self.logs[-1])
+
+    def test_counter_behind_local_files(self):
+        with open(tl.history_path(self.wal, 2), "w") as f:
+            f.write("1\t0/3000000\tno recovery target specified\n")
+        self.counter(1)
+        self.assertEqual(self.run_hook(), 3)
+        self.assertEqual(tl.scan_wal(self.wal), {2: False})
+
+    def test_refuses_when_the_leader_key_names_another_node(self):
+        self.etcd.put(LEADER_KEY, "node-a")
+        self.counter(2)
+        with self.assertRaisesRegex(tl.Refused, "names node-a, not this node"):
+            self.run_hook()
+        self.assertEqual(self.reserved()["timeline"], 2)
+        self.assertEqual(os.listdir(self.wal), [])
+
+    def test_refuses_without_leader_key(self):
+        del self.etcd.kv[LEADER_KEY]
+        with self.assertRaisesRegex(tl.Refused, "names None"):
+            self.run_hook()
+        self.assertIsNone(self.etcd.value(COUNTER_KEY))
+
+    def test_leader_key_lost_between_read_and_write(self):
+        def lose(body):
+            if "compare" in body:
+                self.etcd.put(LEADER_KEY, "node-a")
+        self.etcd.before_txn = lose
+        with self.assertRaises(tl.Refused):
+            self.run_hook()
+        self.assertIsNone(self.etcd.value(COUNTER_KEY))
+        self.assertEqual(os.listdir(self.wal), [])
+
+    def test_race_retries_above_the_winner(self):
+        self.counter(1)
+        raced = []
+
+        def race(body):
+            if "compare" in body and not raced:
+                raced.append(1)
+                self.counter(2, node="node-c")
+        self.etcd.before_txn = race
+        self.assertEqual(self.run_hook(), 3)
+        self.assertEqual(self.reserved()["node"], NAME)
+        self.assertEqual(tl.scan_wal(self.wal), {2: True})
+
+    def test_lost_reply_is_recognised_by_the_nonce(self):
+        self.counter(2)
+        self.etcd.drop_reply = True
+        self.assertEqual(self.run_hook(), 3)
+        self.assertEqual(self.reserved()["timeline"], 3)   # not 4: the landed write was this hook's
+        puts = [b for b in self.etcd.txns if "compare" in b]
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(tl.scan_wal(self.wal), {2: True})
+
+    def test_etcd_down_refuses_without_files(self):
+        self.counter(2)
+        self.etcd.fail = True
+        with self.assertRaisesRegex(tl.Refused, "etcd did not answer"):
+            self.run_hook()
+        self.assertEqual(os.listdir(self.wal), [])
+
+    def hold_record(self, hold=True):
+        rec = {"node": NAME, "mode": "auto", "led": {"timeline": 2, "epoch": 4}}
+        if hold:
+            rec["timeline_hold"] = {"timeline": 2, "leader": "node-a", "epoch": 5}
+        self.etcd.put(NODE_KEY, json.dumps(rec))
+
+    def test_refuses_while_this_nodes_record_shows_a_hold(self):
+        self.counter(2)
+        self.hold_record()
+        with self.assertRaisesRegex(tl.Refused, "shows a timeline hold \\(D45\\): it led on timeline 2, and Patroni then "
+                                    "made it a replica of node-a"):
+            self.run_hook()
+        self.assertEqual(self.reserved()["timeline"], 2)
+        self.assertEqual(os.listdir(self.wal), [])
+
+    def test_another_nodes_hold_does_not_block(self):
+        self.etcd.put("/synha/synha/nodes/node-a", json.dumps({"node": "node-a", "timeline_hold": {"timeline": 2}}))
+        self.assertEqual(self.run_hook(), 2)
+
+    def test_a_record_without_a_hold_does_not_block(self):
+        self.hold_record(hold=False)
+        self.assertEqual(self.run_hook(), 2)
+        # The write compared the record's revision.
+        cmps = [c for c in self.etcd.txns[-1]["compare"] if base64.b64decode(c["key"]).decode() == NODE_KEY]
+        self.assertEqual([(c["target"], c["mod_revision"]) for c in cmps], [("MOD", str(self.etcd.kv[NODE_KEY][2]))])
+
+    def test_a_missing_record_does_not_block(self):
+        self.assertEqual(self.run_hook(), 2)
+        cmps = [c for c in self.etcd.txns[-1]["compare"] if base64.b64decode(c["key"]).decode() == NODE_KEY]
+        self.assertEqual([(c["target"], c["create_revision"]) for c in cmps], [("CREATE", "0")])
+
+    def test_an_unreadable_record_does_not_block(self):
+        self.etcd.put(NODE_KEY, "garbage")
+        self.assertEqual(self.run_hook(), 2)
+        self.assertTrue(any("is not taken as a timeline hold" in l for l in self.logs))
+
+    def test_a_hold_published_between_read_and_write_refuses(self):
+        self.hold_record(hold=False)
+
+        def publish(body):
+            if "compare" in body and self.etcd.before_txn:
+                self.etcd.before_txn = None
+                self.hold_record()
+        self.etcd.before_txn = publish
+        with self.assertRaisesRegex(tl.Refused, "shows a timeline hold"):
+            self.run_hook()
+        self.assertIsNone(self.etcd.value(COUNTER_KEY))
+        self.assertEqual(os.listdir(self.wal), [])
+
+    def test_unreadable_counter_is_overwritten(self):
+        self.etcd.put(COUNTER_KEY, "garbage")
+        self.assertEqual(self.run_hook(), 2)
+        self.assertEqual(self.reserved()["timeline"], 2)
+        self.assertTrue(any("unreadable value" in l for l in self.logs))
+
+    def test_terminated_while_writing_removes_the_placeholders(self):
+        self.counter(4)
+        orig = tl.write_placeholder
+        n = []
+
+        def write_then_term(wal, tli):
+            ok = orig(wal, tli)
+            n.append(tli)
+            if len(n) == 2:
+                raise tl.Terminated()
+            return ok
+        tl.write_placeholder = write_then_term
+        try:
+            with self.assertRaises(tl.Terminated):
+                self.run_hook()
+        finally:
+            tl.write_placeholder = orig
+        self.assertEqual(n, [2, 3])
+        self.assertEqual(os.listdir(self.wal), [])
+        self.assertEqual(self.reserved()["timeline"], 5)   # burnt: the next promotion skips it
+
+    def test_a_history_file_appearing_meanwhile_moves_the_reservation_up(self):
+        self.counter(2)
+        orig = tl.write_placeholder
+        done = []
+
+        def write_and_fetch(wal, tli):
+            ok = orig(wal, tli)
+            if not done:
+                done.append(1)
+                with open(tl.history_path(wal, 3), "w") as f:   # as a walreceiver fetch would
+                    f.write("1\t0/3000000\tno recovery target specified\n")
+            return ok
+        tl.write_placeholder = write_and_fetch
+        try:
+            self.assertEqual(self.run_hook(), 4)
+        finally:
+            tl.write_placeholder = orig
+        self.assertEqual(self.reserved()["timeline"], 4)
+        self.assertEqual(tl.next_timeline(1, set(tl.scan_wal(self.wal))), 4)
+
+    def test_refuses_when_pg_controldata_fails(self):
+        self.cd, _ = controldata_script(os.path.join(self.tmp.name, "bin2"), tli=1, fail=True)
+        with self.assertRaises(RuntimeError):
+            self.run_hook()
+        self.assertIsNone(self.etcd.value(COUNTER_KEY))
+
+    def test_main_exit_codes_and_sigterm(self):
+        """The hook as Patroni runs it: a process whose exit code decides the
+        promotion; SIGTERM (Patroni lost the lock) ends it with 1."""
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("no PyYAML")
+        conf_path = os.path.join(self.tmp.name, "patroni.yml")
+        with open(conf_path, "w") as f:
+            json.dump(self.conf, f)   # JSON is YAML
+        env = dict(os.environ, PATH=os.path.dirname(self.cd) + os.pathsep + os.environ.get("PATH", ""))
+        cmd = [sys.executable, "-I", os.path.join(HERE, "synha_timeline.py"), "pre-promote", conf_path]
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("reserved timeline 2", r.stderr)
+
+        self.etcd.put(LEADER_KEY, "node-a")
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("promotion refused: Patroni's leader key", r.stderr)
+
+        self.etcd.put(LEADER_KEY, NAME)
+        self.etcd.delay = 2
+        p = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.8)
+        p.send_signal(signal.SIGTERM)
+        _, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 1, err)
+        self.assertIn("stopped by SIGTERM", err)
+
+
+# --- the wrapper ---------------------------------------------------------------
+
+# A shell script, so that neither Python nor anything else in it changes the
+# ignored signals it inherits; /proc/$$/environ is the environment it was
+# started with. (argv[0] does not survive a #! interpreter: the in-process
+# test checks it.)
+FAKE_POSTGRES = r"""#!/bin/sh
+printf 'pid=%s\n' "$$"
+grep '^SigIgn:' /proc/$$/status | sed 's/^SigIgn:[[:space:]]*/sigign=/'
+printf 'args='; for a in "$@"; do printf '%s\037' "$a"; done; printf '\n'
+printf 'env='; tr '\000' '\036' < /proc/$$/environ; printf '\n'
+case " $* " in *" --read-stdin "*) printf 'stdin='; cat | tr '\n' '\035'; printf '\n';; esac
+"""
+
+
+def parse_fake(out):
+    rep = {}
+    for line in out.decode().split("\n"):   # not splitlines: it also splits at \x1c to \x1e
+        if not line:
+            continue
+        k, _, v = line.partition("=")
+        rep[k] = v
+    rep["args"] = rep["args"].split("\037")[:-1]
+    rep["env"] = rep["env"].replace("\036", "\0")
+    rep["stdin"] = rep.get("stdin", "").replace("\035", "\n")
+    rep["pid"] = int(rep["pid"])
+    return rep
+
+
+class WrapperTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        lib = os.path.join(self.tmp.name, "lib")
+        bin_dir = os.path.join(self.tmp.name, "pgbin")
+        os.makedirs(lib)
+        self.wrapper = os.path.join(lib, "postgres")
+        shutil.copy(os.path.join(HERE, "synha-postgres.py"), self.wrapper)
+        shutil.copy(os.path.join(HERE, "synha_timeline.py"), lib)
+        self.real = os.path.join(bin_dir, "postgres")
+        os.makedirs(bin_dir)
+        with open(self.real, "w") as f:
+            f.write(FAKE_POSTGRES)
+        os.chmod(self.real, 0o755)
+        with open(os.path.join(lib, "postgres.path"), "w") as f:
+            f.write(self.real + "\n")
+        self.cd_log = controldata_script(bin_dir, tli=1)[1]
+        self.data = os.path.join(self.tmp.name, "data")
+        self.wal = os.path.join(self.data, "pg_wal")
+        os.makedirs(self.wal)
+        self.env = {"PATH": "/usr/bin:/bin", "LANG": "C", "PGDATA": self.data, "ODD": "a=b\tc"}
+
+    def run_wrapper(self, *args, stdin=None):
+        p = subprocess.Popen([sys.executable, "-I", self.wrapper] + list(args), env=self.env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out, err = p.communicate(stdin, timeout=30)
+        self.assertEqual(p.returncode, 0, err)
+        rep = parse_fake(out)
+        rep["popen_pid"] = p.pid
+        return rep, err.decode()
+
+    def direct(self, *args):
+        p = subprocess.run([self.real] + list(args), env=self.env, capture_output=True, timeout=30)
+        return parse_fake(p.stdout)
+
+    def expected_env(self):
+        return "".join("%s=%s\0" % kv for kv in self.env.items())
+
+    def test_version_is_passed_through_unchanged(self):
+        rep, err = self.run_wrapper("--version")
+        self.assertEqual(rep["args"], ["--version"])
+        self.assertEqual(rep["pid"], rep["popen_pid"])            # exec, no child
+        self.assertEqual(rep["env"], self.expected_env())          # LANG=C: no LC_CTYPE added
+        self.assertEqual(rep["sigign"], self.direct("--version")["sigign"])
+        self.assertEqual(err, "")
+        self.assertEqual(calls(self.cd_log), [])
+
+    def test_exec_arguments_in_process(self):
+        """argv[0] is the real binary: Postgres finds its share and library
+        directories from it."""
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("synha_postgres", self.wrapper)
+        w = importlib.util.module_from_spec(importlib.util.spec_from_loader("synha_postgres", loader))
+        loader.exec_module(w)
+        got = []
+        orig = (w.os.execv, w.os.execve, sys.argv)
+        self.addCleanup(sys.path.__setitem__, slice(None), list(sys.path))
+        w.os.execv = lambda path, argv: got.append((path, argv, None))
+        w.os.execve = lambda path, argv, env: got.append((path, argv, env))
+        sys.argv = [self.wrapper, "-D", self.data, "--port=5432"]
+        try:
+            w.main()
+        finally:
+            w.os.execv, w.os.execve, sys.argv = orig
+        self.assertEqual(len(got), 1)
+        path, argv, env = got[0]
+        self.assertEqual(path, self.real)
+        self.assertEqual(argv, [self.real, "-D", self.data, "--port=5432"])
+        self.assertEqual(env, None if env is None else w.original_environ())
+
+    def test_stdin_and_stdout_pass_through(self):
+        rep, _ = self.run_wrapper("--describe-config", "--read-stdin", stdin=b"from patroni\n")
+        self.assertEqual(rep["stdin"], "from patroni\n")
+
+    def test_start_removes_a_trailing_placeholder(self):
+        tl.write_placeholder(self.wal, 2)
+        args = ["-D", self.data, "--config-file=%s/postgresql.conf" % self.data, "--port=5432"]
+        rep, err = self.run_wrapper(*args)
+        self.assertEqual(rep["args"], args)
+        self.assertEqual(rep["pid"], rep["popen_pid"])
+        self.assertEqual(rep["env"], self.expected_env())
+        self.assertEqual(tl.scan_wal(self.wal), {})
+        self.assertIn("removed timeline placeholders on top of the history chain before the start: 2", err)
+
+    def test_other_calls_leave_placeholders(self):
+        tl.write_placeholder(self.wal, 2)
+        for args in (["--single", "-D", self.data, "postgres"], ["-D", self.data, "-C", "data_directory"]):
+            with self.subTest(args=args):
+                rep, err = self.run_wrapper(*args)
+                self.assertEqual(rep["args"], args)
+                self.assertEqual(tl.scan_wal(self.wal), {2: True})
+        self.assertEqual(calls(self.cd_log), [])
+
+    def test_fails_open(self):
+        tl.write_placeholder(self.wal, 2)
+        controldata_script(os.path.dirname(self.real), tli=1, fail=True)
+        rep, err = self.run_wrapper("-D", self.data)
+        self.assertEqual(rep["args"], ["-D", self.data])
+        self.assertEqual(rep["pid"], rep["popen_pid"])
+        self.assertIn("timeline placeholder cleanup failed (RuntimeError", err)
+        self.assertIn("starting postgres anyway", err)
+        self.assertEqual(tl.scan_wal(self.wal), {2: True})
+
+    def test_fails_open_without_the_module(self):
+        os.unlink(os.path.join(os.path.dirname(self.wrapper), "synha_timeline.py"))
+        rep, err = self.run_wrapper("-D", self.data)
+        self.assertEqual(rep["args"], ["-D", self.data])
+        self.assertIn("cleanup failed (ModuleNotFoundError", err)
+
+    def test_no_data_directory_yet(self):
+        rep, err = self.run_wrapper("-D", os.path.join(self.tmp.name, "missing"))
+        self.assertEqual(rep["args"], ["-D", os.path.join(self.tmp.name, "missing")])
+        self.assertEqual(err, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

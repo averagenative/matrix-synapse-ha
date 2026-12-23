@@ -4,8 +4,8 @@ package e2e
 
 // End-to-end scenarios of automatic mode (design D19 to D23). A new
 // three-site cluster is brought up the way deploy/compose/auto/README.md
-// says, then driven through a planned `synha switchover`, a short loss of the
-// agent's access to Patroni, a `patronictl switchover` behind the agents'
+// says, then driven through a planned `synha switchover`, a switchover and
+// back with a stream idle, a short loss of the agent's access to Patroni, a `patronictl switchover` behind the agents'
 // backs, the loss of the leader site, the old leader's return, the loss of
 // the standby site and of the witness, a partition of the leader, a frozen
 // Patroni on the leader, a paused leader cut off the link and the loss of
@@ -20,11 +20,15 @@ package e2e
 // shows. A background workload sends a message every 200 ms to whichever
 // node's /leader endpoint answers, and every scenario checks what it was
 // told against what the new leader serves.
+//
+// SYNHA_E2E_SCENARIOS, a comma-separated list of scenario names, runs only
+// those (after BringUp), in the suite's order.
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -53,19 +57,34 @@ func TestE2EAutoFailover(t *testing.T) {
 		run  func()
 	}{
 		{"BringUp", c.bringUp},
+		{"EtcdLeaderPlacement", c.etcdLeaderPlacement},
+		{"EtcdLeaderPlacementServing", c.etcdLeaderPlacementServing},
 		{"PlannedSwitchover", c.plannedSwitchover},
+		{"StreamPositionsAfterSwitchback", c.streamPositionsAfterSwitchback},
 		{"AgentBlip", c.agentBlip},
+		{"AgentRestartOnLeader", c.agentRestartOnLeader},
+		{"AgentUpgradeOnLeader", c.agentUpgradeOnLeader},
 		{"PatroniSwitchoverBehindOurBack", c.patroniSwitchoverBehindOurBack},
 		{"LeaderSiteLost", c.leaderSiteLost},
 		{"OldLeaderReturns", c.oldLeaderReturns},
+		{"TakeoverWaitAgentRestart", c.takeoverWaitAgentRestart},
+		{"OperatorStartsSynapse", c.operatorStartsSynapse},
 		{"StandbySiteLost", c.standbySiteLost},
+		{"StandbySiteLostLeaderOnServing", c.standbySiteLostLeaderOnServing},
 		{"WitnessLost", c.witnessLost},
+		{"WitnessLostWhileLeading", c.witnessLostWhileLeading},
 		{"LeaderIsolated", c.leaderIsolated},
 		{"PatroniFrozen", c.patroniFrozen},
 		{"LeaderPaused", c.leaderPaused},
 		{"NoQuorum", c.noQuorumWatched},
+		{"EtcdRollingUpgrade", c.etcdRollingUpgrade},
 	}
+	selected := scenarioSelector()
 	for _, s := range scenarios {
+		if !selected(s.name) {
+			c.reportf("%s: not selected (SYNHA_E2E_SCENARIOS)", s.name)
+			continue
+		}
 		ok := t.Run(s.name, func(t *testing.T) {
 			restore := e.use(t)
 			defer restore()
@@ -73,7 +92,9 @@ func TestE2EAutoFailover(t *testing.T) {
 			start := time.Now()
 			s.run()
 			e.mon.check(t, s.name)
-			c.reportf("%s passed in %v", s.name, time.Since(start).Round(time.Second))
+			if !t.Failed() {
+				c.reportf("%s passed in %v", s.name, time.Since(start).Round(time.Second))
+			}
 		})
 		if !ok {
 			c.reportf("%s FAILED; the later scenarios start from its end state and are not run", s.name)
@@ -83,6 +104,34 @@ func TestE2EAutoFailover(t *testing.T) {
 	e.mon.check(t, "end of run")
 }
 
+// scenarioSelector reads SYNHA_E2E_SCENARIOS, a comma-separated list of
+// scenario names, and returns whether a scenario runs: BringUp always, the
+// others only if listed, or every scenario if the list is empty. Scenarios
+// start from the state the one before leaves, so a subset fits a scenario
+// that does not depend on its predecessors, or a prefix of the suite.
+func scenarioSelector() func(name string) bool {
+	only := map[string]bool{}
+	for _, s := range strings.Split(os.Getenv("SYNHA_E2E_SCENARIOS"), ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			only[s] = true
+		}
+	}
+	return func(name string) bool {
+		return len(only) == 0 || name == "BringUp" || only[name]
+	}
+}
+
+// scenarioNamed reports whether SYNHA_E2E_SCENARIOS names the scenario: a
+// lab runs only then, never as part of every scenario.
+func scenarioNamed(name string) bool {
+	for _, s := range strings.Split(os.Getenv("SYNHA_E2E_SCENARIOS"), ",") {
+		if strings.TrimSpace(s) == name {
+			return true
+		}
+	}
+	return false
+}
+
 type autoCluster struct {
 	e       *env
 	a, b, w *node
@@ -90,15 +139,25 @@ type autoCluster struct {
 	epoch   uint64
 	ttl     time.Duration
 
-	mx    *matrixClient
-	room  string
-	sent  []string
-	media []mediaItem
-	wl    *workload
+	mx *matrixClient
+	// password is the Matrix user's, for more devices.
+	password string
+	room     string
+	sent     []string
+	media    []mediaItem
+	wl       *workload
 	// excused are acknowledged workload messages that a failover lost, with
 	// the scenario that accounted for them.
 	excused map[string]string
 	summary []string
+	// beforeEtcd, when set, runs before each etcd container of the cluster
+	// is created (a suite's change to etcd.env).
+	beforeEtcd func(n *node)
+	// throttles are the I/O throttles a scenario put on the suite's
+	// containers (auto_throttle_e2e_test.go), and ioBaseline every limit
+	// in a cgroup's io.max when the suite began.
+	throttles  []*ioThrottle
+	ioBaseline map[string]string
 }
 
 func (c *autoCluster) t() *testing.T { return c.e.t }
@@ -122,6 +181,27 @@ func (n *node) envValue(key string) string {
 // --- bring-up ---------------------------------------------------------------------
 
 // bringUp follows "Bring up a new cluster" in deploy/compose/auto/README.md.
+// assertWALKeepSize checks that both data nodes' Postgres runs with the
+// wal_keep_size synha renders (design D46): 1GB, or the suite's
+// auto.patroni.parameters.wal_keep_size. Patroni takes it only from the
+// dynamic configuration, which it wrote to etcd from bootstrap.dcs when it
+// created the cluster, so this is the check that the value got there.
+func (c *autoCluster) assertWALKeepSize(when string) {
+	want := "1GB"
+	if v, ok := c.e.clusterConfig["auto.patroni.parameters.wal_keep_size"]; ok {
+		want = fmt.Sprint(v)
+	}
+	var got []string
+	for _, n := range []*node{c.a, c.b} {
+		v, err := n.sqlCLI("SHOW wal_keep_size")
+		if err != nil || v != want {
+			c.t().Fatalf("%s: %s's Postgres runs with wal_keep_size %q (%v), want %s", when, n, v, err, want)
+		}
+		got = append(got, n.String()+" "+v)
+	}
+	c.reportf("%s: wal_keep_size %s", when, strings.Join(got, ", "))
+}
+
 func (c *autoCluster) bringUp() {
 	t, a, b, w := c.t(), c.a, c.b, c.w
 
@@ -147,7 +227,7 @@ func (c *autoCluster) bringUp() {
 		t.Fatalf("a second auto init must be refused:\n%s", r)
 	}
 	a.composeMust("restart", svcAgent)
-	a.upLinked(svcEtcd)
+	c.etcdUp(a)
 
 	// 2. The second data node.
 	b.prepareAuto()
@@ -179,7 +259,7 @@ func (c *autoCluster) bringUp() {
 		t.Fatalf("a used join token must be refused:\n%s", r)
 	}
 	b.composeMust("restart", svcAgent)
-	b.upLinked(svcEtcd)
+	c.etcdUp(b)
 
 	// 3. The witness.
 	w.prepareAuto()
@@ -190,7 +270,7 @@ func (c *autoCluster) bringUp() {
 		t.Fatalf("unexpected witness init output:\n%s", r)
 	}
 	w.composeMust("restart", svcAgent)
-	w.upLinked(svcEtcd)
+	c.etcdUp(w)
 	if r := w.cliExecMust(svcAgent, "sh", "-c", "ls /etc/synha/auto"); strings.Contains(r, "secrets.yaml") || strings.Contains(r, "patroni") {
 		t.Fatalf("the witness received data-node secrets: %s", r)
 	}
@@ -244,6 +324,7 @@ func (c *autoCluster) bringUp() {
 	if starts := c.e.mon.synapseStartsSince(b, c.e.mon.start); len(starts) > 0 {
 		t.Fatalf("Synapse started on the standby %s during bring-up", b)
 	}
+	c.assertWALKeepSize("BringUp")
 
 	// A Matrix user, a room, messages and media through the leader.
 	hs := a.cliExecMust(svcAgent, "cat", "/data/homeserver.yaml")
@@ -255,6 +336,7 @@ func (c *autoCluster) bringUp() {
 	defer cancel()
 	c.mx = newMatrixClient(a.synapseURL())
 	pw := randomHex(t, 12)
+	c.password = pw
 	if err := c.mx.register(ctx, m[1], "e2e", pw); err != nil {
 		t.Fatal(err)
 	}
@@ -280,6 +362,15 @@ func (c *autoCluster) bringUp() {
 	c.wl = startWorkload(c.e, c.mx, c.room)
 	c.wl.waitAcked(time.Minute, time.Now(), 25, "the workload runs through the leader")
 	c.reportf("BringUp: %s leads at epoch 1, %s streams, the witness sees 3 of 3 etcd members", a, b)
+}
+
+// etcdUp creates and starts the node's etcd container on the link, after
+// the suite's hook.
+func (c *autoCluster) etcdUp(n *node) {
+	if c.beforeEtcd != nil {
+		c.beforeEtcd(n)
+	}
+	n.upLinked(svcEtcd)
 }
 
 // cliExecMust runs a command in a container through the CLI and returns its
@@ -533,6 +624,11 @@ func outage(failed []wlSend) string {
 func (c *autoCluster) leaderSiteLost() {
 	t := c.t()
 	old, nw := c.leader, c.leader.peer
+	// D43: etcd's leadership is on the standby's member, so the power cut
+	// costs no etcd election, and the lock expires one ttl after the old
+	// leader's last renewal (the fast path of a failover).
+	c.waitPlacement("LeaderSiteLost", nw, 3*time.Minute).check(c)
+	term0 := c.raftTermOn(nw)
 	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the power cut")
 	lag := lagOf(old.mustStatus(), nw.id)
 	lastSeq, measured := c.lastReplicated(nw)
@@ -559,6 +655,18 @@ func (c *autoCluster) leaderSiteLost() {
 	writable, _ := first(func() []time.Time { b, _ := c.e.mon.writableSince(nw, killed); return b }())
 	c.reportf("LeaderSiteLost: after the power cut at %s: %s writable %s, Synapse started %s, healthy %s, /leader 200 %s (epoch %d)",
 		old, nw, since(killed, writable), since(killed, synStart), since(killed, f.health), since(killed, f.leader), st.Node.Epoch)
+	// The term is read after the new Postgres became writable, that is after
+	// the lock expired: the same term means no election before it.
+	term1 := c.raftTermOn(nw)
+	elections := c.electionLines(killed, nw, c.w)
+	c.reportf("LeaderSiteLost: etcd's leader was %s's member at the cut; raft term %d before and %d after the lock expired; "+
+		"election lines since the cut: %d", nw, term0, term1, len(elections))
+	if term1 != term0 {
+		t.Errorf("LeaderSiteLost: etcd held an election after the power cut although its leader was %s's member (term %d to %d):\n%s",
+			nw, term0, term1, strings.Join(elections, "\n"))
+	}
+	// The old leader could not release its record: the takeover waits (D32 rule 3).
+	c.checkTakeoverWait("LeaderSiteLost", nw, killed, synStart)
 
 	ws := c.w.mustStatus()
 	if rec := ws.Auto.LeaderRecord; rec == nil || rec.Node != nw.id || rec.Epoch != c.epoch {
@@ -588,6 +696,7 @@ func (c *autoCluster) leaderSiteLost() {
 			t.Fatalf("%s started again after the power cut", old.container(s))
 		}
 	}
+	c.noKills("LeaderSiteLost", killed, nw)
 }
 
 // --- the old leader returns ----------------------------------------------------------------
@@ -595,6 +704,7 @@ func (c *autoCluster) leaderSiteLost() {
 func (c *autoCluster) oldLeaderReturns() {
 	t := c.t()
 	old := c.leader.peer
+	leader := c.etcdLeaderVia(c.leader)
 	back := time.Now()
 	c.e.mon.note("%s boots", old)
 	old.boot()
@@ -628,8 +738,13 @@ func (c *autoCluster) oldLeaderReturns() {
 	item := c.uploadMedia()
 	c.waitMediaOn(old, item)
 	c.verifyServes(c.leader, "OldLeaderReturns", nil)
+	c.noKills("OldLeaderReturns", back, old, c.leader)
 	c.reportf("OldLeaderReturns: %s is a streaming replica %v after it booted, never started Synapse, and receives files again",
 		old, time.Since(back).Round(time.Second))
+	c.peerReturn("OldLeaderReturns", old, leader, old.poweredOff, back, false)
+	// The serving node's agent moves etcd's leadership from its own member
+	// to the returned standby's (D43), with no failed send.
+	c.waitPlacement("OldLeaderReturns", old, 3*time.Minute).check(c)
 }
 
 func isReplica(role string) bool {
@@ -638,40 +753,49 @@ func isReplica(role string) bool {
 
 // --- the standby site is lost -----------------------------------------------------------------
 
+// standbySiteLost loses the standby site while etcd's leadership is on the
+// standby's member, where the serving node's agent keeps it (D43). That is
+// the case D43 leaves exposed: etcd elects a new leader, and while it has
+// none the serving node's Patroni may run out of its keepalive's retries and
+// demote (about 1 loss in 10 by the model, design D43). Safety only: whether
+// Patroni demoted, and what it cost, is recorded. With the standby gone the
+// agent keeps leadership on its own member; once the standby is back, on the
+// standby's again.
 func (c *autoCluster) standbySiteLost() {
 	t := c.t()
 	ld, sb := c.leader, c.leader.peer
+	c.waitPlacement("StandbySiteLost", sb, 3*time.Minute).check(c)
+	term0 := c.raftTermOn(ld)
+	epoch0 := c.epoch
 	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the power cut")
-	c.e.mon.note("power cut at %s", sb)
+	c.e.mon.note("power cut at %s (its etcd member leads)", sb)
 	killed := sb.powerCut()
 	from := killed.Add(-2 * time.Second)
-	// Patroni's member key of the lost node lives for the lock's ttl: wait
-	// until the leader no longer lists it, so that at least one ttl has
-	// passed with the standby gone.
-	ld.waitStatus(3*time.Minute, "Patroni no longer lists "+sb.id, func(r agent.StatusReport) (bool, string) {
-		if r.Auto == nil || r.Auto.Patroni == nil || r.Auto.Patroni.ClusterError != "" {
-			return false, "no cluster view"
-		}
-		for _, m := range r.Auto.Patroni.Members {
-			if m.Name == sb.id {
-				return false, sb.id + " still listed: " + m.State
-			}
-		}
-		return true, ""
-	})
+	c.waitPatroniForgets(ld, sb)
 	gone := time.Now()
+	if l := c.waitAnyLeader(3 * time.Minute); l != ld {
+		t.Fatalf("StandbySiteLost: %s leads after the standby %s was lost, not %s", l, sb, ld)
+	}
 	c.wl.waitAcked(time.Minute, gone, 25, "the workload runs after the standby left the cluster view")
 	ok, failed := c.wl.window(from, time.Time{})
-	if len(failed) > 0 {
-		t.Fatalf("the workload failed while the standby was down (%d succeeded):\n%s", ok, describeSends(failed, 20))
+	elections := c.electionLines(killed, ld, c.w)
+	elected := firstElected(elections)
+	term1 := c.raftTermOn(ld)
+	demoted := c.demotionsSince(killed, ld)
+	stops := c.e.mon.synapseStopsSince(ld, killed)
+	leaderless := "not seen"
+	if !elected.IsZero() {
+		leaderless = elected.Sub(killed).Round(10 * time.Millisecond).String()
 	}
-	st := ld.waitAutoLeader(time.Minute, c.epoch)
-	if stops := c.e.mon.synapseStopsSince(ld, killed); len(stops) > 0 {
-		t.Fatalf("Synapse on the leader %s stopped at %s while the standby was down", ld, c.e.mon.rel(stops[0]))
-	}
-	c.reportf("StandbySiteLost: %s kept serving at epoch %d for %v without %s; %d sends, none failed",
-		ld, st.Node.Epoch, time.Since(killed).Round(time.Second), sb, ok)
+	c.noKills("StandbySiteLost", killed, ld)
+	c.reportf("StandbySiteLost (etcd leader on the standby's member): etcd elected a leader %s after the cut (term %d to %d); "+
+		"Patroni demotions: %d%s; Synapse stops on %s: %d; epoch %d to %d; workload %d sends, %s",
+		leaderless, term0, term1, len(demoted), firstOf(demoted), ld, len(stops), epoch0, c.epoch, ok, outage(failed))
+	// The standby gone, the serving node's agent keeps leadership on its
+	// own member.
+	c.waitPlacement("StandbySiteLost", ld, 2*time.Minute)
 
+	leader := c.etcdLeaderVia(ld)
 	c.e.mon.note("%s boots", sb)
 	back := time.Now()
 	sb.boot()
@@ -679,13 +803,11 @@ func (c *autoCluster) standbySiteLost() {
 	if starts := c.e.mon.synapseStartsSince(sb, back); len(starts) > 0 {
 		t.Fatalf("the returned standby %s started Synapse", sb)
 	}
-	ok, failed = c.wl.window(from, time.Time{})
-	if len(failed) > 0 {
-		t.Fatalf("the workload failed while the standby was down or returning (%d succeeded):\n%s", ok, describeSends(failed, 20))
-	}
+	c.peerReturn("StandbySiteLost", sb, leader, killed, back, false)
+	c.waitPlacement("StandbySiteLost", sb, 3*time.Minute).check(c)
 	c.verifyServes(ld, "StandbySiteLost", nil)
-	c.reportf("StandbySiteLost: %s streams again %v after it booted; %d sends since the power cut, none failed",
-		sb, time.Since(back).Round(time.Second), ok)
+	c.noKills("StandbySiteLost", back, ld, sb)
+	c.reportf("StandbySiteLost: %s streams again %v after it booted", sb, time.Since(back).Round(time.Second))
 }
 
 // --- the witness is lost ----------------------------------------------------------------------
@@ -693,6 +815,10 @@ func (c *autoCluster) standbySiteLost() {
 func (c *autoCluster) witnessLost() {
 	t := c.t()
 	ld, w := c.leader, c.w
+	// D43: etcd's leadership is on the standby's member, so losing the
+	// witness costs no election at all.
+	c.waitPlacement("WitnessLost", ld.peer, 3*time.Minute).check(c)
+	term0 := c.raftTermOn(ld)
 	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the power cut")
 	c.e.mon.note("power cut at %s", w)
 	killed := w.powerCut()
@@ -717,21 +843,33 @@ func (c *autoCluster) witnessLost() {
 	if stops := c.e.mon.synapseStopsSince(ld, killed); len(stops) > 0 {
 		t.Fatalf("Synapse on the leader %s stopped at %s while the witness was down", ld, c.e.mon.rel(stops[0]))
 	}
-	c.reportf("WitnessLost: %s kept serving at epoch %d for %v without the witness; %d sends, none failed",
-		ld, st.Node.Epoch, time.Since(killed).Round(time.Second), ok)
+	term1 := c.raftTermOn(ld)
+	if elections := c.electionLines(killed, ld, ld.peer); term1 != term0 || len(elections) > 0 {
+		t.Errorf("WitnessLost: etcd held an election although its leader was %s's member (term %d to %d):\n%s",
+			ld.peer, term0, term1, strings.Join(elections, "\n"))
+	}
+	if demoted := c.demotionsSince(killed, ld); len(demoted) > 0 {
+		t.Errorf("WitnessLost: Patroni demoted:\n%s", strings.Join(demoted, "\n"))
+	}
+	c.reportf("WitnessLost: %s kept serving at epoch %d for %v without the witness; %d sends, none failed; raft term %d before and after",
+		ld, st.Node.Epoch, time.Since(killed).Round(time.Second), ok, term1)
 
+	leader := c.etcdLeaderVia(ld)
 	c.e.mon.note("%s boots", w)
+	booted := time.Now()
 	w.boot()
 	w.waitQuorum(2*time.Minute, 3)
 	ld.waitStatus(time.Minute, "tolerance back to 1", func(r agent.StatusReport) (bool, string) {
 		q := quorumOf(r)
 		return q.Healthy == 3 && q.Tolerates == 1 && !hasWarning(r, "tolerates no further failure"), fmt.Sprintf("quorum %+v", q)
 	})
+	c.peerReturn("WitnessLost", w, leader, killed, booted, false)
 	ok, failed = c.wl.window(from, time.Time{})
 	if len(failed) > 0 {
 		t.Fatalf("the workload failed while the witness was down or returning (%d succeeded):\n%s", ok, describeSends(failed, 20))
 	}
 	c.verifyServes(ld, "WitnessLost", nil)
+	c.noKills("WitnessLost", killed, ld, ld.peer)
 }
 
 // --- the leader is cut off ------------------------------------------------------------------
@@ -751,7 +889,7 @@ func (c *autoCluster) leaderIsolated() {
 	// again.) Wait until the isolated node has renewed the lock after the
 	// move, which ends the lease extension the move itself caused.
 	cluster := old.autoConfig().Auto.Cluster
-	c.e.moveEtcdLeader(c.w)
+	defer c.placeLeaderOn(c.w, "LeaderIsolated")()
 	moved := time.Now()
 	var prev time.Duration
 	renewed := false
@@ -768,18 +906,14 @@ func (c *autoCluster) leaderIsolated() {
 	})
 	c.e.sealNetworks()
 	etcdLeader, _, _ := c.e.etcdLeader()
-	// The lease can expire no earlier than this.
-	asked := time.Now()
-	ttlAtCut, err := c.e.lockTTL(cluster)
-	if err != nil {
-		t.Fatal(err)
-	}
-	expiry := asked.Add(ttlAtCut)
 
-	c.e.mon.note("cut %s off the link (etcd leader %s, lock lease %v left)", old, etcdLeader, ttlAtCut)
+	c.e.mon.note("cut %s off the link (etcd leader %s)", old, etcdLeader)
 	t0 := time.Now()
 	old.cutLink()
 	t1 := time.Now()
+	// Read the lock's life once the cut is complete: a renewal during the
+	// cut would make an earlier reading too short.
+	lockExpiry := c.startLockExpiry(cluster, 45*time.Second)
 	c.e.logf("%s is off the link (%v to disconnect %d containers)", old, t1.Sub(t0).Round(time.Millisecond), len(old.linked()))
 	old.assertCutOff(nw, c.w)
 
@@ -834,18 +968,20 @@ func (c *autoCluster) leaderIsolated() {
 	c.reportf("LeaderIsolated: timeline from the cut of %s (%s to %s): old Synapse stopped %s, old Postgres not writable %s, "+
 		"%s Postgres writable %s, %s Synapse started %s (epoch %d)",
 		old, since(t0, t0), since(t0, t1), since(t0, sb), since(t0, pb), nw, since(t0, pa), nw, since(t0, sa), st.Node.Epoch)
-	c.reportf("LeaderIsolated: etcd leader at the cut %s, lock lease %v left (so the lock could pass at %s at the earliest); "+
-		"margins: the old leader was fenced %v before that, %v before the new Postgres became writable and %v before the new Synapse started",
-		etcdLeader, ttlAtCut, since(t0, expiry), expiry.Sub(fence).Round(time.Millisecond),
+	w := lockExpiry()
+	c.reportf("LeaderIsolated: etcd leader at the cut %s, lock lease %v left after the cut (so the lock could pass %s); "+
+		"margins: the old leader was fenced %v before the earliest of that, %v before the new Postgres became writable and %v before the new Synapse started",
+		etcdLeader, w.first, w.String(t0), w.lo.Sub(fence).Round(time.Millisecond),
 		pa.Sub(fence).Round(time.Millisecond), sa.Sub(fence).Round(time.Millisecond))
-	if !fence.Before(expiry) {
-		t.Errorf("the isolated leader %s was fenced %s, after its lock's lease could expire (%s)", old, since(t0, fence), since(t0, expiry))
-	}
+	c.judgeFence("LeaderIsolated", "the isolated leader "+old.id+" was fenced", t0, fence, w)
 	if !fence.Before(pa) || !fence.Before(sa) {
 		t.Errorf("ORDER BROKEN: the isolated leader %s was not fenced (Synapse stopped %s, Postgres not writable %s) before %s "+
 			"became writable (%s) and started Synapse (%s)", old, since(t0, sb), since(t0, pb), nw, since(t0, pa), since(t0, sa))
 	}
 
+	// The side that keeps quorum is never fenced; the isolated leader may be,
+	// when its Patroni's demote is late (auto_fence.go, case 3).
+	c.noKills("LeaderIsolated", t0, nw)
 	lost := c.verifyServes(nw, "LeaderIsolated", func(s wlSend) bool {
 		return s.via == old.id && (s.seq > lastSeq || !s.start.Before(t0))
 	})
@@ -865,6 +1001,9 @@ func (c *autoCluster) leaderIsolated() {
 	}
 	c.assertLeaderEndpoints()
 	c.reportf("LeaderIsolated: after the heal %s is a streaming replica again in %v and never served", old, time.Since(healed).Round(time.Second))
+	// The returning member and its leader over a link that was silent for
+	// the cut (D44).
+	c.peerReturn("LeaderIsolated", old, etcdLeader, t0, healed, true)
 }
 
 // --- quorum is lost ---------------------------------------------------------------------------

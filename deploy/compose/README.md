@@ -79,8 +79,10 @@ or `podman compose`. Run the commands in this directory.
    ```
 
 5. Create Synapse's container without starting it, then start the rest. Never
-   run a bare `compose up`: it would start Synapse, and only the agent may do
-   that.
+   run a bare `compose up`: only the agent may start Synapse. The Synapse
+   container runs synha's start gate, `synapse-start.sh` next to this file,
+   so a start the agent did not make exits with status 77 before Synapse
+   runs (see Notes), but name the services you want anyway.
 
    ```sh
    compose up --no-start synapse
@@ -169,6 +171,23 @@ After a reboot, check with `./synha status`.
   (or run the stack from systemd).
 - Synapse and Postgres have `restart: "no"` on purpose: the agent starts them
   according to the node's role.
+- Synapse's start gate. The Synapse service's entrypoint is
+  `synapse-start.sh` (mounted read-only from this directory), and the
+  `synapse-start` volume is mounted read-only in Synapse and read-write in the
+  agent, at `/synha-start` in both (`synapse.start_token_dir`). Right before
+  the agent starts Synapse it writes a start token there; the script starts
+  Synapse only while that token is valid. Any other start (a bare
+  `compose up`, `engine start synapse`, an engine carrying out a start whose
+  request had failed) prints `synha did not authorise this start of Synapse`
+  and exits with status 77. `compose run --rm synapse generate` and
+  `migrate_config` need no token: Synapse's image only writes configuration in
+  those modes. In manual mode the gate is recommended, not required: `status`
+  warns when the Synapse container does not have it, and a container without
+  it keeps working. Automatic mode requires it, and its compose file also
+  makes the gate Synapse's lease watcher (design D39: it stays the main
+  process and stops Synapse when the serving lease ends). Manual mode has no
+  serving lease, so this file does not set `SYNHA_SERVE_LEASE`, and the gate
+  hands the container over to Synapse once it has started it.
 - podman-compose labels every container with
   `PODMAN_SYSTEMD_UNIT=podman-compose@<project>.service`, the unit of its
   optional systemd integration. Do not register (`podman-compose systemd -a

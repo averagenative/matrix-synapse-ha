@@ -370,9 +370,19 @@ func TestEnrollRefusesWrongModeAndUnlistedNode(t *testing.T) {
 	}
 }
 
-func TestEnrolHelloAnswersWithoutToken(t *testing.T) {
+func TestEnrolHelloNeedsToken(t *testing.T) {
 	is := newIssuer(t)
-	c, err := api.NewEnrolClient(is.peer, is.pin, "", time.Second)
+	for _, tok := range []string{"", "0123abcd." + strings.Repeat("0", 32)} {
+		c, err := api.NewEnrolClient(is.peer, is.pin, tok, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var he *api.Error
+		if _, err := c.Hello(context.Background()); !errors.As(err, &he) || he.Status != http.StatusUnauthorized {
+			t.Fatalf("hello with token %q: %v, want 401", tok, err)
+		}
+	}
+	c, err := api.NewEnrolClient(is.peer, is.pin, is.token(t, "witness"), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -447,8 +457,10 @@ func TestEnrollerRefusals(t *testing.T) {
 	if _, err := e.enroll(context.Background(), req("vps"), "x", ""); err == nil {
 		t.Fatal("a data member without addresses was enrolled")
 	}
-	// A node that is not listed.
-	if _, err := e.enroll(context.Background(), req("stranger"), "x", ""); err == nil || !strings.Contains(err.Error(), "not listed") {
+	// A node that is not listed: no token can be minted for it, so it is
+	// refused like any bad token, which tells the caller nothing about
+	// which node IDs exist.
+	if _, err := e.enroll(context.Background(), req("stranger"), "x", ""); !errors.Is(err, auto.ErrBadJoinToken) {
 		t.Fatalf("stranger: %v", err)
 	}
 	// This node's own ID, a missing ID and another protocol version.
@@ -460,7 +472,11 @@ func TestEnrollerRefusals(t *testing.T) {
 	}
 	bad := req("witness")
 	bad.ProtocolVersion++
-	if _, err := e.enroll(context.Background(), bad, "x", ""); err == nil || !strings.Contains(err.Error(), "protocol") {
+	wtok, _, err := auto.MintJoinToken(is.cfg, "witness", time.Hour, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.enroll(context.Background(), bad, wtok, ""); err == nil || !strings.Contains(err.Error(), "protocol") {
 		t.Fatalf("protocol: %v", err)
 	}
 	// A bad token is the one error for everything else.

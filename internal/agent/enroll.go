@@ -79,14 +79,7 @@ func (h peerHandler) TLSSplit() (*tls.Config, http.Handler) {
 // not found: the token-protected peer API stays on plain HTTP.
 func (a *Agent) enrolTLSHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+api.RouteHello, func(w http.ResponseWriter, _ *http.Request) {
-		h, err := helloOf(a.cfg)
-		if err != nil {
-			api.WriteError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		api.WriteJSON(w, http.StatusOK, h)
-	})
+	mux.HandleFunc("GET "+api.RouteHello, func(w http.ResponseWriter, r *http.Request) { serveHello(w, r, a.cfg, a.now()) })
 	mux.HandleFunc("POST "+api.RouteEnroll, func(w http.ResponseWriter, r *http.Request) {
 		a.enroller().serve(w, r)
 	})
@@ -110,14 +103,7 @@ func EnrolHandler(cfg config.Config, log *slog.Logger) http.Handler {
 		setPeer: func(string, PeerInfo) {},
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+api.RouteHello, func(w http.ResponseWriter, _ *http.Request) {
-		h, err := helloOf(cfg)
-		if err != nil {
-			api.WriteError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		api.WriteJSON(w, http.StatusOK, h)
-	})
+	mux.HandleFunc("GET "+api.RouteHello, func(w http.ResponseWriter, r *http.Request) { serveHello(w, r, cfg, time.Now()) })
 	mux.HandleFunc("POST "+api.RouteEnroll, e.serve)
 	return mux
 }
@@ -125,6 +111,37 @@ func EnrolHandler(cfg config.Config, log *slog.Logger) http.Handler {
 // EnrolTLSConfig is the server TLS configuration enrolment uses: this
 // node's certificate and the CA certificate from dir.
 func EnrolTLSConfig(dir string) *tls.Config { return enrolTLSConfig(dir) }
+
+// serveHello answers the hello route. A node that is not the issuing node
+// says only that, with its node ID and cluster name. The issuing node shows
+// its cluster settings (members, addresses, ports, timings) only to a caller
+// with a pending join token, which the joining node sends after the TLS
+// handshake has checked the issuer against the CA pin.
+func serveHello(w http.ResponseWriter, r *http.Request, cfg config.Config, now time.Time) {
+	if cfg.Mode != config.ModeAuto || !auto.HasCAKey(cfg) {
+		api.WriteJSON(w, http.StatusOK, api.Hello{ProtocolVersion: api.ProtocolVersion, NodeID: cfg.NodeID,
+			Cluster: cfg.Auto.Cluster, Version: version.Version})
+		return
+	}
+	const prefix = "Bearer "
+	authz := r.Header.Get("Authorization")
+	if !strings.HasPrefix(authz, prefix) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		api.WriteError(w, http.StatusUnauthorized, "the issuing node answers only to a caller with a join token")
+		return
+	}
+	if err := auto.CheckJoinToken(cfg, authz[len(prefix):], "", now); err != nil {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		api.WriteError(w, http.StatusUnauthorized, auto.ErrBadJoinToken.Error())
+		return
+	}
+	h, err := helloOf(cfg)
+	if err != nil {
+		api.WriteError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	api.WriteJSON(w, http.StatusOK, h)
+}
 
 func helloOf(cfg config.Config) (api.Hello, error) {
 	settings, err := auto.ClusterSettings(cfg)
@@ -213,6 +230,13 @@ func (e *enroller) enroll(ctx context.Context, req api.EnrollRequest, joinToken,
 		return resp, refuse("this node is in mode %q; only the first data node of an automatic-mode cluster enrolls members", e.cfg.Mode)
 	case !auto.HasCAKey(e.cfg):
 		return resp, refuse("this node holds no cluster CA key: run `synha auto init` here first, or enroll with the node that did")
+	}
+	// Nothing about the cluster (which node IDs exist, its settings) is told
+	// to a caller without a valid token for the node it claims to be.
+	if err := auto.CheckJoinToken(e.cfg, joinToken, req.NodeID, e.now()); err != nil {
+		return resp, err
+	}
+	switch {
 	case req.ProtocolVersion != api.ProtocolVersion:
 		return resp, refuse("the enrolling node speaks protocol %d and this node %d", req.ProtocolVersion, api.ProtocolVersion)
 	case req.NodeID == "":
@@ -363,6 +387,10 @@ func EnrollWithPeer(ctx context.Context, cfg config.Config, peer, pin, joinToken
 		return res, err
 	}
 	hello, err := client.Hello(ctx)
+	var hErr *api.Error
+	if errors.As(err, &hErr) && hErr.Status == http.StatusUnauthorized {
+		return res, fmt.Errorf("the issuing node refused: %s; nothing was changed", hErr.Message)
+	}
 	if err != nil {
 		return res, fmt.Errorf("cannot talk to the issuing node at %s over TLS: %w; check --peer, --ca-hash, that `synha auto init` "+
 			"ran there and that it runs this synha version (%s); nothing was changed", peer, err, version.Version)

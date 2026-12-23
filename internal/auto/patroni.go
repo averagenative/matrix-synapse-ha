@@ -88,11 +88,25 @@ func PatroniConfig(cfg config.Config, s Secrets) (patroni.Config, error) {
 	return pc, pc.Validate()
 }
 
+// DefaultWALKeepSize is the wal_keep_size automatic mode renders when
+// neither adopted-parameters.yaml nor auto.patroni.parameters sets
+// wal_keep_size or wal_keep_segments (design D46). A node that Patroni
+// rewinds after a failover replays WAL from the last checkpoint before it
+// diverged from the leader, and what its own copy lacks it fetches from the
+// leader. wal_keep_size is what makes the leader keep recent WAL whatever its
+// slots hold: with Patroni's default of 128MB a busy leader recycled it, and
+// the rewound node stayed starting for good (the degraded suite's SlowLink
+// and ReplicaStuckStarting). Patroni takes wal_keep_size only from its
+// dynamic configuration, so the value reaches a cluster when Patroni creates
+// it from bootstrap.dcs; a cluster that exists already keeps what etcd holds.
+const DefaultWALKeepSize = "1GB"
+
 // ClusterParameters returns the Postgres parameters patroni.yml carries on
 // this node, lowest precedence first: replication.max_slot_wal_keep_size,
 // then the values `synha auto bootstrap adopt` read from the running primary
 // (adopted-parameters.yaml, on the adopting node only), then
-// auto.patroni.parameters.
+// auto.patroni.parameters. wal_keep_size is DefaultWALKeepSize unless one
+// of those sets it, or sets wal_keep_segments, from which Patroni derives it.
 func ClusterParameters(cfg config.Config) (map[string]string, error) {
 	out := map[string]string{}
 	if v := cfg.Replication.MaxSlotWALKeepSize; v != "" {
@@ -107,6 +121,11 @@ func ClusterParameters(cfg config.Config) (map[string]string, error) {
 	}
 	for k, v := range cfg.Auto.Patroni.Parameters {
 		out[k] = v
+	}
+	_, size := out["wal_keep_size"]
+	_, segments := out["wal_keep_segments"]
+	if !size && !segments {
+		out["wal_keep_size"] = DefaultWALKeepSize
 	}
 	return out, nil
 }

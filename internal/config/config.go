@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -134,6 +136,18 @@ type Synapse struct {
 	// StartupGrace is how long Synapse may take to become healthy after a
 	// start before failures count.
 	StartupGrace time.Duration `yaml:"startup_grace"`
+	// StartTokenDir is the directory where the agent writes Synapse's start
+	// token (design D33), as the agent sees it. The Synapse container mounts
+	// the same directory, read-only, at the same path, and its entrypoint
+	// (deploy/compose/synapse-start.sh) starts Synapse only with a valid
+	// token.
+	StartTokenDir string `yaml:"start_token_dir"`
+	// LeaseDir is the directory where the agent writes Synapse's serving
+	// lease in automatic mode (design D39), as the agent sees it. The
+	// Synapse container mounts the same directory, read-only, at the same
+	// path, and its start gate stops Synapse when the lease in the file
+	// lease ends. A tmpfs: see deploy/compose/auto/compose.yaml.
+	LeaseDir string `yaml:"lease_dir"`
 }
 
 // Postgres configures access to the local Postgres container.
@@ -200,6 +214,83 @@ type Sync struct {
 	// KnownHostsFile pins the peer sidecar's host key. Empty means
 	// sync_known_hosts in the state directory.
 	KnownHostsFile string `yaml:"known_hosts_file"`
+	// RescueWindow is how long a node that served keeps what the other
+	// node's pushes delete or replace on it, once it takes pushes again
+	// (D42): such files go to .synha-rescue under the sync root instead of
+	// being removed. Zero turns rescue off.
+	RescueWindow time.Duration `yaml:"rescue_window"`
+	// RescueKeep is how long a kept file stays before the agent removes it.
+	RescueKeep time.Duration `yaml:"rescue_keep"`
+	// RescueMax ends a rescue window early once the rescue directory holds
+	// this much.
+	RescueMax ByteSize `yaml:"rescue_max"`
+}
+
+// ByteSize is a size in bytes. In YAML it is a whole number of bytes, or a
+// whole number followed by KiB, MiB, GiB or TiB.
+type ByteSize int64
+
+// UnmarshalYAML reads a ByteSize.
+func (b *ByteSize) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind != yaml.ScalarNode {
+		return fmt.Errorf("line %d: a size must be a number of bytes or a number with KiB, MiB, GiB or TiB", n.Line)
+	}
+	v, err := ParseByteSize(n.Value)
+	if err != nil {
+		return fmt.Errorf("line %d: %w", n.Line, err)
+	}
+	*b = v
+	return nil
+}
+
+// MarshalYAML writes b as UnmarshalYAML reads it, with the largest unit that
+// divides it.
+func (b ByteSize) MarshalYAML() (any, error) { return b.String(), nil }
+
+// ParseByteSize parses "123", "512MiB", "2GiB" and the like.
+func ParseByteSize(s string) (ByteSize, error) {
+	units := []struct {
+		suffix string
+		shift  uint
+	}{{"KiB", 10}, {"MiB", 20}, {"GiB", 30}, {"TiB", 40}}
+	num, shift := strings.TrimSpace(s), uint(0)
+	for _, u := range units {
+		if v, ok := strings.CutSuffix(num, u.suffix); ok {
+			num, shift = strings.TrimSpace(v), u.shift
+			break
+		}
+	}
+	n, err := strconv.ParseInt(num, 10, 64)
+	if err != nil || n < 0 || n > math.MaxInt64>>shift {
+		return 0, fmt.Errorf("size %q must be a whole number of bytes, or one followed by KiB, MiB, GiB or TiB", s)
+	}
+	return ByteSize(n << shift), nil
+}
+
+// Human formats b for people: one decimal in the largest unit it reaches.
+func (b ByteSize) Human() string {
+	for _, u := range []struct {
+		suffix string
+		shift  uint
+	}{{"TiB", 40}, {"GiB", 30}, {"MiB", 20}, {"KiB", 10}} {
+		if b >= 1<<u.shift {
+			return strconv.FormatFloat(float64(b)/float64(int64(1)<<u.shift), 'f', 1, 64) + " " + u.suffix
+		}
+	}
+	return strconv.FormatInt(int64(b), 10) + " bytes"
+}
+
+// String formats b with the largest unit that divides it.
+func (b ByteSize) String() string {
+	for _, u := range []struct {
+		suffix string
+		shift  uint
+	}{{"TiB", 40}, {"GiB", 30}, {"MiB", 20}, {"KiB", 10}} {
+		if b != 0 && b%(1<<u.shift) == 0 {
+			return strconv.FormatInt(int64(b>>u.shift), 10) + u.suffix
+		}
+	}
+	return strconv.FormatInt(int64(b), 10)
 }
 
 // Fencing configures the single-writer safety checks.
@@ -245,6 +336,8 @@ func Default() Config {
 			HealthInterval: 10 * time.Second,
 			HealthFailures: 3,
 			StartupGrace:   2 * time.Minute,
+			StartTokenDir:  "/synha-start",
+			LeaseDir:       "/synha-lease",
 		},
 		Postgres: Postgres{
 			ContainerRef:            ContainerRef{Container: "synapse-postgres"},
@@ -259,11 +352,14 @@ func Default() Config {
 			SwitchoverMaxLagBytes: 16 << 20,
 		},
 		Sync: Sync{
-			Interval:  30 * time.Second,
-			MaxDelete: 1000,
-			KeyFile:   "/etc/synha/sync_ed25519",
-			WarnAfter: 10 * time.Minute,
-			Root:      "/data",
+			Interval:     30 * time.Second,
+			MaxDelete:    1000,
+			KeyFile:      "/etc/synha/sync_ed25519",
+			WarnAfter:    10 * time.Minute,
+			Root:         "/data",
+			RescueWindow: 24 * time.Hour,
+			RescueKeep:   14 * 24 * time.Hour,
+			RescueMax:    2 << 30,
 		},
 		Fencing: Fencing{
 			OnUnconfirmedStart: UnconfirmedStayDown,
@@ -489,6 +585,17 @@ func (c Config) Validate() error {
 	}
 	if !strings.HasPrefix(c.Sync.Root, "/") {
 		add("sync.root %q must be an absolute path", c.Sync.Root)
+	}
+	if c.Sync.RescueWindow < 0 {
+		add("sync.rescue_window must not be negative (0 turns rescue off)")
+	}
+	if c.Sync.RescueWindow > 0 {
+		if c.Sync.RescueKeep <= 0 {
+			add("sync.rescue_keep must be positive while sync.rescue_window is set")
+		}
+		if c.Sync.RescueMax <= 0 {
+			add("sync.rescue_max must be positive while sync.rescue_window is set")
+		}
 	}
 
 	switch c.Fencing.OnUnconfirmedStart {

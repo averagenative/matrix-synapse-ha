@@ -29,13 +29,18 @@ type Conditions struct {
 	// start (or restart) Synapse, so that facts checked earlier in a tick are
 	// checked again at the last moment. It returns the context the start runs
 	// under, which may be shorter than the caller's, and a function to call
-	// once the start request has returned; or an error, which refuses the
-	// start.
-	StartGuard func(ctx context.Context) (context.Context, func(), error)
+	// with the start request's outcome once it has returned; or an error,
+	// which refuses the start.
+	StartGuard func(ctx context.Context) (context.Context, func(error), error)
 	// Why, when set, says why Synapse must not run when the conditions do
 	// not allow it, in the caller's words; the log and the status give it
 	// instead of the generic reason.
 	Why string
+	// StopAnyway, when the conditions do not allow Synapse, issues a stop
+	// even when the engine reports it not running: a start whose request
+	// returned an error may still be carried out, and the engine orders the
+	// stop after it.
+	StopAnyway bool
 }
 
 // Allowed reports whether Synapse may run.
@@ -191,17 +196,20 @@ func (g *Gate) MarkStopped(reason string) {
 	g.status.Reason = reason
 }
 
-// start asks the engine to start the container, under cond's start guard.
+// start asks the engine to start the container, under cond's start guard,
+// and tells the guard the outcome.
 func (g *Gate) start(ctx context.Context, cond Conditions, id string) error {
+	done := func(error) {}
 	if cond.StartGuard != nil {
-		sctx, done, err := cond.StartGuard(ctx)
+		sctx, d, err := cond.StartGuard(ctx)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrStartRefused, err)
 		}
-		defer done()
-		ctx = sctx
+		done, ctx = d, sctx
 	}
-	return g.eng.Start(ctx, id)
+	err := g.eng.Start(ctx, id)
+	done(err)
+	return err
 }
 
 // ErrStartRefused reports that the start guard refused a start.
@@ -248,6 +256,17 @@ func (g *Gate) Reconcile(ctx context.Context, cond Conditions) (Status, error) {
 		st.Reason = cond.reason()
 		st.Healthy = false
 		st.ConsecutiveFailures = 0
+		if !ct.Running && cond.StopAnyway {
+			// A start that failed may still be carried out: stop it anyway
+			// (the engine orders the stop after a start it is running).
+			g.log.Info("stopping Synapse although it is not running: a start that failed may still be carried out",
+				"reason", st.Reason)
+			if err := g.stop(ctx, ct.ID); err != nil {
+				st.Running = true
+				return fail(err)
+			}
+			return st, nil
+		}
 		if !ct.Running {
 			return st, nil
 		}

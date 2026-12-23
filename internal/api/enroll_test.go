@@ -51,7 +51,7 @@ func mustDER(t *testing.T, certPEM []byte) []byte {
 	return blk.Bytes
 }
 
-func TestEnrolClientHelloSendsNoAuthorization(t *testing.T) {
+func TestEnrolClientHelloSendsToken(t *testing.T) {
 	var auth atomic.Value
 	var calls atomic.Int32
 	addr, pin := enrolServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -70,8 +70,8 @@ func TestEnrolClientHelloSendsNoAuthorization(t *testing.T) {
 	if h.NodeID != "home" || !h.Issuer {
 		t.Errorf("hello = %+v", h)
 	}
-	if got := auth.Load(); got != "" {
-		t.Errorf("Hello sent Authorization %q, want none", got)
+	if got := auth.Load(); got != "Bearer join-token" {
+		t.Errorf("Hello sent Authorization %q, want the join token", got)
 	}
 }
 

@@ -60,6 +60,15 @@ existing container through the engine API. It does not create the container
 or edit your Compose file. If you stop the agent, it leaves every container as
 it is.
 
+When the engine does not answer (a call has waited 5 seconds or longer, or
+ended without an answer), `synha status` shows the warning
+`engine.unresponsive` until a later call is answered. The agent cannot start
+or stop containers meanwhile; see
+[The container engine does not answer](runbooks.md#the-container-engine-does-not-answer).
+In automatic mode Synapse's start gate also watches the serving lease and
+stops Synapse when it ends, without the engine (see the automatic-mode
+[node stack README](../deploy/compose/auto/README.md)).
+
 ### Each tick
 
 The agent runs a check every 2 seconds, and again on every change of role. It
@@ -76,8 +85,12 @@ On a leader, each tick does this:
    and is a writable primary. It starts Postgres if needed. If Postgres is
    still in recovery after an interrupted promotion, it promotes it.
 4. It starts Synapse only if the node is the leader, the fencing check passed,
-   and Postgres is writable. If any of these stops being true, the agent
-   stops Synapse. Synapse is the last thing to start and the first to stop.
+   and Postgres is writable. Right before every start, it writes the current
+   values of Synapse's database sequences to the WAL. See
+   [Stream positions and sequences](#stream-positions-and-sequences). If that
+   fails, Synapse is not started, `status` warns, and the next tick tries
+   again. If any of these conditions stops being true, the agent stops
+   Synapse. Synapse is the last thing to start and the first to stop.
 5. It announces the node to the traffic backend once Synapse is healthy, and
    withdraws the announcement when Synapse is not.
 6. It keeps the standby's replication slot in place, and turns on synchronous
@@ -125,7 +138,38 @@ benefit of each.
 The `init` command prepares Postgres for replication, and `join` copies the
 leader's database with a base backup. A promotion runs `pg_promote()` on the
 standby. A rejoin of an old leader uses `pg_rewind`, and falls back to a base
-backup if the rewind fails.
+backup if the rewind fails. It copies without a rewind when the old leader's
+database is on the leader's current timeline, where `pg_rewind` sees no
+divergence.
+
+### Stream positions and sequences
+
+Synapse gives clients tokens that hold stream positions, for example the
+position of the to-device stream that carries room keys. When Synapse starts,
+it reads each position from a Postgres sequence. Postgres writes a sequence to
+the WAL 32 values ahead of the value it hands out, so the standby's copy of a
+sequence is up to 32 ahead of the leader's own copy.
+
+After a switchover, Synapse on the new leader starts from those higher
+values and gives clients tokens with them, even if it writes nothing to the
+stream. If nothing on the new leader takes a value from that sequence, no WAL
+record carries the higher value back to the old leader. After a switchover
+back, Synapse there would start below the tokens that clients hold. Those
+clients then get no to-device messages, and no new room keys, until the
+stream passes their token, and they never get the messages in between. Room
+events and other streams are affected the same way.
+
+To prevent this, the agent writes the current value of every sequence in the
+Synapse database to the WAL, unchanged, right before it starts Synapse. It
+does this on every start, in manual and automatic mode, in one transaction on
+the local primary. The values then reach the standby, so the standby's copy is
+never below what Synapse on the leader reads. The transaction waits only for
+the local disk, not for a standby, so a missing standby never keeps Synapse
+from starting. With a few dozen sequences it takes milliseconds.
+
+A cluster that ran a version without this step can already have clients with
+tokens ahead of the leader. To repair it, see
+[Repair stream positions after a switchover and back](runbooks.md#repair-stream-positions-after-a-switchover-and-back).
 
 ### File sync
 

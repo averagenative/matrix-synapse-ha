@@ -250,7 +250,13 @@ func (m *Manager) Rejoin(ctx context.Context, primary Primary, slot string) (Rej
 	}
 
 	method := RejoinRewind
-	if err := m.rewind(ctx, primary, slot); err != nil {
+	if why := m.rewindBlind(ctx, primary, slot); why != "" {
+		m.log.Warn("replacing the database with a copy of the primary's instead of rewinding it", "reason", why)
+		method = RejoinBaseBackup
+		if err := m.BaseBackup(ctx, primary, slot, true); err != nil {
+			return "", fmt.Errorf("rejoin by base backup (%s): %w", why, err)
+		}
+	} else if err := m.rewind(ctx, primary, slot); err != nil {
 		m.log.Warn("pg_rewind failed; falling back to a base backup", "error", err)
 		method = RejoinBaseBackup
 		if err := m.BaseBackup(ctx, primary, slot, true); err != nil {
@@ -264,6 +270,51 @@ func (m *Manager) Rejoin(ctx context.Context, primary Primary, slot string) (Rej
 		return "", err
 	}
 	return method, nil
+}
+
+// rewindBlind says why pg_rewind cannot be trusted with the stopped local
+// database, "" when it can: the local control file's timeline is the
+// primary's current one, or the primary's cannot be read. pg_rewind compares
+// timeline numbers only: on equal numbers it reports "source and target
+// cluster are on the same timeline" and changes nothing, also when the two
+// databases diverged on that timeline (two promotions that took the same
+// number, D45). Only a copy repairs that. A local database without a
+// readable control file is left to pg_rewind, which fails, and the copy
+// follows.
+func (m *Manager) rewindBlind(ctx context.Context, primary Primary, slot string) string {
+	cd, err := m.ControlData(ctx)
+	if err != nil || cd.Timeline <= 0 {
+		return ""
+	}
+	tl, err := m.primaryTimeline(ctx, primary, slot)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("the primary's timeline could not be read (%v), and pg_rewind cannot see a divergence on one "+
+			"timeline", err)
+	case tl == cd.Timeline:
+		return fmt.Sprintf("this database's last checkpoint is on timeline %d, the primary's current timeline: pg_rewind "+
+			"does not compare two histories on one timeline, so changes made here after the two diverged would stay", tl)
+	}
+	return ""
+}
+
+// primaryTimeline is the primary's current timeline: that of the WAL file it
+// writes, which a promotion changes at once (the checkpoint's lags it).
+func (m *Manager) primaryTimeline(ctx context.Context, primary Primary, slot string) (int, error) {
+	res, err := m.oneShot(ctx, "postgres", nil, "psql", "-X", "-A", "-t", "-d", m.conninfo(primary, slot, "postgres"),
+		"-c", "SELECT substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8)")
+	if err != nil {
+		return 0, fmt.Errorf("run psql: %w", err)
+	}
+	if err := res.Err(); err != nil {
+		return 0, fmt.Errorf("psql: %w", scrub(err, m.opts.ReplicationPassword))
+	}
+	out := strings.TrimSpace(res.Stdout)
+	tl, err := strconv.ParseUint(out, 16, 32)
+	if err != nil || tl == 0 {
+		return 0, fmt.Errorf("unexpected answer %q", out)
+	}
+	return int(tl), nil
 }
 
 func (m *Manager) rewind(ctx context.Context, primary Primary, slot string) error {

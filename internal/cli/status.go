@@ -94,6 +94,9 @@ func renderStatus(w io.Writer, r agent.StatusReport) error {
 	}
 	line("Synapse", "%s", synapseLine(n.Synapse))
 	line("Postgres", "%s", postgresLine(n.Postgres))
+	if d := n.Postgres.Disk; d != nil {
+		line("Data volume", "%s", diskLine(d))
+	}
 	for _, rep := range n.Postgres.Replicas {
 		line("", "replica %s: %s, %s, %d bytes behind", rep.Name, rep.State, rep.SyncState, rep.LagBytes)
 	}
@@ -172,9 +175,29 @@ func postgresLine(p agent.PostgresStatus) string {
 		if p.Streaming {
 			st = "streaming"
 		}
+		if p.StreamingNote != "" {
+			st += " (" + p.StreamingNote + ")"
+		}
 		return fmt.Sprintf("replica, %s, replayed %s%s", st, p.ReplayLSN, prefixed(", last transaction ", p.ReplayAge)+agoSuffix(p.ReplayAge))
 	}
+	if d := p.Disk; d != nil && d.WriteError != "" {
+		// Postgres still runs as a primary, but cannot grow a table: do not
+		// call it writable (D37).
+		return fmt.Sprintf("primary, WRITES FAIL (the data volume refuses new blocks), %s, WAL %s", p.Mode, p.CurrentLSN)
+	}
 	return fmt.Sprintf("primary, writable, %s, WAL %s", p.Mode, p.CurrentLSN)
+}
+
+// diskLine is the Postgres data volume as the agent last saw it.
+func diskLine(d *api.DataVolume) string {
+	s := fmt.Sprintf("%s of %s free", agent.ByteSize(d.AvailBytes), agent.ByteSize(d.SizeBytes))
+	if d.WriteError != "" {
+		s += ", TEST WRITE FAILED: " + d.WriteError
+	}
+	if d.AgeSeconds > 60 {
+		s += fmt.Sprintf(" (seen %.0fs ago)", d.AgeSeconds)
+	}
+	return s
 }
 
 func agoSuffix(s string) string {
@@ -277,6 +300,9 @@ func renderAutoStatus(w io.Writer, r agent.StatusReport) error {
 	if !witness {
 		line("Synapse", "%s", synapseLine(n.Synapse))
 		line("Postgres", "%s", postgresLine(n.Postgres))
+		if d := n.Postgres.Disk; d != nil {
+			line("Data volume", "%s", diskLine(d))
+		}
 		if p := as.Patroni; p != nil {
 			line("Patroni", "%s", patroniLine(p))
 			for _, m := range p.Members {
@@ -308,8 +334,14 @@ func renderAutoStatus(w io.Writer, r agent.StatusReport) error {
 	if l := as.Lease; l != nil && !witness {
 		line("Lease", "%s", leaseLine(l))
 	}
+	if r := as.StoreReads; r != nil && !witness && r.Reads > 0 {
+		line("Store reads", "%s", storeReadsLine(r))
+	}
 	if f := as.Fence; f != nil && !witness {
 		line("Fencing", "%s", fenceLine(f))
+	}
+	if rj := as.Rejoin; rj != nil && !witness {
+		line("Rejoin", "%s", rejoinLine(rj))
 	}
 	if pc := as.PatroniConfig; pc != nil && !witness {
 		switch {
@@ -332,6 +364,9 @@ func renderAutoStatus(w io.Writer, r agent.StatusReport) error {
 		}
 		for _, m := range as.Etcd {
 			line("", "%s", etcdMemberLine(m))
+		}
+		if l := as.EtcdLeader; l != nil {
+			line("", "%s", etcdLeaderLine(l))
 		}
 	}
 	if !witness {
@@ -384,6 +419,19 @@ func leaseLine(l *agent.LeaseStatus) string {
 		return fmt.Sprintf("epoch %d, ENDED: %s", l.Epoch, l.Revoked)
 	}
 	return fmt.Sprintf("epoch %d, ENDED: last confirmed %s ago (lease %s)", l.Epoch, l.ConfirmedAgo, l.Length)
+}
+
+// rejoinLine is a `synha rejoin` that has not completed.
+func rejoinLine(rj *agent.RejoinStatus) string {
+	out := "began " + rj.Began.UTC().Format(time.RFC3339)
+	switch {
+	case rj.Reinitialized.IsZero():
+		return out + "; Patroni has not accepted the reinitialization yet"
+	case rj.Stalled:
+		return out + "; Patroni copies the leader's database since " + rj.Reinitialized.UTC().Format(time.RFC3339) +
+			": STALLED (see problems)"
+	}
+	return out + "; Patroni copies the leader's database since " + rj.Reinitialized.UTC().Format(time.RFC3339)
 }
 
 func fenceLine(f *agent.PostgresFenceStatus) string {
@@ -459,9 +507,53 @@ func etcdMemberLine(m agent.EtcdMemberStatus) string {
 	return out + prefixed(", version ", m.Version)
 }
 
+// etcdLeaderLine says where etcd's leadership is and what this node's
+// placement (D43) makes of it.
+func etcdLeaderLine(l *agent.EtcdLeaderStatus) string {
+	out := "leadership: no member that answers leads"
+	if l.Member != "" {
+		out = "leadership: " + l.Member + "'s member"
+	}
+	if l.Term > 0 {
+		out += fmt.Sprintf(" (term %d)", l.Term)
+	}
+	switch l.Placement {
+	case "":
+	case "off":
+		out += "; placement off (auto.etcd.place_leader)"
+	case "not serving":
+		out += "; placed by the serving node"
+	default:
+		if l.Choice != "" {
+			out += "; kept on the " + l.Choice + " node's member"
+		}
+		out += "; " + l.Placement + prefixed(": ", l.Why)
+	}
+	return out
+}
+
 func orUnknown(s string) string {
 	if s == "" {
 		return "unknown"
 	}
 	return s
+}
+
+// storeReadsLine is the agent's reads of the store in the last minute.
+func storeReadsLine(r *agent.StoreReadStatus) string {
+	out := fmt.Sprintf("%d in the last minute", r.Reads)
+	if r.Max != "" {
+		out += fmt.Sprintf(", the longest %s, the last %s", r.Max, r.Last)
+	}
+	if r.Failed > 0 {
+		out += fmt.Sprintf(", %d FAILED", r.Failed)
+	}
+	out += fmt.Sprintf(" (a read may take %s)", r.Budget)
+	if r.LongestGap != "" && r.StopAfter != "" {
+		out += fmt.Sprintf("; the lease went up to %s without a renewal (Synapse stops at %s)", r.LongestGap, r.StopAfter)
+	}
+	if r.Slow {
+		out += "; SLOW (see warnings)"
+	}
+	return out
 }

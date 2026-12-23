@@ -284,6 +284,43 @@ func TestFindRequiresExactNameAndListsVisible(t *testing.T) {
 	}
 }
 
+// Inspect reads the entrypoint, the command and the mounts (D33 checks the
+// Synapse container's start gate with them); an entrypoint given as one
+// string, as some Podman versions do, is read as a list of one.
+func TestInspectEntrypointAndMounts(t *testing.T) {
+	sock := fakeAPI(t, false, func(mux *http.ServeMux) {
+		mux.HandleFunc("/v1.41/containers/a1/json", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"Id":"a1","Name":"/synapse","State":{"Status":"exited"},
+				"Config":{"Image":"img","Entrypoint":["/bin/sh","/synha/synapse-start.sh"],"Cmd":null},
+				"Mounts":[{"Type":"volume","Name":"synha_synapse-start","Source":"/v/_data","Destination":"/synha-start","RW":false},
+					{"Type":"bind","Source":"/srv/synapse-start.sh","Destination":"/synha/synapse-start.sh","RW":false}]}`))
+		})
+		mux.HandleFunc("/v1.41/containers/b2/json", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"Id":"b2","Name":"/other","State":{},"Config":{"Entrypoint":"/start.py","Cmd":["run"]}}`))
+		})
+	})
+	c, err := Dial(context.Background(), sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct, err := c.Inspect(context.Background(), "a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ct.Entrypoint, " ") != "/bin/sh /synha/synapse-start.sh" || ct.Cmd != nil || len(ct.Mounts) != 2 ||
+		ct.Mounts[0] != (Mount{Type: "volume", Name: "synha_synapse-start", Source: "/v/_data", Destination: "/synha-start"}) ||
+		ct.Mounts[1].Type != "bind" || ct.Mounts[1].RW {
+		t.Errorf("container = %+v", ct)
+	}
+	ct, err = c.Inspect(context.Background(), "b2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ct.Entrypoint) != 1 || ct.Entrypoint[0] != "/start.py" || len(ct.Cmd) != 1 || ct.Mounts != nil {
+		t.Errorf("container = %+v", ct)
+	}
+}
+
 func TestAPIErrorMessage(t *testing.T) {
 	sock := fakeAPI(t, false, func(mux *http.ServeMux) {
 		mux.HandleFunc("/v1.41/containers/x/start", func(w http.ResponseWriter, _ *http.Request) {

@@ -42,6 +42,23 @@ type NodeState struct {
 	Healthy bool `json:"healthy,omitempty"`
 	// Warnings are the node's active operator-facing warnings.
 	Warnings []string `json:"warnings,omitempty"`
+	// DataVolume is the node's last look at its Postgres data volume.
+	DataVolume *DataVolume `json:"data_volume,omitempty"`
+}
+
+// DataVolume is what a data node last saw of its Postgres data volume.
+type DataVolume struct {
+	SizeBytes  int64 `json:"size_bytes"`
+	AvailBytes int64 `json:"avail_bytes"`
+	// WriteError is why the last test write of one block failed.
+	WriteError string `json:"write_error,omitempty"`
+	// NoSpace is set when it failed for lack of space.
+	NoSpace bool `json:"no_space,omitempty"`
+	// Probed is set when a test write was tried (only once the directory
+	// holds a database).
+	Probed bool `json:"probed,omitempty"`
+	// AgeSeconds is how long ago the look was.
+	AgeSeconds float64 `json:"age_seconds"`
 }
 
 // JoinRequest registers a new standby with the leader.

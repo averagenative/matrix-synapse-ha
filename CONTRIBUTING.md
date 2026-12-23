@@ -19,10 +19,14 @@ The binary is `bin/synha`.
 make test
 ```
 
-This runs `go test -race ./...`. The Patroni image's start guard
-(`deploy/images/postgres-patroni/synha-guard.py`) has Python tests. `go test
-./internal/patroni/` runs them when `python3` with PyYAML is installed.
-Without them, those tests are skipped.
+This runs `go test -race -short ./...`. `-short` skips the model checker's
+searches in `internal/serve`, which do not finish under the race detector in
+go test's 10 minutes; run them with `go test ./internal/serve/`, under a
+memory cap.
+
+The Patroni image's start guard (`deploy/images/postgres-patroni/synha-guard.py`)
+has Python tests. `go test ./internal/patroni/` runs them when `python3` with
+PyYAML is installed. Without them, those tests are skipped.
 
 ## Vet and lint
 

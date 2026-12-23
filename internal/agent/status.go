@@ -86,7 +86,15 @@ type PostgresStatus struct {
 	ReceiveLSN string `json:"receive_lsn,omitempty"`
 	ReplayLSN  string `json:"replay_lsn,omitempty"`
 	Streaming  bool   `json:"streaming,omitempty"`
-	ReplayAge  string `json:"replay_age,omitempty"`
+	// StreamingNote is postgres.Status.StreamingNote: a walreceiver that
+	// says streaming without hearing from the primary, or Streaming on the
+	// flag alone.
+	StreamingNote string `json:"streaming_note,omitempty"`
+	ReplayAge     string `json:"replay_age,omitempty"`
+	// Disk is the data volume as the agent last saw it (D37). Writable
+	// keeps its meaning, a primary that is not read-only: a primary on a
+	// full volume still accepts some writes, and fencing relies on that.
+	Disk *api.DataVolume `json:"disk,omitempty"`
 }
 
 // ReplicaInfo is a standby connected to this primary.
@@ -189,6 +197,7 @@ func (a *Agent) Status(ctx context.Context) StatusReport {
 		Restarts: gs.Restarts, LastStart: gs.LastStart,
 	}
 	n.Postgres = postgresStatus(snap)
+	n.Postgres.Disk = a.diskReport()
 	n.Sync = SyncStatus{Active: why == "" && syncer != nil, Inactive: why}
 	if info != nil {
 		n.Sync.Target = orDefault(a.cfg.Sync.Target, info.SyncTarget)
@@ -282,13 +291,16 @@ func (a *Agent) problems(st leadership.State, synRunning, synHealthy bool, ps po
 		case !ps.InRecovery:
 			add("Postgres is a writable primary on a standby")
 		case !ps.Streaming:
-			add("Postgres is not streaming from the leader")
+			add("Postgres is not streaming from the leader" + prefixedWith(": ", ps.StreamingNote()))
 		}
 	case leadership.RoleDemoting:
 		add("the node is demoting and needs `synha rejoin` or `synha promote`")
 		if synRunning {
 			add("Synapse is running on a demoting node")
 		}
+	}
+	if p := a.diskProblem(); p != "" {
+		add(p)
 	}
 	return out
 }
@@ -304,6 +316,7 @@ func postgresStatus(snap pgSnapshot) PostgresStatus {
 	}
 	if s.InRecovery {
 		p.ReceiveLSN, p.ReplayLSN, p.Streaming = s.ReceiveLSN.String(), s.ReplayLSN.String(), s.Streaming
+		p.StreamingNote = s.StreamingNote()
 		if s.ReplayAge >= 0 {
 			p.ReplayAge = s.ReplayAge.Round(time.Second).String()
 		}

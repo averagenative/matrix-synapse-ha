@@ -73,6 +73,9 @@
 - [x] 9.6 `auto check` and `status` additions: member list, cluster ID, alarms, database size, clocks, versions, files, roles, slots, certificate expiry (D30)
 - [x] 9.7 Runbooks for automatic mode (`docs/auto-runbooks.md`)
 - [x] 9.8 `SECURITY.md` and `CONTRIBUTING.md`
-- [ ] 9.9 Run the guard integration test (`internal/patroni/guard_integration_test.go`) and the etcd integration test against containers
+- [x] 9.9 Run the guard integration test (`internal/patroni/guard_integration_test.go`) and the etcd integration tests (`internal/auto/integration_test.go`, `etcd_repair_integration_test.go`) against containers
+- [x] 9.12 Third review: `bootstrap restore` and `bootstrap new` refuse when the other data node cannot be asked, unless `--other-node-down`; one-transaction designation; the guard fails closed on malformed etcd replies and sets Patroni's cached `patroni.dynamic.json` aside on adoption; `auto member reset`, `auto ensure-roles`; hello and pre-token refusals behind the join token; no `auto check` row reports ok without having looked; agents remove a spent designation (D31)
+- [x] 9.13 Migration, "Going back" and runbooks runnable as written from one working directory per node, with docker compose and podman-compose (`--force-recreate`, `engine rm`, `SYNHA_ETCD_IMAGE`) (D31)
+- [ ] 9.14 Re-run the guard integration test after the third review's guard changes
 - [ ] 9.10 An end-to-end run of the migration procedure
 - [ ] 9.11 etcd role-based access control (not built; documented as a known limit)

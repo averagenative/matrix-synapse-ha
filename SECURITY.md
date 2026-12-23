@@ -58,7 +58,11 @@ below.
   cluster CA.
 - **Enrolment.** `synha auto join` and `synha witness init` use TLS. The joining
   node checks the issuing node's CA against the SHA-256 pin that
-  `synha auto init` prints, and only then sends its join token.
+  `synha auto init` prints, and only then sends its join token. The issuing
+  node shows its cluster settings (members, addresses, ports, timings), and
+  answers anything that depends on node IDs or settings, only to a caller with
+  a pending join token. Without one, it says only whether it is the issuing
+  node, with its node ID and cluster name.
 - **The start guard.** The Patroni image reads etcd over TLS.
 
 ## What is not encrypted

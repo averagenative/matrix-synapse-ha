@@ -300,6 +300,34 @@ func TestStartFailureIsReported(t *testing.T) {
 	}
 }
 
+// A start that returned an error may still be carried out by the engine:
+// with StopAnyway, a Reconcile that must keep Synapse down stops it although
+// the engine does not report it running, and the outcome reaches the start
+// guard.
+func TestStopAnyway(t *testing.T) {
+	f := newFixture(t, engine.Container{})
+	f.eng.StartErr = errors.New("context canceled")
+	var outcome error
+	c := allowed
+	c.StartGuard = func(ctx context.Context) (context.Context, func(error), error) {
+		return ctx, func(err error) { outcome = err }, nil
+	}
+	if _, err := f.gate.Reconcile(context.Background(), c); err == nil || outcome == nil {
+		t.Fatalf("err %v, outcome %v", err, outcome)
+	}
+	f.eng.StartErr = nil
+	f.eng.ResetCalls()
+	f.reconcile(t, Conditions{StopAnyway: true})
+	if got := strings.Join(f.eng.Calls(), " "); !strings.Contains(got, "stop:synapse") {
+		t.Fatalf("calls %q: no stop", got)
+	}
+	f.eng.ResetCalls()
+	f.reconcile(t, Conditions{})
+	if got := strings.Join(f.eng.Calls(), " "); strings.Contains(got, "stop:synapse") {
+		t.Fatalf("calls %q: a stop of a container that is not running", got)
+	}
+}
+
 type blockingHealth struct {
 	entered chan struct{}
 	release chan struct{}
@@ -340,7 +368,7 @@ func TestStartGuard(t *testing.T) {
 	t.Run("refusal keeps Synapse down", func(t *testing.T) {
 		f := newFixture(t, engine.Container{})
 		c := allowed
-		c.StartGuard = func(context.Context) (context.Context, func(), error) {
+		c.StartGuard = func(context.Context) (context.Context, func(error), error) {
 			return nil, nil, errors.New("the lease ends too soon")
 		}
 		st, err := f.gate.Reconcile(context.Background(), c)
@@ -352,8 +380,8 @@ func TestStartGuard(t *testing.T) {
 		f := newFixture(t, engine.Container{})
 		var released bool
 		c := allowed
-		c.StartGuard = func(ctx context.Context) (context.Context, func(), error) {
-			return ctx, func() { released = true }, nil
+		c.StartGuard = func(ctx context.Context) (context.Context, func(error), error) {
+			return ctx, func(error) { released = true }, nil
 		}
 		if st := f.reconcile(t, c); !st.Running || !f.eng.Running("synapse") || !released {
 			t.Fatalf("status %+v, released %v", st, released)
@@ -365,7 +393,7 @@ func TestStartGuard(t *testing.T) {
 		f.clock.advance(2 * time.Minute)
 		calls := 0
 		c := allowed
-		c.StartGuard = func(context.Context) (context.Context, func(), error) {
+		c.StartGuard = func(context.Context) (context.Context, func(error), error) {
 			calls++
 			return nil, nil, errors.New("not any more")
 		}

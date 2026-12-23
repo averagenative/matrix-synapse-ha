@@ -101,8 +101,12 @@ type Inspection struct {
 // lines of Patroni's pg_hba.conf lock out.
 func (in Inspection) Problems(cfg config.Config, s auto.Secrets) []string {
 	var p []string
-	p = append(p, in.Rewind.Problems(s.RewindUser, false)...)
-	p = append(p, in.Replication.Problems(cfg.Postgres.ReplicationUser, true)...)
+	for _, rp := range in.Rewind.Problems(s.RewindUser, false) {
+		p = append(p, rp+"; `synha auto ensure-roles` sets it while this Postgres runs")
+	}
+	for _, rp := range in.Replication.Problems(cfg.Postgres.ReplicationUser, true) {
+		p = append(p, rp+"; `synha auto ensure-roles --replication` sets it while this Postgres runs (a streaming standby must then use the same password)")
+	}
 	if len(in.MD5Roles) > 0 {
 		p = append(p, fmt.Sprintf("these roles have md5 password hashes, which Patroni's pg_hba.conf (scram-sha-256) does not accept, "+
 			"so they could not log in, Synapse included: %s. Set each password again as SCRAM: in psql, "+
@@ -151,6 +155,36 @@ func InspectLocalPostgres(ctx context.Context, cfg config.Config, s auto.Secrets
 	return in, state, nil
 }
 
+// LocalPostgresDisk looks at the local Postgres container's data volume
+// (D37), which works while the database itself is down.
+func LocalPostgresDisk(ctx context.Context, cfg config.Config, s auto.Secrets) (postgres.Disk, string, error) {
+	pg, state, err := OpenLocalPostgres(ctx, cfg, s)
+	if err != nil || state != LocalPostgresRunning {
+		return postgres.Disk{}, state, err
+	}
+	defer closePostgres(pg)
+	d, err := pg.Disk(ctx)
+	return d, state, err
+}
+
+// DiskRow grades a look at the data volume for `auto check`: "ok", "warn"
+// or "fail", and why.
+func DiskRow(d postgres.Disk) (string, string) {
+	lvl, msg := diskVerdict(d)
+	free := fmt.Sprintf("%s of %s free", byteSize(d.AvailBytes), byteSize(d.SizeBytes))
+	switch {
+	case lvl >= diskAlmostFull:
+		return "fail", msg
+	case lvl == diskLow:
+		return "warn", msg
+	case lvl == diskUnknown:
+		return "warn", "df reported no size for the data directory"
+	case !d.Probed:
+		return "ok", free + "; no test write (the data directory holds no database yet)"
+	}
+	return "ok", free + ", a test write of one block worked"
+}
+
 // DropLegacySlots drops manual mode's inactive replication slots (one per
 // data member, synha_<node>) in this node's running Postgres. Patroni
 // ignores them (ignore_slots), so they would hold WAL until
@@ -171,4 +205,41 @@ func DropLegacySlots(ctx context.Context, cfg config.Config, s auto.Secrets) ([]
 		}
 	}
 	return pg.DropInactiveSlots(ctx, names)
+}
+
+// guardPath is where the Patroni image installs its start guard; a container
+// that has it runs the Patroni image.
+const guardPath = "/usr/local/lib/synha/guard.py"
+
+// LocalPatroniRunning reports whether this node's Postgres container runs and
+// is the Patroni image, whose Patroni (or its start guard, which becomes
+// Patroni) may then act on etcd. A plain Postgres container, a stopped one or
+// none is false. The witness has no Postgres container: false. An error means
+// it could not be told.
+func LocalPatroniRunning(ctx context.Context, cfg config.Config) (bool, error) {
+	if self, ok := cfg.Self(); ok && self.Role != config.RoleData {
+		return false, nil
+	}
+	eng, err := engine.Discover(ctx, cfg.Runtime.Engine, cfg.Runtime.Socket)
+	if err != nil {
+		return false, fmt.Errorf("no container engine reachable: %w", err)
+	}
+	return localPatroniRunning(ctx, eng, cfg)
+}
+
+func localPatroniRunning(ctx context.Context, eng engine.Engine, cfg config.Config) (bool, error) {
+	c, err := eng.Find(ctx, engine.Ref{Name: cfg.Postgres.Container, Label: cfg.Postgres.Label})
+	switch {
+	case errors.Is(err, engine.ErrNotFound):
+		return false, nil
+	case err != nil:
+		return false, err
+	case !c.Running:
+		return false, nil
+	}
+	res, err := eng.Exec(ctx, c.ID, engine.ExecOptions{Cmd: []string{"test", "-e", guardPath}})
+	if err != nil {
+		return false, fmt.Errorf("look into the Postgres container %s: %w", c.Name, err)
+	}
+	return res.ExitCode == 0, nil
 }

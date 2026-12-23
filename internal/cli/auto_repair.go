@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/averagenative/matrix-synapse-ha/internal/agent"
 	"github.com/averagenative/matrix-synapse-ha/internal/auto"
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
 	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
@@ -34,6 +35,12 @@ func (a *app) autoRenderCommand() *cobra.Command {
 			changed, err := auto.Rerender(cfg)
 			if err != nil {
 				return err
+			}
+			// An auto.dir raised to 0711 with nothing else changed is not
+			// "Nothing changed".
+			out := &printer{w: cmd.OutOrStdout()}
+			if raiseAutoDir(out, cfg) && len(changed) == 0 || out.err != nil {
+				return out.err
 			}
 			return printRendered(cmd, changed)
 		},
@@ -114,7 +121,7 @@ func (a *app) autoMemberCommand() *cobra.Command {
 			"healthy node removes the member from the cluster and adds it back, and `member rejoin` on the repaired " +
 			"node points its etcd at a fresh data directory that joins the running cluster.",
 	}
-	cmd.AddCommand(a.memberReplaceCommand(), a.memberRemoveCommand(), a.memberRejoinCommand())
+	cmd.AddCommand(a.memberReplaceCommand(), a.memberRemoveCommand(), a.memberRejoinCommand(), a.memberResetCommand())
 	return cmd
 }
 
@@ -131,6 +138,17 @@ func memberHealth(ctx context.Context, cfg config.Config, cl *etcdgw.Client) ([]
 		}
 	}
 	return members, up, nil
+}
+
+// configuredFor returns the configured member an etcd member stands for: by
+// name, or by peer URL for one that has not started yet.
+func configuredFor(cfg config.Config, e etcdgw.Member) (config.Member, bool) {
+	for _, m := range cfg.Auto.Members {
+		if e.Name == m.NodeID || (e.Name == "" && slices.Contains(e.PeerURLs, auto.EtcdPeerURL(cfg, m))) {
+			return m, true
+		}
+	}
+	return config.Member{}, false
 }
 
 func findEtcdMember(members []etcdgw.Member, name, peerURL string) (etcdgw.Member, bool) {
@@ -174,6 +192,16 @@ func (a *app) memberReplaceCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// etcd adds a member only while it reaches every voting member,
+			// so a stale member that is not configured makes the add after
+			// the remove fail every time.
+			for _, m := range members {
+				if _, ok := configuredFor(cfg, m); !ok {
+					return fmt.Errorf("etcd lists member %s (%s, %s), which is not in auto.members: remove it first with "+
+						"`synha auto member remove %s`; nothing was changed", m.ID, orDefaultStr(m.Name, "never started"),
+						strings.Join(m.PeerURLs, ","), m.ID)
+				}
+			}
 			peerURL := auto.EtcdPeerURL(cfg, target)
 			old, found := findEtcdMember(members, target.NodeID, peerURL)
 			others := 0
@@ -194,14 +222,21 @@ func (a *app) memberReplaceCommand() *cobra.Command {
 				return fmt.Errorf("%s's etcd answers and is healthy: replacing it would throw away a working member. If its data "+
 					"really is broken, stop its etcd container and run this again, or give --force; nothing was changed", target.NodeID)
 			}
+			mcl, err := etcdClient(cfg, etcdMemberTimeout)
+			if err != nil {
+				return err
+			}
+			mctx, mcancel := context.WithTimeout(cmd.Context(), 2*etcdMemberTimeout+10*time.Second)
+			defer mcancel()
 			out := &printer{w: cmd.OutOrStdout()}
 			if found {
-				if _, err := cl.MemberRemove(ctx, old.ID); err != nil {
-					return fmt.Errorf("remove %s (member %s): %w", target.NodeID, old.ID, err)
+				if _, err := mcl.MemberRemove(mctx, old.ID); err != nil {
+					return fmt.Errorf("remove %s (member %s): %w. Run this command again: it lists the members first, "+
+						"and if the removal went through it only adds %s back", target.NodeID, old.ID, err, target.NodeID)
 				}
 				out.f("Removed %s (etcd member %s) from the cluster.\n", target.NodeID, old.ID)
 			}
-			added, after, err := cl.MemberAdd(ctx, []string{peerURL})
+			added, after, err := mcl.MemberAdd(mctx, []string{peerURL})
 			if err != nil {
 				return fmt.Errorf("add %s back with peer URL %s: %w; the cluster now has %d members: run this command again", target.NodeID, peerURL, err, n)
 			}
@@ -269,8 +304,14 @@ func (a *app) memberRemoveCommand() *cobra.Command {
 					return err
 				}
 			}
-			if _, err := cl.MemberRemove(ctx, victim.ID); err != nil {
+			mcl, err := etcdClient(cfg, etcdMemberTimeout)
+			if err != nil {
 				return err
+			}
+			mctx, mcancel := context.WithTimeout(cmd.Context(), etcdMemberTimeout+10*time.Second)
+			defer mcancel()
+			if _, err := mcl.MemberRemove(mctx, victim.ID); err != nil {
+				return fmt.Errorf("%w. Run this command again: it says so if the member is gone already", err)
 			}
 			out := &printer{w: cmd.OutOrStdout()}
 			out.f("Removed etcd member %s.\n", victim.ID)
@@ -371,6 +412,94 @@ func (a *app) memberRejoinCommand() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&yes, "yes", false, "do not ask for confirmation")
 	return cmd
+}
+
+func (a *app) memberResetCommand() *cobra.Command {
+	var yes, patroniStopped bool
+	cmd := &cobra.Command{
+		Use:   "reset",
+		Short: "Let this node's etcd start a new, empty etcd cluster with the other members",
+		Long: "For when the etcd volumes of all three nodes were removed: after \"Going back\" before a new attempt, after " +
+			"etcd lost all its data, or to start etcd over. Once a member has joined, synha seals its etcd settings so " +
+			"that it never starts without its data (see etcd-state.yaml), so after the volumes are gone it refuses to " +
+			"start until this command has run. It renders etcd.env for a new cluster with the configured members and the " +
+			"same cluster token, and a fresh data directory. Run it on all three nodes, with every etcd container " +
+			"removed, then start etcd on all three. It refuses while this node's etcd answers, and while this node's " +
+			"Patroni container runs: a running Patroni would make a new cluster from its own data as soon as the empty " +
+			"etcd comes up.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, self, err := a.loadAutoAny()
+			if err != nil {
+				return err
+			}
+			rt, err := auto.LoadRuntime(cfg.Auto.Dir)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(cmd.Context(), time.Minute)
+			defer cancel()
+			if err := refuseWhilePatroniRuns(ctx, cfg, "resetting etcd", patroniStopped); err != nil {
+				return err
+			}
+			own := etcdgw.New(cfg.EtcdEndpoints()[:1], rt.TLS, etcdCheckTimeout)
+			if d := own.StatusDetails(ctx); len(d) == 1 && d[0].Reachable {
+				return fmt.Errorf("this node's etcd answers at %s (member %s): it still has its data. Reset only after the etcd "+
+					"containers and volumes of all three nodes are removed; nothing was changed", d[0].Endpoint, d[0].MemberID)
+			}
+			st, err := auto.LoadEtcdState(cfg.Auto.Dir)
+			if err != nil {
+				return err
+			}
+			if !yes {
+				in := cmd.InOrStdin()
+				c := Confirmer{In: in, Out: cmd.ErrOrStderr(), Interactive: a.opts.interactive(in)}
+				if err := c.Confirm(fmt.Sprintf("%s's etcd will start a NEW etcd cluster with the other two members. Do this only "+
+					"when the etcd volumes of all three nodes are removed: a member that keeps its data while the others start "+
+					"new cannot work with them. Continue?", self.NodeID), "--yes"); err != nil {
+					return err
+				}
+			}
+			st = auto.EtcdState{Token: st.Token, ClusterState: auto.EtcdStateNew}
+			if err := auto.SaveEtcdState(cfg.Auto.Dir, st); err != nil {
+				return err
+			}
+			changed, err := auto.Rerender(cfg)
+			if err != nil {
+				return err
+			}
+			out := &printer{w: cmd.OutOrStdout()}
+			out.f("Reset %s's etcd state to a new cluster (token kept). Changed: %s.\n", self.NodeID, strings.Join(changed, ", "))
+			out.f("When all three nodes are reset: `compose up -d --force-recreate etcd` on each, then `synha auto check` " +
+				"until it shows 3 of 3 members.\n")
+			return out.err
+		},
+	}
+	cmd.Flags().BoolVar(&patroniStopped, "patroni-stopped", false, "you checked that this node's Patroni container is stopped (only used when the engine cannot be asked)")
+	cmd.Flags().BoolVar(&yes, "yes", false, "do not ask for confirmation")
+	return cmd
+}
+
+// refuseWhilePatroniRuns stops a command that leads to an empty etcd while
+// this node's Patroni container runs. A running Patroni does not wait in the
+// start guard: when etcd comes back empty it races the other Patroni for the
+// lock and makes a new cluster from its own data, whichever node that is.
+// stopped is the operator's --patroni-stopped: it overrides only the case
+// where the engine cannot be asked, never a container seen running.
+func refuseWhilePatroniRuns(ctx context.Context, cfg config.Config, what string, stopped bool) error {
+	running, err := agent.LocalPatroniRunning(ctx, cfg)
+	switch {
+	case err != nil && !stopped:
+		return fmt.Errorf("could not tell whether this node's Patroni container runs (%v); %s needs it stopped. "+
+			"Stop it (`compose stop postgres`), make sure it is stopped, then run again with --patroni-stopped; "+
+			"nothing was changed", err, what)
+	case running:
+		return fmt.Errorf("this node's Patroni container runs. Stop it first (`compose stop postgres`) on both data nodes: "+
+			"a Patroni that runs when an empty etcd comes up does not wait in the start guard, it takes the lock and makes a "+
+			"new cluster from its own data. Start it again (`compose start postgres`) only when the runbook says; %s was "+
+			"refused, nothing was changed", what)
+	}
+	return nil
 }
 
 func memberOf(cfg config.Config, nodeID string) (config.Member, bool) {

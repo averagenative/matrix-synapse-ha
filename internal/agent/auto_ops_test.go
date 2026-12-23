@@ -79,7 +79,10 @@ func TestAutoSwitchover(t *testing.T) {
 		t.Fatalf("result %+v", res)
 	}
 	ev := aw.eventsSince(mark)
-	assertOrder(t, ev, "a:synapse.stop", "a:sync", "a:released@1", "a:patroni.switchover:a->b", "b:epoch@2", "b:synapse.start")
+	// The machine releases as soon as Synapse is confirmed stopped; the
+	// final sync comes before Patroni is asked.
+	assertOrder(t, ev, "a:synapse.stop", "a:released@1", "a:patroni.switchover:a->b", "b:epoch@2", "b:synapse.start")
+	assertOrder(t, ev, "a:synapse.stop", "a:sync", "a:patroni.switchover:a->b")
 	// No wait: b started in the tick of its claim, well inside a second.
 	if !b.synapseRunning() || hasWarning(b, wAutoWait) {
 		t.Fatal("b waited for a lease after a planned switchover")
@@ -96,6 +99,68 @@ func TestAutoSwitchover(t *testing.T) {
 	aw.ticks(t, b, 1, time.Second)
 	aw.makeLeader("a")
 	servingWithin(t, aw, a, 2)
+	aw.assertNoViolations(t)
+}
+
+// Seen in the end-to-end suite under load: Patroni's answer to the
+// switchover is lost (its switchover takes longer than the request's
+// timeout), and while it stops Postgres it says no although it still holds
+// the lock. The switchover goes on waiting for the lock to move; it does not
+// report that the lock stayed.
+func TestAutoSwitchoverSlowPatroniAnswerLost(t *testing.T) {
+	fastOps(t)
+	aw := newAutoWorld(t)
+	a, b := peered(aw)
+	serving(t, aw, a)
+	mustAutoTick(t, b)
+	aw.pat("a").set(func(p *fakePatroni) {
+		p.switchoverErr = errTestHung
+		p.onSwitchover = func(_, _ string) {
+			// Stopping Postgres, the lock still held; it moves 300 ms later.
+			aw.pat("a").set(func(p *fakePatroni) { p.state = "stopping" })
+			go func() {
+				time.Sleep(300 * time.Millisecond)
+				aw.makeReplica("a")
+				aw.makeLeader("b")
+			}()
+		}
+	})
+	stopA := background(t, aw, a, 10*time.Millisecond)
+	stopB := background(t, aw, b, 10*time.Millisecond)
+	res, err := a.agent().Switchover(ctx, SwitchoverRequest{})
+	stopA()
+	stopB()
+	if err != nil {
+		t.Fatalf("switchover with a lost answer and a slow Patroni: %v\n%s", err, strings.Join(aw.eventsCopy(), "\n"))
+	}
+	if res.NewLeader != "b" || !b.synapseRunning() || a.synapseRunning() {
+		t.Fatalf("result %+v, b running %v, a running %v", res, b.synapseRunning(), a.synapseRunning())
+	}
+	aw.assertNoViolations(t)
+}
+
+// Patroni accepts the switchover but does not carry it out: once the hold
+// is over and Patroni still reports this node the running primary, the
+// command says plainly that the switchover did not happen and that the node
+// serves again, and it does.
+func TestAutoSwitchoverNotCarriedOut(t *testing.T) {
+	fastOps(t)
+	aw := newAutoWorld(t)
+	a, b := peered(aw)
+	serving(t, aw, a)
+	mustAutoTick(t, b)
+	stopA := background(t, aw, a, 200*time.Millisecond)
+	stopB := background(t, aw, b, 200*time.Millisecond)
+	_, err := a.agent().Switchover(ctx, SwitchoverRequest{})
+	stopA()
+	stopB()
+	if err == nil || !strings.Contains(err.Error(), "did not happen") || !strings.Contains(err.Error(), "serves again") {
+		t.Fatalf("switchover that Patroni did not carry out: %v", err)
+	}
+	servingWithin(t, aw, a, 3)
+	if b.synapseRunning() {
+		t.Fatal("b runs Synapse")
+	}
 	aw.assertNoViolations(t)
 }
 

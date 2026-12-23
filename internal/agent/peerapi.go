@@ -42,6 +42,7 @@ func (a *Agent) nodeState() api.NodeState {
 		Version:            version.Version,
 		ProtocolVersion:    api.ProtocolVersion,
 		Warnings:           a.warn.messages(),
+		DataVolume:         a.diskReport(),
 	}
 	if ps.Running {
 		if ps.InRecovery {

@@ -27,6 +27,17 @@ type Proxy struct {
 	mu        sync.RWMutex
 	announced bool
 	leader    Leader
+	// mayServe, when set, must also say yes for a 200: in automatic mode,
+	// whether the serving lease lets Synapse run now (design D39).
+	mayServe func() bool
+}
+
+// SetMayServe makes GET /leader answer 200 only while f also says yes, asked
+// at every request.
+func (p *Proxy) SetMayServe(f func() bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.mayServe = f
 }
 
 // NewProxy returns a proxy backend. healthy reports whether the local
@@ -81,7 +92,7 @@ func (p *Proxy) serveLeader(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.mu.RLock()
-	announced, l := p.announced, p.leader
+	announced, l, mayServe := p.announced, p.leader, p.mayServe
 	p.mu.RUnlock()
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -89,6 +100,11 @@ func (p *Proxy) serveLeader(w http.ResponseWriter, r *http.Request) {
 	if !announced {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = fmt.Fprintln(w, "not leader")
+		return
+	}
+	if mayServe != nil && !mayServe() {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = fmt.Fprintln(w, "not serving: the serving lease has ended")
 		return
 	}
 	if !p.healthy() {

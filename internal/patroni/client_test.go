@@ -355,6 +355,42 @@ func TestDynamicConfig(t *testing.T) {
 	}
 }
 
+func TestDynamicConfigParameters(t *testing.T) {
+	read := func(body string) DynamicConfig {
+		t.Helper()
+		c := newClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
+		dc, err := c.Config(context.Background())
+		if err != nil {
+			t.Fatalf("%s: %v", body, err)
+		}
+		return dc
+	}
+	dc := read(`{"ttl":30,"postgresql":{"use_slots":true,"parameters":{"wal_keep_size":"1GB","wal_keep_segments":64,` +
+		`"max_connections":"200","hot_standby":true,"gone":null,"work_mem":" 8MB"}}}`)
+	want := map[string]string{"wal_keep_size": "1GB", "wal_keep_segments": "64", "max_connections": "200", "hot_standby": "true",
+		"work_mem": " 8MB"}
+	if dc.ParametersErr != nil || len(dc.Parameters) != len(want) || dc.TTL != 30 {
+		t.Fatalf("got %+v", dc)
+	}
+	for k, v := range want {
+		if dc.Parameters[k] != v {
+			t.Errorf("parameter %s = %q, want %q", k, dc.Parameters[k], v)
+		}
+	}
+	for _, body := range []string{`{"ttl":30}`, `{"ttl":30,"postgresql":null}`, `{"ttl":30,"postgresql":{"use_pg_rewind":true}}`,
+		`{"ttl":30,"postgresql":{"parameters":null}}`} {
+		if dc := read(body); dc.Parameters != nil || dc.ParametersErr != nil {
+			t.Errorf("%s: parameters %v, error %v; want none and no error", body, dc.Parameters, dc.ParametersErr)
+		}
+	}
+	// A broken postgresql section is reported, and the rest is still read.
+	for _, body := range []string{`{"ttl":30,"postgresql":"x"}`, `{"ttl":30,"postgresql":{"parameters":[1]}}`} {
+		if dc := read(body); dc.ParametersErr == nil || dc.TTL != 30 {
+			t.Errorf("%s: error %v, ttl %d; want an error and ttl 30", body, dc.ParametersErr, dc.TTL)
+		}
+	}
+}
+
 func TestDynamicConfigMissingFields(t *testing.T) {
 	c := newClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"ttl":30}`)) })
 	dc, err := c.Config(context.Background())

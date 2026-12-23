@@ -25,7 +25,12 @@ func EnsureSentinel(root string) error {
 		return fmt.Errorf("sync root %s is not a directory", root)
 	}
 	path := root + string(os.PathSeparator) + SentinelName
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	// The sentinel holds nothing secret, and it sits in the operator's
+	// Synapse directory: a backup job that runs as the operator must be able
+	// to read it. A root-only sentinel once made a nightly `tar` of that
+	// directory fail. So it is world-readable and, where possible, owned by
+	// whoever owns the directory.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // not a secret; the operator's backup must read it
 	if err != nil {
 		if os.IsExist(err) {
 			return nil
@@ -38,6 +43,12 @@ func EnsureSentinel(root string) error {
 	}
 	if werr != nil {
 		return fmt.Errorf("write sentinel: %w", werr)
+	}
+	// The umask may have narrowed the mode. Neither call is fatal: the sync
+	// only needs the file to exist.
+	_ = os.Chmod(path, 0o644) //nolint:gosec // as above
+	if uid, gid, ok := owner(fi); ok {
+		_ = os.Chown(path, uid, gid)
 	}
 	return nil
 }

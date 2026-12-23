@@ -157,8 +157,8 @@ func TestClusterParametersPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got["max_slot_wal_keep_size"] != "8GB" || len(got) != 1 {
-		t.Errorf("defaults = %v", got)
+	if got["max_slot_wal_keep_size"] != "8GB" || got["wal_keep_size"] != "1GB" || len(got) != 2 {
+		t.Errorf("defaults = %v, want max_slot_wal_keep_size 8GB and wal_keep_size 1GB only", got)
 	}
 	if err := SaveAdopted(cfg.Auto.Dir, Adopted{Parameters: map[string]string{
 		"max_slot_wal_keep_size": "4GB", "max_connections": "300", "wal_level": "logical",
@@ -178,6 +178,131 @@ func TestClusterParametersPrecedence(t *testing.T) {
 	os.Remove(Path(cfg.Auto.Dir, FileAdopted))
 	if got, _ = ClusterParameters(cfg); got["max_slot_wal_keep_size"] != "" {
 		t.Errorf("an empty replication setting is rendered: %v", got)
+	}
+}
+
+// TestClusterParametersWALKeepSize pins automatic mode's wal_keep_size
+// (D46): 1GB unless adopted-parameters.yaml or auto.patroni.parameters sets
+// it, the latter winning, and no default beside a configured
+// wal_keep_segments, from which Patroni derives wal_keep_size itself.
+func TestClusterParametersWALKeepSize(t *testing.T) {
+	cfg := testConfig(t, "home")
+	walKeep := func(what string) (string, bool) {
+		t.Helper()
+		got, err := ClusterParameters(cfg)
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		v, ok := got["wal_keep_size"]
+		return v, ok
+	}
+	if DefaultWALKeepSize != "1GB" {
+		t.Errorf("DefaultWALKeepSize = %q, want 1GB", DefaultWALKeepSize)
+	}
+	if v, _ := walKeep("default"); v != "1GB" {
+		t.Errorf("default wal_keep_size = %q, want 1GB", v)
+	}
+
+	// The suites' small values, from auto.patroni.parameters.
+	for _, want := range []string{"16MB", "64MB", "4GB"} {
+		cfg.Auto.Patroni.Parameters = map[string]string{"wal_keep_size": want}
+		if v, _ := walKeep("config"); v != want {
+			t.Errorf("auto.patroni.parameters.wal_keep_size %s gave %q", want, v)
+		}
+	}
+
+	// adopted-parameters.yaml over the default, auto.patroni.parameters over both.
+	if err := SaveAdopted(cfg.Auto.Dir, Adopted{Parameters: map[string]string{"wal_keep_size": "2GB"}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Auto.Patroni.Parameters = nil
+	if v, _ := walKeep("adopted"); v != "2GB" {
+		t.Errorf("adopted wal_keep_size 2GB gave %q", v)
+	}
+	cfg.Auto.Patroni.Parameters = map[string]string{"wal_keep_size": "64MB"}
+	if v, _ := walKeep("config over adopted"); v != "64MB" {
+		t.Errorf("auto.patroni.parameters 64MB over adopted 2GB gave %q", v)
+	}
+
+	// wal_keep_segments, from either layer, leaves wal_keep_size to Patroni.
+	if err := os.Remove(Path(cfg.Auto.Dir, FileAdopted)); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Auto.Patroni.Parameters = map[string]string{"wal_keep_segments": "64"}
+	if v, ok := walKeep("config segments"); ok {
+		t.Errorf("wal_keep_size %q rendered beside auto.patroni.parameters.wal_keep_segments", v)
+	}
+	cfg.Auto.Patroni.Parameters = nil
+	if err := SaveAdopted(cfg.Auto.Dir, Adopted{Parameters: map[string]string{"wal_keep_segments": "32"}}); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := walKeep("adopted segments"); ok {
+		t.Errorf("wal_keep_size %q rendered beside an adopted wal_keep_segments", v)
+	}
+	// Both set: both stay as configured.
+	cfg.Auto.Patroni.Parameters = map[string]string{"wal_keep_size": "512MB"}
+	if v, _ := walKeep("both"); v != "512MB" {
+		t.Errorf("wal_keep_size 512MB beside wal_keep_segments gave %q", v)
+	}
+}
+
+// TestRenderPatroniWALKeepSize checks where wal_keep_size lands in
+// patroni.yml: in bootstrap.dcs, which Patroni writes to etcd when it
+// creates the cluster, and never in the local parameters, where Patroni
+// discards a command-line option.
+func TestRenderPatroniWALKeepSize(t *testing.T) {
+	cfg := testConfig(t, "home")
+	secrets, err := NewSecrets("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		params map[string]string
+		want   string
+	}{
+		{nil, "1GB"},
+		{map[string]string{"wal_keep_size": "64MB"}, "64MB"},
+		{map[string]string{"work_mem": "8MB"}, "1GB"},
+	} {
+		cfg.Auto.Patroni.Parameters = tc.params
+		b, err := RenderPatroni(cfg, secrets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var y struct {
+			Bootstrap struct {
+				DCS struct {
+					Postgresql struct {
+						Parameters map[string]any `yaml:"parameters"`
+					} `yaml:"postgresql"`
+				} `yaml:"dcs"`
+			} `yaml:"bootstrap"`
+			Postgresql struct {
+				Parameters map[string]any `yaml:"parameters"`
+			} `yaml:"postgresql"`
+		}
+		if err := yaml.Unmarshal(b, &y); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := y.Bootstrap.DCS.Postgresql.Parameters["wal_keep_size"]; !ok || got != tc.want {
+			t.Errorf("parameters %v: bootstrap.dcs.postgresql.parameters.wal_keep_size = %#v, want %q", tc.params, got, tc.want)
+		}
+		if got, ok := y.Postgresql.Parameters["wal_keep_size"]; ok {
+			t.Errorf("parameters %v: postgresql.parameters.wal_keep_size = %#v; Patroni discards it there", tc.params, got)
+		}
+		if tc.params["work_mem"] != "" && y.Postgresql.Parameters["work_mem"] != "8MB" {
+			t.Errorf("work_mem is missing from the local parameters: %v", y.Postgresql.Parameters)
+		}
+	}
+}
+
+// TestCarryLeavesWALKeepSize: adoption never carries the manual-mode
+// primary's wal_keep_size (Postgres's 0 there), which would undo the
+// default.
+func TestCarryLeavesWALKeepSize(t *testing.T) {
+	carry, overridden := Carry(testConfig(t, "home"), map[string]string{"wal_keep_size": "0", "max_connections": "300"})
+	if _, ok := carry["wal_keep_size"]; ok || carry["max_connections"] != "300" || len(overridden) != 0 {
+		t.Errorf("carry = %v, overridden = %v; want max_connections only", carry, overridden)
 	}
 }
 

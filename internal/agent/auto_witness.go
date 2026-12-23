@@ -128,7 +128,8 @@ func (noPostgres) CheckPrereqs(context.Context, postgres.CheckOptions) (postgres
 func (noPostgres) ApplyPrereqs(context.Context, postgres.Prereqs) (bool, error) {
 	return false, errWitness
 }
-func (noPostgres) EnsureReplicationRole(context.Context) error { return errWitness }
+func (noPostgres) EnsureReplicationRole(context.Context) error    { return errWitness }
+func (noPostgres) LogSequences(context.Context) (int, int, error) { return 0, 0, errWitness }
 func (noPostgres) ProbeRecovery(context.Context) (postgres.Recovery, string, error) {
 	return postgres.RecoveryUnknown, "", errWitness
 }

@@ -53,6 +53,24 @@ type Container struct {
 	RestartPolicy string // "no", "always", "unless-stopped", "on-failure"
 	Labels        map[string]string
 	Networks      []string
+	// Entrypoint and Cmd are what the container runs; Mounts its volumes and
+	// bind mounts.
+	Entrypoint []string
+	Cmd        []string
+	Mounts     []Mount
+	// Env holds the container's environment variables whose names begin
+	// with SYNHA_, as NAME=value; the others (which can hold passwords) are
+	// not kept.
+	Env []string
+}
+
+// Mount is one mount of a container.
+type Mount struct {
+	Type        string // volume, bind, tmpfs, ...
+	Name        string // the volume's name, for a volume
+	Source      string
+	Destination string
+	RW          bool
 }
 
 // ExecOptions describes a command run inside an existing container.
@@ -108,6 +126,8 @@ type Event struct {
 	Action      string // start, die, stop, kill, ...
 	ContainerID string
 	Name        string
+	// ExitCode is a die event's exit status, -1 when the engine gave none.
+	ExitCode int
 }
 
 // Info describes the engine itself.

@@ -97,7 +97,7 @@ func (a *Agent) autoCheckPatroniConfig(ctx context.Context, pc PatroniClient) {
 	now := a.now()
 	am.mu.Lock()
 	due := am.pcfg.due || am.pcfg.at.IsZero() || now.Sub(am.pcfg.at) >= patroniConfigEvery
-	leader := am.term.active
+	leader := am.role == autoRoleLeader
 	am.mu.Unlock()
 	if !due {
 		return

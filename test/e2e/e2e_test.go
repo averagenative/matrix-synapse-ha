@@ -8,11 +8,13 @@ package e2e
 // invariant monitor runs for the whole time and is checked at the end of
 // every scenario. A failed scenario stops the run, because later ones
 // depend on its end state. Everything is removed at the end, also after a
-// failure.
+// failure. SYNHA_E2E_SCENARIOS, a comma-separated list of scenario names,
+// runs only those (after BringUp), in the suite's order.
 
 import (
 	"context"
 	"fmt"
+	"net"
 	"regexp"
 	"slices"
 	"strings"
@@ -31,11 +33,18 @@ func TestE2EFailover(t *testing.T) {
 	}{
 		{"BringUp", c.bringUp},
 		{"Switchover", c.switchover},
+		{"StreamPositionsAfterSwitchback", c.streamPositionsAfterSwitchback},
 		{"FailoverAndReturn", c.failoverAndReturn},
+		{"RescueAfterFailover", c.rescueAfterFailover},
 		{"PartitionForcedPromoteHeal", c.partition},
 		{"Refusals", c.refusals},
 	}
+	selected := scenarioSelector()
 	for _, s := range scenarios {
+		if !selected(s.name) {
+			e.logf("scenario %s not selected (SYNHA_E2E_SCENARIOS)", s.name)
+			continue
+		}
 		ok := t.Run(s.name, func(t *testing.T) {
 			restore := e.use(t)
 			defer restore()
@@ -43,7 +52,9 @@ func TestE2EFailover(t *testing.T) {
 			start := time.Now()
 			s.run()
 			e.mon.check(t, s.name)
-			e.logf("scenario %s passed in %v", s.name, time.Since(start).Round(time.Second))
+			if !t.Failed() {
+				e.logf("scenario %s passed in %v", s.name, time.Since(start).Round(time.Second))
+			}
 		})
 		if !ok {
 			t.Fatalf("scenario %s failed; the later scenarios start from its end state and are not run", s.name)
@@ -175,6 +186,50 @@ func (c *cluster) bringUp() {
 	}
 	c.room = room
 	c.e.logf("Matrix user %s, room %s", c.mx.userID, c.room)
+	c.pushIntoLeaderRefused()
+	c.freshStandbyKeepsNothing()
+}
+
+// pushIntoLeaderRefused checks D40 on the real sidecars: the standby's agent
+// lets pushes in (its receive marker is there), and a push from the standby
+// into the leader, with the standby's own sync key and pinned host key,
+// reaches the leader's forced command and is refused there. The media and
+// config checks (waitMediaOn, assertConfigEqual) are the real pushes that
+// are let in.
+func (c *cluster) pushIntoLeaderRefused() {
+	t := c.t()
+	leader, standby := c.leader, c.a
+	if leader == c.a {
+		standby = c.b
+	}
+	c.e.waitFor(time.Minute, standby.id+": receive marker", func() (bool, string) {
+		ctx, cancel := ctxFor(10 * time.Second)
+		defer cancel()
+		res, err := standby.exec(ctx, svcAgent, "test", "-f", "/etc/synha-sshd/receive")
+		if err != nil {
+			return false, err.Error()
+		}
+		return res.ExitCode == 0, "not there"
+	})
+	target := standby.mustStatus().Node.Sync.Target
+	host, port, err := net.SplitHostPort(target)
+	if err != nil {
+		t.Fatalf("%s: sync target %q: %v", standby, target, err)
+	}
+	ctx, cancel := ctxFor(time.Minute)
+	defer cancel()
+	res, err := standby.exec(ctx, svcAgent, "ssh", "-i", "/etc/synha/sync_ed25519", "-p", port,
+		"-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=/var/lib/synha/sync_known_hosts",
+		"-o", "ConnectTimeout=10", "root@"+host, "rsync", "--server", "-logDtpre.iLsfxCIvu", ".", "./")
+	if err != nil {
+		t.Fatalf("%s: ssh into %s's sidecar: %v", standby, leader, err)
+	}
+	out := res.Stdout + res.Stderr
+	if res.ExitCode == 0 || !containsAll(out, "refusing to write", "design D40") {
+		t.Fatalf("a push from %s into the leader %s was not refused by its forced command (exit %d):\n%s",
+			standby, leader, res.ExitCode, out)
+	}
+	c.e.logf("a push from %s into the leader %s is refused: %s", standby, leader, strings.TrimSpace(out))
 }
 
 // waitPeers waits until each node's status shows the other as reachable,
@@ -338,6 +393,7 @@ func (c *cluster) assertConfigEqual() {
 func (c *cluster) switchover() {
 	c.switchoverWithTraffic()
 	c.switchoverWithTraffic()
+	c.switchoversKeepNothing()
 }
 
 // switchoverWithTraffic writes messages and media on the leader, waits for
@@ -366,6 +422,34 @@ func (c *cluster) switchoverWithTraffic() {
 	c.assertConfigEqual()
 	c.waitPeers()
 	c.assertLeaderEndpoints()
+}
+
+// --- stream positions after a switchover and back ----------------------------------
+
+// streamPositionsAfterSwitchback switches over and back with the to-device
+// stream idle on the peer (sequences_e2e_test.go).
+func (c *cluster) streamPositionsAfterSwitchback() {
+	switchbackCase{e: c.e, user: c.user, password: c.password, switchover: c.quietSwitchover, reportf: c.e.logf}.run(c.leader)
+}
+
+// quietSwitchover runs `synha switchover` on from, which must lead, and
+// waits until its peer leads and from streams from it.
+func (c *cluster) quietSwitchover(from *node) {
+	t := c.t()
+	if c.leader != from {
+		t.Fatalf("switchover from %s, but %s leads", from, c.leader)
+	}
+	c.e.mon.note("switchover %s -> %s", from, from.peer)
+	r := from.synhaReachOK("switchover")
+	want := fmt.Sprintf("Switched over: %s is leader at epoch %d", from.peer.id, c.epoch+1)
+	if !strings.Contains(r.stdout, want) {
+		t.Fatalf("unexpected switchover output, want %q:\n%s", want, r)
+	}
+	c.epoch++
+	c.leader = from.peer
+	c.leader.waitLeader(c.epoch)
+	from.waitStandby(c.epoch)
+	c.waitPeers()
 }
 
 // --- 12.3 failover and return ------------------------------------------------------------
@@ -569,6 +653,7 @@ func (c *cluster) refusals() {
 	if c.leader != b {
 		t.Fatalf("expected %s to be leader", b)
 	}
+	c.pushIntoLeaderRefused()
 
 	// promote on a streaming standby against a healthy leader: it asks for
 	// confirmation, and with it hands over without a file sync.

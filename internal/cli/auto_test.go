@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -436,7 +437,7 @@ func TestAutoInitForce(t *testing.T) {
 		port := etcdFake(t, first, [3]bool{true, true, true})
 		setEtcdPort(t, &first, port)
 		ca := mustReadFile(t, auto.Path(first.cfg.Auto.Dir, auto.FileCACert))
-		_, _, err := run(t, false, "", "--config", first.path, "auto", "init", "--force")
+		_, _, err := run(t, false, "", "--config", first.path, "auto", "init", "--force", "--patroni-stopped")
 		if err == nil || !strings.Contains(err.Error(), "etcd still answers") || !strings.Contains(err.Error(), "nothing was changed") {
 			t.Fatalf("init --force with a running etcd: %v", err)
 		}
@@ -448,7 +449,7 @@ func TestAutoInitForce(t *testing.T) {
 		first, _ := initFirst(t, loopbackAddrs)
 		port := etcdFake(t, first, [3]bool{false, false, true})
 		setEtcdPort(t, &first, port)
-		if _, _, err := run(t, false, "", "--config", first.path, "auto", "init", "--force"); err == nil || !strings.Contains(err.Error(), "127.0.0.3") {
+		if _, _, err := run(t, false, "", "--config", first.path, "auto", "init", "--force", "--patroni-stopped"); err == nil || !strings.Contains(err.Error(), "127.0.0.3") {
 			t.Fatalf("err = %v", err)
 		}
 	})
@@ -457,7 +458,7 @@ func TestAutoInitForce(t *testing.T) {
 		setEtcdPort(t, &first, freePort(t))
 		s1, _ := auto.LoadSecrets(first.cfg.Auto.Dir)
 		ca1 := mustReadFile(t, auto.Path(first.cfg.Auto.Dir, auto.FileCACert))
-		out, _, err := run(t, false, "", "--config", first.path, "auto", "init", "--force")
+		out, _, err := run(t, false, "", "--config", first.path, "auto", "init", "--force", "--patroni-stopped")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -478,7 +479,7 @@ func TestAutoInitForce(t *testing.T) {
 		first, _ := initFirst(t, loopbackAddrs)
 		setEtcdPort(t, &first, freePort(t))
 		s1, _ := auto.LoadSecrets(first.cfg.Auto.Dir)
-		if _, _, err := run(t, false, "", "--config", first.path, "auto", "init", "--force", "--new-secrets"); err != nil {
+		if _, _, err := run(t, false, "", "--config", first.path, "auto", "init", "--force", "--new-secrets", "--patroni-stopped"); err != nil {
 			t.Fatal(err)
 		}
 		s2, _ := auto.LoadSecrets(first.cfg.Auto.Dir)
@@ -637,6 +638,100 @@ type gateway struct {
 	dateOffset time.Duration
 	// etcdVersion, when set for a node, is the etcd version it reports.
 	etcdVersion map[string]string
+	// rev is each key's mod revision. A key a test put in kv directly has
+	// revision 5; every write through the gateway gives its key the next
+	// revision, starting at 101. writes are the transactions, puts and
+	// deletes the gateway received, in order, as decoded JSON.
+	rev    map[string]int64
+	clock  int64
+	writes []map[string]any
+	// onTxn, when set, runs (under the lock) before a transaction is
+	// applied: a test changes kv in it to simulate a concurrent writer.
+	onTxn func()
+	// memberDelay is how long a membership change takes to be answered, as
+	// on a slow disk; membership records the member removals and additions.
+	memberDelay time.Duration
+	membership  []string
+	// statusDelay is how long a member takes to answer status, and
+	// firstStatus when the first answer was sent.
+	statusDelay time.Duration
+	firstStatus time.Time
+}
+
+// modRev is the mod revision of key, 0 when it does not exist.
+func (g *gateway) modRev(key string) int64 {
+	if _, ok := g.kv[key]; !ok {
+		return 0
+	}
+	if r, ok := g.rev[key]; ok {
+		return r
+	}
+	return 5
+}
+
+func (g *gateway) bump(key string) {
+	if g.rev == nil {
+		g.rev = map[string]int64{}
+	}
+	if g.clock == 0 {
+		g.clock = 100
+	}
+	g.clock++
+	g.rev[key] = g.clock
+}
+
+func (g *gateway) put(key, val string) { g.kv[key] = val; g.bump(key) }
+
+func (g *gateway) del(key string) { delete(g.kv, key); delete(g.rev, key) }
+
+// txn applies a transaction of mod-revision compares and puts or deletes.
+func (g *gateway) txn(raw []byte) (bool, []map[string]any) {
+	var req struct {
+		Compare []struct {
+			Key, Result, Target string
+			ModRevision         string `json:"mod_revision"`
+		} `json:"compare"`
+		Success []struct {
+			Put   *struct{ Key, Value string } `json:"request_put"`
+			Del   *struct{ Key string }        `json:"request_delete_range"`
+			Range *struct{ Key string }        `json:"request_range"`
+		} `json:"success"`
+	}
+	_ = json.Unmarshal(raw, &req)
+	dec := func(s string) string { b, _ := base64.StdEncoding.DecodeString(s); return string(b) }
+	for _, c := range req.Compare {
+		want, _ := strconv.ParseInt(c.ModRevision, 10, 64)
+		if c.Result != "EQUAL" || c.Target != "MOD" || g.modRev(dec(c.Key)) != want {
+			return false, nil
+		}
+	}
+	var responses []map[string]any
+	for _, op := range req.Success {
+		switch {
+		case op.Put != nil:
+			g.put(dec(op.Put.Key), dec(op.Put.Value))
+			responses = append(responses, map[string]any{"response_put": map[string]any{}})
+		case op.Del != nil:
+			g.del(dec(op.Del.Key))
+			responses = append(responses, map[string]any{"response_delete_range": map[string]any{}})
+		case op.Range != nil:
+			rr := map[string]any{}
+			k := dec(op.Range.Key)
+			if v, ok := g.kv[k]; ok {
+				rr["kvs"] = []map[string]any{{"key": op.Range.Key, "value": base64.StdEncoding.EncodeToString([]byte(v)),
+					"mod_revision": strconv.FormatInt(g.modRev(k), 10)}}
+			}
+			responses = append(responses, map[string]any{"response_range": rr})
+		}
+	}
+	return true, responses
+}
+
+// recorded returns a copy of the writes the gateway received.
+func (g *gateway) recorded() []map[string]any {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]map[string]any(nil), g.writes...)
 }
 
 // newGateway returns the state of a healthy cluster for first's members: a
@@ -678,9 +773,39 @@ func (g *gateway) handler(cfg config.Config, id, node string) http.Handler {
 			Key      string `json:"key"`
 			RangeEnd string `json:"range_end"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
 		switch r.URL.Path {
+		case "/v3/kv/txn", "/v3/kv/put", "/v3/kv/deleterange":
+			var rec map[string]any
+			_ = json.Unmarshal(raw, &rec)
+			g.writes = append(g.writes, map[string]any{"path": r.URL.Path, "body": rec})
+			switch r.URL.Path {
+			case "/v3/kv/txn":
+				if g.onTxn != nil {
+					g.onTxn()
+				}
+				ok, responses := g.txn(raw)
+				api.WriteJSON(w, http.StatusOK, map[string]any{"succeeded": ok, "responses": responses,
+					"header": map[string]any{"cluster_id": g.clusterID, "member_id": id, "revision": "9"}})
+			case "/v3/kv/put":
+				k, _ := base64.StdEncoding.DecodeString(body.Key)
+				var p struct{ Value string }
+				_ = json.Unmarshal(raw, &p)
+				v, _ := base64.StdEncoding.DecodeString(p.Value)
+				g.put(string(k), string(v))
+				api.WriteJSON(w, http.StatusOK, map[string]any{})
+			default:
+				k, _ := base64.StdEncoding.DecodeString(body.Key)
+				_, had := g.kv[string(k)]
+				g.del(string(k))
+				api.WriteJSON(w, http.StatusOK, map[string]any{"deleted": map[bool]string{true: "1", false: "0"}[had]})
+			}
 		case "/v3/maintenance/status":
+			time.Sleep(g.statusDelay)
+			if g.firstStatus.IsZero() {
+				g.firstStatus = time.Now()
+			}
 			v := "3.5.21"
 			if x := g.etcdVersion[node]; x != "" {
 				v = x
@@ -692,6 +817,21 @@ func (g *gateway) handler(cfg config.Config, id, node string) http.Handler {
 			})
 		case "/v3/cluster/member/list":
 			api.WriteJSON(w, http.StatusOK, map[string]any{"members": g.members(cfg)})
+		case "/v3/cluster/member/remove", "/v3/cluster/member/add":
+			time.Sleep(g.memberDelay)
+			var req struct {
+				ID       string   `json:"ID"`
+				PeerURLs []string `json:"peerURLs"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			if r.URL.Path == "/v3/cluster/member/remove" {
+				g.membership = append(g.membership, "remove "+req.ID)
+				api.WriteJSON(w, http.StatusOK, map[string]any{"members": g.members(cfg)})
+				break
+			}
+			g.membership = append(g.membership, "add "+strings.Join(req.PeerURLs, ","))
+			api.WriteJSON(w, http.StatusOK, map[string]any{"member": map[string]any{"ID": "77", "peerURLs": req.PeerURLs},
+				"members": g.members(cfg)})
 		case "/v3/maintenance/alarm":
 			var alarms []map[string]any
 			for _, a := range g.alarms {
@@ -709,7 +849,7 @@ func (g *gateway) handler(cfg config.Config, id, node string) http.Handler {
 				}
 				if match {
 					kvs = append(kvs, map[string]any{
-						"key": base64.StdEncoding.EncodeToString([]byte(key)), "value": base64.StdEncoding.EncodeToString([]byte(val)), "mod_revision": "5",
+						"key": base64.StdEncoding.EncodeToString([]byte(key)), "value": base64.StdEncoding.EncodeToString([]byte(val)), "mod_revision": strconv.FormatInt(g.modRev(key), 10),
 					})
 				}
 			}
@@ -831,7 +971,8 @@ func TestAutoCheck(t *testing.T) {
 		for name, want := range map[string]string{
 			"etcd quorum": resOK, "etcd members": resOK, "etcd cluster ID": resOK, "etcd alarms": resOK,
 			"etcd database size": resOK, "clocks": resOK, "synha versions": resOK, "cluster in etcd": resOK,
-			"generated files": resOK, "etcd copies": resOK, "patroni": resSkip,
+			"generated files": resOK, "certificate copies": resOK, "patroni": resSkip, "timelines": resOK,
+			"etcd leadership": resSkip,
 		} {
 			if got := checkRowOf(out, name); got != want {
 				t.Errorf("%s = %q, want %q", name, got, want)
@@ -847,6 +988,67 @@ func TestAutoCheck(t *testing.T) {
 			t.Fatal("--patroni passed without Patroni")
 		}
 	})
+	t.Run("etcd leadership from the local agent", func(t *testing.T) {
+		oldL := etcdLeaderCheckTimeout
+		etcdLeaderCheckTimeout = 300 * time.Millisecond
+		t.Cleanup(func() { etcdLeaderCheckTimeout = oldL })
+		n := healthyNode(t, nil, [3]bool{true, true, true})
+		check := func(sock string) (string, time.Duration, error) {
+			start := time.Now()
+			out, _, err := run(t, false, "", "--config", n.path, "--socket", sock, "auto", "check")
+			return out, time.Since(start), err
+		}
+		// No agent: skipped at once, and the exit status is the same.
+		out, none, err := check(filepath.Join(shortDir(t), "none.sock"))
+		if err != nil || checkRowOf(out, "etcd leadership") != resSkip || !strings.Contains(out, "cannot reach the local agent") {
+			t.Fatalf("no agent: err = %v\n%s", err, out)
+		}
+		// An agent that hangs costs at most the row's timeout.
+		out, hung, err := check(hangingSocket(t))
+		if err != nil || checkRowOf(out, "etcd leadership") != resSkip || hung > none+etcdLeaderCheckTimeout+time.Second {
+			t.Fatalf("hung agent: err = %v after %v (%v without an agent)\n%s", err, hung, none, out)
+		}
+		// The placement backs off: a warning, which leaves the exit status
+		// alone.
+		f := newFakeAgent(t, func(string, map[string]any) (int, any) {
+			return http.StatusOK, agent.StatusReport{Auto: &agent.AutoStatus{EtcdLeader: backingOff()}}
+		})
+		// The agent is asked before the etcd checks have their answers.
+		var g *gateway
+		slow := healthyNode(t, func(n autoNode) *gateway {
+			g = newGateway(n)
+			g.statusDelay = 100 * time.Millisecond
+			return g
+		}, [3]bool{true, true, true})
+		var askedAt time.Time
+		var askedMu sync.Mutex
+		timed := newFakeAgent(t, func(string, map[string]any) (int, any) {
+			askedMu.Lock()
+			askedAt = time.Now()
+			askedMu.Unlock()
+			return http.StatusOK, agent.StatusReport{Auto: &agent.AutoStatus{EtcdLeader: backingOff()}}
+		})
+		g.mu.Lock()
+		g.firstStatus = time.Time{}
+		g.mu.Unlock()
+		out, _, err = run(t, false, "", "--config", slow.path, "--socket", timed.sock, "auto", "check")
+		g.mu.Lock()
+		first := g.firstStatus
+		g.mu.Unlock()
+		askedMu.Lock()
+		asked := askedAt
+		askedMu.Unlock()
+		if err != nil || checkRowOf(out, "etcd leadership") != resWarn || asked.IsZero() || !asked.Before(first) {
+			t.Fatalf("agent asked at %s, etcd's first status answer at %s: err = %v\n%s", asked.Format("15:04:05.000"),
+				first.Format("15:04:05.000"), err, out)
+		}
+		out, _, err = check(f.sock)
+		if err != nil || checkRowOf(out, "etcd leadership") != resWarn ||
+			!strings.Contains(out, "backing off: leadership left the member it was kept on 2 times in a row; moving again after "+
+				`2026-12-20T23:04:28Z. It ends by itself (runbook "Steps: etcd")`) {
+			t.Fatalf("backing off: err = %v\n%s", err, out)
+		}
+	})
 	t.Run("one member down is a warning, two are a failure", func(t *testing.T) {
 		n := healthyNode(t, nil, [3]bool{true, true, false})
 		out, _, err := run(t, false, "", "--config", n.path, "auto", "check")
@@ -857,6 +1059,17 @@ func TestAutoCheck(t *testing.T) {
 		out, _, err = run(t, false, "", "--config", n2.path, "auto", "check")
 		if err == nil || !strings.Contains(out, "a majority (2) is needed") {
 			t.Fatalf("one of three: err = %v\n%s", err, out)
+		}
+		if strings.Contains(out, "this node's own member") {
+			t.Fatalf("another node's member is described as this node's own:\n%s", out)
+		}
+	})
+	t.Run("this node's own member down points at its log and the runbook", func(t *testing.T) {
+		n := healthyNode(t, nil, [3]bool{false, true, true})
+		out, _, err := run(t, false, "", "--config", n.path, "auto", "check")
+		if err != nil || checkRowOf(out, "etcd quorum") != resWarn ||
+			!strings.Contains(out, "this node's own member: `compose logs etcd` says why") || !strings.Contains(out, "An etcd member lost its data") {
+			t.Fatalf("err = %v\n%s", err, out)
 		}
 	})
 	t.Run("an extra member fails", func(t *testing.T) {
@@ -964,6 +1177,24 @@ func TestAutoCheck(t *testing.T) {
 		}
 		if !strings.Contains(out, "Cluster: not in etcd yet. Designation: home may create a new database") {
 			t.Errorf("the designation is not shown:\n%s", out)
+		}
+	})
+	t.Run("timelines: the reservation and a node without the hook", func(t *testing.T) {
+		n := healthyNode(t, func(n autoNode) *gateway {
+			g := newGateway(n)
+			rec, _ := json.Marshal(agent.NodeRecord{Node: "vps", Version: version.Version, TimelineHook: auto.TimelineHookMissing})
+			g.kv[agent.NodeRecordPrefix(n.cfg.Auto.Cluster)+"vps"] = string(rec)
+			g.kv[auto.TimelineKey(n.cfg.Auto.Cluster)] = `{"timeline":4,"node":"home","at":1797000000}`
+			return g
+		}, [3]bool{true, true, true})
+		out, _, err := run(t, false, "", "--config", n.path, "auto", "check")
+		if err != nil || checkRowOf(out, "timelines") != resWarn {
+			t.Fatalf("err = %v\n%s", err, out)
+		}
+		for _, want := range []string{"reserved up to 4 by home's promotion", "vps runs a Patroni image without the timeline hook"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("output lacks %q:\n%s", want, out)
+			}
 		}
 	})
 	t.Run("drift after a change in config.yaml", func(t *testing.T) {

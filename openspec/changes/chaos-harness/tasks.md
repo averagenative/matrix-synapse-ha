@@ -62,13 +62,15 @@
 - [ ] 5.14 Rejoin by base backup fallback: create a divergence that rewind cannot repair and assert `rejoin` falls back to a base backup and the node streams again
 - [ ] 5.15 Whole-site stop for a longer outage, then promote, then boot of the old site through the engine's restart policy (uses 2.4)
 - [ ] 5.16 Latency and loss on the link during a switchover and during steady state, asserting no false demotion and no dual writer (needs 2.5)
-- [ ] 5.18 Automatic mode: an etcd member loses its data, repaired with `member replace` and `member rejoin` (D11.1)
-- [ ] 5.19 Automatic mode: etcd NOSPACE alarm reported, leader keeps serving, repair restores failover (D11.2)
-- [ ] 5.20 Automatic mode: replica too far behind (WAL removed), reported, repaired with `rejoin` (D11.3)
-- [ ] 5.21 Automatic mode: leader disk full on WAL, bounded failover and rejoin (D11.4)
-- [ ] 5.22 Automatic mode: certificate near expiry and expired, `check` fails, renewal without downtime (D11.5)
+- [x] 5.18 Automatic mode: an etcd member loses its data, repaired with `member replace` and `member rejoin` (D11.1; `EtcdMemberLosesData`, the standby's member while it leads etcd, then the witness's)
+- [x] 5.19 Automatic mode: etcd NOSPACE alarm reported, leader keeps serving, repair restores failover (D11.2; `EtcdNoSpace`)
+- [x] 5.20 Automatic mode: replica too far behind (WAL removed), reported, repaired with `rejoin` (D11.3; `ReplicaTooFarBehind`, with a leader loss that the stale replica must not take over)
+- [x] 5.21 Automatic mode: leader disk full on WAL, bounded failover and rejoin (D11.4; `LeaderDiskFull`, on a tmpfs volume)
+- [x] 5.22 Automatic mode: certificate near expiry and expired, `check` fails, renewal without downtime (D11.5; `CertExpiry`)
 - [ ] 5.23 Automatic mode: standby converted first during a migration, the start guard waits (D11.6)
-- [ ] 5.24 Automatic mode: etcd loses all its data, restore runbook (D11.7)
+- [x] 5.24 Automatic mode: etcd loses all its data, restore runbook (D11.7; `WholeEtcdLost`)
+- [x] 5.25 Automatic mode: the whole leader site frozen past ttl and lease, then thawed; the overlap measured, the old Synapse and Postgres stop within bounds, inside a declared expected window (D11.8; `FrozenWholeNode`)
+- [x] 5.26 Automatic mode: 200 ms ± 50 ms and 2% loss between sites without failover or restart, 300 ms ± 100 ms and 5% loss with safety only, then 2 s recorded, then recovery (D11.9; `SlowLink`)
 - [ ] 5.17 Mapping file from every scenario in `manual-mode-failover/specs/fencing/spec.md` to the harness scenario that covers it, and a test that fails when a spec scenario is unmapped or maps to a scenario that does not exist
 
 ## 6. Reporting and CI

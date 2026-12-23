@@ -4,7 +4,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 LDFLAGS := -s -w -X $(PKG)/internal/version.Version=$(VERSION) -X $(PKG)/internal/version.Commit=$(COMMIT)
 
-.PHONY: build test integration e2e e2e-auto lint vet fmt clean image image-sshd image-patroni
+.PHONY: build test integration e2e e2e-auto e2e-auto-degraded e2e-auto-migration e2e-upgrade lint vet fmt clean image image-sshd image-patroni
 
 # Container engine: whichever of podman or docker is installed (override with
 # ENGINE=docker). -f is explicit because Docker does not look for Containerfile.
@@ -24,8 +24,12 @@ BASE_IMAGE    ?= docker.io/library/postgres:17-alpine
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o $(BINARY) ./cmd/synha
 
+# -short skips the model checker's searches in internal/serve (the TestModel*
+# searches and the scenarios' explorations): under -race on a CI runner they
+# do not finish within go test's 10 minutes. Run them on purpose, under a
+# memory cap: go test ./internal/serve/ (without -short).
 test:
-	go test -race ./...
+	go test -race -short ./...
 
 # Runs against a real container engine. Set SYNHA_TEST_ENGINE=docker or podman.
 integration:
@@ -40,10 +44,40 @@ e2e: image image-sshd
 
 # End to end in automatic mode: two data sites and a witness from
 # deploy/compose/auto (see test/e2e/auto_e2e_test.go). On a development
-# machine run it through test/tools/guarded-run.sh.
+# machine run it through test/tools/guarded-run.sh. SYNHA_E2E_SCENARIOS=Name,Name
+# runs a subset.
 E2E_AUTO_TIMEOUT ?= 60m
 e2e-auto: image image-sshd image-patroni
-	SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_AUTO_TIMEOUT) -v -run E2EAuto ./test/e2e/
+	SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_AUTO_TIMEOUT) -v -run E2EAuto -skip 'E2EAutoDegraded|E2EAutoMigration' ./test/e2e/
+
+# Degraded and repair scenarios of automatic mode (test/e2e/auto_degraded_e2e_test.go):
+# a member without its data, a replica that cannot catch up, etcd out of space,
+# a frozen site, a slow link and the loss of all of etcd, each repaired as
+# docs/auto-runbooks.md says. Its own bring-up; run it through
+# test/tools/guarded-run.sh. SYNHA_E2E_SCENARIOS=Name,Name runs a subset.
+E2E_AUTO_DEGRADED_TIMEOUT ?= 90m
+e2e-auto-degraded: image image-sshd image-patroni
+	SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_AUTO_DEGRADED_TIMEOUT) -v -run E2EAutoDegraded ./test/e2e/
+
+# Moving a manual-mode cluster to automatic mode and back, as the README of
+# deploy/compose/auto says (test/e2e/auto_migration_e2e_test.go). Its own
+# bring-up (a manual pair, then a witness); run it through
+# test/tools/guarded-run.sh.
+E2E_AUTO_MIGRATION_TIMEOUT ?= 60m
+e2e-auto-migration: image image-sshd image-patroni
+	SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_AUTO_MIGRATION_TIMEOUT) -v -run E2EAutoMigration ./test/e2e/
+
+# The rehearsal of a manual-mode upgrade of live nodes from UPGRADE_FROM to
+# UPGRADE_TO (test/e2e/upgrade_e2e_test.go), on the compose file the live
+# nodes run. The images are built from `git archive` of each commit, so
+# uncommitted changes are not in them; run it through test/tools/guarded-run.sh.
+UPGRADE_FROM ?= 2342a78
+UPGRADE_TO   ?= HEAD
+E2E_UPGRADE_TIMEOUT ?= 70m
+e2e-upgrade:
+	set -e; vars=$$(test/e2e/testdata/upgrade/build-images.sh $(ENGINE) $(UPGRADE_FROM) $(UPGRADE_TO)); \
+	echo "$$vars"; \
+	env $$vars SYNHA_TEST_ENGINE=$(ENGINE) go test -tags e2e -count=1 -timeout $(E2E_UPGRADE_TIMEOUT) -v -run E2EUpgradeRehearsal ./test/e2e/
 
 vet:
 	go vet -tags "integration e2e" ./...

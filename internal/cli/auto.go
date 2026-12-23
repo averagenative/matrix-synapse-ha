@@ -37,7 +37,7 @@ func (a *app) autoCommand() *cobra.Command {
 	}
 	cmd.AddCommand(a.autoInitCommand(), a.autoJoinCommand(), a.autoCheckCommand(), a.autoAllowEnrollCommand(),
 		a.autoBootstrapCommand(), a.autoFinishMigrationCommand(), a.autoRenderCommand(), a.autoRenewCommand(),
-		a.autoMemberCommand())
+		a.autoMemberCommand(), a.autoEnsureRolesCommand(), a.autoAcceptStoreCommand())
 	return cmd
 }
 
@@ -106,7 +106,7 @@ func etcdClient(cfg config.Config, timeout time.Duration) (*etcdgw.Client, error
 // --- init ----------------------------------------------------------------------
 
 func (a *app) autoInitCommand() *cobra.Command {
-	var force, newSecrets bool
+	var force, newSecrets, patroniStopped bool
 	var hosts []string
 	var tokenTTL time.Duration
 	cmd := &cobra.Command{
@@ -127,8 +127,18 @@ func (a *app) autoInitCommand() *cobra.Command {
 			if newSecrets && !force {
 				return errors.New("--new-secrets only makes sense with --force")
 			}
+			gateWarning, err := refuseUngatedSynapse(cmd.Context(), cfg, "`synha auto init`")
+			if err != nil {
+				return err
+			}
 			if force {
 				if err := refuseWhileEtcdAnswers(cmd.Context(), cfg); err != nil {
+					return err
+				}
+				pctx, cancel := context.WithTimeout(cmd.Context(), time.Minute)
+				err := refuseWhilePatroniRuns(pctx, cfg, "a forced init, which starts etcd over,", patroniStopped)
+				cancel()
+				if err != nil {
 					return err
 				}
 			}
@@ -153,6 +163,9 @@ func (a *app) autoInitCommand() *cobra.Command {
 			// in manual mode `synha init` creates it on the first node. Here
 			// this command is the only setup step the first node has.
 			var warnings []string
+			if gateWarning != "" {
+				warnings = append(warnings, gateWarning)
+			}
 			if err := agent.NewFileCredentials(cfg).EnsureSentinel(); err != nil {
 				warnings = append(warnings, "sync sentinel not created, so this node cannot push files to the other data node: "+err.Error())
 			}
@@ -165,6 +178,7 @@ func (a *app) autoInitCommand() *cobra.Command {
 			if force && !newSecrets {
 				out.f("The passwords in %s were kept.\n", auto.FileSecrets)
 			}
+			raiseAutoDir(out, cfg)
 			out.f("%s", roleNote)
 			out.warnings(warnings)
 			if created {
@@ -179,6 +193,7 @@ func (a *app) autoInitCommand() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&force, "force", false, "start the cluster over: a new CA and etcd cluster (every member enrolls again, every etcd data directory must be empty)")
 	cmd.Flags().BoolVar(&newSecrets, "new-secrets", false, "with --force, also generate new Patroni REST and rewind passwords")
+	cmd.Flags().BoolVar(&patroniStopped, "patroni-stopped", false, "with --force: you checked that this node's Patroni container is stopped (only used when the engine cannot be asked)")
 	cmd.Flags().StringSliceVar(&hosts, "host", nil, "another name this node's certificate must cover, such as a container name (repeatable)")
 	cmd.Flags().DurationVar(&tokenTTL, "token-ttl", auto.DefaultJoinTokenTTL, "how long the join tokens stay valid")
 	return cmd
@@ -348,6 +363,13 @@ func (a *app) autoJoinCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			gateWarning, err := refuseUngatedSynapse(cmd.Context(), cfg, "`synha auto join`")
+			if err != nil {
+				return err
+			}
+			if gateWarning != "" {
+				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: "+gateWarning)
+			}
 			return a.enroll(cmd, cfg, peer, token, pin)
 		},
 	}
@@ -359,6 +381,22 @@ func enrolFlags(cmd *cobra.Command, peer, token, pin *string) {
 	cmd.Flags().StringVar(peer, "peer", "", "the issuing node's peer API address, host:port")
 	cmd.Flags().StringVar(token, "token", "", "this node's join token from `synha auto init` or `synha auto allow-enroll`, or @file to read it from a file")
 	cmd.Flags().StringVar(pin, "ca-hash", "", "the CA pin from `synha auto init` (sha256:...)")
+}
+
+// raiseAutoDir gives an auto.dir that an older synha created with 0700 the
+// mode compose needs (auto.RaiseAutoDirMode, design D47) and says so. A
+// failure only warns: the command's own work is done.
+func raiseAutoDir(out *printer, cfg config.Config) bool {
+	raised, err := auto.RaiseAutoDirMode(cfg.Auto.Dir)
+	switch {
+	case err != nil:
+		out.warnings([]string{fmt.Sprintf("the mode of %s was not changed to %04o: %v; compose run by a user who does not own it "+
+			"cannot read etcd.env there (README, Docker)", cfg.Auto.Dir, auto.AutoDirMode, err)})
+	case raised:
+		out.f("Changed the mode of %s from 0700 to %04o, so that compose, run by a user who does not own it (on Docker the "+
+			"agent writes it as root), can read etcd.env; the keys and passwords in it stay 0600.\n", cfg.Auto.Dir, auto.AutoDirMode)
+	}
+	return raised
 }
 
 // enroll runs the enrolment shared by `auto join` and `witness init`.
@@ -390,6 +428,7 @@ func (a *app) enroll(cmd *cobra.Command, cfg config.Config, peer, token, pin str
 		out.f("%s", note)
 	}
 	out.f("Enrolled %s as the %s of the cluster, with material from %s, in %s.\n", res.NodeID, res.Role, res.Issuer, cfg.Auto.Dir)
+	raiseAutoDir(out, cfg)
 	for _, n := range res.Notes {
 		out.f("%s\n", n)
 	}

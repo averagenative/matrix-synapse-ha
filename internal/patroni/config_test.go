@@ -91,6 +91,18 @@ func TestRenderKeys(t *testing.T) {
 	if _, ok := pg["use_unix_socket_repl"]; ok {
 		t.Error("use_unix_socket_repl must not be set")
 	}
+	// The clone asks for a fast checkpoint and nothing else: Patroni passes
+	// each key as --key=value to pg_basebackup, and it keeps its own
+	// replica method (basebackup) and wal-method.
+	if bb := sub(t, pg, "basebackup"); len(bb) != 1 || bb["checkpoint"] != "fast" {
+		t.Errorf("postgresql.basebackup: %v, want only checkpoint: fast", bb)
+	}
+	if _, ok := pg["create_replica_methods"]; ok {
+		t.Error("create_replica_methods must not be set")
+	}
+	if _, ok := sub(t, m, "bootstrap", "dcs", "postgresql")["basebackup"]; ok {
+		t.Error("basebackup belongs in the local postgresql section, not bootstrap.dcs")
+	}
 	su := sub(t, pg, "authentication", "superuser")
 	if su["username"] != "synapse" {
 		t.Errorf("superuser: %v", su)

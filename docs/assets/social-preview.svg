@@ -32,7 +32,7 @@
       <circle cx="82" cy="425" r="5" fill="#2dd4a7"/>
       <text x="102" y="433">Failover across sites, no data loss on a planned move</text>
       <circle cx="82" cy="467" r="5" fill="#2dd4a7"/>
-      <text x="102" y="475">Docker and Podman, no Kubernetes</text>
+      <text x="102" y="475">Docker and Podman today, Kubernetes planned</text>
     </g>
 
     <text x="72" y="566" font-family="'Liberation Mono', 'DejaVu Sans Mono', monospace" font-size="22" fill="#5b8def">$ synha switchover</text>

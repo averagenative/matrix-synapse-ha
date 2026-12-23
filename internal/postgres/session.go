@@ -47,7 +47,8 @@ import (
 // next one reopens, after a backoff of 1s doubling to 30s (SetBackoffMax)
 // when the new psql cannot even run a query: every attempt is an exec in the
 // container, and on Podman each one leaves helper processes behind for
-// minutes. ResetBackoff ends the backoff, for when the caller knows the
+// minutes. The sessions of one Manager share the backoff (one server for
+// all of them). ResetBackoff ends the backoff, for when the caller knows the
 // server is back. The container ID is passed on every query, so a recreated
 // container is picked up at once.
 type Session struct {
@@ -66,6 +67,50 @@ type Session struct {
 	now        func() time.Time
 	// reset asks the next query to forget the backoff.
 	reset atomic.Bool
+	// shared, when set, is the backoff of every session to the same
+	// Postgres (a Manager's): one that cannot run a query holds the others'
+	// attempts too, since the server is down for all of them.
+	shared *sharedBackoff
+}
+
+// sharedBackoff is the backoff the sessions of one Manager share.
+type sharedBackoff struct {
+	mu    sync.Mutex
+	id    string
+	until time.Time
+	err   error
+}
+
+func (b *sharedBackoff) held(id string, now time.Time) error {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.err != nil && b.id == id && now.Before(b.until) {
+		return b.err
+	}
+	return nil
+}
+
+func (b *sharedBackoff) set(id string, until time.Time, err error) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.id != id || until.After(b.until) {
+		b.id, b.until, b.err = id, until, err
+	}
+}
+
+func (b *sharedBackoff) clear() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.until, b.err = time.Time{}, nil
 }
 
 // Backoff bounds for reopening a session that cannot run a query.
@@ -179,7 +224,7 @@ func (s *Session) drop() {
 
 // fail records a failed attempt to get a working session and starts or
 // extends the backoff. Caller holds the session's lock.
-func (s *Session) fail(err error) error {
+func (s *Session) fail(id string, err error) error {
 	switch {
 	case s.backoff == 0:
 		s.backoff = sessionBackoffMin
@@ -188,6 +233,7 @@ func (s *Session) fail(err error) error {
 	}
 	s.nextTry = s.now().Add(s.backoff)
 	s.lastErr = err
+	s.shared.set(id, s.nextTry, err)
 	return err
 }
 
@@ -212,6 +258,7 @@ func (s *Session) Query(ctx context.Context, containerID, sql string) (string, e
 	}
 	if s.reset.Swap(false) {
 		s.backoff, s.nextTry, s.lastErr = 0, time.Time{}, nil
+		s.shared.clear()
 	}
 	// A query whose sentinel never arrives (psql waiting inside an
 	// unterminated quote, say) would otherwise hold the session, and the
@@ -231,9 +278,12 @@ func (s *Session) Query(ctx context.Context, containerID, sql string) (string, e
 		if s.now().Before(s.nextTry) && s.lastErr != nil {
 			return "", s.lastErr
 		}
+		if err := s.shared.held(containerID, s.now()); err != nil {
+			return "", err
+		}
 		c, err := s.open(ctx, containerID)
 		if err != nil {
-			return "", s.fail(err)
+			return "", s.fail(containerID, err)
 		}
 		s.cur, s.curID = c, containerID
 	}
@@ -254,11 +304,13 @@ func (s *Session) Query(ctx context.Context, containerID, sql string) (string, e
 	case err == nil:
 		c.proven = true
 		s.backoff, s.nextTry, s.lastErr = 0, time.Time{}, nil
+		s.shared.clear()
 		return out, nil
 	case errors.As(err, &qerr):
 		// The statement failed; the session is fine.
 		c.proven = true
 		s.backoff, s.nextTry, s.lastErr = 0, time.Time{}, nil
+		s.shared.clear()
 		return "", err
 	default:
 		// The stream broke.
@@ -266,7 +318,7 @@ func (s *Session) Query(ctx context.Context, containerID, sql string) (string, e
 		if c.proven {
 			return "", err
 		}
-		return "", s.fail(err)
+		return "", s.fail(containerID, err)
 	}
 }
 

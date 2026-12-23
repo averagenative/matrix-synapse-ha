@@ -1,17 +1,22 @@
 # Failure modes
 
-This page lists what happens when something fails in a manual-mode cluster,
-what `synha` does by itself, and what you do. It ends with the data-loss
-caveats, which you must read before you rely on failover.
+This page lists what happens when something fails, what `synha` does by
+itself, and what you do: first in a manual-mode cluster, then in
+[automatic mode](#automatic-mode). It ends with the data-loss caveats, which
+apply to both modes and which you must read before you rely on failover.
 
 In manual mode the standby never promotes itself. When a node is lost, nothing
-changes until you run a command.
+changes until you run a command. In automatic mode the nodes fail over by
+themselves.
 
-The table uses these terms: the leader runs Synapse, the standby holds a
+The tables use these terms: the leader runs Synapse, the standby holds a
 replica, and "the old leader" is the node that was leader before a promotion.
-Procedures are in [Runbooks](runbooks.md).
+Procedures are in [Runbooks](runbooks.md) for manual mode and in
+[Automatic-mode runbooks](auto-runbooks.md).
 
 ## Failures and responses
+
+This table is for manual mode.
 
 | Failure | What happens | What you do |
 | --- | --- | --- |
@@ -23,9 +28,13 @@ Procedures are in [Runbooks](runbooks.md).
 | You promote while the old leader is alive but cut off | Both nodes serve. The old leader runs at the old epoch, and the new leader at the next epoch. Each accepts writes, and the proxy can send users to both. When the link returns, the old leader sees the higher epoch within `fencing.poll_interval` (5 seconds by default) and stops Synapse and Postgres. | Prevent this: before you confirm, power off or isolate the old leader. After the fact, run `synha rejoin` on the old leader. Its writes during the split are discarded. See [the split-brain note](#split-brain-after-a-wrong-confirmation). |
 | Synapse crashes on the leader | The agent checks Synapse's health endpoint every `synapse.health_interval`. While Synapse is unhealthy, `/leader` answers `503` and the proxy stops sending traffic to the node. After `synapse.health_failures` failed checks in a row, the agent restarts Synapse in place. The agent never fails over by itself. | Watch `synha status` and the Synapse logs. If Synapse keeps failing, fix the cause. If the node cannot be fixed, fail over. |
 | Postgres crashes on the leader | The agent stops Synapse while Postgres is not a writable primary. It starts Postgres, which recovers, and starts Synapse again once Postgres is writable. | Check `synha status` and the Postgres logs if this repeats. If the data directory is damaged, fail over to the standby. |
+| Synapse's sequences cannot be written to the WAL before a start | The agent does not start Synapse. `status` shows the warning `synapse.sequences` with the Postgres error, and every tick tries again. Synapse starts as soon as a write succeeds. See [stream positions after a switchover and back](#stream-positions-after-a-switchover-and-back). | Read the error in `status` and the Postgres log. The write needs a writable primary, the Synapse database, and the `postgres.superuser` role. |
 | Postgres crashes on the standby | The agent starts Postgres again as a replica, if its last state was a replica. Replication resumes. | Check `synha status`. If `status` says the standby is stopped and was last a primary, run `synha rejoin` on it. |
 | The standby falls far behind, or the slot is invalidated | `status` on the leader warns when the slot nears its limit (`unreserved`), and again when Postgres invalidates it (`lost`). An invalidated slot cannot catch up. | Run `synha rejoin` on the standby. It rebuilds the database with a base backup. A larger `replication.max_slot_wal_keep_size` gives a standby that is offline longer more room, at the cost of disk on the leader. |
 | File sync fails | The leader keeps serving. The standby's media and configuration grow stale. After `sync.warn_after` (10 minutes by default) without a successful cycle, `status` warns that file sync is behind. | Find the cause. See [File sync fails](#file-sync-fails). Files uploaded since the last successful sync are missing after an unplanned failover. |
+| The first pushes into a node that served delete files that only it has (the media of the last seconds before an unplanned failover) | For `sync.rescue_window` (24 hours) after the node starts taking pushes again, it keeps what a push deletes or replaces in `.synha-rescue` under `sync.root`, for `sync.rescue_keep` (14 days). `status` on that node shows `sync.rescued`. The leader logs the files each push deletes (`this push deletes files on the other node`). The new leader's own deletions stay there too. | Copy back the media the leader is missing. See [Restore media that a push deleted](runbooks.md#restore-media-that-a-push-deleted) and [Deletions on the new leader stay on the old leader for a while](#deletions-on-the-new-leader-stay-on-the-old-leader-for-a-while). |
+| The old leader's file sync still runs when the other node takes over (a promote over a leader that runs, or a stuck agent on it) | The new leader stops the push before its Synapse starts, and takes no other push until it is a standby again with Synapse stopped. Its agent removes the marker that lets pushes in, and the sync sidecar stops a push within about a second once the marker is gone. Files the push completed before that are in place, and it deletes nothing unless its transfer had ended; all of it lands before the new leader's Synapse starts. A push that does not stop within 3 seconds holds the start back, and `status` shows the warning `sync.receive`. | Nothing if the start follows. If `sync.receive` stays, look for a hung disk on that node. |
+| The container engine does not answer | The agent cannot start, stop or restart any container. Synapse and Postgres keep running as they are. `status` shows the warning `engine.unresponsive`, which names the call that waits or failed. Health restarts, fencing stops and the start of a promoted node wait for the engine. | Find and fix the cause on the host (a stalled disk, a hung engine), then restart the engine's service if it still does not answer. See [The container engine does not answer](runbooks.md#the-container-engine-does-not-answer). Do not promote the standby because the leader looks stuck: its Synapse may still serve. |
 | The agent container stops | Synapse and Postgres keep running as they are, because stopping the agent leaves every container alone. Nothing supervises them: no health restarts, no fencing, no sync. | Restart the agent. The engine restarts it if its restart policy is `unless-stopped`, as in the reference stack. |
 | The proxy host dies | Both nodes keep their roles and the cluster stays healthy, but users cannot reach Matrix. A failover does not help. | Restore or replace the proxy. The proxy is a single point of failure. Run it on a host that is not one of the two nodes. |
 
@@ -65,6 +74,16 @@ causes:
   the agent and the sidecar.
 - The sentinel file `.synha-root` is missing from the standby's volume. Without
   it, every push fails and writes nothing. `join` creates it.
+- The error says `refusing to write: this node does not take pushes` or `this
+  node serves, or is about to`. The standby's agent has not allowed pushes: it
+  allows them only while its node is a standby with Synapse stopped, by writing
+  `/etc/synha-sshd/receive` in the `sshd-keys` volume. Check that the standby's
+  agent runs, that it runs the same release as its sidecar (an older agent
+  writes no such file), and its `status` for the warning `sync.receive.open`.
+- A node that serves shows the warning `sync.receive.found`: its agent found
+  `/etc/synha-sshd/receive` while the node could run Synapse, and removed it.
+  The agent never writes it then, so something else did. Compare the node's
+  config and media with the other node's, and report it.
 - The sidecar's host key changed and no longer matches the key that the leader
   pinned.
 - The cycle would delete more than `sync.max_delete` files, so it stopped
@@ -76,6 +95,132 @@ causes:
 
 Check the agent log on the leader for the full error. Sync resumes at the next
 cycle after you fix the cause.
+
+## Automatic mode
+
+In automatic mode, Patroni moves the leader lock in etcd and promotes the
+standby when the leader is lost. Each data node's agent starts Synapse only
+while it holds a serving lease, which it confirms by reading the leader record
+in etcd every second. When a leader cannot confirm its lease, it stops Synapse
+before the lease ends. A lease watcher in Synapse's container stops Synapse at
+the end of the lease even when the agent or the container engine cannot act.
+A new leader whose predecessor did not release the leader record waits
+`auto.serve_lease` plus 2 seconds before it starts Synapse. An unplanned
+failover therefore takes that much longer than Patroni alone; a planned
+switchover does not wait.
+
+The times below are for the example configuration
+(`deploy/compose/auto/config.example.yaml`), which the end-to-end suites use:
+`auto.serve_lease` 20s, `synapse.stop_timeout` 5s, and Patroni's `ttl` 30s and
+`loop_wait` 10s. With these settings, a leader begins to stop Synapse 13
+seconds after the start of the last read that confirmed its lease
+(`auto.serve_lease` minus `synapse.stop_timeout` minus 2 seconds), and the
+watcher kills Synapse within about 18 seconds of that read, before the lease
+ends.
+
+Times marked "measured" come from runs of the automatic-mode end-to-end
+suites (the scenario's name is in parentheses), on one host where every node
+is a set of containers. Where two runs are given, the range shows how much
+they vary; times that depend on when Patroni last renewed its lock vary by up
+to about 15 seconds. Rows marked "not measured" describe the design and its
+unit and model tests; no end-to-end scenario produces that failure yet.
+
+### Failures and responses in automatic mode
+
+| Failure | What happens | How long | What `synha status` shows |
+| --- | --- | --- | --- |
+| The leader host dies | Patroni's lock expires, and the standby's Patroni promotes. The standby's agent claims the leader record, which the dead leader did not release, so it waits 22 seconds before it starts Synapse. Writes that the standby had not received are lost; see [asynchronous failover](#asynchronous-failover-can-lose-the-last-seconds-of-writes). When the old leader boots again, it rejoins as a replica by itself. With `auto.etcd.place_leader: standby` (the default), the leader's agent keeps etcd's leadership on the standby's etcd member (design D43), so the leader's loss costs no etcd election, and the lock expires one `ttl` after Patroni last renewed it. With `serving`, the leader's own member leads, and its loss costs an election, which renews the lock for a full `ttl`. | Measured (LeaderSiteLost) in runs where the dead leader's etcd member did not lead, as with `standby`: the standby writable after 29 to 33 seconds, and healthy after 58 to 63 seconds. In runs where it led, as with `serving`, the election gave the lock a full `ttl` again: the standby writable after 48 to 53 seconds and healthy after 74 to 80 seconds; clients got errors for up to 80 seconds. The old leader streamed again 8 seconds after it booted (OldLeaderReturns). | On the new leader, the `Lease` line says `WAITING ... more before Synapse may start (the previous leader did not release the record)` during the wait, and the warning `auto.wait` explains it. The warning `auto.quorum` says that etcd tolerates no further failure while the old leader is down. |
+| The leader is cut off from etcd and from the standby | The leader cannot confirm its lease, so it stops Synapse. Patroni demotes Postgres when it cannot renew the lock. The other side promotes once the lock expires and starts Synapse after the wait. Writes that the cut-off leader acknowledged after the standby's last received write are lost. When the link returns, the old leader rejoins as a replica by itself. | Measured (LeaderIsolated): the old Synapse stopped after 13.0s, the old Postgres read-only after 22.3s, the new primary writable after 29.3s, and the new Synapse started after 51.7s; clients got errors for 42 seconds. In that run, 64 acknowledged messages were lost, all acknowledged by the cut-off leader. It streamed again 24 seconds after the link returned. | On the cut-off node, `status` exits 1 with the problem `the coordination store has no quorum`, and the `Lease` line says `ENDED: the leader record was last confirmed ... ago`. The other node shows the wait, as in the row above. |
+| etcd loses its quorum (two of the three nodes are down) | No node can hold the lock. The leader stops Synapse, and Patroni demotes Postgres. Nothing serves until a second etcd member returns. Then Patroni elects a leader, and its agent claims and starts Synapse. | Measured (NoQuorum): Synapse stopped 12.6s after the quorum was lost, and Postgres was read-only after 23.5s. The leader served again 9 seconds after the other nodes came back. | `status` exits 1: `the coordination store has no quorum (N of 3 members healthy): no node can hold the leader lock`. |
+| The witness is lost | The leader keeps serving. etcd's leadership is on a data node's member (D43), so etcd holds no election. If the witness's member led, which happens only while the leader's agent cannot reach that member or its placement is held or turned off, etcd has no leader for up to about 10 seconds, and the leader's Patroni may demote while it lasts, as in the next row. | Measured (WitnessLost): no failed request. Measured once with the witness's member leading: etcd had no leader for 9.6s; Patroni demoted 11.4s after the loss and promoted again 1.8s later; Synapse restarted on the same node at the next epoch, and 36 requests failed over about 7 seconds. | The warning `auto.quorum`: `the coordination store tolerates no further failure: 2 of 3 members are healthy (unreachable: ...); losing one more member stops the homeserver`. Under the etcd members, `leadership: <node>'s member (term N)`. |
+| The standby is lost | The leader keeps serving. A standby that comes back streams again by itself. With `auto.etcd.place_leader: serving`, etcd's leadership is on the leader's own member, and nothing else happens. With `standby` (the default), it is on the standby's member (D43), so etcd elects a leader among the other two; the leader's agent then keeps leadership on its own member until the standby is back. While etcd has no leader, up to about 10 seconds, the leader's Patroni may run out of retries for its lock's renewal and demote: then Synapse stops, and the same node serves again at the next epoch, with no failover and no lost write. A model of Patroni's renewal puts this at about 1 loss of the standby in 10. | Without a demotion, no failed request (StandbySiteLost). With one, as measured in the row above: Postgres read-only for about 2 seconds, a Synapse restart, and about 7 seconds of failed requests. The standby streamed again 5 seconds after it booted. | As in the row above. After a demotion, the agent log says why it stopped Synapse, and the epoch is one higher. |
+| A node's certificate nears its end or expires | From 30 days before the end, `synha auto check` fails on that node, and the serving node's agent keeps etcd's leadership off that node's etcd member (D43), moving it at once if it leads there. A member whose certificate has expired keeps the connections it has but gets no new one: no member or client can connect to it. With leadership elsewhere, nothing else changes until that etcd restarts; then it cannot rejoin, and etcd tolerates no further failure. If its member leads when the certificate expires (the agent could not move it before), the lease renewals that the other members pass to it fail, and the serving node's Patroni may demote; the serving node's agent moves leadership off it over a connection that accepts the expired certificate, while that member's etcd has not restarted and for at most 7 days after the expiry. Renew the certificate; see [Renew certificates](auto-runbooks.md#renew-certificates). | Measured before D43's certificate rule (CertExpiry, one run): with leadership on the expired member, the restart of its etcd cost an etcd election and a Patroni demotion, and Synapse restarted at the next epoch. The move off a member within 30 days and the move past expiry are not measured yet (CertExpiry, ExpiredEtcdLeader). | On that node, the warning `certificate: node.crt expires ...`. On the serving node, the etcd `leadership` line names the certificate (`has a certificate that expires at ..., in 20 days, less than the 30 days leadership needs`). When the member that leads etcd has an expired certificate, `status` on every node exits 1 with the problem `etcd's leader is <node>'s member, whose certificate expired at ...` and what to do. |
+| The agent restarts or is upgraded on the leader | Synapse keeps running. The new agent process finds the lease in its state file, still valid, and claims the same epoch again. The proxy cannot reach `/leader` while no agent runs, because the agent serves it. | Measured: a restart took 0.22s, and the claim followed 0.41s later, with 0.28s of failed requests (AgentRestartOnLeader). A recreate of the agent container took 1.2s, and Synapse kept running with at least 11.5 seconds of its lease left (AgentUpgradeOnLeader). | Nothing once the new agent runs. |
+| The agent stays stopped, or freezes, on the leader | The proxy stops sending traffic to the node at once, because `/leader` gets no answer. The agent no longer renews the lease, so the lease watcher stops Synapse at the end of the last lease the agent wrote. Patroni keeps the lock, so the standby does not take over: no node serves until the agent runs again. An agent that resumes, or starts again in the same boot, after its lock's deadline has passed treats this as a lapse (see [A node frozen longer than the lock](auto-runbooks.md#a-node-frozen-longer-than-the-lock)): it kills its Postgres container once, and starts it again when a read shows that Patroni kept the lock. | Synapse gets SIGTERM 13 seconds after the agent's last confirmation and SIGKILL about 18 seconds after it. Not measured end to end for a stopped or frozen agent; the watcher's stop without the agent is measured in the engine row below. | `status` gets no answer from the agent and exits 2 after up to 30 seconds. Synapse's container log says `the serving lease ended`, and the container exits with code 78. |
+| The container engine stops answering on the leader | While etcd confirms the lease, Synapse keeps serving: the agent writes the lease file without the engine. Anything that needs the engine (a start, a stop, a kill of Postgres) waits and is tried again when the engine answers. If the leader also cannot confirm its lease (it is cut off from etcd), `/leader` answers `503` from the stop point on, and the lease watcher stops Synapse without the engine. See [The container engine does not answer](auto-runbooks.md#the-container-engine-does-not-answer). | Measured with the leader also cut off (EngineStallOnLeader, two runs): Synapse down 0.37s to 0.57s after its stop point, 13.6s to 13.7s after the cut; the other node's Synapse started 47.0s to 47.5s after the cut. | The warning `engine.unresponsive`: `the container engine does not answer: looking up container ... has waited 5s or longer (since ...); synha cannot start, stop or kill containers through it meanwhile`. While a stop of Synapse waits, `auto.lease` says that whether it is stopped is not known. `auto.fence`, only when the fence would kill Postgres (this node lost the lock, or its lock is about to end, and its Postgres may accept writes; never on a node that holds the lock with time left or on a standby whose Postgres is a replica): if the engine does not answer the lookup, the agent's Postgres session fails as well (it looks its container up through the engine), and Patroni's API is asked instead: for a primary, `the Postgres container was to be killed because ... (Postgres: primary, ...), but the container engine did not answer the lookup of its container (...), so it was not killed and whether it is down is not known; synha tries again at every look`; with no answer that settles the role (Patroni frozen too), `the Postgres container is due to be killed because ..., unless a look once the container engine answers finds Postgres unable to accept writes (a replica, or not running); whether it is a primary is not known (...). It was not killed because the container engine did not answer the lookup of its container (...)`; for a running replica, nothing. If the engine does not answer the kill, `the Postgres container was to be killed because ..., but the container engine did not answer (...), so whether it is down is not known`. Once the kill is confirmed, `the Postgres container was killed at ...`, with `(the container engine did not answer the kill: ...; the container was found down after it)` when only a look after the kill showed it down; that message stays as the record of the kill. The "not known" message goes without a kill when a look finds nothing to kill, Patroni reports a running replica, or this node holds the lock again. |
+| Patroni freezes on the leader (its process stops; Postgres runs) | Patroni neither renews the lock nor demotes, and its REST API does not answer. The agent kills the Postgres container 2 seconds before the lock can expire, so the old primary cannot accept writes once the other node promotes. The restart policy brings Patroni back. Usually it renews the lock in time and the node stays the leader; otherwise the other node takes over after the wait. | Measured (PatroniFrozen, two runs): Postgres killed 26.7s to 27.2s after the freeze, 2.4s to 2.5s before the lock could expire; the node stayed the leader in both. In an earlier run where the lock moved, the new primary was writable after 30.1s and its Synapse started after 53.9s. | The warning `auto.patroni` (`...; Synapse keeps running only as long as the serving lease is confirmed in the store`), then `auto.fence`: `the Postgres container was killed at ... because ...; it is started again so that Patroni rejoins it as a replica`. |
+| Patroni is paused (maintenance mode) and the leader is cut off | A paused Patroni neither fails over nor demotes. The cut-off leader stops Synapse when its lease ends and kills its Postgres container 2 seconds before the lock can expire. Once you resume Patroni from the other side, that node takes over after the wait. Writes that the cut-off leader acknowledged after the standby's last received write are lost. | Measured (LeaderPaused, two runs, resumed about 6s after the cut): Synapse stopped after 12.7s to 13.3s, Postgres killed after 26.5s to 27.1s (2.3s to 2.4s before the lock could expire), the new primary writable after 29.8s to 37.9s, and its Synapse started after 52.6s to 61.6s. 61 and 65 acknowledged messages were lost. | The warning `auto.paused`: `Patroni is paused (maintenance mode): it neither fails over nor demotes a primary that loses the store ...`. |
+| The whole leader node freezes, or its host suspends, for longer than the lock's `ttl` | Nothing on the node runs. Patroni's lock expires, and the other node promotes and starts Synapse after the wait. When the node resumes, the lease watcher kills Synapse at its first check, because the lease ended while the node stood still (the watcher reads the boot clock, which counts a suspend too). The agent kills its Postgres container at its first check and keeps it stopped until a read shows what happened meanwhile; then Patroni rejoins it as a replica of the new leader. Until the kill, the old primary can commit writes from clients still connected to it; they are lost when it rejoins. See [A node frozen longer than the lock](auto-runbooks.md#a-node-frozen-longer-than-the-lock). | Measured with every container of the node paused for about 2 minutes (FrozenWholeNode, two runs): the other node writable after 29.7s to 43.6s, and its Synapse started after 53.8s to 66.4s. On resume, Postgres was killed after 0.13s to 0.14s and Synapse stopped after 0.30s; the old primary committed writes for 0.06s to 0.12s; no acknowledged message was lost. A host suspend is not measured end to end; the watcher's kill on resume is measured at 0.47s to 0.49s after `podman unpause` of Synapse's container. | On the resumed node, `status` exits 1 until the lapse is resolved: `this node's leader lock ended at ... while the node was gone (frozen, paused or starved: its agent did not run), noticed at ... (D36); since then node-b has served at epoch ...`. |
+| The wall clock steps | A backward step changes nothing: the monotonic and boot clocks still end the lease. A forward step past the leader's stop point (a step of more than about 12 seconds with the example settings) ends it on the wall clock for the agent and the watcher alike: Synapse stops once and starts again under the next confirmation, at the same epoch, with no failover. On the leader, a forward step past the lock's deadline (more than about 20 to 30 seconds, depending on when Patroni last renewed the lock) also counts as a lapse. The agent's next read resolves it, because Patroni kept the lock. If the step lands while the agent is between a read and its next check, or while the agent runs late, it first kills its Postgres container once and starts it again after that read. | Not measured end to end (the suites' nodes share the host's clock); from the design, the model checker, and unit tests. Expect one Synapse restart, and in the rarer case a Postgres restart too. | While the lease is over, the `Lease` line says `ENDED: the wall clock is ... past the last confirmation of the leader record`. After a step past the lock's deadline, the agent log says `THIS NODE'S LEADER LOCK LAPSED`, with how long ago the wall clock passed the deadline, and then that the lapse is resolved; after a kill, the warning `auto.fence` says that the container was killed. |
+| The agent cannot write the lease file | The lease watcher keeps the last lease it read and stops Synapse at its end. The agent refuses to start Synapse while the file cannot be written. The node keeps the lock, so the standby does not take over: Synapse stays down until the file can be written. | Synapse stops at most 13 seconds after the last lease that reached the file. Not measured end to end; unit tests. | The warning `synapse.lease_file`: `Synapse's serving lease file could not be written (...); its lease watcher stops Synapse at the end of the lease it last read, and a start of Synapse is refused (D39)`. A write that takes longer than 1 second gets its own text in the same warning. |
+| Synapse's container has no lease watcher (it was created from an older compose file) | The agent refuses to start Synapse in it. A Synapse that already runs in such a container, for example after an agent upgrade, keeps running without the watcher's protection. | Until you recreate the Synapse container from the current compose file. | The warning `synapse.lease_watcher`, which says how to recreate the container. `synha auto check` fails the row `synapse start gate`. |
+| Synapse's sequences cannot be written to the WAL before a start | The agent does not start Synapse and tries again at every tick. The node keeps the lock, so Synapse stays down until a write succeeds. A missing Synapse database refuses the start the same way. See [stream positions after a switchover and back](#stream-positions-after-a-switchover-and-back). | Each attempt takes at most 10 seconds; the next follows a second later. A lasting failure is not measured end to end; unit tests. | The warning `synapse.sequences`: `Synapse is not started: the values of its database sequences could not be written to the WAL (...)`. |
+| The leader's Postgres data volume fills up | If Postgres stays up but cannot write, the agent hands the lock to the standby, which starts Synapse without a wait. If Postgres crashes, Patroni fails over. Once you free space, the old leader rejoins as a replica by itself. See [Disk full on the leader](auto-runbooks.md#disk-full-on-the-leader). | Measured (LeaderDiskFullStaysUp): the decision 20.65s after the volume filled, the new primary writable after 21.3s, and its Synapse started after 22.4s. With a crash (LeaderDiskFullCrashes): the new primary writable 4.1s after the crash, and its Synapse started after 4.8s. No acknowledged message was lost in either. | `status` exits 1: `the Postgres data volume is full: a test write of one block failed (...)`, and after the handover `this node gave up leadership at ... to ... because its Postgres data volume was full (D37)`. |
+| etcd loses all its data on every member | Every data node stops Synapse, and Patroni demotes Postgres. When etcd runs again, empty, the agents hold the store as lost: nothing is claimed, and Postgres stays stopped until you restore the cluster. See [Restore after losing etcd entirely](auto-runbooks.md#restore-after-losing-etcd-entirely). | Measured (WholeEtcdLost): Synapse stopped 12.0s after the quorum was lost, and Postgres was read-only 16.0s after. With the runbook's steps run by the test, Synapse served again 49 seconds after the designation of the node to restore from. | `status` exits 1: first `the coordination store has no quorum (0 of 3 members healthy)`, then `the coordination store is held as lost (the store holds no leader record, although this node knows that epoch N existed in it: ...)` until `synha auto accept-store`. |
+| etcd is restored from an older snapshot, or a majority of its members loses writes it had acknowledged | A node whose read shows the leader record at a lower revision, or a lower epoch, than an earlier read showed holds the store as lost, as in the row above, until `synha auto accept-store`. Some restores go unseen; see the limits below. | Not measured end to end; the model checker and unit tests. | `status` exits 1: `the coordination store is held as lost (the store's leader record is at revision ..., although this node read it at revision ...: ...)`. |
+| The old leader's file sync still runs when the other node takes over (its tick is late, or its agent is stuck) | The old leader's agent cancels the sync cycle at its stop point, without its tick. Whatever the old leader does, the new leader stops the push before its Synapse starts and takes no other push until it is a standby again with Synapse stopped: its agent removes the marker that lets pushes in, and the sync sidecar stops a push within about a second once the marker is gone. What the push completed lands before the new leader's Synapse starts, and it deletes nothing unless its transfer had ended. | The start waits up to 3 seconds for a push to stop. Not measured end to end; from unit tests and a test of the sidecar's forced command. | While a push holds the start back, the warning `sync.receive`. On the old leader, the failed cycle says `refusing to write: this node serves, or is about to`. |
+| The disk under the agent's state file stops taking writes | The watchdog's kills, the reads of etcd and the ticks do not wait for it: the agent keeps its state in memory and writes it in the background. A release of the leader record and a start of Synapse wait for the state file, at most 5 seconds each, and are not made while it cannot be written: a leader that gives up its record does not release it, so the other node takes over after the wait instead of at once. | Each release or start attempt waits at most 5 seconds. Not measured end to end; from unit tests. | The warning `auto.state`: `writing the auto-mode state file ... has taken more than 5s`, or `cannot write the auto-mode state file`. |
+
+### Known limits in automatic mode
+
+- **Patroni stuck while the container engine hangs.** The agent kills a
+  primary whose Patroni stopped renewing the lock through the container
+  engine. If the engine does not answer and Patroni neither renews the lock nor
+  demotes, nothing stops the old primary. The lock expires, the other node
+  promotes, and the old primary still accepts writes from clients connected to
+  it. Synapse is not among them, because the lease watcher stopped it. The
+  agent tries the kill again as soon as the engine answers; meanwhile `status`
+  shows `engine.unresponsive` and `auto.fence`. To cover this case, set
+  `auto.patroni.watchdog` and give the Postgres container `/dev/watchdog` (or
+  load `softdog`): the kernel then resets the node when Patroni stops feeding
+  the watchdog, whatever the engine does.
+- **Writes on a frozen primary.** A node that freezes or suspends for longer
+  than the lock's `ttl` can commit writes from connected clients for a moment
+  after it resumes, before its agent kills Postgres. These writes are lost when
+  it rejoins. Only synchronous replication or a hardware watchdog removes that
+  window.
+- **A frozen agent stops Synapse but does not fail over.** Patroni keeps the
+  lock, so the other node cannot claim it. The node does not serve until the
+  agent runs again or you stop that node's Postgres container.
+- **A restored etcd snapshot.** A node does not notice a restore that happened
+  entirely between two of its reads when both show the same or a higher
+  revision (the other node's reads usually see it), and a restore can undo
+  writes that the agents had acknowledged. The runbooks never restore etcd from
+  a snapshot. If you must, restore with `--bump-revision` and
+  `--mark-compacted`, so that etcd never reuses a revision.
+- **No history after a reboot.** A node that reboots, or whose agent state file
+  is lost, does not know whether its lock lapsed while it was gone; Patroni's
+  own rules apply.
+- **Fencing turned off.** With `auto.fence_postgres: false`, nothing kills a
+  primary whose Patroni hangs, and the lapse handling is off. `status` shows
+  the warning `auto.fence_off`.
+- **A process in uninterruptible sleep**, such as one blocked on a hung file
+  system, dies only when the kernel lets it. No stop or kill from user space
+  can end it sooner. A file push stuck that way into a node keeps that node
+  from starting Synapse (warning `sync.receive`) until it ends. So does a
+  write of the receive marker that the volume does not answer: the agent does
+  not remove the marker until that write has returned, since the write could
+  land after the removal.
+- **A crash right after a kill.** The agent kills its Postgres container
+  without waiting for the record of the kill to reach its state file, so that a
+  slow disk cannot delay the kill. If the agent or the host crashes in the
+  moment between the two, the restarted agent does not know that it killed the
+  container, and does not start it again. The node is safe: it has no database,
+  so it does not serve. Status shows the warning `postgres.stopped` with the
+  container's exit code (137 for a kill). Start the container with
+  `compose start postgres`. synha does not start it by itself: the container
+  engine does not record who stopped a container, and the same state follows
+  an operator's stop or kill.
+- **One data node's loss costs an etcd election.** With
+  `auto.etcd.place_leader: standby` (the default), the leader's agent keeps
+  etcd's leadership on the standby's member (design D43), so that the loss
+  of the leader, or of the witness, costs no etcd election. The loss of the
+  standby then does, and about 1 time in 10 the leader's Patroni demotes
+  while etcd has no leader, which restarts Synapse on the same node (see
+  [Failures and responses in automatic
+  mode](#failures-and-responses-in-automatic-mode)). A standby that is often
+  lost, such as a home server on a residential connection, meets this at
+  each outage. With `serving`, the loss of the standby costs nothing, and
+  the loss of the leader takes the longer failover instead: writable after
+  48 to 53 seconds rather than 29 to 33. See [Choose where etcd's leadership
+  stays](configuration.md#choose-where-etcds-leadership-stays). When the
+  leader's agent cannot place etcd's leadership for 3 minutes, for example
+  because the witness's member leads and the leader cannot reach it,
+  `status` shows the warning `auto.etcd_leader` with the reason.
+- **The sync sidecar and the agent upgraded apart.** A sync sidecar from the
+  release that adds the receive marker (design D40) refuses every push until
+  its node's agent runs that release too. See
+  [Rolling upgrade](auto-runbooks.md#rolling-upgrade).
 
 ## Data-loss caveats
 
@@ -115,6 +260,30 @@ A planned [switchover](runbooks.md#planned-switchover) does not have these
 problems. It stops Synapse, waits for the standby to replay every transaction,
 and then promotes it, so it loses nothing.
 
+### Stream positions after a switchover and back
+
+Postgres writes a sequence to the WAL 32 values ahead of the value it hands
+out, so a promoted standby starts with its sequences up to 32 ahead of the old
+leader's own copy. Synapse reads its stream positions from these sequences
+when it starts, and gives clients tokens with them. Before the agent wrote the
+sequences to the WAL before each start, a switchover and a switchover back
+could leave the leader below the tokens that clients got from the other node,
+even though no data was lost. Synapse then logs `Got to-device.since from the
+future` or `Bounding token from the future`, and those clients get no
+to-device messages, and so no new room keys, until the stream passes their
+token. Messages written at the positions in between never reach them.
+
+The agent now writes the current value of every sequence in the Synapse
+database to the WAL before every start of Synapse, in both modes. See
+[Stream positions and sequences](how-it-works.md#stream-positions-and-sequences).
+This covers switchovers, and failovers where the standby received the
+leader's WAL. It does not cover writes lost in an asynchronous failover. See
+the section above.
+
+A cluster that ran an earlier version can already have such clients. To
+repair it, see
+[Repair stream positions after a switchover and back](runbooks.md#repair-stream-positions-after-a-switchover-and-back).
+
 ### Synchronous replication avoids the loss and costs availability
 
 `replication.synchronous: true` makes each commit wait until the standby has
@@ -138,18 +307,30 @@ warns when synchronous replication is on and the standby is not in sync.
 
 ### Media since the last sync is missing after an unplanned failover
 
-The leader pushes files every `sync.interval`, 30 seconds by default. Media
-uploaded since the last successful cycle exists only on the lost leader. After
-an unplanned failover, the new leader's database can reference files that it
-does not have. Those downloads fail.
+The leader pushes files every `sync.interval`, 30 seconds by default. Media uploaded since the last successful cycle exists only on the lost leader. Postgres replicates continuously, so after an unplanned failover the new leader's database usually has the upload and the message that refers to it, but not the file. Those downloads fail.
 
-`synha promote` runs no final file sync, because the old leader is
-not available. The prompt shows the time of the last successful media sync.
+`synha promote` runs no final file sync, because the old leader is not available. The prompt shows the time of the last successful media sync.
+
+When the old leader comes back and you rejoin it, the new leader's next push deletes the files that only the old leader has. For `sync.rescue_window` (24 hours by default) after a node that served starts taking pushes again, it keeps what a push deletes or replaces instead: rsync moves each such file to `.synha-rescue/<stamp>/` under `sync.root`, at its path from the root, with its owner, mode and times. `status` on that node shows the warning `sync.rescued` with the number of kept files, their size and the directory. To copy the missing files to the leader, see [Restore media that a push deleted](runbooks.md#restore-media-that-a-push-deleted). The agent removes each push's kept files `sync.rescue_keep` (14 days by default) after the push. If the rescue directory reaches `sync.rescue_max` (2 GiB by default), the window ends early, `status` shows `sync.rescue.cap`, and later pushes delete without keeping.
 
 A planned switchover runs a final sync first.
 
-For very large media stores, consider storing media in S3-compatible storage
-with `synapse-s3-storage-provider` instead. `synha` does not manage this.
+For very large media stores, consider storing media in S3-compatible storage with `synapse-s3-storage-provider` instead. `synha` does not manage this.
+
+### Deletions on the new leader stay on the old leader for a while
+
+The rescue window keeps everything a push deletes or replaces, because the old leader cannot tell a file the new leader lacks from a file the new leader deleted. So, for `sync.rescue_window` after a node that served starts taking pushes again, these stay on its disk, in `.synha-rescue` under `sync.root`, for up to `sync.rescue_keep` (14 days by default):
+
+- Media that a user deletes on the new leader, and media that an admin purges or that a retention policy removes there.
+- The old versions of config files that you change on the new leader, such as `homeserver.yaml`.
+
+This happens after every switchover, planned or not, on the node that served before it. If such a file must not stay (for example, after a purge for legal reasons), remove it at once on that node. To remove all kept files, run this on the node that keeps them:
+
+```sh
+docker exec synha-agent sh -c 'rm -rf /data/.synha-rescue/2*'
+```
+
+With Podman, use `podman` (or `sudo podman`) instead of `docker`. Replace `/data` if your `sync.root` is different. The command removes only stamp directories, whose names start with the year. A push that runs at that moment can fail to keep a file; that push fails and the next cycle repeats it. To keep nothing in the next windows, set `sync.rescue_window: 0s` and restart the agent. The restarted agent writes its marker without a window.
 
 ### Federation follows only after remote caches expire
 
@@ -182,4 +363,7 @@ you need those changes.
 - Systemd-managed (Quadlet) Synapse containers. The agent cannot start a
   container that systemd creates, and `init` refuses a container that systemd
   manages.
-- Automatic failover and witness nodes. Automatic mode is planned.
+- A kernel watchdog device for automatic mode. `auto.patroni.watchdog` turns on
+  Patroni's watchdog, but giving the Postgres container `/dev/watchdog` (or
+  loading `softdog`) is up to you. See
+  [known limits in automatic mode](#known-limits-in-automatic-mode).

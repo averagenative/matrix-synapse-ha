@@ -237,3 +237,47 @@ FROM pg_replication_slots WHERE slot_type = 'physical' ORDER BY slot_name`)
 	}
 	return out, nil
 }
+
+// knownTimelineSQL reads the timelines this node knows: the latest
+// checkpoint's, the minimum recovery point's, and the highest history file in
+// pg_wal (another node's promotion this node fetched, or a placeholder for a
+// number another node reserved; design D45).
+const knownTimelineSQL = `SELECT (SELECT timeline_id FROM pg_control_checkpoint()),
+  (SELECT min_recovery_end_timeline FROM pg_control_recovery()),
+  COALESCE((SELECT max(name) FROM pg_ls_waldir() WHERE name ~ '^[0-9A-F]{8}\.history$'), '')`
+
+// KnownTimeline returns the highest timeline number this node knows of. The
+// agents raise the cluster's timeline reservation to it (design D45).
+func (m *Manager) KnownTimeline(ctx context.Context) (int64, error) {
+	rows, err := m.rows(ctx, knownTimelineSQL)
+	if err != nil {
+		return 0, fmt.Errorf("read the known timelines: %w", err)
+	}
+	return parseKnownTimeline(rows)
+}
+
+func parseKnownTimeline(rows [][]string) (int64, error) {
+	if len(rows) != 1 || len(rows[0]) != 3 {
+		return 0, fmt.Errorf("unexpected known timelines output %v", rows)
+	}
+	var best int64
+	for i, v := range rows[0] {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		base := 10
+		if i == 2 {
+			v, base = strings.TrimSuffix(v, ".history"), 16
+		}
+		n, err := strconv.ParseInt(v, base, 64)
+		if err != nil {
+			return 0, fmt.Errorf("unexpected known timelines output %v: %w", rows, err)
+		}
+		best = max(best, n)
+	}
+	if best < 1 {
+		return 0, fmt.Errorf("no timeline in %v", rows)
+	}
+	return best, nil
+}

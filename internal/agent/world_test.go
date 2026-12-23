@@ -266,6 +266,16 @@ func (w *world) upload(id, name string) {
 
 // --- node ----------------------------------------------------------------------
 
+// mkRecvDir makes the directory a node's agent keeps the receive marker in.
+func mkRecvDir(t *testing.T, dir string) string {
+	t.Helper()
+	d := filepath.Join(dir, "synha-sshd")
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 type node struct {
 	w    *world
 	id   string
@@ -276,6 +286,11 @@ type node struct {
 	sync *fakeSyncer
 	cred *fakeCreds
 	logs *syncBuffer
+	// recvDir is where the agent keeps the receive marker (D40), as the
+	// sidecar's /etc/synha-sshd.
+	recvDir string
+	// rescueDir is the rescue dir (D42) when nodeOpts.rescue is set.
+	rescueDir string
 
 	// unhealthy makes the Synapse health check fail.
 	unhealthy atomic.Bool
@@ -307,6 +322,8 @@ type nodeOpts struct {
 	state *leadership.State
 	peer  *PeerInfo
 	token string
+	// rescue turns the rescue window on (D42), in a sync root of its own.
+	rescue bool
 }
 
 // existingServer is a working single-node deployment: Synapse and a primary
@@ -332,17 +349,25 @@ func (w *world) addNode(id string, o nodeOpts) *node {
 	cfg.Listen.Control = filepath.Join(dir, "control.sock")
 	cfg.Postgres.AdvertiseAddress = "pg-" + id + ":5432"
 	cfg.Sync.AdvertiseAddress = "sync-" + id + ":2222"
+	cfg.Synapse.StartTokenDir = filepath.Join(dir, "synapse-start")
+	cfg.Synapse.LeaseDir = filepath.Join(dir, "synha-lease")
 	cfg.Fencing.PollInterval = 5 * time.Second
 	if o.configure != nil {
 		o.configure(&cfg)
 	}
 
-	n := &node{w: w, id: id, cfg: cfg, logs: &syncBuffer{}, ln: ln, newPeer: o.newPeer}
+	n := &node{w: w, id: id, cfg: cfg, logs: &syncBuffer{}, ln: ln, newPeer: o.newPeer, recvDir: mkRecvDir(w.t, dir)}
+	if o.rescue {
+		if err := os.MkdirAll(filepath.Join(dir, "data"), 0o755); err != nil {
+			w.t.Fatal(err)
+		}
+		n.rescueDir = filepath.Join(dir, "data", filesync.RescueDirName)
+	}
 	n.fake = enginetest.New(engine.KindDocker)
 	n.fake.Add(engine.Container{Name: "synapse", Running: o.synapseRunning, RestartPolicy: o.restartPolicy})
 	n.fake.Add(engine.Container{Name: "synapse-postgres", Running: o.pgRunning, RestartPolicy: o.pgRestartPolicy})
 	n.eng = &recEngine{Fake: n.fake, n: n}
-	n.pg = &fakePG{w: w, id: id, addr: cfg.Postgres.AdvertiseAddress, running: o.pgRunning, primary: o.pgPrimary,
+	n.pg = &fakePG{w: w, id: id, eng: n.eng, addr: cfg.Postgres.AdvertiseAddress, running: o.pgRunning, primary: o.pgPrimary,
 		empty: o.pgEmpty, slots: map[string]bool{}, timeline: 1, control: "shut down",
 		prereqs: postgres.Prereqs{Checks: []postgres.Check{{Name: "wal_level", OK: true}}}}
 	if o.pgPrimary && !o.pgEmpty {
@@ -430,6 +455,8 @@ func (n *node) startAgent() {
 		NewPeer:           newPeer,
 		NewSyncer:         func(PeerInfo) (Syncer, error) { return n.sync, nil },
 		Credentials:       n.cred,
+		ReceiveDir:        n.recvDir,
+		RescueDir:         n.rescueDir,
 	})
 	if err != nil {
 		n.w.t.Fatal(err)
@@ -556,11 +583,39 @@ func (s *syncBuffer) String() string {
 type recEngine struct {
 	*enginetest.Fake
 	n *node
-	// hook runs after a successful lifecycle call, before it is recorded.
+	// hook runs after a successful lifecycle call, before it is recorded;
+	// pre before every lifecycle call, before its fault.
 	hook func(id, verb string)
+	pre  func(id, verb string)
+	// onFind, when set, runs at the start of every Find with the name looked
+	// for: something that happens while a caller looks.
+	onFind atomic.Pointer[func(name string)]
+	// hang holds the verbs ("find", "inspect", "stop", "kill") whose calls
+	// block until their context ends, as an engine that does not answer
+	// (D39); "stop-done" and "kill-done" carry the stop or the kill out
+	// first and then block.
+	hang sync.Map
+	// ctxStrict: an inspection whose context has ended fails, as with the
+	// engine's client.
+	ctxStrict atomic.Bool
+}
+
+// hangs blocks until ctx ends when verb hangs, and returns ctx's error.
+func (e *recEngine) hangs(ctx context.Context, verb string) error {
+	if _, ok := e.hang.Load(verb); !ok {
+		return nil
+	}
+	<-ctx.Done()
+	return fmt.Errorf("engine: %s: %w", verb, ctx.Err())
 }
 
 func (e *recEngine) Find(ctx context.Context, ref engine.Ref) (engine.Container, error) {
+	if h := e.onFind.Load(); h != nil {
+		(*h)(ref.Name)
+	}
+	if err := e.hangs(ctx, "find"); err != nil {
+		return engine.Container{}, err
+	}
 	if err := e.n.w.fault(e.n.id, "engine.find"); err != nil {
 		return engine.Container{}, err
 	}
@@ -568,6 +623,13 @@ func (e *recEngine) Find(ctx context.Context, ref engine.Ref) (engine.Container,
 }
 
 func (e *recEngine) Inspect(ctx context.Context, id string) (engine.Container, error) {
+	if err := e.hangs(ctx, "inspect"); err != nil {
+		return engine.Container{}, err
+	}
+	// As the engine's client: a request whose time is up is not sent.
+	if err := ctx.Err(); err != nil && e.ctxStrict.Load() {
+		return engine.Container{}, fmt.Errorf("engine: inspect: %w", err)
+	}
 	if e.n.w.crashedNode(e.n.id) {
 		return engine.Container{}, errCrashed
 	}
@@ -579,15 +641,34 @@ func (e *recEngine) Start(ctx context.Context, id string) error {
 }
 
 func (e *recEngine) Stop(ctx context.Context, id string, d time.Duration) error {
-	return e.lifecycle(id, "stop", func() error { return e.Fake.Stop(ctx, id, d) })
+	if err := e.hangs(ctx, "stop"); err != nil {
+		return err
+	}
+	return e.lifecycle(id, "stop", func() error {
+		if err := e.Fake.Stop(ctx, id, d); err != nil {
+			return err
+		}
+		return e.hangs(ctx, "stop-done")
+	})
 }
 
 func (e *recEngine) Kill(ctx context.Context, id string) error {
-	return e.lifecycle(id, "kill", func() error { return e.Fake.Kill(ctx, id) })
+	if err := e.hangs(ctx, "kill"); err != nil {
+		return err
+	}
+	return e.lifecycle(id, "kill", func() error {
+		if err := e.Fake.Kill(ctx, id); err != nil {
+			return err
+		}
+		return e.hangs(ctx, "kill-done")
+	})
 }
 
 func (e *recEngine) lifecycle(id, verb string, f func() error) error {
 	op := id + "." + verb
+	if e.pre != nil {
+		e.pre(id, verb)
+	}
 	if err := e.n.w.fault(e.n.id, op); err != nil {
 		return err
 	}
@@ -740,6 +821,10 @@ type fakePG struct {
 	w    *world
 	id   string
 	addr string
+	// eng is the node's engine: as postgres.Manager, every call looks the
+	// container up through it first, so while the engine does not answer
+	// that lookup, Postgres does not answer either.
+	eng *recEngine
 
 	// Guarded by w.mu.
 	running   bool
@@ -759,14 +844,64 @@ type fakePG struct {
 	// probes counts one-shot probes; probeState, when set, is what they find.
 	probes     int
 	probeState postgres.Recovery
+	// ctxStrict: a session query on a done ctx fails, as a real one does.
+	ctxStrict bool
 	// held is the reason queries are held (auto mode's Hold), "" when not.
 	held  string
 	holds []string
+	// disk, when set, is what a look at the data volume finds (D37);
+	// otherwise a half-empty 100 GiB volume.
+	disk    *postgres.Disk
+	diskErr error
+	// wal, when set, answers WALPositions (D37); otherwise they cannot be
+	// read.
+	wal func() (postgres.WALPositions, error)
 }
 
 var _ Postgres = (*fakePG)(nil)
 
-func (p *fakePG) enter(op string) error {
+var _ DiskProber = (*fakePG)(nil)
+
+var _ WALPositioner = (*fakePG)(nil)
+
+// WALPositions answers from wal and records "pg.wal".
+func (p *fakePG) WALPositions(ctx context.Context) (postgres.WALPositions, error) {
+	if err := p.enter(ctx, "pg.wal"); err != nil {
+		return postgres.WALPositions{}, err
+	}
+	f, running := p.wal, p.running
+	p.w.recordLocked(p.id, "pg.wal")
+	p.leave()
+	switch {
+	case !running:
+		return postgres.WALPositions{}, postgres.ErrNotRunning
+	case f == nil:
+		return postgres.WALPositions{}, errors.New("fake: no WAL positions")
+	}
+	return f()
+}
+
+func (p *fakePG) Disk(ctx context.Context) (postgres.Disk, error) {
+	if err := p.located(ctx); err != nil {
+		return postgres.Disk{}, err
+	}
+	p.w.mu.Lock()
+	defer p.w.mu.Unlock()
+	if p.diskErr != nil {
+		return postgres.Disk{}, p.diskErr
+	}
+	if p.disk != nil {
+		return *p.disk, nil
+	}
+	return postgres.Disk{SizeBytes: 100 << 30, AvailBytes: 50 << 30, Probed: true}, nil
+}
+
+// enter looks the container up, then takes the world's lock; it fails
+// instead when a fault is injected for op.
+func (p *fakePG) enter(ctx context.Context, op string) error {
+	if err := p.located(ctx); err != nil {
+		return err
+	}
 	p.w.mu.Lock()
 	if err := p.w.faultLocked(p.id, op); err != nil {
 		p.w.mu.Unlock()
@@ -776,6 +911,16 @@ func (p *fakePG) enter(op string) error {
 }
 
 func (p *fakePG) leave() { p.w.mu.Unlock() }
+
+// located is postgres.Manager's lookup of its container (container ->
+// engine.Find): it blocks while the engine does not answer the lookup, until
+// ctx ends.
+func (p *fakePG) located(ctx context.Context) error {
+	if err := p.eng.hangs(ctx, "find"); err != nil {
+		return fmt.Errorf("locate Postgres container: %w", err)
+	}
+	return nil
+}
 
 func (p *fakePG) byAddr(addr string) *fakePG {
 	for _, n := range p.w.nodes {
@@ -818,16 +963,16 @@ func (p *fakePG) catchUp() {
 
 func lsnOf(w []int) postgres.LSN { return postgres.LSN(uint64(len(w)) * 0x100) }
 
-func (p *fakePG) Running(context.Context) (bool, error) {
-	if err := p.enter("pg.running"); err != nil {
+func (p *fakePG) Running(ctx context.Context) (bool, error) {
+	if err := p.enter(ctx, "pg.running"); err != nil {
 		return false, err
 	}
 	defer p.leave()
 	return p.running, nil
 }
 
-func (p *fakePG) Start(context.Context) error {
-	if err := p.enter("pg.start"); err != nil {
+func (p *fakePG) Start(ctx context.Context) error {
+	if err := p.enter(ctx, "pg.start"); err != nil {
 		return err
 	}
 	defer p.leave()
@@ -841,8 +986,8 @@ func (p *fakePG) Start(context.Context) error {
 	return nil
 }
 
-func (p *fakePG) Stop(context.Context) error {
-	if err := p.enter("pg.stop"); err != nil {
+func (p *fakePG) Stop(ctx context.Context) error {
+	if err := p.enter(ctx, "pg.stop"); err != nil {
 		return err
 	}
 	defer p.leave()
@@ -867,8 +1012,8 @@ func (p *fakePG) catchUpReplicas() {
 	}
 }
 
-func (p *fakePG) Status(context.Context) (postgres.Status, error) {
-	if err := p.enter("pg.status"); err != nil {
+func (p *fakePG) Status(ctx context.Context) (postgres.Status, error) {
+	if err := p.enter(ctx, "pg.status"); err != nil {
 		return postgres.Status{}, err
 	}
 	defer p.leave()
@@ -907,16 +1052,16 @@ func (p *fakePG) Status(context.Context) (postgres.Status, error) {
 	return st, nil
 }
 
-func (p *fakePG) Writable(context.Context) (bool, error) {
-	if err := p.enter("pg.writable"); err != nil {
+func (p *fakePG) Writable(ctx context.Context) (bool, error) {
+	if err := p.enter(ctx, "pg.writable"); err != nil {
 		return false, err
 	}
 	defer p.leave()
 	return p.running && p.primary, nil
 }
 
-func (p *fakePG) ProbeRecovery(context.Context) (postgres.Recovery, string, error) {
-	if err := p.enter("pg.probe"); err != nil {
+func (p *fakePG) ProbeRecovery(ctx context.Context) (postgres.Recovery, string, error) {
+	if err := p.enter(ctx, "pg.probe"); err != nil {
 		return postgres.RecoveryUnknown, "", err
 	}
 	defer p.leave()
@@ -932,19 +1077,22 @@ func (p *fakePG) ProbeRecovery(context.Context) (postgres.Recovery, string, erro
 	return postgres.RecoveryReplica, "pg_is_in_recovery() is true", nil
 }
 
-func (p *fakePG) InRecovery(context.Context) (bool, error) {
-	if err := p.enter("pg.inrecovery"); err != nil {
+func (p *fakePG) InRecovery(ctx context.Context) (bool, error) {
+	if err := p.enter(ctx, "pg.inrecovery"); err != nil {
 		return false, err
 	}
 	defer p.leave()
+	if p.ctxStrict && ctx.Err() != nil {
+		return false, fmt.Errorf("postgres: %w", ctx.Err())
+	}
 	if !p.running {
 		return false, postgres.ErrNotRunning
 	}
 	return !p.primary, nil
 }
 
-func (p *fakePG) Promote(context.Context) error {
-	if err := p.enter("pg.promote"); err != nil {
+func (p *fakePG) Promote(ctx context.Context) error {
+	if err := p.enter(ctx, "pg.promote"); err != nil {
 		return err
 	}
 	defer p.leave()
@@ -960,8 +1108,8 @@ func (p *fakePG) Promote(context.Context) error {
 	return nil
 }
 
-func (p *fakePG) WaitReplayed(_ context.Context, target postgres.LSN) error {
-	if err := p.enter("pg.waitreplayed"); err != nil {
+func (p *fakePG) WaitReplayed(ctx context.Context, target postgres.LSN) error {
+	if err := p.enter(ctx, "pg.waitreplayed"); err != nil {
 		return err
 	}
 	defer p.leave()
@@ -972,8 +1120,8 @@ func (p *fakePG) WaitReplayed(_ context.Context, target postgres.LSN) error {
 	return nil
 }
 
-func (p *fakePG) WaitStreaming(context.Context) error {
-	if err := p.enter("pg.waitstreaming"); err != nil {
+func (p *fakePG) WaitStreaming(ctx context.Context) error {
+	if err := p.enter(ctx, "pg.waitstreaming"); err != nil {
 		return err
 	}
 	defer p.leave()
@@ -984,8 +1132,8 @@ func (p *fakePG) WaitStreaming(context.Context) error {
 	return nil
 }
 
-func (p *fakePG) ControlData(context.Context) (postgres.ControlData, error) {
-	if err := p.enter("pg.control"); err != nil {
+func (p *fakePG) ControlData(ctx context.Context) (postgres.ControlData, error) {
+	if err := p.enter(ctx, "pg.control"); err != nil {
 		return postgres.ControlData{}, err
 	}
 	defer p.leave()
@@ -995,8 +1143,8 @@ func (p *fakePG) ControlData(context.Context) (postgres.ControlData, error) {
 	return postgres.ControlData{State: p.control, Checkpoint: lsnOf(p.writes), Timeline: p.timeline}, nil
 }
 
-func (p *fakePG) DataDirEmpty(context.Context) (bool, error) {
-	if err := p.enter("pg.datadirempty"); err != nil {
+func (p *fakePG) DataDirEmpty(ctx context.Context) (bool, error) {
+	if err := p.enter(ctx, "pg.datadirempty"); err != nil {
 		return false, err
 	}
 	defer p.leave()
@@ -1019,8 +1167,8 @@ func (p *fakePG) replicate(addr, slot string) error {
 	return nil
 }
 
-func (p *fakePG) BaseBackup(_ context.Context, primary postgres.Primary, slot string, overwrite bool) error {
-	if err := p.enter("pg.basebackup"); err != nil {
+func (p *fakePG) BaseBackup(ctx context.Context, primary postgres.Primary, slot string, overwrite bool) error {
+	if err := p.enter(ctx, "pg.basebackup"); err != nil {
 		return err
 	}
 	defer p.leave()
@@ -1038,8 +1186,8 @@ func (p *fakePG) BaseBackup(_ context.Context, primary postgres.Primary, slot st
 	return nil
 }
 
-func (p *fakePG) Follow(_ context.Context, primary postgres.Primary, _ string) error {
-	if err := p.enter("pg.follow"); err != nil {
+func (p *fakePG) Follow(ctx context.Context, primary postgres.Primary, _ string) error {
+	if err := p.enter(ctx, "pg.follow"); err != nil {
 		return err
 	}
 	defer p.leave()
@@ -1055,8 +1203,8 @@ func (p *fakePG) Follow(_ context.Context, primary postgres.Primary, _ string) e
 	return nil
 }
 
-func (p *fakePG) Rejoin(_ context.Context, primary postgres.Primary, slot string) (postgres.RejoinMethod, error) {
-	if err := p.enter("pg.rejoin"); err != nil {
+func (p *fakePG) Rejoin(ctx context.Context, primary postgres.Primary, slot string) (postgres.RejoinMethod, error) {
+	if err := p.enter(ctx, "pg.rejoin"); err != nil {
 		return "", err
 	}
 	defer p.leave()
@@ -1076,8 +1224,8 @@ func (p *fakePG) Rejoin(_ context.Context, primary postgres.Primary, slot string
 	return method, nil
 }
 
-func (p *fakePG) EnsureSlot(_ context.Context, slot string) error {
-	if err := p.enter("pg.slot"); err != nil {
+func (p *fakePG) EnsureSlot(ctx context.Context, slot string) error {
+	if err := p.enter(ctx, "pg.slot"); err != nil {
 		return err
 	}
 	defer p.leave()
@@ -1091,8 +1239,21 @@ func (p *fakePG) EnsureSlot(_ context.Context, slot string) error {
 	return nil
 }
 
-func (p *fakePG) SetSynchronous(_ context.Context, standby string) error {
-	if err := p.enter("pg.sync"); err != nil {
+// LogSequences records "pg.sequences" on a running primary (D38).
+func (p *fakePG) LogSequences(ctx context.Context) (int, int, error) {
+	if err := p.enter(ctx, "pg.sequences"); err != nil {
+		return 0, 0, err
+	}
+	defer p.leave()
+	if !p.running || !p.primary {
+		return 0, 0, errors.New("cannot execute setval() in a read-only transaction")
+	}
+	p.w.recordLocked(p.id, "pg.sequences")
+	return 22, 24, nil
+}
+
+func (p *fakePG) SetSynchronous(ctx context.Context, standby string) error {
+	if err := p.enter(ctx, "pg.sync"); err != nil {
 		return err
 	}
 	defer p.leave()
@@ -1110,16 +1271,16 @@ func (p *fakePG) SetSynchronous(_ context.Context, standby string) error {
 	return nil
 }
 
-func (p *fakePG) CheckPrereqs(context.Context, postgres.CheckOptions) (postgres.Prereqs, error) {
-	if err := p.enter("pg.checkprereqs"); err != nil {
+func (p *fakePG) CheckPrereqs(ctx context.Context, _ postgres.CheckOptions) (postgres.Prereqs, error) {
+	if err := p.enter(ctx, "pg.checkprereqs"); err != nil {
 		return postgres.Prereqs{}, err
 	}
 	defer p.leave()
 	return p.prereqs, nil
 }
 
-func (p *fakePG) ApplyPrereqs(_ context.Context, pre postgres.Prereqs) (bool, error) {
-	if err := p.enter("pg.applyprereqs"); err != nil {
+func (p *fakePG) ApplyPrereqs(ctx context.Context, pre postgres.Prereqs) (bool, error) {
+	if err := p.enter(ctx, "pg.applyprereqs"); err != nil {
 		return false, err
 	}
 	defer p.leave()
@@ -1133,8 +1294,8 @@ func (p *fakePG) ApplyPrereqs(_ context.Context, pre postgres.Prereqs) (bool, er
 	return restart, nil
 }
 
-func (p *fakePG) EnsureReplicationRole(context.Context) error {
-	if err := p.enter("pg.role"); err != nil {
+func (p *fakePG) EnsureReplicationRole(ctx context.Context) error {
+	if err := p.enter(ctx, "pg.role"); err != nil {
 		return err
 	}
 	defer p.leave()
@@ -1166,10 +1327,26 @@ type fakeSyncer struct {
 
 	// Guarded by w.mu.
 	status filesync.Status
+
+	// hold, when set, makes a cycle wait for it to close, or for its
+	// context, before it does anything; entered is told when it waits.
+	hold    atomic.Pointer[chan struct{}]
+	entered chan struct{}
 }
 
 func (s *fakeSyncer) Cycle(ctx context.Context) error {
 	w := s.n.w
+	if h := s.hold.Load(); h != nil {
+		if s.entered != nil {
+			s.entered <- struct{}{}
+		}
+		select {
+		case <-*h:
+		case <-ctx.Done():
+			w.record(s.n.id, "sync.cancelled")
+			return ctx.Err()
+		}
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.faultLocked(s.n.id, "sync"); err != nil {

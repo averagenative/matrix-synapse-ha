@@ -125,3 +125,65 @@ func TestAutoStatusRendersLeaseAndFencing(t *testing.T) {
 		t.Errorf("wait or release not shown:\n%s", out)
 	}
 }
+
+// A rejoin that has not completed: before Patroni accepts it, while it
+// copies, and stalled.
+func TestRejoinLine(t *testing.T) {
+	began, re := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC), time.Date(2026, 12, 20, 10, 0, 5, 0, time.UTC)
+	for _, c := range []struct {
+		rj   agent.RejoinStatus
+		want string
+	}{
+		{agent.RejoinStatus{Began: began}, "began 2026-12-20T10:00:00Z; Patroni has not accepted the reinitialization yet"},
+		{agent.RejoinStatus{Began: began, Reinitialized: re},
+			"began 2026-12-20T10:00:00Z; Patroni copies the leader's database since 2026-12-20T10:00:05Z"},
+		{agent.RejoinStatus{Began: began, Reinitialized: re, Stalled: true},
+			"began 2026-12-20T10:00:00Z; Patroni copies the leader's database since 2026-12-20T10:00:05Z: STALLED (see problems)"},
+	} {
+		if got := rejoinLine(&c.rj); got != c.want {
+			t.Errorf("got  %q\nwant %q", got, c.want)
+		}
+	}
+	r := autoReport(true)
+	r.Auto.Rejoin = &agent.RejoinStatus{Began: began}
+	var b strings.Builder
+	if err := renderStatus(&b, r); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), "Rejoin") {
+		t.Errorf("the rejoin is not rendered:\n%s", b.String())
+	}
+}
+
+// The agent's reads of the store in the last minute, against their budget.
+func TestStoreReadsLine(t *testing.T) {
+	got := storeReadsLine(&agent.StoreReadStatus{Budget: "3.5s", Last: "1.2s", Max: "2.1s", Reads: 40, Failed: 1, Slow: true,
+		LongestGap: "5.4s", StopAfter: "13s"})
+	want := "40 in the last minute, the longest 2.1s, the last 1.2s, 1 FAILED (a read may take 3.5s); " +
+		"the lease went up to 5.4s without a renewal (Synapse stops at 13s); SLOW (see warnings)"
+	if got != want {
+		t.Fatalf("got  %q\nwant %q", got, want)
+	}
+}
+
+func TestEtcdLeaderLine(t *testing.T) {
+	for _, c := range []struct {
+		l    agent.EtcdLeaderStatus
+		want string
+	}{
+		{agent.EtcdLeaderStatus{Member: "b", Term: 7, Choice: "standby", Placement: "placed", Why: "the standby's member (b) is healthy and caught up"},
+			"leadership: b's member (term 7); kept on the standby node's member; placed: the standby's member (b) is healthy and caught up"},
+		{agent.EtcdLeaderStatus{Member: "a", Term: 7, Choice: "serving", Placement: "waiting", Why: "the last move was 20s ago"},
+			"leadership: a's member (term 7); kept on the serving node's member; waiting: the last move was 20s ago"},
+		{agent.EtcdLeaderStatus{Member: "b", Term: 7, Placement: "not serving", Why: "this node does not serve"},
+			"leadership: b's member (term 7); placed by the serving node"},
+		{agent.EtcdLeaderStatus{Member: "a", Term: 3, Placement: "off", Why: "auto.etcd.place_leader is false"},
+			"leadership: a's member (term 3); placement off (auto.etcd.place_leader)"},
+		{agent.EtcdLeaderStatus{Term: 9}, "leadership: no member that answers leads (term 9)"},
+		{agent.EtcdLeaderStatus{Member: "w", Term: 4}, "leadership: w's member (term 4)"},
+	} {
+		if got := etcdLeaderLine(&c.l); got != c.want {
+			t.Errorf("got  %q\nwant %q", got, c.want)
+		}
+	}
+}

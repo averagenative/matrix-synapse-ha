@@ -13,8 +13,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -66,8 +69,8 @@ func (c *autoCluster) needPodman(scenario string) bool {
 // multiprocessing (by fork or by way of a fork server), and it detaches the
 // postmaster, which also ends up a child of PID 1. So every Python process
 // but PID 1 is signalled; when there is none, Patroni does not fork and PID 1
-// is.
-func (n *node) signalPatroni(sig string) {
+// is. It returns the host PIDs it signalled.
+func (n *node) signalPatroni(sig string) []string {
 	n.e.t.Helper()
 	ctx, cancel := ctxFor(30 * time.Second)
 	r, err := n.cli(ctx, "top", n.container(svcPostgres), "pid", "ppid", "hpid", "args")
@@ -101,6 +104,31 @@ func (n *node) signalPatroni(sig string) {
 	}
 	n.cliMust(context.Background(), append([]string{"unshare", "kill", "-" + sig}, targets...)...)
 	n.e.logf("%s: sent SIG%s to Patroni (host PIDs %s)", n, sig, strings.Join(targets, " "))
+	if sig == "STOP" {
+		// The freeze is in effect: every signalled process is stopped (state
+		// T in /proc/<pid>/stat, after the command name in parentheses).
+		for _, pid := range targets {
+			state := ""
+			for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+				b, err := os.ReadFile("/proc/" + pid + "/stat")
+				if err != nil {
+					state = err.Error()
+					break
+				}
+				s := string(b)
+				if i := strings.LastIndexByte(s, ')'); i >= 0 && i+2 < len(s) {
+					state = s[i+2 : i+3]
+				}
+				if state == "T" {
+					break
+				}
+			}
+			if state != "T" {
+				n.e.t.Fatalf("%s: Patroni process %s is not stopped after SIGSTOP (state %q)", n, pid, state)
+			}
+		}
+	}
+	return targets
 }
 
 // blockAgentToPatroni drops, in the agent container's network namespace, the
@@ -138,29 +166,168 @@ func (c *autoCluster) postgresKilledSince(n *node, t time.Time) []time.Time {
 	return c.e.mon.diesSince(n.container(svcPostgres), t)
 }
 
-// conmonGrowthLimit bounds how many more of Podman's conmon helper processes
-// may exist during a scenario than at its start. While Postgres is down
-// inside a running Patroni container, an agent whose psql session retried
-// every few seconds added two per attempt, each living five minutes; that is
-// how a runaway once exhausted the machine. The agent now holds its queries
-// while Patroni reports Postgres down and backs off to 30 s otherwise.
-const conmonGrowthLimit = 40
+// The conmon watch (watchConmon) guards against an exec loop: every exec
+// into a Postgres container leaves two of Podman's conmon helpers alive for
+// about five minutes after it ends, so an agent whose psql session retried
+// every few seconds while Postgres was down inside its running container
+// once exhausted the machine. The agent now holds its queries while Patroni
+// reports Postgres down and backs off to 30 s otherwise.
+//
+// The watch counts the exec helpers created during the scenario (by their
+// age) that are alive at once, not the growth of all conmon processes: the
+// growth also subtracts the helpers of earlier scenarios that expire, so the
+// same scenario measured +19 after a slow clone in BringUp and +58 after a
+// fast one (runs d43-deg4 and d43-deg6, peak 139 and 140).
+//
+// conmonLimits holds each scenario's bound. The figures are the most such
+// helpers alive at once in earlier runs, from the engine's exec events (two
+// helpers per exec into a Postgres container, which is how they grew where
+// nothing expired: EtcdMemberLosesData, 18 execs and +36 in four runs). Runs:
+// d43-deg, d43-deg2 to 6, d43-abc, d43-abc2, d43-b (degraded suite),
+// d43-auto, d43-auto3, d43-auto4 (automatic suite). Every bound still fails
+// a loop of one exec a second for a minute (120 helpers) on top of the least
+// the scenario measured (TestConmonWatchCatchesLoop). The old limits were on
+// the growth, which in effect allowed the new figure's excess over the
+// growth on top (up to the helpers of the previous scenarios still alive);
+// where a bound below is above the old number, its comment says why.
+var conmonLimits = map[string]int{
+	// 36 in all four runs: nine `synha auto check` calls, two execs each.
+	// Old: +40 on the growth, which was also 36; the room above 36 is
+	// for one or two more checks (four helpers each) if the repair takes
+	// longer.
+	"EtcdMemberLosesData": 50,
+	// 102 in three runs with the old slow clone for `synha rejoin` (41 s
+	// to streaming), 64 with the fast one (d43-deg6: the test's psql 15,
+	// the monitor's 10, the rest the power cut's restart and the CLI's
+	// checks). Old: +40 on the growth, which those runs passed only while
+	// BringUp's slow clone had left helpers to expire (in effect about
+	// 120 in d43-deg4); d43-deg6, after a fast BringUp, measured +58.
+	// The bound passes the slow clone too.
+	"ReplicaTooFarBehind": 110,
+	// 100 in d44-deg2 (bound then 110), nearly all from execs into the
+	// standby's Postgres while it was starting (2m18s): the monitor's 27
+	// and the agent's 18. The stuck time is fixed by the agent's bound of
+	// two minutes, so the figure should vary little; the room above it is
+	// for a slower rebuild.
+	"ReplicaStuckStarting": 120,
+	// 84 to 86 in three runs. Old: +90 on the growth (+0 to +68).
+	"WholeEtcdLost": 110,
+	// 130 to 152 in four runs with both clones slow (the first onto the
+	// tmpfs volume took 66 s to 73 s, nearly all the leader's spread
+	// checkpoint); clones are fast now. Old: +115 on the growth, which in
+	// d43-deg5 (142 created, +86) allowed about 170 in effect.
+	"LeaderDiskFullStaysUp": 160,
+	// 56 to 58 in three runs. Old: +115 on the growth.
+	"LeaderDiskFullCrashes": 80,
+	// 40 in all four runs (d43-deg3, d43-deg5, d43-abc, d43-b). Old: +40
+	// on the growth (+0 to +28), in effect 52 to 80.
+	"EngineStallWithPatroniFrozen": 55,
+	// 10, 38 and 60 in three runs (it runs longest at 272 s). Old: +40 on
+	// the growth (+0 to +28), in effect 70 to 100.
+	"SlowDiskOnLeader": 80,
+	// Not measured yet: as EngineStallWithPatroniFrozen, whose frozen
+	// Patroni it shares.
+	"AgentDiskStallWithPatroniFrozen": 55,
+	// 16 to 18 in three runs. Old: +40 on the growth.
+	"PatroniFrozen": 30,
+	// 25 by this watch in d43-auto5 (at +41 s of 43 s); the engine's
+	// events over the whole scenario show 14 and 15 execs into Postgres
+	// (28 and 30 helpers) in d43-auto5 and d43-auto4. The 18 to 20 the
+	// first bound (30) was set from counted only the first 36 s: the last
+	// scenario's window ended at the timeline's last line. Old: +40 on the
+	// growth (+25 in d43-auto4). The bound is above the old figure to
+	// leave room for a status wait that runs a few checks longer; a loop of
+	// one exec a second through the 43 s scenario adds 86 and still fails.
+	"NoQuorum": 45,
+}
 
-// watchConmon samples `pgrep -xc conmon` every two seconds until the returned
-// function is called, which reports the start, the peak and the end, and
-// fails the scenario when the peak exceeds the start by more than
-// conmonGrowthLimit. Only on Podman; elsewhere it does nothing.
+// conmonDefaultLimit is the bound of a scenario conmonLimits does not name.
+const conmonDefaultLimit = 40
+
+// watchConmon samples the conmon processes every two seconds until the
+// returned function is called, which reports the most exec helpers created
+// during the scenario that were alive at once, with the scenario's bound
+// (conmonLimits), and all conmon processes at the start, peak and end; it
+// fails the scenario above the bound. Only on Podman; elsewhere it does
+// nothing.
 func (c *autoCluster) watchConmon(scenario string) func() {
+	limit, ok := conmonLimits[scenario]
+	if !ok {
+		limit = conmonDefaultLimit
+	}
+	return c.watchConmonLimit(scenario, limit)
+}
+
+// conmonPS is one listing of every process, as countConmon and groupConmon
+// read it.
+func conmonPS() string {
+	out, _ := exec.Command("ps", "-e", "-o", "pid=,ppid=,etimes=,args=").Output()
+	return string(out)
+}
+
+// isConmonExec reports whether a conmon command line serves an exec
+// session rather than a container.
+func isConmonExec(args []string) bool {
+	return slices.Contains(args, "-e") || slices.Contains(args, "--exec")
+}
+
+// countConmon counts, in a `ps -e -o pid=,ppid=,etimes=,args=` listing, the
+// conmon helpers of exec sessions at most maxAge seconds old, and all conmon
+// processes.
+func countConmon(out string, maxAge int) (newExec, all int) {
+	for _, l := range strings.Split(out, "\n") {
+		f := strings.Fields(l)
+		if len(f) < 4 || filepath.Base(f[3]) != "conmon" {
+			continue
+		}
+		all++
+		if age, err := strconv.Atoi(f[2]); err == nil && age <= maxAge && isConmonExec(f[3:]) {
+			newExec++
+		}
+	}
+	return newExec, all
+}
+
+// conmonWatch is one scenario's watch, fed one listing per sample.
+type conmonWatch struct {
+	start                  time.Time
+	allStart, allPeak, all int
+	peak                   int // exec helpers created since start, alive at once
+	peakAt                 time.Time
+	samples                int
+}
+
+// sample takes one listing made at now and reports whether it set a new
+// peak. A helper counts as created during the scenario when its age in whole
+// seconds is at most the time since the start, rounded up.
+func (w *conmonWatch) sample(out string, now time.Time) bool {
+	elapsed := int((now.Sub(w.start) + time.Second - 1) / time.Second)
+	n, all := countConmon(out, elapsed)
+	if w.samples == 0 {
+		w.allStart, w.allPeak = all, all
+	}
+	w.samples++
+	w.all, w.allPeak = all, max(w.allPeak, all)
+	if n > w.peak {
+		w.peak, w.peakAt = n, now
+		return true
+	}
+	return false
+}
+
+// watchConmonLimit is watchConmon with the bound given.
+func (c *autoCluster) watchConmonLimit(scenario string, limit int) func() {
 	if c.e.a.h.cli != "podman" {
 		return func() {}
 	}
-	count := func() int {
-		out, _ := exec.Command("pgrep", "-xc", "conmon").Output()
-		n, _ := strconv.Atoi(strings.TrimSpace(string(out)))
-		return n
-	}
-	start := count()
-	peak := start
+	w := &conmonWatch{start: time.Now()}
+	w.sample(conmonPS(), w.start)
+	// The new helpers at the peak, by container and command: taken at a
+	// new peak, at most every 10 s unless the count grew by 10 since the
+	// last.
+	var atPeak []conmonGroup
+	var atPeakN int
+	var atPeakT time.Time
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -171,21 +338,127 @@ func (c *autoCluster) watchConmon(scenario string) func() {
 				return
 			case <-time.After(2 * time.Second):
 			}
-			if n := count(); n > peak {
-				peak = n
+			out, now := conmonPS(), time.Now()
+			if w.sample(out, now) && (now.Sub(atPeakT) >= 10*time.Second || w.peak-atPeakN >= 10) {
+				atPeakN, atPeak = groupConmon(out, os.ReadFile, int(now.Sub(w.start).Seconds())+1)
+				atPeakT = now
 			}
 		}
 	}()
 	return func() {
 		close(stop)
 		<-done
-		end := count()
-		c.reportf("%s: conmon helper processes: %d at the start, peak %d, %d at the end (limit +%d)", scenario, start, peak, end, conmonGrowthLimit)
-		if peak-start > conmonGrowthLimit {
-			c.t().Errorf("%s: %d more conmon helper processes than at the start (%d to %d); something execs into containers in a loop",
-				scenario, peak-start, start, peak)
+		out, now := conmonPS(), time.Now()
+		w.sample(out, now)
+		at := "-"
+		if !w.peakAt.IsZero() {
+			at = "+" + w.peakAt.Sub(w.start).Round(time.Second).String()
+		}
+		c.reportf("%s: conmon exec helpers created during the scenario: at most %d alive at once (%s; limit %d); all conmon processes: %d at the start, peak %d, %d at the end",
+			scenario, w.peak, at, limit, w.allStart, w.allPeak, w.all)
+		if atPeak != nil {
+			c.reportf("%s: those helpers near the peak (%d at %s): %s", scenario, atPeakN, atPeakT.Format("15:04:05"),
+				describeConmon(atPeak, 12))
+		}
+		if w.peak > limit {
+			n, groups := groupConmon(out, os.ReadFile, int(now.Sub(w.start).Seconds())+1)
+			c.reportf("%s: the scenario's exec helpers at the end (%d): %s", scenario, n, describeConmon(groups, 12))
+			c.t().Errorf("%s: %d conmon exec helpers created during the scenario were alive at once, more than %d; something execs into containers in a loop",
+				scenario, w.peak, limit)
 		}
 	}
+}
+
+// conmonGroup counts the conmon helpers of one container that run one
+// thing, and their ages.
+type conmonGroup struct {
+	container, what string
+	n               int
+	minAge, maxAge  int // seconds
+}
+
+// groupConmon groups the conmon processes of a listing of
+// `ps -e -o pid=,ppid=,etimes=,args=` by the container they serve (conmon's
+// -n) and what they run: "the container" for a container's own helper, else
+// the command of the exec session, from its process spec
+// (--exec-process-spec, read with read) or, once that file is gone, from the
+// helper's child; "exec, command gone" when neither is left. With maxAge 0 or
+// more it takes only the exec helpers at most that many seconds old. The
+// groups come largest first.
+func groupConmon(out string, read func(string) ([]byte, error), maxAge int) (int, []conmonGroup) {
+	type proc struct {
+		pid, age int
+		args     []string
+	}
+	var helpers []proc
+	child := map[int][]string{}
+	for _, l := range strings.Split(out, "\n") {
+		f := strings.Fields(l)
+		if len(f) < 4 {
+			continue
+		}
+		pid, _ := strconv.Atoi(f[0])
+		ppid, _ := strconv.Atoi(f[1])
+		age, _ := strconv.Atoi(f[2])
+		if filepath.Base(f[3]) == "conmon" {
+			if maxAge < 0 || (age <= maxAge && isConmonExec(f[3:])) {
+				helpers = append(helpers, proc{pid, age, f[3:]})
+			}
+		} else if _, seen := child[ppid]; !seen {
+			child[ppid] = f[3:]
+		}
+	}
+	argAfter := func(args []string, flag string) string {
+		if i := slices.Index(args, flag); i >= 0 && i+1 < len(args) {
+			return args[i+1]
+		}
+		return ""
+	}
+	at := map[[2]string]int{}
+	var groups []conmonGroup
+	for _, h := range helpers {
+		what := "the container"
+		if isConmonExec(h.args) {
+			what = "exec, command gone"
+			var spec struct {
+				Args []string `json:"args"`
+			}
+			if b, err := read(argAfter(h.args, "--exec-process-spec")); err == nil && json.Unmarshal(b, &spec) == nil && len(spec.Args) > 0 {
+				what = "exec: " + truncate(strings.Join(spec.Args, " "), 90)
+			} else if k, ok := child[h.pid]; ok {
+				what = "exec, running: " + truncate(strings.Join(k, " "), 90)
+			}
+		}
+		key := [2]string{argAfter(h.args, "-n"), what}
+		i, ok := at[key]
+		if !ok {
+			i = len(groups)
+			at[key] = i
+			groups = append(groups, conmonGroup{container: key[0], what: what, minAge: h.age, maxAge: h.age})
+		}
+		g := &groups[i]
+		g.n++
+		g.minAge, g.maxAge = min(g.minAge, h.age), max(g.maxAge, h.age)
+	}
+	slices.SortStableFunc(groups, func(a, b conmonGroup) int { return b.n - a.n })
+	return len(helpers), groups
+}
+
+// describeConmon is the first most groups in one line.
+func describeConmon(groups []conmonGroup, most int) string {
+	var parts []string
+	for i, g := range groups {
+		if i == most {
+			rest := 0
+			for _, r := range groups[i:] {
+				rest += r.n
+			}
+			parts = append(parts, fmt.Sprintf("and %d more in %d groups", rest, len(groups)-i))
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%d x %s %s (age %d-%ds)", g.n, orNone(g.container), g.what, g.minAge, g.maxAge))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // noQuorumWatched is noQuorum with the conmon count watched: the leader's
@@ -207,12 +480,13 @@ func (c *autoCluster) noKills(scenario string, t time.Time, nodes ...*node) {
 	}
 }
 
-// waitLockRenewedAfterMove moves etcd's leader to the witness and waits until
-// the node holding the lock has renewed it since, so that the lease's
+// waitLockRenewedAfterMove moves etcd's leader to the witness, with the
+// agents' placement (D43) held until the returned function runs, and waits
+// until the node holding the lock has renewed it since, so that the lease's
 // remaining time is what the next expiry will be (see leaderIsolated).
-func (c *autoCluster) waitLockRenewedAfterMove(holder *node) {
+func (c *autoCluster) waitLockRenewedAfterMove(holder *node) (release func()) {
 	cluster := holder.autoConfig().Auto.Cluster
-	c.e.moveEtcdLeader(c.w)
+	release = c.placeLeaderOn(c.w, "leadership on the witness")
 	moved := time.Now()
 	var prev time.Duration
 	renewed := false
@@ -227,42 +501,204 @@ func (c *autoCluster) waitLockRenewedAfterMove(holder *node) {
 		prev = ttl
 		return renewed && time.Since(moved) > 2*time.Second, fmt.Sprintf("remaining %v", ttl)
 	})
+	return release
 }
 
-// lockTTLNow reads the lock's remaining life, retrying a failed etcdctl run
-// (one can time out while etcd settles after a leader move). It returns the
-// time just before the time-to-live request, so that the returned time plus
-// the (rounded down) remaining life is no later than the lock's expiry.
-func (c *autoCluster) lockTTLNow(cluster string) (time.Time, time.Duration) {
-	var asked time.Time
-	var ttl time.Duration
-	c.e.waitFor(30*time.Second, "the leader lock's remaining time", func() (bool, string) {
-		out, err := c.e.etcdctl("get", "/service/"+cluster+"/leader", "-w", "json")
-		if err != nil {
-			return false, err.Error()
+// lockSample is one reading of the leader lock's lease. etcd answered at
+// some moment between asked and returned (a `podman exec` of etcdctl takes
+// from a few hundred milliseconds to seconds under load), with the remaining
+// life rounded down to whole seconds, so the lease expires in
+// [asked+remaining, returned+remaining+1s).
+type lockSample struct {
+	asked, returned    time.Time
+	lease              int64
+	granted, remaining time.Duration
+	gone               bool   // the lease had expired, or the leader key was no longer on it
+	failed             string // the reading failed: why
+}
+
+func (s lockSample) String(t0 time.Time) string {
+	exec := s.returned.Sub(s.asked).Round(time.Millisecond)
+	switch {
+	case s.failed != "":
+		return fmt.Sprintf("asked %s returned %s (exec %v): failed: %s", since(t0, s.asked), since(t0, s.returned), exec, s.failed)
+	case s.gone:
+		return fmt.Sprintf("asked %s returned %s (exec %v): lease %x gone", since(t0, s.asked), since(t0, s.returned), exec, s.lease)
+	}
+	return fmt.Sprintf("asked %s returned %s (exec %v): lease %x TTL %v remaining %v", since(t0, s.asked), since(t0, s.returned),
+		exec, s.lease, s.granted, s.remaining)
+}
+
+// lockWindow is what the readings say about the lock's expiry: no earlier
+// than lo, and before hi. Zero lo means no reading succeeded.
+type lockWindow struct {
+	lo, hi   time.Time
+	first    time.Duration // the remaining life in the first reading used
+	samples  []lockSample
+	restarts []string // readings that did not fit the window before them, and so restarted it
+}
+
+func (w lockWindow) width() time.Duration { return w.hi.Sub(w.lo) }
+
+// String describes the window relative to t0.
+func (w lockWindow) String(t0 time.Time) string {
+	if w.lo.IsZero() {
+		return fmt.Sprintf("unknown (%d readings, none usable)", len(w.samples))
+	}
+	var lo, hi time.Duration
+	for i, s := range w.samples {
+		d := s.returned.Sub(s.asked)
+		if i == 0 || d < lo {
+			lo = d
 		}
+		if d > hi {
+			hi = d
+		}
+	}
+	return fmt.Sprintf("between %s and %s (%d readings, etcdctl exec %v to %v)", since(t0, w.lo), since(t0, w.hi), len(w.samples),
+		lo.Round(time.Millisecond), hi.Round(time.Millisecond))
+}
+
+// startLockExpiry samples the leader lock's lease in the background, from
+// the witness's own etcd member, once a fault has stopped its renewals. It
+// keeps sampling until the window for the expiry is under a second wide, the
+// lease is gone, the window has passed, or limit is up; the returned
+// function waits for that and gives the window.
+//
+// Each reading bounds the expiry (see lockSample) and the window is the
+// intersection of the bounds. A reading that does not fit (the lease's
+// remaining life or granted TTL went up, another lease, a bound outside the
+// window) means something renewed or extended the lease after the fault:
+// the window starts again from that reading, and the restart is recorded.
+func (c *autoCluster) startLockExpiry(cluster string, limit time.Duration) func() lockWindow {
+	done := make(chan lockWindow, 1)
+	go func() { done <- c.sampleLockExpiry(cluster, limit) }()
+	return func() lockWindow { return <-done }
+}
+
+var lockTTLRE = regexp.MustCompile(`lease ([0-9a-f]+) granted with TTL\((\d+)s\), remaining\((-?\d+)s\)(?:, attached keys\(\[(.*)\]\))?`)
+
+func (c *autoCluster) sampleLockExpiry(cluster string, limit time.Duration) lockWindow {
+	key := "/service/" + cluster + "/leader"
+	end := time.Now().Add(limit)
+	etcdctl := func(args ...string) (string, error) {
+		// Only the witness's own member: an endpoint on the far side of a
+		// cut would cost a dial timeout inside the measured interval.
+		full := append([]string{"etcdctl", fmt.Sprintf("--endpoints=https://%s:%d", c.w.member, c.e.etcdClientPort),
+			"--cacert=/etc/synha-etcd/ca.crt", "--cert=/etc/synha-etcd/node.crt", "--key=/etc/synha-etcd/node.key",
+			"--command-timeout=3s", "--dial-timeout=2s"}, args...)
+		r, err := c.w.cliExec(10*time.Second, svcEtcd, full...)
+		if err == nil && r.code != 0 {
+			err = fmt.Errorf("exit %d: %s", r.code, strings.TrimSpace(r.output()))
+		}
+		return r.stdout, err
+	}
+	var w lockWindow
+	var lease int64
+	for lease == 0 && time.Now().Before(end) {
+		out, err := etcdctl("get", key, "-w", "json")
 		var g struct {
 			Kvs []struct {
 				Lease int64 `json:"lease"`
 			} `json:"kvs"`
 		}
-		if err := json.Unmarshal([]byte(out), &g); err != nil || len(g.Kvs) == 0 || g.Kvs[0].Lease == 0 {
-			return false, fmt.Sprintf("no leased leader key: %v %s", err, out)
+		if err == nil {
+			err = json.Unmarshal([]byte(out), &g)
 		}
-		asked = time.Now()
-		out, err = c.e.etcdctl("lease", "timetolive", strconv.FormatInt(g.Kvs[0].Lease, 16))
-		if err != nil {
-			return false, err.Error()
+		if err == nil && len(g.Kvs) > 0 {
+			lease = g.Kvs[0].Lease
 		}
-		m := regexp.MustCompile(`remaining\((-?\d+)s\)`).FindStringSubmatch(out)
-		if m == nil {
-			return false, "unexpected lease output: " + out
+		if lease == 0 {
+			w.samples = append(w.samples, lockSample{asked: time.Now(), returned: time.Now(),
+				failed: fmt.Sprintf("no leased leader key: %v %s", err, strings.TrimSpace(out))})
+			time.Sleep(300 * time.Millisecond)
 		}
-		secs, _ := strconv.Atoi(m[1])
-		ttl = time.Duration(secs) * time.Second
-		return true, ""
-	})
-	return asked, ttl
+	}
+	var prev lockSample
+	for lease != 0 && time.Now().Before(end) {
+		s := lockSample{lease: lease, asked: time.Now()}
+		out, err := etcdctl("lease", "timetolive", strconv.FormatInt(lease, 16), "--keys")
+		s.returned = time.Now()
+		m := lockTTLRE.FindStringSubmatch(out)
+		switch {
+		case err != nil:
+			s.failed = err.Error()
+		case strings.Contains(out, "already expired"):
+			s.gone = true
+		case m == nil:
+			s.failed = "unexpected output: " + strings.TrimSpace(out)
+		default:
+			g, _ := strconv.Atoi(m[2])
+			r, _ := strconv.Atoi(m[3])
+			s.granted, s.remaining = time.Duration(g)*time.Second, time.Duration(r)*time.Second
+			s.gone = r < 0 || !slices.Contains(strings.Fields(m[4]), key)
+		}
+		w.samples = append(w.samples, s)
+		if s.gone {
+			// The lock was over by the time etcd answered.
+			if w.hi.IsZero() || s.returned.Before(w.hi) {
+				w.hi = s.returned
+			}
+			break
+		}
+		if s.failed != "" {
+			time.Sleep(300 * time.Millisecond)
+			continue
+		}
+		lo, hi := s.asked.Add(s.remaining), s.returned.Add(s.remaining+time.Second)
+		switch {
+		case prev.returned.IsZero():
+			w.lo, w.hi, w.first = lo, hi, s.remaining
+		case s.remaining > prev.remaining || s.granted != prev.granted || lo.After(w.hi) || hi.Before(w.lo):
+			w.restarts = append(w.restarts, fmt.Sprintf("reading %d (remaining %v, TTL %v) does not fit the one before "+
+				"(remaining %v, TTL %v) or the window: the lease was renewed or extended after the fault",
+				len(w.samples), s.remaining, s.granted, prev.remaining, prev.granted))
+			w.lo, w.hi = lo, hi
+		default:
+			if lo.After(w.lo) {
+				w.lo = lo
+			}
+			if hi.Before(w.hi) {
+				w.hi = hi
+			}
+		}
+		prev = s
+		if w.width() < time.Second || time.Now().After(w.hi) {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	return w
+}
+
+// judgeFence fails the scenario unless the fence (what) came before the
+// earliest moment the lock could expire. A fence at or after the latest
+// moment is a safety failure. A fence inside the window is inconclusive and
+// fails the scenario too, so that an imprecise reading never passes
+// silently. Every reading is logged.
+func (c *autoCluster) judgeFence(scenario, what string, t0, fence time.Time, w lockWindow) {
+	t := c.t()
+	t.Helper()
+	var b strings.Builder
+	for i, s := range w.samples {
+		fmt.Fprintf(&b, "\n    reading %d: %s", i+1, s.String(t0))
+	}
+	for _, r := range w.restarts {
+		fmt.Fprintf(&b, "\n    restart: %s", r)
+	}
+	readings := b.String()
+	t.Logf("%s: the lock's expiry from t0 = the fault: %s%s", scenario, w.String(t0), readings)
+	switch {
+	case w.lo.IsZero():
+		t.Errorf("%s: inconclusive: no usable reading of the lock's lease after the fault; %s %s%s",
+			scenario, what, since(t0, fence), readings)
+	case !fence.Before(w.hi):
+		t.Errorf("%s: SAFETY: %s %s, after the lock had expired at the latest (%s)%s",
+			scenario, what, since(t0, fence), w.String(t0), readings)
+	case !fence.Before(w.lo):
+		t.Errorf("%s: inconclusive: expiry known only to within %v (%s); %s %s, inside that window%s",
+			scenario, w.width().Round(time.Millisecond), w.String(t0), what, since(t0, fence), readings)
+	}
 }
 
 // newLeaderTimes returns when the node's Postgres first became writable since
@@ -320,6 +756,16 @@ func (c *autoCluster) plannedSwitchover() {
 	if gap >= lease {
 		t.Errorf("%s waited %v after the old Synapse stopped: a planned switchover releases the record, so no lease wait is due", nw, gap)
 	}
+	// From the agent's log: the claim over the released record owes no wait.
+	if claims, epochs := nw.claimsSince(t0); len(claims) == 0 {
+		t.Errorf("no claim in %s's agent log since the switchover began", nw)
+	} else if after := start.Sub(claims[0]); after >= nw.fullWait()-500*time.Millisecond {
+		t.Errorf("%s started Synapse %v after its claim of epoch %d: the claim over a released record waited", nw,
+			after.Round(100*time.Millisecond), epochs[0])
+	} else {
+		c.reportf("PlannedSwitchover: %s claimed epoch %d %s and started Synapse %v later (no wait; a wait is %v)",
+			nw, epochs[0], since(t0, claims[0]), after.Round(100*time.Millisecond), nw.fullWait())
+	}
 	c.noKills("PlannedSwitchover", t0, old, nw)
 	if rec := c.w.mustStatus().Auto.LeaderRecord; rec == nil || rec.Node != nw.id || rec.Epoch != c.epoch || rec.Released {
 		t.Fatalf("the leader record is %+v, want %s at epoch %d, not released", rec, nw.id, c.epoch)
@@ -331,6 +777,37 @@ func (c *autoCluster) plannedSwitchover() {
 	_, failed := c.wl.window(t0, time.Now())
 	c.reportf("PlannedSwitchover: no acknowledged message lost; workload: %s", outage(failed))
 	old.waitAutoStandby(5*time.Minute, c.epoch)
+}
+
+// --- a switchover and back with a stream idle ---------------------------------------
+
+// streamPositionsAfterSwitchback switches over and back with the to-device
+// stream idle on the peer (sequences_e2e_test.go), while the workload runs.
+func (c *autoCluster) streamPositionsAfterSwitchback() {
+	t0 := time.Now()
+	switchbackCase{e: c.e, user: "e2e", password: c.password, switchover: c.quietSwitchover, reportf: c.reportf}.run(c.leader)
+	c.noKills("StreamPositionsAfterSwitchback", t0, c.leader, c.leader.peer)
+	c.verifyServes(c.leader, "StreamPositionsAfterSwitchback", nil)
+}
+
+// quietSwitchover runs `synha switchover` on from, which must lead, and
+// waits until its peer serves and from streams from it.
+func (c *autoCluster) quietSwitchover(from *node) {
+	t := c.t()
+	if c.leader != from {
+		t.Fatalf("switchover from %s, but %s leads", from, c.leader)
+	}
+	nw := from.peer
+	nw.waitAutoStandby(time.Minute, c.epoch)
+	c.e.mon.note("synha switchover on %s", from)
+	r := from.synhaOK("switchover")
+	if !strings.Contains(r.stdout, "Switched over: "+nw.id+" is leader") {
+		t.Fatalf("unexpected switchover output:\n%s", r)
+	}
+	c.epoch++
+	c.leader = nw
+	nw.waitAutoLeader(2*time.Minute, c.epoch)
+	from.waitAutoStandby(5*time.Minute, c.epoch)
 }
 
 // --- the agent cannot reach Patroni for a few seconds --------------------------------
@@ -449,16 +926,13 @@ func (c *autoCluster) patroniFrozen() {
 	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the freeze")
 	lastSeq, _ := c.lastReplicated(nw)
 	cluster := old.autoConfig().Auto.Cluster
-	c.waitLockRenewedAfterMove(old)
+	defer c.waitLockRenewedAfterMove(old)()
 	t0 := time.Now()
 	c.e.mon.note("SIGSTOP Patroni on %s", old)
 	old.signalPatroni("STOP")
 	// Read the lock's life after the freeze: a renewal just before it would
-	// make an earlier reading too short. Whole seconds, rounded down: the
-	// lock expires no earlier than this.
-	asked, ttl := c.lockTTLNow(cluster)
-	expiry := asked.Add(ttl)
-	c.e.mon.note("%s's lock lease has %v left", old, ttl)
+	// make an earlier reading too short.
+	lockExpiry := c.startLockExpiry(cluster, 45*time.Second)
 
 	var killed time.Time
 	c.e.waitFor(2*time.Minute, old.id+"'s Postgres container killed by its agent", func() (bool, string) {
@@ -466,11 +940,10 @@ func (c *autoCluster) patroniFrozen() {
 		killed = k
 		return ok, "not yet"
 	})
-	c.reportf("PatroniFrozen: %s's agent killed its Postgres %s after the freeze, %v before the lock could expire at %s",
-		old, since(t0, killed), expiry.Sub(killed).Round(time.Millisecond), since(t0, expiry))
-	if !killed.Before(expiry) {
-		t.Errorf("the frozen leader's Postgres was killed %s, after its lock could expire (%s)", since(t0, killed), since(t0, expiry))
-	}
+	w := lockExpiry()
+	c.reportf("PatroniFrozen: %s's agent killed its Postgres %s after the freeze, %v before the lock could expire, %s",
+		old, since(t0, killed), w.lo.Sub(killed).Round(time.Millisecond), w.String(t0))
+	c.judgeFence("PatroniFrozen", "the frozen leader's Postgres was killed", t0, killed, w)
 
 	// Usually the lock expires before the restarted Patroni is back, and the
 	// other node takes over; a fast restart may keep the lock here.
@@ -538,16 +1011,14 @@ func (c *autoCluster) leaderPaused() {
 	old.waitStatus(time.Minute, "Patroni paused", func(r agent.StatusReport) (bool, string) {
 		return r.Auto != nil && r.Auto.Patroni != nil && r.Auto.Patroni.Paused, "not yet"
 	})
-	c.waitLockRenewedAfterMove(old)
+	defer c.waitLockRenewedAfterMove(old)()
 	c.e.sealNetworks()
 	t0 := time.Now()
 	c.e.mon.note("cut paused %s off the link", old)
 	old.cutLink()
 	// Read the lock's life after the cut, from the side that keeps quorum: a
 	// renewal just before the cut would make an earlier reading too short.
-	asked, ttl := c.lockTTLNow(cluster)
-	expiry := asked.Add(ttl)
-	c.e.mon.note("%s's lock lease has %v left", old, ttl)
+	lockExpiry := c.startLockExpiry(cluster, 45*time.Second)
 	old.assertCutOff(nw, c.w)
 	// The operator resumes on the side that keeps quorum. Right after the
 	// cut that side's Patroni may still be talking to the cut-off etcd member
@@ -574,13 +1045,12 @@ func (c *autoCluster) leaderPaused() {
 		t.Fatalf("the monitor saw no stop of %s's Synapse", old)
 	}
 	wb, start := c.newLeaderTimes(nw, t0)
+	w := lockExpiry()
 	c.reportf("LeaderPaused: timeline from the cut (resumed on %s %s): %s's Synapse stopped %s, its Postgres killed %s "+
-		"(%v before the lock could expire at %s); %s writable %s (last seen not writable %s), its Synapse started %s (epoch %d)",
-		nw, since(t0, resumed), old, since(t0, synStop), since(t0, killed), expiry.Sub(killed).Round(time.Millisecond), since(t0, expiry),
+		"(%v before the lock could expire, %s); %s writable %s (last seen not writable %s), its Synapse started %s (epoch %d)",
+		nw, since(t0, resumed), old, since(t0, synStop), since(t0, killed), w.lo.Sub(killed).Round(time.Millisecond), w.String(t0),
 		nw, since(t0, wb.from), since(t0, wb.notBefore), since(t0, start), st.Node.Epoch)
-	if !killed.Before(expiry) {
-		t.Errorf("the paused leader's Postgres was killed %s, after its lock could expire (%s)", since(t0, killed), since(t0, expiry))
-	}
+	c.judgeFence("LeaderPaused", "the paused leader's Postgres was killed", t0, killed, w)
 	if wb.notBefore.IsZero() || !killed.Before(wb.notBefore) {
 		t.Errorf("ORDER BROKEN: %s's Postgres died %s, not before %s was last seen not writable (%s)",
 			old, since(t0, killed), nw, since(t0, wb.notBefore))
@@ -603,4 +1073,21 @@ func (c *autoCluster) leaderPaused() {
 	}
 	c.assertLeaderEndpoints()
 	c.reportf("LeaderPaused: after the heal %s is a streaming replica again in %v", old, time.Since(healed).Round(time.Second))
+
+	// The kill left the killed postmaster's Unix socket lock file in the
+	// container, which the next start keeps; the start guard removes it
+	// before Patroni starts (D25; auto7, where a new process had its PID).
+	guard := c.containerLogs(old, svcPostgres, killed)
+	var removed []string
+	for _, l := range strings.Split(guard, "\n") {
+		if strings.Contains(l, "synha-guard: removed a stale socket lock file") {
+			removed = append(removed, strings.TrimSpace(l))
+		}
+	}
+	if len(removed) == 0 {
+		t.Errorf("%s's start guard logged no removal of the killed postmaster's socket lock file; its postgres log since the kill ends:\n%s",
+			old, lastLines(guard, 40))
+	} else {
+		c.reportf("LeaderPaused: %s's start guard after the kill: %s", old, strings.Join(removed, " | "))
+	}
 }

@@ -12,12 +12,24 @@ services:
     image: docker.io/matrixdotorg/synapse:v1.130.0
     container_name: ${CONTAINER_PREFIX:-}synapse
     restart: "no"
+    # synha's start gate (design D33): Synapse starts only while the agent's
+    # start token in the synapse-start volume is valid. Any other start (a
+    # bare `compose up`, an engine carrying out a failed start late) exits
+    # with status 77 before Synapse runs. `compose run --rm synapse generate`
+    # and `migrate_config` work without a token; see synapse-start.sh.
+    # Manual mode has no serving lease, so SYNHA_SERVE_LEASE is not set here
+    # and the gate hands the container over to Synapse once it has started
+    # it; automatic mode's file adds the lease watcher (D39).
+    entrypoint: ["/bin/sh", "/synha/synapse-start.sh"]
     environment:
       # Used only by the README's one-shot config steps; Synapse ignores them.
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
     volumes:
       # Shared with the agent (reads, syncs) and the sidecar (receives): :z.
       - synapse-data:/data:z
+      # The start token, written by the agent; read-only here.
+      - synapse-start:/synha-start:ro,z
+      - ./synapse-start.sh:/synha/synapse-start.sh:ro,z
     ports:
       - "${SYNAPSE_PORT:-8008}:8008"
 
@@ -58,6 +70,8 @@ services:
     volumes:
       - ${ENGINE_SOCKET:?set ENGINE_SOCKET in .env}:/run/engine.sock
       - synapse-data:/data:z
+      # Synapse's start token (synapse.start_token_dir), which only the agent writes.
+      - synapse-start:/synha-start:z
       - ${SYNHA_CONFIG_DIR:-./config}:/etc/synha:Z
       - synha-state:/var/lib/synha:Z
       # Shared with the sidecar: the agent writes authorized_keys and reads
@@ -102,6 +116,7 @@ services:
 
 volumes:
   synapse-data:
+  synapse-start:
   postgres-data:
   synha-state:
   sshd-keys:

@@ -141,3 +141,39 @@ func TestManagerHold(t *testing.T) {
 		t.Fatalf("after Resume: %v %v, %d execs", in, err, execs)
 	}
 }
+
+// The sessions of one Manager (one per database) share the backoff: while one
+// cannot connect, the other does not try either, so a Postgres that is down
+// costs one exec per backoff step, not one per session.
+func TestSharedBackoff(t *testing.T) {
+	st := &deadStreamer{}
+	shared := &sharedBackoff{}
+	now := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
+	a, b := NewSession(st, "synapse", "postgres"), NewSession(st, "synapse", "synapse")
+	for _, s := range []*Session{a, b} {
+		s.shared, s.now = shared, func() time.Time { return now }
+	}
+	q := func(s *Session, id string) {
+		qctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if _, err := s.Query(qctx, id, "SELECT 1"); err == nil {
+			t.Fatal("a query on a dead server succeeded")
+		}
+	}
+	for i := 0; i < 60; i++ { // 30 s
+		q(a, "ct")
+		q(b, "ct")
+		now = now.Add(500 * time.Millisecond)
+	}
+	// One session alone: 1, 2, 4, 8, 16 s: about 6 attempts in 30 s; two
+	// that share the backoff, about the same, not twice.
+	if n := st.count(); n > 8 {
+		t.Fatalf("%d attempts in 30 s by two sessions to one dead server", n)
+	}
+	// Another container (recreated) is tried at once.
+	before := st.count()
+	q(b, "ct2")
+	if st.count() != before+1 {
+		t.Fatal("the backoff of one container held a query to another")
+	}
+}

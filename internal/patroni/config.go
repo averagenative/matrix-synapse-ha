@@ -264,7 +264,11 @@ func (c Config) HBALines() []string {
 // defaults when the dynamic configuration has none: max_connections 100,
 // max_worker_processes 8, max_locks_per_transaction 64, max_prepared_transactions 0,
 // wal_keep_size 128MB, track_commit_timestamp off. listen_addresses, port, cluster_name and
-// hot_standby come from Patroni itself.
+// hot_standby come from Patroni itself. wal_keep_size and wal_keep_segments are the exception
+// to the command line (Postgresql.start leaves them out): Patroni writes them into
+// postgresql.conf, so a change in the dynamic configuration applies on reload, and a value set
+// with ALTER SYSTEM wins over them. Automatic mode renders wal_keep_size 1GB unless configured
+// (auto.DefaultWALKeepSize).
 var CommandLineOptions = []string{
 	"listen_addresses", "port", "cluster_name", "wal_level", "hot_standby", "max_connections",
 	"max_wal_senders", "wal_keep_segments", "wal_keep_size", "max_prepared_transactions",
@@ -461,6 +465,13 @@ func Render(c Config) ([]byte, error) {
 			"pgpass", str("/tmp/pgpass"),
 			"use_pg_rewind", boolean(true),
 			"use_slots", boolean(true),
+			// A clone (a replica with an empty data directory, `synha
+			// rejoin`) asks the leader for an immediate checkpoint, as
+			// manual mode's pg_basebackup does; with pg_basebackup's
+			// default it waits for the leader's spread checkpoint, which
+			// takes up to checkpoint_timeout times
+			// checkpoint_completion_target (minutes) before any data moves.
+			"basebackup", mapNode("checkpoint", str("fast")),
 			"authentication", mapNode(
 				"superuser", mapNode("username", str(c.Superuser)),
 				"replication", mapNode("username", str(c.ReplicationUser), "password", str(c.ReplicationPassword)),

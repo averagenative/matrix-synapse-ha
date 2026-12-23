@@ -549,8 +549,16 @@ func TestComposeFilesMatchLayout(t *testing.T) {
 		if !strings.Contains(c, "etcd-data:"+EtcdDataDir) {
 			t.Errorf("%s does not mount the etcd data volume at %s", p, EtcdDataDir)
 		}
-		if !strings.Contains(c, "quay.io/coreos/etcd:v3.5") {
-			t.Errorf("%s: etcd image is not v3.5", p)
+		// D44: v3.5.37 applies the read and write deadlines of the peer
+		// streams, so a member cut off by a silent link hears its leader soon
+		// after the link is back, on every engine; earlier 3.5 releases do not.
+		if want := "image: ${SYNHA_ETCD_IMAGE:-quay.io/coreos/etcd:v3.5.37}\n"; !strings.Contains(c, want) {
+			t.Errorf("%s: the etcd image default is not %q (D44)", p, strings.TrimSpace(want))
+		}
+		// D44 considered net.ipv4.tcp_retries2 and chose the release: one
+		// mechanism, and none that can keep etcd from starting.
+		if strings.Contains(c, "sysctls") {
+			t.Errorf("%s sets sysctls (D44 uses the etcd release instead)", p)
 		}
 	}
 	data := read("../../deploy/compose/auto/compose.yaml")
@@ -566,6 +574,13 @@ func TestComposeFilesMatchLayout(t *testing.T) {
 		"${ETCD_PEER_PORT:-" + strconv.Itoa(cfg.Auto.Etcd.PeerPort) + "}":            true,
 		"${PATRONI_REST_PORT:-" + strconv.Itoa(cfg.Auto.Patroni.RESTPort) + "}:8008": true,
 		":/etc/synha:z": true,
+		// Synapse's lease watcher (D39): the agent writes synapse.lease_dir,
+		// Synapse mounts it read-only and names the file, on a tmpfs.
+		"synha-lease:" + cfg.Synapse.LeaseDir + "\n":            true,
+		"synha-lease:" + cfg.Synapse.LeaseDir + ":ro,z":         true,
+		"SYNHA_SERVE_LEASE: " + cfg.Synapse.LeaseDir + "/lease": true,
+		"init: false": true,
+		"synha-lease:\n    driver_opts:\n      type: tmpfs\n      device: tmpfs": true,
 	} {
 		if ok && !strings.Contains(data, want) {
 			t.Errorf("the data node compose file lacks %s", want)

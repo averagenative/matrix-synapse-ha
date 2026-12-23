@@ -87,6 +87,8 @@ apply.
 | `synapse.health_interval` | `10s` | The time between health checks. |
 | `synapse.health_failures` | `3` | The number of failed checks in a row after which the agent restarts Synapse in place. Must be at least 1. |
 | `synapse.startup_grace` | `2m` | How long Synapse can take to become healthy after a start before failed checks count. |
+| `synapse.start_token_dir` | `/synha-start` | Where the agent writes Synapse's start token, as the agent sees it. The Synapse container mounts the same directory read-only at the same path, and its entrypoint (`deploy/compose/synapse-start.sh`) starts Synapse only with a valid token (design D33). |
+| `synapse.lease_dir` | `/synha-lease` | Automatic mode: where the agent writes Synapse's serving lease, as the agent sees it, on a tmpfs volume. The Synapse container mounts the same directory read-only at the same path and names the file in `SYNHA_SERVE_LEASE`; its entrypoint stays the main process and stops Synapse when the lease ends, without the container engine (design D39). Must be an absolute path. Manual mode does not use it. |
 
 ## `postgres`
 
@@ -124,7 +126,10 @@ File replication from the leader to the standby.
 | `sync.root` | `/data` | The sync root. Every synced path must be inside it. The standby's sidecar mounts the same volume at the same path. Must be absolute. |
 | `sync.config_paths` | none | Files and directories that sync first in each cycle: `homeserver.yaml`, the signing key, the log config, and appservice registration files. Paths are literal, with no wildcards, and must be inside `sync.root`. Required for file sync. |
 | `sync.media_path` | none | The media store directory. Required for file sync. |
-| `sync.max_delete` | `1000` | A cycle that would delete more files than this stops before it deletes any. Must not be negative. |
+| `sync.max_delete` | `1000` | A cycle that would delete more files than this stops before it deletes any. Must not be negative. The leader logs the files that each push deletes. |
+| `sync.rescue_window` | `24h` | For this long after a node that served starts taking pushes again, it keeps what a push deletes or replaces on it, in `.synha-rescue` under `sync.root`, instead of removing it. This keeps the media that only the old leader had after an unplanned failover. It also keeps the new leader's own deletions. See [Deletions on the new leader stay on the old leader for a while](failure-modes.md#deletions-on-the-new-leader-stay-on-the-old-leader-for-a-while). `0s` turns it off. Must not be negative. |
+| `sync.rescue_keep` | `336h` (14 days) | The agent removes the files that a push kept this long after the push. Must be positive while `sync.rescue_window` is set. |
+| `sync.rescue_max` | `2GiB` | When the rescue directory holds this much, the window ends early, and later pushes delete without keeping. Kept files stay until `sync.rescue_keep`. A whole number of bytes, or a whole number followed by `KiB`, `MiB`, `GiB` or `TiB`. Must be positive while `sync.rescue_window` is set. |
 | `sync.warn_after` | `10m` | `status` warns when no cycle has succeeded for this long. |
 | `sync.target` | empty | The peer's sync endpoint as `host:port`. Empty means use the value learned at `join`. Set it only to override. |
 | `sync.advertise_address` | empty | The `host:port` where the peer reaches this node's sync sidecar. Empty means `private_address` with port `2222`, or, without it, the host of this node's API address with port `2222`. It must name a specific host. |
@@ -154,6 +159,85 @@ Traffic switching.
 | --- | --- | --- |
 | `traffic.backend` | `proxy` | The traffic backend. `proxy` is the only supported value. |
 | `traffic.proxy.listen` | `:7481` | The `host:port` of the unauthenticated `GET /leader` endpoint that a reverse proxy checks. It answers `200` on the leader and `503` elsewhere. In a container, use `0.0.0.0:7481`, and publish the port on the private address only. |
+
+## `auto.etcd`
+
+The etcd members of automatic mode. For the other `auto` keys, see the
+comments in
+[`auto/config.example.yaml`](../deploy/compose/auto/config.example.yaml).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `auto.etcd.client_port` | `2379` | The port on which every member's etcd takes client connections, on its address in `auto.members`. |
+| `auto.etcd.peer_port` | `2380` | The port on which every member's etcd talks to the other members. |
+| `auto.etcd.place_leader` | `standby` | Where the serving node's agent keeps etcd's raft leadership: `standby` keeps it on the standby's etcd member, `serving` on the serving node's own member, and `off` leaves it where etcd's elections put it. With `standby` or `serving`, the agent uses the other data node's member when the chosen one is not healthy or not caught up, and never the witness's member while a data node's member can lead. It never gives leadership to a member whose certificate expires within 30 days, and moves it off such a member at once; when that member's certificate has expired and no data node's member can take over, the witness's member takes it. It moves leadership at most once a minute otherwise, and never during a switchover or a takeover wait. `status` shows where leadership is and why, and warns when the agent cannot place it for 3 minutes. An agent from before this key refuses a configuration that names it. See [Choose where etcd's leadership stays](#choose-where-etcds-leadership-stays). |
+
+### Choose where etcd's leadership stays
+
+When the etcd member that leads dies, etcd needs up to about 10 seconds to
+elect a new leader. While it has none, the serving node's Patroni may fail to
+renew its lock and demote Postgres: Synapse then stops and starts again on
+the same node at the next epoch. A model of Patroni's renewal puts this at
+about 1 such loss in 10. Measured once, it cost 36 failed requests over about
+7 seconds. An election also lengthens a failover, because it renews Patroni's
+lock for a full `ttl`. `auto.etcd.place_leader` chooses which data node's loss
+costs that election:
+
+| Choice | The serving node dies | The standby dies | The witness dies |
+| --- | --- | --- | --- |
+| `standby` | No election: the standby is writable after 29 to 33 seconds and healthy after 58 to 63 seconds (measured). | An election: about 1 time in 10, Synapse restarts on the serving node. | No election. |
+| `serving` | An election: the standby is writable after 48 to 53 seconds and healthy after 74 to 80 seconds (measured). | No election. | No election. |
+
+With `standby`, the serving node also sends every etcd read and Patroni's lock
+renewals to the standby's member, one more round trip between the data nodes
+each. With `serving`, they stay on its own member.
+
+Use `standby` when both data nodes are about equally reliable: it gives every
+unplanned failover the shorter path. Use `serving` when the standby is the
+less reliable node, for example a home server on a residential connection
+with a VPS serving. With `standby`, each outage of that home server's power or
+connection is an etcd election, with its chance of a Synapse restart on the
+VPS, and every etcd request from the VPS crosses the home connection.
+`serving` removes both, at the price of the longer failover when the serving
+node dies. Leadership follows the serving node, so with `serving` a home
+server that serves keeps leadership on its own member, and the loss of it
+takes the longer path.
+
+Whatever the choice, the agent keeps leadership off a member whose
+certificate expires within 30 days, the point where `synha auto check` fails
+and asks for a renewal, because no member can connect to a leader whose
+certificate has expired. Until you renew that certificate, the cluster runs
+with the other placement. See
+[Renew certificates](auto-runbooks.md#renew-certificates).
+
+## `auto.patroni.parameters`
+
+Postgres parameters for the whole cluster in automatic mode, as strings in
+Postgres syntax. The comments in
+[`auto/config.example.yaml`](../deploy/compose/auto/config.example.yaml)
+describe how they reach Patroni. One of them has a default of synha's own:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `auto.patroni.parameters.wal_keep_size` | `1GB` | The WAL that each data node keeps in `pg_wal`, whatever its replication slots hold. After a failover, Patroni rewinds the old leader with `pg_rewind`, and the rewound node starts by replaying the WAL from the last checkpoint before the two nodes diverged. When neither node still has that WAL, the rewound node stays `starting` until you run `synha rejoin` on it (see [A replica cannot catch up](auto-runbooks.md#a-replica-cannot-catch-up)). Patroni's own default, `128MB`, is WAL that a busy leader writes within minutes. Patroni ignores a value below `16MB` and uses `128MB`. Manual mode does not set it. |
+
+The default costs disk space on both data nodes. Once a node has written 1 GB
+of WAL, its `pg_wal` holds at least the last 1 GB: up to about 900 MB more
+than with Patroni's default. Leave room for it on the Postgres data volume;
+`status` warns when less than 10% of that volume is free. A replication slot
+loses its WAL only when its standby falls further behind than the larger of
+`wal_keep_size` and `replication.max_slot_wal_keep_size`, so with the defaults
+the slot's `8GB` stays the limit.
+
+Patroni takes `wal_keep_size` only from the configuration that it stores in
+etcd, and it writes that configuration from `patroni.yml` when it creates the
+cluster. Set `wal_keep_size` on both data nodes, to the same value, before
+`synha auto bootstrap new` or `synha auto bootstrap adopt`. In a cluster that
+runs already, `synha auto render` does not change it. To change it there, see
+the `wal_keep_size` step in [Rolling
+upgrade](auto-runbooks.md#steps-the-synha-agent). `synha auto check` warns in
+its `wal_keep_size` row while the value in etcd differs from the one the node
+renders, and prints the command.
 
 ## Command-line flags
 

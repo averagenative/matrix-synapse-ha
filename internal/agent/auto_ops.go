@@ -449,7 +449,7 @@ func (a *Agent) tlRejoinStart(ctx context.Context, pc PatroniClient) error {
 		}
 		select {
 		case <-sctx.Done():
-			return fmt.Errorf("Patroni did not answer within %s after the Postgres container started", tlRejoinStartWait)
+			return fmt.Errorf("no answer from Patroni within %s after the Postgres container started", tlRejoinStartWait)
 		case <-time.After(5 * autoOpPoll):
 		}
 	}

@@ -200,7 +200,8 @@ func repetition(j sweepJob) (*quietResult, string) {
 		return nil, fmt.Sprintf("P1: the quiet period %d from unit %d does not fit before unit %d", q.P, q.N, w0.lo)
 	}
 	for _, w := range j.wins {
-		if w.base != 0 && !(w.hi < 0 && w.lo <= w0.lo-q.P || w.hi >= 0 && w.hi < w0.lo) {
+		// The sweep searched with this expression as written; it stays so (lint QF1001 only suggests a rewrite).
+		if w.base != 0 && !(w.hi < 0 && w.lo <= w0.lo-q.P || w.hi >= 0 && w.hi < w0.lo) { //nolint:staticcheck // QF1001: kept as the sweep ran it
 			return nil, fmt.Sprintf("the window %+v does not let a path move %d units earlier", w, q.P)
 		}
 	}

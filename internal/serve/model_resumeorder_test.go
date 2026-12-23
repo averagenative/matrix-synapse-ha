@@ -12,8 +12,10 @@ import (
 )
 
 var (
-	stateMineOff   = fieldOff(reflect.TypeOf(serve.State{}), "mine")
-	stateReadAtOff = fieldOff(reflect.TypeOf(serve.State{}), "read") + fieldOff(reflect.TypeOf(serve.Read{}), "At") +
+	stateMineOff = fieldOff(reflect.TypeOf(serve.State{}), "mine")
+	// No test reads stateReadAtOff; it stays so that the sweep's test binary keeps its init-time layout check
+	// (fieldOff panics when a field is gone).
+	stateReadAtOff = fieldOff(reflect.TypeOf(serve.State{}), "read") + fieldOff(reflect.TypeOf(serve.Read{}), "At") + //nolint:unused // see above
 		fieldOff(reflect.TypeOf(serve.Clock{}), "Mono")
 )
 

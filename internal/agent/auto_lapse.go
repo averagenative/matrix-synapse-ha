@@ -664,7 +664,7 @@ func lapseWaiting(self string, l lapseState, sv storeView, fw lapseFollow) lapse
 	case l.timeline > 0 && fw.timeline <= l.timeline:
 		return r(fmt.Sprintf("Patroni's cluster view shows this node on timeline %d, not above %d, the one it led on", fw.timeline,
 			l.timeline))
-	case l.timeline <= 0 && !(recOK && sv.rec.Node == h):
+	case l.timeline <= 0 && (!recOK || sv.rec.Node != h):
 		return r(fmt.Sprintf("the timeline this node led on is not known, and the leader record is not %s's", h), "record_node",
 			sv.rec.Node)
 	}

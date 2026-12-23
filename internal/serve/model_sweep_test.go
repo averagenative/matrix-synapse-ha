@@ -1351,6 +1351,9 @@ func TestSweepWorkers(t *testing.T) {
 // TestModelGrowthLog: a search given a growth file writes its header and a
 // last line whose states are the search's.
 func TestModelGrowthLog(t *testing.T) {
+	if testing.Short() {
+		t.Skip("model checker")
+	}
 	path := filepath.Join(t.TempDir(), "growth.tsv")
 	cfg := &config{name: "growth", b: scaled, faults: menu(fCrash, fCrash), F: 1, mk: newPlain, tableBits: 20,
 		workers: 2, timeout: 30 * time.Second, masks: masks(), growth: path}
@@ -1383,6 +1386,9 @@ func TestModelGrowthLog(t *testing.T) {
 // and is not recorded; the sweep starts no job while it exists; without it
 // the same sweep records its job (so "nothing recorded" is not vacuous).
 func TestModelSweepPause(t *testing.T) {
+	if testing.Short() {
+		t.Skip("model checker")
+	}
 	dir := t.TempDir()
 	pause := filepath.Join(dir, "PAUSE")
 	touch := func() {
@@ -1462,6 +1468,9 @@ func TestModelSweepPause(t *testing.T) {
 // one is ignored, with a note naming its owner and age, and the sweep
 // records its job as if the file were not there.
 func TestModelSweepPauseStale(t *testing.T) {
+	if testing.Short() {
+		t.Skip("model checker")
+	}
 	calls := 0
 	alive := func(v bool) func() bool { return func() bool { calls++; return v } }
 	for _, c := range []struct {

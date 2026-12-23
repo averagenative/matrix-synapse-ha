@@ -198,6 +198,9 @@ func TestSweepPresplitCoverage(t *testing.T) {
 // it searches no recorded job a second time and runs the SKIPPED jobs'
 // refinements.
 func TestModelSweepPresplit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("model checker")
+	}
 	dir := t.TempDir()
 	t.Setenv("SYNHA_MODEL_SWEEP", dir)
 	t.Setenv("SYNHA_MODEL_SWEEP_SET", "with:write-refused")

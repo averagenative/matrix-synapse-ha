@@ -67,7 +67,9 @@ func TestIntegrationBootstrapGuard(t *testing.T) {
 			}
 		}
 		for _, c := range containers {
-			_, _ = e.run(60*time.Second, "rm", "-f", "-t", "0", "-v", c)
+			// kill, then rm: docker rm has no -t, and podman rm -f would wait its stop timeout.
+			_, _ = e.run(30*time.Second, "kill", c)
+			_, _ = e.run(60*time.Second, "rm", "-f", "-v", c)
 		}
 		for _, v := range []string{volPrimary, volRepro, volGuard} {
 			_, _ = e.run(30*time.Second, "volume", "rm", "-f", v)
@@ -225,7 +227,9 @@ func TestIntegrationBootstrapGuard(t *testing.T) {
 		out, _ := e.run(30*time.Second, "logs", "--tail", "40", reproName)
 		t.Errorf("C1 NOT reproduced: the unguarded replica did not promote within 3 minutes (last: %s)\n%s", last, out)
 	}
-	e.must(2*time.Minute, "rm", "-f", "-t", "10", "-v", reproName)
+	// Stopped within 10 s, then removed: docker rm has no -t.
+	e.must(2*time.Minute, "stop", "-t", "10", reproName)
+	e.must(time.Minute, "rm", "-f", "-v", reproName)
 
 	// --- 2. with the guard, a replica waits ---------------------------------------------
 	_ = start(guardName, "c1-guard", "n2", volGuard, true)

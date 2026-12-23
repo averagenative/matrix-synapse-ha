@@ -24,8 +24,12 @@ BASE_IMAGE    ?= docker.io/library/postgres:17-alpine
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags '$(LDFLAGS)' -o $(BINARY) ./cmd/synha
 
+# -short skips the model checker's searches in internal/serve (the TestModel*
+# searches and the scenarios' explorations): under -race on a CI runner they
+# do not finish within go test's 10 minutes. Run them on purpose, under a
+# memory cap: go test ./internal/serve/ (without -short).
 test:
-	go test -race ./...
+	go test -race -short ./...
 
 # Runs against a real container engine. Set SYNHA_TEST_ENGINE=docker or podman.
 integration:

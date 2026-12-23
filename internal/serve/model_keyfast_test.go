@@ -18,6 +18,9 @@ import (
 // the search's own (warm) one, and key the smaller of their hashes; hash, with
 // the cache, must be encode's hash.
 func TestModelKeyIsTheEncoding(t *testing.T) {
+	if testing.Short() {
+		t.Skip("model checker")
+	}
 	jobs := []struct {
 		pair       string
 		moves, ops int

@@ -17,6 +17,9 @@ import (
 // sweep with the spoiled cache fails its test and writes no row (run in a
 // child process, as the sweep's own test).
 func TestModelKeySelfCheck(t *testing.T) {
+	if testing.Short() {
+		t.Skip("model checker")
+	}
 	poison := func(b []byte) {
 		if len(b) > 0 {
 			b[0] ^= 0x80

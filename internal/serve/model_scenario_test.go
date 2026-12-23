@@ -180,6 +180,9 @@ func (s *script) until(what string, units int, cond func(w *world) bool) {
 // commands, and fails on any violation.
 func (s *script) explore(faults uint32, extra, K, G int, timeout time.Duration) *report {
 	s.t.Helper()
+	if testing.Short() {
+		s.t.Skip("model checker: the search of the script's continuations (the script itself ran)")
+	}
 	cfg := &config{name: s.t.Name() + " (every continuation)", b: s.md.b, faults: faults, F: s.w.faults + extra,
 		K: s.w.moves + K, G: s.w.ops + G, mk: newPlain, liveness: true, tableBits: 24, timeout: timeout, masks: masks()}
 	root := s.w.clone()

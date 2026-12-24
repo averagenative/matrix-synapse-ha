@@ -317,6 +317,15 @@ func checkRows(out string) []string {
 	return rows
 }
 
+// etcdMemberDownReported is whether a node's `synha status` and `synha auto
+// check` show n's etcd member down and the quorum unable to lose another
+// (what etcdMemberLosesData asserts).
+func etcdMemberDownReported(status, check cmdResult, n *node) bool {
+	return status.code == 0 && strings.Contains(status.stdout, "tolerates no further failure") && strings.Contains(status.stdout, n.id) &&
+		check.code == 0 && regexp.MustCompile(`etcd `+regexp.QuoteMeta(n.member)+`:\d+\s+warn\s+not reachable`).MatchString(check.stdout) &&
+		regexp.MustCompile(`etcd quorum\s+warn\s+2 of 3 members; the cluster cannot lose another member`).MatchString(check.stdout)
+}
+
 // degradedReport runs `synha status` and `synha auto check` (with args) on n,
 // reports what they say, and returns both results and the status report.
 func (c *autoCluster) degradedReport(scenario string, n *node, args ...string) (status, check cmdResult, rep agent.StatusReport) {
@@ -529,6 +538,17 @@ func (c *autoCluster) wipeEtcdMember(scenario string, n *node, lead bool) {
 	})
 	for _, o := range append([]*node{ld}, n) {
 		status, check, rep := c.degradedReport(scenario, o)
+		// One sample can be a stall of the runner's name resolution, not what
+		// the product reports (run 51493801941: the witness's own `synha
+		// status` could not resolve site-b.e2e or reach site-a.e2e and said
+		// "0 of 3 members healthy", while node-a, 22 s earlier, said 2 of 3).
+		// A report that is wrong is looked at again up to three more times,
+		// 10 s apart; the last one is the one asserted.
+		for try := 0; try < 3 && !etcdMemberDownReported(status, check, n); try++ {
+			c.reportf("%s: the report on %s does not show %s's member down yet (try %d): status exit %d, check exit %d; looking again", scenario, o, n, try+1, status.code, check.code)
+			time.Sleep(10 * time.Second)
+			status, check, rep = c.degradedReport(scenario, o)
+		}
 		if status.code != 0 || !strings.Contains(status.stdout, "tolerates no further failure") || !strings.Contains(status.stdout, n.id) {
 			t.Errorf("%s: `synha status` on %s does not warn that %s's member is down and nothing more may fail:\n%s", scenario, o, n, status)
 		}
@@ -1237,7 +1257,7 @@ func (c *autoCluster) frozenWholeNode() {
 	time.Sleep(time.Until(until))
 	c.e.mon.note("FrozenWholeNode: unpause %s", old)
 	thaw := time.Now()
-	old.cliMust(context.Background(), append([]string{"unpause"}, names...)...)
+	old.unpauseAll(names)
 	thawed = true
 
 	var synStop time.Time
@@ -1399,7 +1419,7 @@ func (c *autoCluster) frozenStaleLock() {
 		t.Fatalf("FrozenStaleLock: put the leader key: %v", err)
 	}
 	thaw := time.Now()
-	old.cliMust(context.Background(), append([]string{"unpause"}, names...)...)
+	old.unpauseAll(names)
 	thawed = true
 	// While the lapse is not resolved, the old node's status exits 1 and
 	// names it (D36). Watched from the thaw on: the lapse may end within

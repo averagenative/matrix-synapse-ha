@@ -850,6 +850,11 @@ func (n *node) cliMust(ctx context.Context, args ...string) cmdResult {
 	r, err := n.cli(ctx, args...)
 	n.e.logf("%s: %s", n, r)
 	if err != nil || r.code != 0 {
+		if err == nil {
+			// The command ran and exited non-zero: say which code and what
+			// it printed ("failed: <nil>" told nothing).
+			err = fmt.Errorf("exit %d: %s", r.code, truncate(strings.TrimSpace(r.output()), 400))
+		}
 		n.e.t.Fatalf("%s: %s %s failed: %v", n, n.h.cli, strings.Join(args, " "), err)
 	}
 	return r

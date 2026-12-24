@@ -1162,3 +1162,37 @@ func (c *autoCluster) leaderPaused() {
 		c.reportf("LeaderPaused: %s's start guard after the kill: %s", old, strings.Join(removed, " | "))
 	}
 }
+
+// unpauseAll thaws the containers (podman unpause, which takes them in the
+// order given). The agent, thawed first, can act before the command reaches
+// the rest: in run 51493801941 (Postgres 17, FrozenStaleLock) the thawed
+// agent fenced the node's Postgres within the 0.4 s it took the command to
+// get there, and `podman unpause` then said the container "is not paused"
+// and exited 125. That is the product's fence working, and what the scenario
+// asserts afterwards; a container that is no longer paused is not an error.
+// One that is still paused after the command is: it is asked again, and the
+// test fails if it stays paused.
+func (n *node) unpauseAll(names []string) {
+	n.e.t.Helper()
+	ctx, cancel := ctxFor(2 * time.Minute)
+	r, err := n.cli(ctx, append([]string{"unpause"}, names...)...)
+	cancel()
+	n.e.logf("%s: %s", n, r)
+	if err == nil && r.code == 0 {
+		return
+	}
+	var still []string
+	for _, name := range names {
+		ictx, icancel := ctxFor(30 * time.Second)
+		pr, perr := n.cli(ictx, "inspect", "--format", "{{.State.Paused}}", name)
+		icancel()
+		if perr != nil || strings.TrimSpace(pr.stdout) != "false" {
+			still = append(still, name)
+		}
+	}
+	if len(still) == 0 {
+		n.e.logf("%s: unpause exited %d (%v), and no container is paused any more: the thawed containers acted before the command reached the rest", n, r.code, err)
+		return
+	}
+	n.cliMust(context.Background(), append([]string{"unpause"}, still...)...)
+}

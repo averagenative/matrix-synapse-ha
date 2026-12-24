@@ -163,7 +163,10 @@ jobs:
             sudo apt-get update -q
             sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
           fi
-          sudo modprobe -v sch_netem sch_prio cls_u32
+          # One module per call: with several names modprobe takes the
+          # later ones as parameters of the first (run 51493801941 loaded
+          # sch_netem with "sch_prio cls_u32" as its options).
+          for m in sch_netem sch_prio cls_u32; do sudo modprobe -v "$m"; done
           lsmod | grep -E 'sch_(netem|prio)|cls_u32'
 
       - name: Check the host features the scenarios need
@@ -196,13 +199,21 @@ jobs:
           # (podman unshare nsenter -t PID -n tc; a prio qdisc with netem on
           # its third band, and a u32 filter): SlowLink, TimelineCollision.
           # The output is kept: the first run only said that it failed.
+          # The first run said `Cannot find device "eth0"`: the probe's
+          # interface name was a guess. It is now the first interface of the
+          # container's namespace that is not lo, read the same way.
           pid=$($e inspect -f '{{.State.Pid}}' probe)
           tcp() { $e unshare nsenter -t "$pid" -n tc "$@"; }
+          nsip() { $e unshare nsenter -t "$pid" -n ip "$@"; }
+          dev=$(nsip -o link show 2>/dev/null | awk -F': ' '$2 != "lo" { sub(/@.*/, "", $2); print $2; exit }')
           if ! {
-            tcp qdisc add dev eth0 root handle 1: prio bands 3 priomap 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 &&
-            tcp qdisc add dev eth0 parent 1:3 handle 30: netem delay 1ms &&
-            tcp filter add dev eth0 parent 1:0 protocol ip prio 1 u32 match ip dst 192.0.2.1/32 flowid 1:3 &&
-            tcp qdisc del dev eth0 root
+            echo "interface: ${dev:-none}"
+            nsip -o link show
+            [ -n "$dev" ] &&
+            tcp qdisc add dev "$dev" root handle 1: prio bands 3 priomap 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 &&
+            tcp qdisc add dev "$dev" parent 1:3 handle 30: netem delay 1ms &&
+            tcp filter add dev "$dev" parent 1:0 protocol ip prio 1 u32 match ip dst 192.0.2.1/32 flowid 1:3 &&
+            tcp qdisc del dev "$dev" root
           } > netem-probe.log 2>&1; then
             echo "::group::why netem failed"
             cat netem-probe.log
@@ -215,6 +226,16 @@ jobs:
               excluded="$excluded SlowLink"
               note "SlowLink left out: netem cannot be set on a container's interface here"
             fi
+          fi
+          if [ -n "$fail" ] && [ "${{ matrix.suite }}" = collision ]; then
+            # The suite is only that scenario and the runner cannot run it:
+            # skipped by capability, which is not a pass. The later steps do
+            # not run; the job summary and a warning say so.
+            msg="SKIPPED BY CAPABILITY, NOT A PASS: collision (pg ${{ matrix.pg }}) did not run:$fail Run TimelineCollision on a workstation (make e2e-auto-degraded SYNHA_E2E_SCENARIOS=TimelineCollision)."
+            echo "::warning::$msg"
+            echo "### $msg" >> "$GITHUB_STEP_SUMMARY"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           if [ -n "$fail" ]; then
             echo "::error::this runner cannot run the suite:$fail"
@@ -229,9 +250,11 @@ jobs:
           echo "scenarios now: $list"
 
       - name: Build the agent, sidecar and Patroni images (Patroni on ${{ env.PG_IMAGE }})
+        if: steps.host.outputs.run != 'false'
         run: make image image-sshd image-patroni ENGINE=${{ matrix.engine }} BASE_IMAGE="$PG_IMAGE"
 
       - name: End-to-end test
+        if: steps.host.outputs.run != 'false'
         shell: bash
         run: |
           # pipefail is bash's here: the exit status is go test's, not tee's.
@@ -242,6 +265,7 @@ jobs:
             2>&1 | tee e2e.log
 
       - name: Fail when the engine tests were skipped
+        if: steps.host.outputs.run != 'false'
         # A skipped suite reports success (run 51475429730). The Go side fails
         # such a run; this keeps the job red if it regresses. On Podman a
         # scenario that the harness skipped by itself (it needs `podman

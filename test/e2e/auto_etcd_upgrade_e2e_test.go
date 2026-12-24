@@ -237,7 +237,17 @@ func (c *autoCluster) etcdUpgradePlacement(scenario string, t0 time.Time, sbStep
 
 	// The back-off: logged with the loss that started it, and explained in
 	// status until it ends.
-	if d := backoff.untilAt.Sub(backoff.at); d < placeBackoff-2*time.Second || d > placeBackoff+2*time.Second {
+	// The agent counts the back-off from the start of the round that found the
+	// loss (trackLocked gets the round's own `now`) and logs it when the round's
+	// answers are in, which can take placeStatusTimeout (5 s,
+	// internal/agent/etcd_placement.go) when etcd is slow to answer: the logged
+	// until then falls up to 5 s short of placeBackoff after the log line. CI run
+	// 51467346293 (podman) had a round of 3.9 s (until 00:28:03Z, logged
+	// 00:18:06.88Z, 9m56s) while the runner's DNS stalled after the recreates.
+	// The slack is one round's bound plus the 2 s of rounding (until is logged in
+	// whole seconds); the upper bound is unchanged.
+	const roundBound = 5 * time.Second
+	if d := backoff.untilAt.Sub(backoff.at); d < placeBackoff-roundBound-2*time.Second || d > placeBackoff+2*time.Second {
 		t.Errorf("%s: the agent backs off until %s, %v after it logged the back-off at %s; want about %v", scenario,
 			backoff.until, d.Round(time.Second), backoff.at.UTC().Format(time.RFC3339Nano), placeBackoff)
 	}

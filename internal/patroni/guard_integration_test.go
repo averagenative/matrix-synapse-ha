@@ -299,7 +299,13 @@ func TestIntegrationBootstrapGuard(t *testing.T) {
 	if !strings.Contains(logs, "starting Patroni: etcd holds cluster "+sysid) {
 		t.Errorf("the replica's guard did not log why it started:\n%s", logs)
 	}
-	if got := e.must(time.Minute, "exec", guardName, "psql", "-U", "postgres", "-Atc", "SELECT count(*) FROM before_migration"); got != "2" {
-		t.Errorf("rows on the replica = %s, want 2", got)
-	}
+	// Streaming is the primary's view of the walreceiver; the replica may not
+	// have replayed the row yet. CI run 51414724623 (podman) read the count while
+	// the replica was following the new timeline ("End of WAL reached on
+	// timeline 1 at 0/40000A0", "waiting for WAL to become available at
+	// 0/40000B8") and got 1. The row has to arrive, so wait for it.
+	waitFor(t, "the row written on the primary to reach the replica", 2*time.Minute, func() (bool, string) {
+		got, err := e.run(time.Minute, "exec", guardName, "psql", "-U", "postgres", "-Atc", "SELECT count(*) FROM before_migration")
+		return strings.TrimSpace(got) == "2", fmt.Sprintf("rows on the replica = %q (err %v)", strings.TrimSpace(got), err)
+	})
 }

@@ -187,3 +187,18 @@ func TestEtcdLeaderLine(t *testing.T) {
 		}
 	}
 }
+
+// D48: a Synapse that failed its last probe but is still routable says so,
+// rather than "healthy" or a bare "not healthy".
+func TestSynapseLineFailedProbeStillRoutable(t *testing.T) {
+	got := synapseLine(agent.SynapseStatus{Found: true, Running: true, Routable: true, FailedProbes: 1, FailureLimit: 3,
+		LastError: "health check: timeout"})
+	want := "running, last health probe failed (1 of 3 before a restart), still routable: health check: timeout"
+	if got != want {
+		t.Errorf("synapseLine = %q, want %q", got, want)
+	}
+	got = synapseLine(agent.SynapseStatus{Found: true, Running: true, FailedProbes: 3, FailureLimit: 3, ConsecutiveFailures: 3})
+	if !strings.HasPrefix(got, "running, not healthy") {
+		t.Errorf("synapseLine of a non-routable Synapse = %q", got)
+	}
+}

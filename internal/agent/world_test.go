@@ -432,10 +432,7 @@ func (n *node) startAgent() {
 		Now:            n.w.clock.now,
 	})
 	gate := n.gate
-	n.traffic = &recTraffic{Proxy: traffic.NewProxy(func() bool {
-		st := gate.Status()
-		return st.Running && st.Healthy
-	}), n: n}
+	n.traffic = &recTraffic{Proxy: traffic.NewProxy(routableFunc(gate)), n: n}
 	newPeer := n.newPeer
 	if newPeer == nil {
 		newPeer = func(address, token string) PeerClient {

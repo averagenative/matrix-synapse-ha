@@ -232,6 +232,11 @@ func (c *autoCluster) bringUp() {
 	}
 	a.composeMust("restart", svcAgent)
 	c.etcdUp(a)
+	// The next step calls this agent's peer API (a join, a witness init):
+	// `restart` returns before the new process listens (CI run 51472381421,
+	// podman: node-b's agent logged "agent starting" 4.8 s after its container
+	// started, and `witness init` was refused with "connection refused").
+	a.waitAgent()
 
 	// 2. The second data node.
 	b.prepareAuto()
@@ -264,6 +269,11 @@ func (c *autoCluster) bringUp() {
 	}
 	b.composeMust("restart", svcAgent)
 	c.etcdUp(b)
+	// The next step calls this agent's peer API (a join, a witness init):
+	// `restart` returns before the new process listens (CI run 51472381421,
+	// podman: node-b's agent logged "agent starting" 4.8 s after its container
+	// started, and `witness init` was refused with "connection refused").
+	b.waitAgent()
 
 	// 3. The witness.
 	w.prepareAuto()
@@ -275,6 +285,11 @@ func (c *autoCluster) bringUp() {
 	}
 	w.composeMust("restart", svcAgent)
 	c.etcdUp(w)
+	// The next step calls this agent's peer API (a join, a witness init):
+	// `restart` returns before the new process listens (CI run 51472381421,
+	// podman: node-b's agent logged "agent starting" 4.8 s after its container
+	// started, and `witness init` was refused with "connection refused").
+	w.waitAgent()
 	if r := w.cliExecMust(svcAgent, "sh", "-c", "ls /etc/synha/auto"); strings.Contains(r, "secrets.yaml") || strings.Contains(r, "patroni") {
 		t.Fatalf("the witness received data-node secrets: %s", r)
 	}

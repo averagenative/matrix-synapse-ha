@@ -333,10 +333,7 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 		Now:            aw.nowOf(n.id),
 	})
 	gate := n.gate
-	n.traffic = &recTraffic{Proxy: traffic.NewProxy(func() bool {
-		st := gate.Status()
-		return st.Running && st.Healthy
-	}), n: n}
+	n.traffic = &recTraffic{Proxy: traffic.NewProxy(routableFunc(gate)), n: n}
 	d := Deps{
 		Config:      n.cfg,
 		Logger:      log,

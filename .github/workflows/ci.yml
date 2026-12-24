@@ -33,7 +33,18 @@ jobs:
         with:
           go-version-file: go.mod
       - run: ${{ matrix.engine }} version
-      - run: make integration
+      - name: Integration test
+        shell: bash
+        run: make integration 2>&1 | tee integration.log
+      - name: Fail when the engine tests were skipped
+        # A skipped suite reports success (run 51475429730: the Podman API
+        # socket was slow and "e2e auto (podman, new)" went green in 1m20s).
+        # The Go side fails such a run; this keeps the job red if it regresses.
+        run: |
+          if grep -nE 'NO-ENGINE:|no container engine available|no podman API socket' integration.log; then
+            echo "::error::the engine tests were skipped because no container engine was usable"
+            exit 1
+          fi
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -74,7 +85,17 @@ jobs:
       - name: Build the agent and sidecar images
         run: make image image-sshd ENGINE=${{ matrix.engine }}
       - name: End-to-end test
-        run: make e2e ENGINE=${{ matrix.engine }}
+        shell: bash
+        run: make e2e ENGINE=${{ matrix.engine }} 2>&1 | tee e2e.log
+      - name: Fail when the engine tests were skipped
+        # A skipped suite reports success (run 51475429730: the Podman API
+        # socket was slow and "e2e auto (podman, new)" went green in 1m20s).
+        # The Go side fails such a run; this keeps the job red if it regresses.
+        run: |
+          if grep -nE 'NO-ENGINE:|no container engine available|no podman API socket' e2e.log; then
+            echo "::error::the engine tests were skipped because no container engine was usable"
+            exit 1
+          fi
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -116,7 +137,17 @@ jobs:
       - name: Build the agent, sidecar and Patroni images
         run: make image image-sshd image-patroni ENGINE=${{ matrix.engine }}
       - name: End-to-end test
-        run: make e2e-auto ENGINE=${{ matrix.engine }}
+        shell: bash
+        run: make e2e-auto ENGINE=${{ matrix.engine }} 2>&1 | tee e2e-auto.log
+      - name: Fail when the engine tests were skipped
+        # A skipped suite reports success (run 51475429730: the Podman API
+        # socket was slow and "e2e auto (podman, new)" went green in 1m20s).
+        # The Go side fails such a run; this keeps the job red if it regresses.
+        run: |
+          if grep -nE 'NO-ENGINE:|no container engine available|no podman API socket' e2e-auto.log; then
+            echo "::error::the engine tests were skipped because no container engine was usable"
+            exit 1
+          fi
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -155,9 +186,19 @@ jobs:
           make image image-sshd ENGINE=docker
           make image image-sshd ENGINE=podman
       - name: End-to-end test
+        shell: bash
         run: |
           export SYNHA_E2E_HOST_ADDR="$(hostname -I | awk '{print $1}')"
-          go test -tags e2e -count=1 -timeout 40m -v -run E2E ./test/e2e/
+          go test -tags e2e -count=1 -timeout 40m -v -run E2E ./test/e2e/ 2>&1 | tee e2e-mixed.log
+      - name: Fail when the engine tests were skipped
+        # A skipped suite reports success (run 51475429730: the Podman API
+        # socket was slow and "e2e auto (podman, new)" went green in 1m20s).
+        # The Go side fails such a run; this keeps the job red if it regresses.
+        run: |
+          if grep -nE 'NO-ENGINE:|no container engine available|no podman API socket' e2e-mixed.log; then
+            echo "::error::the engine tests were skipped because no container engine was usable"
+            exit 1
+          fi
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@v4

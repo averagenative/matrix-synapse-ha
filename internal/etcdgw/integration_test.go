@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/averagenative/matrix-synapse-ha/internal/testenv"
 	"io"
 	"net/http"
 	"os"
@@ -32,7 +33,7 @@ func TestIntegrationEtcdGateway(t *testing.T) {
 		engine = "docker"
 	}
 	if _, err := exec.LookPath(engine); err != nil {
-		t.Skipf("%s not found", engine)
+		testenv.SkipOrFail(t, engine, "%s not found", engine)
 	}
 
 	name := fmt.Sprintf("synha-etcdgw-test-%d", time.Now().UnixNano()%1e9)

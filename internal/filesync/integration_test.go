@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/averagenative/matrix-synapse-ha/internal/testenv"
 	"net"
 	"os"
 	"os/exec"
@@ -34,7 +35,7 @@ func engineCLI(t *testing.T) string {
 	if e := os.Getenv("SYNHA_TEST_ENGINE"); e != "" {
 		p, err := exec.LookPath(e)
 		if err != nil {
-			t.Skipf("SYNHA_TEST_ENGINE=%s not found", e)
+			testenv.SkipOrFail(t, "", "SYNHA_TEST_ENGINE=%s not found", e)
 		}
 		return p
 	}
@@ -43,7 +44,7 @@ func engineCLI(t *testing.T) string {
 			return p
 		}
 	}
-	t.Skip("neither podman nor docker is installed")
+	testenv.SkipOrFail(t, "", "neither podman nor docker is installed")
 	return ""
 }
 

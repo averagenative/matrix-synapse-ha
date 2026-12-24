@@ -33,7 +33,7 @@ test:
 
 # Runs against a real container engine. Set SYNHA_TEST_ENGINE=docker or podman.
 integration:
-	go test -tags integration -count=1 -run Integration ./...
+	go test -tags integration -count=1 -v -run Integration ./...
 
 # End to end: two complete nodes (Synapse, Postgres, agent, sidecar) from
 # deploy/compose on this host's engine; see test/e2e. Builds the images first.

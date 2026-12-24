@@ -3,10 +3,12 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -361,6 +363,12 @@ func TestDemotingStopsWritablePrimary(t *testing.T) {
 	}
 }
 
+// D48: the announcement follows Routable, not Healthy. One failed health
+// probe of a Synapse that answered since its start (the proxy and e2e saw a
+// 5 s probe time out while Synapse served 30 ms requests, and the leader was
+// withdrawn for 4 s) keeps the announcement and /leader at 200; the
+// HealthFailures-th failure (3) restarts Synapse in place, which ends it. A
+// failed probe never changes the role.
 func TestAnnounceFollowsHealth(t *testing.T) {
 	w := newWorld(t)
 	a := w.addNode("a", nodeOpts{pgPrimary: true, state: &leadership.State{Role: leadership.RoleLeader, Epoch: 1}})
@@ -373,7 +381,7 @@ func TestAnnounceFollowsHealth(t *testing.T) {
 	a.mustTick(t)
 	a.mustTick(t)
 	if a.traffic.isAnnounced() || leader() != http.StatusServiceUnavailable {
-		t.Fatal("announced an unhealthy Synapse")
+		t.Fatal("announced a Synapse that never passed a health check")
 	}
 	a.unhealthy.Store(false)
 	w.clock.advance(2 * time.Second)
@@ -382,15 +390,84 @@ func TestAnnounceFollowsHealth(t *testing.T) {
 		t.Fatal("healthy leader not announced")
 	}
 	a.unhealthy.Store(true)
+	for i := 1; i <= 2; i++ {
+		w.clock.advance(2 * time.Second)
+		mark := w.mark()
+		a.mustTick(t)
+		if !a.traffic.isAnnounced() || leader() != http.StatusOK || hasEvent(w.eventsSince(mark), "a:withdraw") {
+			t.Fatalf("withdrawn after %d failed probe(s) of %d", i, 3)
+		}
+		// status tells the truth: not healthy, and still announced.
+		r := a.agent().Status(context.Background())
+		want := fmt.Sprintf("Synapse failed its last health probe (%d of 3 before it is restarted); it is still announced to the traffic backend", i)
+		if !slices.Contains(r.Problems, want) || r.Healthy || !r.Node.Synapse.Routable || r.Node.Synapse.Healthy ||
+			r.Node.Synapse.FailedProbes != i || r.Node.Synapse.FailureLimit != 3 {
+			t.Fatalf("status after %d failed probe(s): healthy %v, problems %q, synapse %+v", i, r.Healthy, r.Problems, r.Node.Synapse)
+		}
+	}
 	w.clock.advance(2 * time.Second)
 	mark := w.mark()
 	a.mustTick(t)
 	if a.traffic.isAnnounced() || leader() != http.StatusServiceUnavailable {
-		t.Fatal("still announced after Synapse failed its health check")
+		t.Fatal("still announced after the third failed probe, when Synapse is restarted")
 	}
 	assertOrder(t, w.eventsSince(mark), "a:withdraw")
 	if st := a.state(); st.Role != leadership.RoleLeader {
 		t.Fatal("a health failure must not change the role")
+	}
+}
+
+// A pass between failures resets the count: two failures, a pass, two more
+// failures never reach the third.
+func TestAnnounceSurvivesFailuresSeparatedByAPass(t *testing.T) {
+	w := newWorld(t)
+	a := w.addNode("a", nodeOpts{pgPrimary: true, state: &leadership.State{Role: leadership.RoleLeader, Epoch: 1}})
+	a.mustTick(t)
+	w.clock.advance(2 * time.Second)
+	a.mustTick(t)
+	if !a.traffic.isAnnounced() {
+		t.Fatal("healthy leader not announced")
+	}
+	for range 3 {
+		a.unhealthy.Store(true)
+		for range 2 {
+			w.clock.advance(2 * time.Second)
+			a.mustTick(t)
+		}
+		a.unhealthy.Store(false)
+		w.clock.advance(2 * time.Second)
+		a.mustTick(t)
+		if !a.traffic.isAnnounced() {
+			t.Fatal("withdrawn although no three probes failed in a row")
+		}
+	}
+}
+
+// The tolerance is only for the probe: a container that is not running, or a
+// node that may not serve, is withdrawn at once, even when the last probe
+// passed.
+func TestAnnounceWithdrawsAtOnceWhenSynapseStopsOrLeadershipEnds(t *testing.T) {
+	w := newWorld(t)
+	a := w.addNode("a", nodeOpts{pgPrimary: true, state: &leadership.State{Role: leadership.RoleLeader, Epoch: 1}})
+	a.mustTick(t)
+	w.clock.advance(2 * time.Second)
+	a.mustTick(t)
+	if !a.traffic.isAnnounced() {
+		t.Fatal("healthy leader not announced")
+	}
+	// One failed probe first, so the tolerance is in play.
+	a.unhealthy.Store(true)
+	w.clock.advance(2 * time.Second)
+	a.mustTick(t)
+	if !a.traffic.isAnnounced() {
+		t.Fatal("withdrawn after one failed probe")
+	}
+	// Synapse stops under the agent: the next tick withdraws although only one probe failed.
+	_ = a.fake.Stop(context.Background(), "synapse", 0)
+	w.clock.advance(2 * time.Second)
+	a.mustTick(t)
+	if a.traffic.isAnnounced() {
+		t.Fatal("a stopped Synapse stays announced")
 	}
 }
 

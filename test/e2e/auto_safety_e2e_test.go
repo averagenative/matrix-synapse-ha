@@ -780,6 +780,7 @@ func (c *autoCluster) plannedSwitchover() {
 	t := c.t()
 	old, nw := c.leader, c.leader.peer
 	nw.waitAutoStandby(time.Minute, c.epoch)
+	nw.waitPatroniStreaming(time.Minute)
 	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the switchover")
 	item := c.uploadMedia()
 	lease := old.autoConfig().Auto.ServeLease
@@ -819,9 +820,9 @@ func (c *autoCluster) plannedSwitchover() {
 			nw, epochs[0], since(t0, claims[0]), after.Round(100*time.Millisecond), nw.fullWait())
 	}
 	c.noKills("PlannedSwitchover", t0, old, nw)
-	if rec := c.w.mustStatus().Auto.LeaderRecord; rec == nil || rec.Node != nw.id || rec.Epoch != c.epoch || rec.Released {
-		t.Fatalf("the leader record is %+v, want %s at epoch %d, not released", rec, nw.id, c.epoch)
-	}
+	c.waitLeaderRecord(time.Minute, fmt.Sprintf("%s at epoch %d, not released", nw.id, c.epoch), func(rec *agent.LeaderRecordStatus) bool {
+		return rec != nil && rec.Node == nw.id && rec.Epoch == c.epoch && !rec.Released
+	})
 	// The final sync carried the media uploaded just before.
 	c.waitMediaOn(nw, item)
 	c.assertLeaderEndpoints()
@@ -851,6 +852,7 @@ func (c *autoCluster) quietSwitchover(from *node) {
 	}
 	nw := from.peer
 	nw.waitAutoStandby(time.Minute, c.epoch)
+	nw.waitPatroniStreaming(time.Minute)
 	c.e.mon.note("synha switchover on %s", from)
 	r := from.synhaOK("switchover")
 	if !strings.Contains(r.stdout, "Switched over: "+nw.id+" is leader") {

@@ -597,6 +597,20 @@ The etcd service reads `etcd.env` as its `env_file`, and compose reads an `env_f
 
 **Existing nodes.** An auto.dir that an earlier version created has mode 0700. `synha auto init`, `auto join`, `witness init` and `auto render` change exactly 0700 to 0711 and print a line that says so; the README tells an operator on Docker to run `auto render`. Any other mode was set by the operator and stays, and the agent never changes a mode: a mode change is something the operator asks for by running a command.
 
+### D48. The announcement tolerates failed health probes
+
+**Problem.** The announcement followed `Healthy`, the result of the last health probe. A probe that times out (it has a 5 s client timeout) withdrew the leader at once, although Synapse was serving requests in 30 ms: in CI run 51405192023 the agent's by-name connections to Patroni and Synapse stalled for 5 to 11 s when the runner killed the standby's containers, the leader was withdrawn for 4.0 s, and 20 client sends failed with "no data node announces itself as leader". The etcd leadership had not moved (raft term 17 before and after) and Patroni had not demoted.
+
+**Decision.** The gate's status has `Routable`: Synapse is running and either healthy or it has passed a probe since its last start and fewer than `synapse.health_failures` probes have failed since that pass. The announcement (auto.go, reconcile.go) and the proxy backend's `GET /leader` (through `routableFunc`) follow `Routable`; everything else keeps `Healthy`: status problems, the peer API, restart counting, the handover after repeated restarts, the start gate, the takeover wait and the promote wait. Probe failures inside `synapse.startup_grace` are not counted for the restart, but they are counted for routability after a pass (`FailedSincePass`), so a Synapse that hangs shortly after its start is not announced for the whole grace. A Synapse that never passed a probe since its start is never routable, and a start or a restart resets what the earlier run passed. The announcement ends exactly when the restart begins, because the restart sets Running to false.
+
+**What does not change.** `internal/serve` knows nothing of health: the machine receives only whether Synapse runs. Whether the node may serve stays the machine's: the announcement is made only while it serves, `GET /leader` asks the lease at every request (D39) and answers 503 the moment it ends, and a container that is not running is withdrawn at the next tick. No other node's safety depends on the announcement (the proxy backend has no independent record, so fencing never reads it); it only steers a front-door proxy.
+
+**Cost.** A Synapse that hangs with its container running stays announced up to `health_failures` x `health_interval` + 5 s (35 s with the defaults, 11 s in the e2e's 2 s interval) instead of `health_interval` + 5 s (15 s, 7 s). The other node cannot serve meanwhile, so withdrawing sooner only turns timeouts into 503s. Raise the sensitivity with `synapse.health_failures: 1`, which withdraws at the first failed probe as before.
+
+**Status.** `synha status` reports a failed probe on a still-routable Synapse as "Synapse failed its last health probe (n of N before it is restarted); it is still announced to the traffic backend" (a problem, so the node is not "healthy" in status, and the line `running, last health probe failed (n of N before a restart), still routable`), never as healthy and never as withdrawn.
+
+**Slow ticks.** A tick that holds a 5 s probe (9.1 s in the CI run) does not endanger the lease or the fence: the lease watcher renews it on its own reads every 2 s (D35), the database watchdog's guard runs in its own goroutine (D21), and the gate call is bounded by `stop_timeout` + 20 s. A slow tick delays only the announce or withdraw and the tick's other steps.
+
 ## Risks / Trade-offs
 
 - **Witness shares a failure domain with a data node** → One outage removes quorum from the surviving node and service stops. Mitigation: placement rule in docs and in `witness init`, which warns when the witness and a data node have addresses in the same network.

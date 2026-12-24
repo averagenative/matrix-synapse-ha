@@ -54,12 +54,15 @@ func TestAutoStatusExitRules(t *testing.T) {
 				_ = autoTick(t, c.a)
 			},
 			healthy: [3]bool{false, true, true}, problem: "holds the leader lock but Synapse is not running"},
+		// D48: after one failed probe the leader is still announced, and
+		// status says both: the probe failed (1 of 3) and it stays announced.
 		{name: "leader's Synapse unhealthy",
 			change: func(t *testing.T, c world3) {
 				c.a.unhealthy.Store(true)
 				c.aw.ticks(t, c.a, 1, time.Second)
 			},
-			healthy: [3]bool{false, true, true}, problem: "holds the leader lock but Synapse is not healthy"},
+			healthy: [3]bool{false, true, true},
+			problem: "holds the leader lock; Synapse failed its last health probe (1 of 3 before it is restarted); it is still announced to the traffic backend"},
 		{name: "quorum lost",
 			change: func(t *testing.T, c world3) {
 				c.aw.etcd.setMemberDown("b", true)

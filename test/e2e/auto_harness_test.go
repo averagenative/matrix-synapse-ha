@@ -568,9 +568,22 @@ func (e *env) etcdLeader() (*node, map[*node]uint64, error) {
 	return nil, ids, fmt.Errorf("no member leads: %s", out)
 }
 
-// moveEtcdLeader makes to's etcd member the etcd leader.
+// moveEtcdLeader makes to's etcd member the etcd leader. It sends
+// `etcdctl move-leader` again only when the raft term has not risen since
+// before the previous send: a term that rose means that leadership moved,
+// whatever the command said (it waits for the transferee to stay leader and
+// ends with its 5 s command timeout when the serving node's placement agent
+// moved leadership away again meanwhile), and a second move then counts as a
+// second loss in a row for the placement, which backs off for 10 minutes
+// (CI run 51517809203, docker pg 15, EtcdLeaderPlacement: moves at
+// 05:33:44.5 and 05:33:50.1). After a send that raised the term it returns
+// once leadership was seen on `to`, or, when it was not seen there, after
+// the term rose and the command had ended: the move happened and who leads
+// now is the caller's to check. A term that cannot be read counts as not
+// risen.
 func (e *env) moveEtcdLeader(to *node) {
 	e.t.Helper()
+	var sentAt uint64 // the term before the last send, 0 when none was sent
 	e.waitFor(time.Minute, "etcd leadership on "+to.id, func() (bool, string) {
 		leader, ids, err := e.etcdLeader()
 		switch {
@@ -579,9 +592,31 @@ func (e *env) moveEtcdLeader(to *node) {
 		case leader == to:
 			return true, ""
 		}
+		term := e.etcdTerm()
+		if sentAt != 0 && term > sentAt {
+			e.logf("move-leader to %s: the raft term rose from %d to %d after it was sent; leadership is on %s now, not sent again", to, sentAt, term, leader)
+			return true, ""
+		}
+		sentAt = term
 		out, err := e.etcdctl("move-leader", strconv.FormatUint(ids[to], 16))
 		return false, fmt.Sprintf("leader %s; move-leader: %s %v", leader, strings.TrimSpace(out), err)
 	})
+}
+
+// etcdTerm is the highest raft term any member reports, 0 when none answers.
+func (e *env) etcdTerm() uint64 {
+	out, _ := e.etcdctl("endpoint", "status", "-w", "json")
+	var st []struct {
+		Status struct {
+			RaftTerm uint64 `json:"raftTerm"`
+		} `json:"Status"`
+	}
+	_ = json.Unmarshal([]byte(out), &st)
+	var term uint64
+	for _, s := range st {
+		term = max(term, s.Status.RaftTerm)
+	}
+	return term
 }
 
 // lockTTL returns the remaining time to live of the lease that holds

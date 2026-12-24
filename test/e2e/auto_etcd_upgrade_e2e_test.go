@@ -131,6 +131,7 @@ func (c *autoCluster) etcdRollingUpgrade() {
 	var sbSteps []time.Time
 	for _, phase := range []struct{ label, image string }{{"back to", from}, {"up to", to}} {
 		for i, n := range order {
+			c.waitEtcdLeaderStable(scenario)
 			if n == sb {
 				sbSteps = append(sbSteps, time.Now())
 			}
@@ -330,6 +331,52 @@ func (c *autoCluster) etcdUpgradePlacement(scenario string, t0 time.Time, sbStep
 	c.reportf("%s: placement afterwards: backing off until %s (logged at %s); losses since the passes began: %s; %s; "+
 		"status on %s: %q; auto check: %q", scenario, backoff.until, backoff.at.Local().Format("15:04:05.0"), losses, between, ld,
 		line, row)
+}
+
+// etcdElectionTimeout is ETCD_ELECTION_TIMEOUT as synha renders it
+// (etcdElectionMS in internal/auto/etcd.go); etcd randomises a member's own
+// timer between once and twice this.
+const etcdElectionTimeout = 5 * time.Second
+
+// etcdStableFor is how long the etcd leader and term must have been unchanged
+// before a step stops or recreates a member: the election timeout, 5 s of
+// margin for the harness's own reads, so that a leader that was elected
+// moments ago is not the member that goes away next. CI run 51517809203
+// (podman, pg 17): the witness was recreated at 05:58:05, node-b's member
+// became leader at 05:58:09.7, was stopped at about 05:58:16.5, handed
+// leadership to nobody (node-a's member began its election 9.3 s later) and
+// Patroni on node-a demoted after about 7 s without a store. Why the stop of
+// a leader of 7 s made no transfer is not in the logs (it may be that etcd
+// transfers only to a peer connected for a while: not checked); the
+// no-demotion assertion stays as it was.
+const etcdStableFor = etcdElectionTimeout + 5*time.Second
+
+// waitEtcdLeaderStable waits until one member has led at one raft term for
+// etcdStableFor, reading every second, for up to 2 minutes, and reports how
+// long it waited.
+func (c *autoCluster) waitEtcdLeaderStable(scenario string) {
+	t := c.t()
+	began := time.Now()
+	var since time.Time
+	var lastTerm uint64
+	var lastLeader *node
+	for time.Since(began) < 2*time.Minute {
+		leader, _, err := c.e.etcdLeader()
+		term := c.e.etcdTerm()
+		if err == nil && leader != nil && term != 0 && leader == lastLeader && term == lastTerm {
+			if time.Since(since) >= etcdStableFor {
+				if w := time.Since(began); w > etcdStableFor {
+					c.reportf("%s: waited %v for etcd's leader (%s, term %d) to be stable for %v before the next step", scenario,
+						w.Round(time.Second), leader, term, etcdStableFor)
+				}
+				return
+			}
+		} else {
+			lastLeader, lastTerm, since = leader, term, time.Now()
+		}
+		time.Sleep(time.Second)
+	}
+	t.Fatalf("%s: etcd's leader and term did not hold still for %v within 2m (last: %v at term %d)", scenario, etcdStableFor, lastLeader, lastTerm)
 }
 
 // etcdUpgradeStep moves n's etcd member to image by the runbook's three

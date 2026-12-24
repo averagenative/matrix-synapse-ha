@@ -2008,6 +2008,15 @@ func (c *autoCluster) slowLink() {
 
 	// The edge's report covers everything up to t1, when its shaping changes.
 	t1 := c.slowLinkEdge(ss)
+	// The 2 s phase starts from a healthy pair, as in the runs where the edge
+	// phase did not hand over: after a hand-over the old leader is not a
+	// streaming standby yet, and with the new leader alone on the link the 2 s
+	// phase failed over back to the un-rewound old leader (CI run
+	// 51517809203, pg 17: 84 acknowledged messages lost) or fenced the new
+	// leader while the old one was rewinding from it (pg 15: pg_rewind hung 13
+	// minutes). The link keeps the edge's shaping while the old leader catches
+	// up, as the 2 s phase's own start did before.
+	c.slowLinkRejoinIfStranded(t0, "before the 2 s phase")
 	ld, sb = c.leader, c.leader.peer
 
 	// 2 s of latency: recorded, not required to keep serving.
@@ -2054,7 +2063,7 @@ func (c *autoCluster) slowLink() {
 	c.reportf("SlowLink: after the link was restored %s leads at epoch %d (%v later); %d acknowledged messages lost",
 		leader, c.epoch, time.Since(healed).Round(time.Second), len(lost))
 	c.peerSummary("SlowLink", t0, healed)
-	c.slowLinkRejoinIfStranded(t0)
+	c.slowLinkRejoinIfStranded(t0, "after the restore")
 	c.assertFullHealth("SlowLink")
 }
 
@@ -2070,17 +2079,25 @@ func (c *autoCluster) slowLink() {
 // timelines 5 and 6, and "pg_rewind: error: could not find common ancestor of
 // the source and target cluster's timelines" at every retry. Any other reason
 // for not streaming still fails, in assertFullHealth.
-func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time) {
+func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time, when string) {
 	t := c.t()
 	ld, sb := c.leader, c.leader.peer
 	ld.waitAutoLeader(3*time.Minute, c.epoch)
 	cond := autoStandbyCond(c.epoch)
-	deadline := time.Now().Add(5 * time.Minute)
+	began := time.Now()
+	deadline := began.Add(5 * time.Minute)
+	why := "no status read"
 	for {
 		if rep, _, err := sb.status(); err == nil {
-			if ok, _ := cond(rep); ok {
+			ok, w := cond(rep)
+			if ok {
+				if when != "after the restore" {
+					c.reportf("SlowLink: %s, %s streams from %s again %v after the edge phase handed over (no rejoin needed)", when, sb, ld,
+						time.Since(began).Round(time.Second))
+				}
 				return
 			}
+			why = w
 		}
 		if time.Now().After(deadline) {
 			break
@@ -2096,7 +2113,12 @@ func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time) {
 	promotions := strings.Count(logsOf(ld), "promoted self to leader by acquiring session lock")
 	noAncestor := strings.Contains(logsOf(sb), "could not find common ancestor of the source and target cluster's timelines")
 	if promotions < 2 || !noAncestor {
-		// Not the documented strand: assertFullHealth fails with the reason.
+		// Not the documented strand: before the 2 s phase this fails here;
+		// after the restore assertFullHealth fails with the reason.
+		if when != "after the restore" {
+			t.Fatalf("SlowLink: %s, %s is not streaming from %s after 5m (%s) and the logs do not show the double-promotion "+
+				"strand (%s promoted %d time(s), \"could not find common ancestor\" on %s: %v)", when, sb, ld, why, ld, promotions, sb, noAncestor)
+		}
 		c.reportf("SlowLink: %s is not streaming 5m after the restore and the logs do not show the double-promotion strand "+
 			"(%s promoted %d time(s) since the scenario began, \"could not find common ancestor\" on %s: %v)", sb, ld, promotions, sb, noAncestor)
 		return
@@ -2108,9 +2130,10 @@ func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time) {
 		t.Fatalf("SlowLink: unexpected rejoin output after the double promotion:\n%s", r)
 	}
 	sb.waitAutoStandby(5*time.Minute, c.epoch)
-	c.reportf("SlowLink: rejoin was needed (double promotion): %s was not streaming 5m after the restore, %s had promoted %d times "+
-		"since the scenario began and pg_rewind on %s found no common ancestor; `synha rejoin --yes` made it a streaming standby %v later",
-		sb, ld, promotions, sb, time.Since(rj).Round(time.Second))
+	c.reportf("SlowLink: rejoin was needed (double promotion): %s was not streaming after 5m (%s), %s had promoted %d times "+
+		"since the scenario began and pg_rewind on %s found no common ancestor; `synha rejoin --yes` made it a streaming standby %v later "+
+		"(%v after the wait began)",
+		sb, when, ld, promotions, sb, time.Since(rj).Round(time.Second), time.Since(began).Round(time.Second))
 }
 
 // slowLinkLogs logs what ld's Postgres (Patroni) and agent said from 40 s

@@ -579,9 +579,29 @@ func (c *autoCluster) wipeEtcdMember(scenario string, n *node, lead bool) {
 	}
 
 	// The repair, as the runbook gives it.
-	r := ld.synhaOK("auto", "member", "replace", n.id)
-	if !containsAll(r.stdout, "Removed "+n.id, "Added "+n.id+" back") {
-		t.Fatalf("%s: unexpected member replace output:\n%s", scenario, r)
+	r := ld.synha("auto", "member", "replace", n.id)
+	if r.code != 0 && strings.Contains(r.output(), "unhealthy cluster") && strings.Contains(r.output(), "run this command again") &&
+		strings.Contains(r.stdout, "Removed "+n.id) {
+		// etcd's strict reconfiguration check refuses the add for a moment
+		// after the remove (HTTP 503 "etcdserver: unhealthy cluster"); the
+		// command says to run it again (CI run 51507807334, podman, pg 15:
+		// the same step passed on pg 17). The rerun lists the members first
+		// (internal/cli/auto_repair.go): when the add had not been applied the
+		// removed member is gone from the list and the rerun only adds it
+		// ("Added ... back"); when the add had been applied ("outcome
+		// unknown") the new, not yet started member matches by its peer URL
+		// and the rerun removes it and adds it again ("Removed", "Added").
+		// So the first run must have printed "Removed", and the rerun must
+		// exit 0 and print "Added"; the run is reported as needing the rerun.
+		first := r
+		time.Sleep(5 * time.Second)
+		r = ld.synhaOK("auto", "member", "replace", n.id)
+		c.reportf("%s: `member replace %s` needed a second run: the first removed the member and etcd refused the add (%s); "+
+			"the second printed: %s", scenario, n.id, truncate(strings.TrimSpace(first.stderr+first.stdout), 300), truncate(r.stdout, 300))
+		r.stdout = first.stdout + r.stdout
+	}
+	if r.code != 0 || !containsAll(r.stdout, "Removed "+n.id, "Added "+n.id+" back") {
+		t.Fatalf("%s: unexpected member replace output (exit %d):\n%s", scenario, r.code, r)
 	}
 	r = n.synhaOK("auto", "member", "rejoin", "--yes")
 	wantDir := fmt.Sprintf("%s/gen-%d", auto.EtcdDataDir, gen+1)
@@ -2034,7 +2054,63 @@ func (c *autoCluster) slowLink() {
 	c.reportf("SlowLink: after the link was restored %s leads at epoch %d (%v later); %d acknowledged messages lost",
 		leader, c.epoch, time.Since(healed).Round(time.Second), len(lost))
 	c.peerSummary("SlowLink", t0, healed)
+	c.slowLinkRejoinIfStranded(t0)
 	c.assertFullHealth("SlowLink")
+}
+
+// slowLinkRejoinIfStranded gives the old leader the 5 minutes assertFullHealth
+// gives a standby to stream again. When it does not, and only when the logs
+// show the documented double-promotion strand, it runs `synha rejoin` on it
+// (docs/auto-runbooks.md, "A replica cannot catch up") and requires that it
+// streams within the same 5 minutes afterwards. The strand: during the edge
+// phase the node that took over lost the store too, demoted itself and
+// promoted again, so the old leader's pg_rewind found no common ancestor with
+// the second timeline and its Postgres stays in recovery. CI run 51507807334
+// (podman, pg 17): node-a "starting" for 5 minutes after node-b promoted on
+// timelines 5 and 6, and "pg_rewind: error: could not find common ancestor of
+// the source and target cluster's timelines" at every retry. Any other reason
+// for not streaming still fails, in assertFullHealth.
+func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time) {
+	t := c.t()
+	ld, sb := c.leader, c.leader.peer
+	ld.waitAutoLeader(3*time.Minute, c.epoch)
+	cond := autoStandbyCond(c.epoch)
+	deadline := time.Now().Add(5 * time.Minute)
+	for {
+		if rep, _, err := sb.status(); err == nil {
+			if ok, _ := cond(rep); ok {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Second)
+	}
+	logsOf := func(n *node) string {
+		ctx, cancel := ctxFor(time.Minute)
+		defer cancel()
+		r, _ := n.cli(ctx, "logs", "--since", since.Format(time.RFC3339Nano), n.container(svcPostgres))
+		return r.output()
+	}
+	promotions := strings.Count(logsOf(ld), "promoted self to leader by acquiring session lock")
+	noAncestor := strings.Contains(logsOf(sb), "could not find common ancestor of the source and target cluster's timelines")
+	if promotions < 2 || !noAncestor {
+		// Not the documented strand: assertFullHealth fails with the reason.
+		c.reportf("SlowLink: %s is not streaming 5m after the restore and the logs do not show the double-promotion strand "+
+			"(%s promoted %d time(s) since the scenario began, \"could not find common ancestor\" on %s: %v)", sb, ld, promotions, sb, noAncestor)
+		return
+	}
+	c.e.mon.note("SlowLink: synha rejoin on %s (double promotion)", sb)
+	rj := time.Now()
+	r := sb.synhaOK("rejoin", "--yes")
+	if !strings.Contains(r.stdout, "Rejoined as a streaming standby of "+ld.id) {
+		t.Fatalf("SlowLink: unexpected rejoin output after the double promotion:\n%s", r)
+	}
+	sb.waitAutoStandby(5*time.Minute, c.epoch)
+	c.reportf("SlowLink: rejoin was needed (double promotion): %s was not streaming 5m after the restore, %s had promoted %d times "+
+		"since the scenario began and pg_rewind on %s found no common ancestor; `synha rejoin --yes` made it a streaming standby %v later",
+		sb, ld, promotions, sb, time.Since(rj).Round(time.Second))
 }
 
 // slowLinkLogs logs what ld's Postgres (Patroni) and agent said from 40 s

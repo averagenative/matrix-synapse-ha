@@ -1069,8 +1069,57 @@ func (n *node) attachLink(svcs ...string) {
 // detachLink cuts containers off the private link network.
 func (n *node) detachLink(svcs ...string) {
 	for _, s := range svcs {
-		n.cliMust(context.Background(), "network", "disconnect", linkName, n.container(s))
+		n.disconnectLink(s)
 	}
+}
+
+// rootlessReloadError is what rootless Podman prints when a network
+// disconnect took effect but its port forwarder could not be told: CI run
+// 51507807334 (podman, pg 15, LeaderIsolated) got exit 125 on the second of
+// four disconnects in a row, 120 ms after the first.
+const rootlessReloadError = "could not reload rootless port mappings"
+
+// disconnectLink takes the service's container off the link network. A
+// disconnect that fails with rootlessReloadError, and only that one, is tried
+// again up to 3 times in all; every attempt that ends in exit 0 or in that
+// error is followed by an inspect, and the call returns only when the
+// container is no longer on the network. Any other failure, or a container
+// still on the network after the third attempt, fails the test.
+func (n *node) disconnectLink(svc string) {
+	t := n.e.t
+	t.Helper()
+	ct := n.container(svc)
+	const attempts = 3
+	var last string
+	for i := 1; i <= attempts; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		r, err := n.cli(ctx, "network", "disconnect", linkName, ct)
+		cancel()
+		n.e.logf("%s: %s", n, r)
+		switch {
+		case err != nil:
+			t.Fatalf("%s: %s network disconnect %s %s failed: %v", n, n.h.cli, linkName, ct, err)
+		case r.code != 0 && !strings.Contains(r.output(), rootlessReloadError):
+			t.Fatalf("%s: %s network disconnect %s %s failed: exit %d: %s", n, n.h.cli, linkName, ct, r.code,
+				truncate(strings.TrimSpace(r.output()), 400))
+		}
+		ictx, icancel := context.WithTimeout(context.Background(), time.Minute)
+		ir, ierr := n.cli(ictx, "inspect", "--format", "{{json .NetworkSettings.Networks}}", ct)
+		icancel()
+		if ierr != nil || ir.code != 0 {
+			t.Fatalf("%s: inspect %s after the disconnect failed: %v %s", n, ct, ierr, ir)
+		}
+		if !strings.Contains(ir.stdout, `"`+linkName+`"`) {
+			if r.code != 0 {
+				n.e.logf("%s: the disconnect of %s from %s ended in %q but the container is off the network (attempt %d of %d)",
+					n, ct, linkName, rootlessReloadError, i, attempts)
+			}
+			return
+		}
+		last = strings.TrimSpace(r.output())
+		time.Sleep(time.Second)
+	}
+	t.Fatalf("%s: %s is still on %s after %d disconnects; the last said: %s", n, ct, linkName, attempts, truncate(last, 400))
 }
 
 func (n *node) waitPostgresReady() {

@@ -441,7 +441,7 @@ func (e *env) unsealNetworks() {
 // containers keep running and keep their address network.
 func (n *node) cutLink() {
 	for _, s := range n.linked() {
-		n.cliMust(context.Background(), "network", "disconnect", linkName, n.container(s))
+		n.disconnectLink(s)
 	}
 }
 
@@ -823,7 +823,12 @@ func (n *node) waitAutoLeader(timeout time.Duration, epoch uint64) agent.StatusR
 // run Synapse and knows the epoch, with nothing wrong in its status.
 func (n *node) waitAutoStandby(timeout time.Duration, epoch uint64) agent.StatusReport {
 	n.e.t.Helper()
-	return n.waitStatus(timeout, fmt.Sprintf("streaming standby at epoch %d", epoch), func(r agent.StatusReport) (bool, string) {
+	return n.waitStatus(timeout, fmt.Sprintf("streaming standby at epoch %d", epoch), autoStandbyCond(epoch))
+}
+
+// autoStandbyCond is waitAutoStandby's condition on a status report.
+func autoStandbyCond(epoch uint64) func(agent.StatusReport) (bool, string) {
+	return func(r agent.StatusReport) (bool, string) {
 		switch {
 		case r.Node.Role != "standby":
 			return false, "role " + r.Node.Role
@@ -837,7 +842,7 @@ func (n *node) waitAutoStandby(timeout time.Duration, epoch uint64) agent.Status
 			return false, "problems: " + strings.Join(r.Problems, "; ")
 		}
 		return true, ""
-	})
+	}
 }
 
 // waitPatroniStreaming waits until Patroni's cluster view, as this node's agent

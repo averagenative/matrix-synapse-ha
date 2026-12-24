@@ -154,7 +154,16 @@ const peerLostBound = 10 * time.Second
 // anywhere up to two minutes after the heal. With v3.5.37 the member's
 // stream readers dial again every 100 ms during the cut, and the first dial
 // after the heal brings the leader's next heartbeat (500 ms).
-const peerRejoinBound = 10 * time.Second
+//
+// 15 s, not 10 s: a stream that was still open when the link came back is
+// found dead only by its 5 s read deadline after the heal, and the reader
+// that dials after that can meet a second 5 s deadline on a half-open
+// connection. CI run 51507807334 (podman, pg 17): the stream to the leader
+// was lost 4.9 s after the heal, its reader was back 15 s after the heal, the
+// leader was heard after 10.5 s. Two stacked deadlines are 10 s plus the dial
+// and the heartbeat; 15 s still sits below the 19.5 s of etcd 3.5.21, the
+// best of the three measurements without the fix.
+const peerRejoinBound = 15 * time.Second
 
 // peerReturn measures the return of back's etcd member after its node was
 // away from cut to healed (a cut link, or a power cut and the boot), with

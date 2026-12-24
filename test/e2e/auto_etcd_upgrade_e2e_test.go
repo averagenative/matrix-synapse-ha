@@ -247,18 +247,42 @@ func (c *autoCluster) etcdUpgradePlacement(scenario string, t0 time.Time, sbStep
 	// The slack is one round's bound plus the 2 s of rounding (until is logged in
 	// whole seconds); the upper bound is unchanged.
 	const roundBound = 5 * time.Second
-	if d := backoff.untilAt.Sub(backoff.at); d < placeBackoff-roundBound-2*time.Second || d > placeBackoff+2*time.Second {
-		t.Errorf("%s: the agent backs off until %s, %v after it logged the back-off at %s; want about %v", scenario,
-			backoff.until, d.Round(time.Second), backoff.at.UTC().Format(time.RFC3339Nano), placeBackoff)
+	checked := map[time.Time]bool{}
+	verify := func(b *placeEvent) {
+		if checked[b.at] {
+			return
+		}
+		checked[b.at] = true
+		if d := b.untilAt.Sub(b.at); d < placeBackoff-roundBound-2*time.Second || d > placeBackoff+2*time.Second {
+			t.Errorf("%s: the agent backs off until %s, %v after it logged the back-off at %s; want about %v", scenario,
+				b.until, d.Round(time.Second), b.at.UTC().Format(time.RFC3339Nano), placeBackoff)
+		}
+		if l := lossBefore(evs, *b); l == nil || l.inARow != placeLossLimit {
+			t.Errorf("%s: the back-off logged at %s does not follow a loss logged with in_a_row=%d: %v", scenario,
+				b.at.UTC().Format(time.RFC3339Nano), placeLossLimit, l)
+		}
 	}
-	if l := lossBefore(evs, *backoff); l == nil || l.inARow != placeLossLimit {
-		t.Errorf("%s: the back-off logged at %s does not follow a loss logged with in_a_row=%d: %v", scenario,
-			backoff.at.UTC().Format(time.RFC3339Nano), placeLossLimit, l)
+	// Losses keep counting during a back-off, so a recreate of a member
+	// later in the passes can renew it with a new until (CI run 51507807334,
+	// docker: 04:34:46 until 04:44:46Z, renewed 04:35:17 until 04:45:16Z;
+	// internal/agent/etcd_placement.go counts the losses of a placement and
+	// re-arms at placeLossLimit). Status explains the latest back-off, so every
+	// read of status compares with the latest one logged before it, and each
+	// back-off logged is held to the bounds above once.
+	why := ""
+	refresh := func() {
+		evs = read()
+		if b := activeBackoff(evs, time.Now()); b != nil {
+			backoff = b
+		}
+		verify(backoff)
+		why = fmt.Sprintf("leadership left the member it was kept on %d times in a row; moving again after %s", placeLossLimit,
+			backoff.until)
 	}
-	why := fmt.Sprintf("leadership left the member it was kept on %d times in a row; moving again after %s", placeLossLimit,
-		backoff.until)
+	refresh()
 	var electedBack bool
 	ld.waitStatus(time.Minute, "status says that the placement backs off", func(r agent.StatusReport) (bool, string) {
+		refresh()
 		if r.Auto == nil || r.Auto.EtcdLeader == nil {
 			return false, "no etcd leader in status"
 		}
@@ -283,6 +307,7 @@ func (c *autoCluster) etcdUpgradePlacement(scenario string, t0 time.Time, sbStep
 	}
 	var line string
 	c.e.waitFor(time.Minute, ld.id+"'s `synha status` says that the placement backs off and which member leads", func() (bool, string) {
+		refresh()
 		leader, _, err := c.e.etcdLeader()
 		if err != nil {
 			return false, err.Error()
@@ -294,6 +319,7 @@ func (c *autoCluster) etcdUpgradePlacement(scenario string, t0 time.Time, sbStep
 	})
 	var row string
 	c.e.waitFor(time.Minute, ld.id+"'s `synha auto check --patroni` warns that the placement backs off", func() (bool, string) {
+		refresh()
 		r := ld.synhaLog(false, "auto", "check", "--patroni")
 		res, detail, ok := checkRowResult(r.stdout, "etcd leadership")
 		row = res + " " + detail

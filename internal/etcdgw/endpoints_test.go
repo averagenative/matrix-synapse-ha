@@ -307,18 +307,50 @@ func TestHedgedReads(t *testing.T) {
 // The SlowLink scenario's link at the gateway: every member answers in 1.2
 // to 1.8 s, and one request in five gets no answer at all. Every read with
 // the agent's budget succeeds.
+//
+// Which requests are dropped is decided by the read and the member, not by
+// the order in which the requests arrive. With a global counter ("every fifth
+// request") the same read could meet three drops in a row, one from each
+// member, depending on how the scheduler ordered 12 goroutines (under -race
+// it did, in about one run in 15: a read whose requests were #5, #15 and #25).
+// No client can answer a read that every member drops, so that was the
+// test's luck and not the client's rule. Here a read loses at most two of its
+// three members, the hardest case the rule can meet:
+//
+//	read r%5 == 0: the first and second members drop it (the third answers)
+//	read r%5 == 1: the third member drops it
+//
+// A read is asked at 0, at hedgeDelay (budget/4 = 0.9 s) and then at a
+// quarter of what is left (0.9 + 2.7/4 = 1.575 s); the third member answers
+// within 1.8 s, so the latest answer is at 1.575 + 1.8 = 3.375 s: 225 ms
+// inside the 3.6 s budget, which the -race detector's overhead on 12
+// goroutines does not come near.
 func TestReadsOverASlowLossyLink(t *testing.T) {
 	t.Parallel()
 	const budget = 3600 * time.Millisecond
+	const reads = 12
+	tags := make([]string, reads)
+	for r := range tags {
+		tags[r] = b64([]byte(fmt.Sprintf("k%d", r)))
+	}
 	var n atomic.Int64
-	member := func() string {
+	member := func(idx int) string {
 		hold := make(chan struct{})
 		// Registered after the server's Close, so it runs first: Close
 		// waits for the held requests.
 		defer t.Cleanup(func() { close(hold) })
-		return newFake(t, func(w http.ResponseWriter, _ string, _ []byte) {
+		return newFake(t, func(w http.ResponseWriter, _ string, body []byte) {
 			i := n.Add(1)
-			if i%5 == 0 {
+			read := -1
+			for r, tag := range tags {
+				if strings.Contains(string(body), tag) {
+					read = r
+				}
+			}
+			if read < 0 {
+				t.Errorf("a request of no read: %s", body)
+			}
+			if (read%5 == 0 && idx < 2) || (read%5 == 1 && idx == 2) {
 				// Dropped: no answer until the client gives up.
 				select {
 				case <-hold:
@@ -330,18 +362,18 @@ func TestReadsOverASlowLossyLink(t *testing.T) {
 			_, _ = io.WriteString(w, emptyRead)
 		}).URL
 	}
-	c := New([]string{member(), member(), member()}, nil, budget)
+	c := New([]string{member(0), member(1), member(2)}, nil, budget)
 	var wg sync.WaitGroup
-	errs := make(chan error, 12)
-	for range 12 {
+	errs := make(chan error, reads)
+	for r := range reads {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), budget)
 			defer cancel()
 			start := time.Now()
-			if _, err := c.GetKeys(ctx, "a", "b"); err != nil {
-				errs <- fmt.Errorf("after %v: %w", time.Since(start).Round(10*time.Millisecond), err)
+			if _, err := c.GetKeys(ctx, fmt.Sprintf("k%d", r), "b"); err != nil {
+				errs <- fmt.Errorf("read %d after %v: %w", r, time.Since(start).Round(10*time.Millisecond), err)
 			}
 		}()
 	}

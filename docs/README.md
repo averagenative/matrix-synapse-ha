@@ -2,10 +2,11 @@
 
 `matrix-synapse-ha` (`synha`) runs one Matrix Synapse homeserver across two
 nodes on Docker or Podman. One node serves and the other holds a replicated
-copy. This documentation covers manual mode, where you decide when to fail
-over. Automatic mode with a witness node is planned and is not available.
+copy. In manual mode you decide when to fail over. In automatic mode a third
+node, the witness, lets the standby take over by itself.
 
-The project is in early development and is not yet proven in production.
+The project is pre-1.0. Manual mode runs one small real homeserver. Automatic
+mode is built and tested but has not run a real homeserver yet.
 
 ## Start here
 
@@ -21,6 +22,10 @@ The project is in early development and is not yet proven in production.
 
 ## Operate it
 
+- [Automatic mode setup](../deploy/compose/auto/README.md): the witness,
+  Patroni and etcd, and the migration from manual mode.
+- [Automatic mode runbooks](auto-runbooks.md): checks, upgrades, repairs and
+  what to do when a node is held.
 - [Runbooks](runbooks.md): planned switchover, failover after losing the
   leader, rejoin, forced start, recovery from a failed switchover, and
   rolling back to a single node.

@@ -73,7 +73,15 @@ type etcdMemberState struct {
 // etcdStatesOn asks every member for its status from n's etcd container
 // (the members that answer; etcdctl fails for the others).
 func (c *autoCluster) etcdStatesOn(n *node) map[*node]etcdMemberState {
-	out, _ := c.e.etcdctlOn(n, "endpoint", "status", "-w", "json")
+	res, _ := c.etcdStatesErr(n)
+	return res
+}
+
+// etcdStatesErr is etcdStatesOn with the error of the last etcdctl call: the
+// members that answered are in the map even when etcdctl failed for the
+// others (it then prints their status and exits non-zero).
+func (c *autoCluster) etcdStatesErr(n *node) (map[*node]etcdMemberState, error) {
+	out, err := c.e.etcdctlOn(n, "endpoint", "status", "-w", "json")
 	var st []struct {
 		Endpoint string `json:"Endpoint"`
 		Status   struct {
@@ -93,17 +101,45 @@ func (c *autoCluster) etcdStatesOn(n *node) map[*node]etcdMemberState {
 			}
 		}
 	}
-	return res
+	return res, err
 }
 
+// raftTermReads and raftTermRetryAfter bound raftTermOn's attempts: etcdctl
+// asks with a 3 s dial and a 5 s command timeout, and on a loaded runner,
+// right after a container was killed, the engine's by-name lookups and the
+// network's name resolution can stall for longer than that (run 51520000's
+// StandbySiteLostLeaderOnServing read no term after the kill and compared 0
+// with 16). 6 reads 5 s apart give a stall of about a minute to pass.
+const (
+	raftTermReads      = 6
+	raftTermRetryAfter = 5 * time.Second
+)
+
 // raftTermOn is the highest raft term the members that answer n's etcd
-// container report.
+// container report. A read that no member answered is not a term: it is
+// retried (raftTermReads times), and when it stays unreadable the scenario
+// fails with that reason, instead of comparing a zero value with a term. A
+// real term is never 0 (a member starts at 1 and an election raises it).
 func (c *autoCluster) raftTermOn(n *node) uint64 {
-	var term uint64
-	for _, s := range c.etcdStatesOn(n) {
-		term = max(term, s.term)
+	var lastErr error
+	for i := 0; i < raftTermReads; i++ {
+		if i > 0 {
+			time.Sleep(raftTermRetryAfter)
+		}
+		states, err := c.etcdStatesErr(n)
+		var term uint64
+		for _, s := range states {
+			term = max(term, s.term)
+		}
+		if term > 0 {
+			return term
+		}
+		lastErr = fmt.Errorf("no member answered %s's etcdctl endpoint status (%d members listed): %w", n, len(states), err)
+		c.e.logf("raft term unreadable (read %d of %d): %v", i+1, raftTermReads, lastErr)
 	}
-	return term
+	c.t().Fatalf("the raft term cannot be read from %s's etcd after %d reads %v apart (this is the harness's read, not an election): %v",
+		n, raftTermReads, raftTermRetryAfter, lastErr)
+	return 0
 }
 
 // electionLines returns the raft lines of an election (or a transfer, which

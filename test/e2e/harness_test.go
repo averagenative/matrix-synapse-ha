@@ -734,7 +734,7 @@ func (n *node) composeMust(args ...string) cmdResult {
 	r, err := n.compose(ctx, args...)
 	n.e.logf("%s: %s", n, r)
 	if err != nil || r.code != 0 {
-		n.e.t.Fatalf("%s: compose %s failed: %v", n, strings.Join(args, " "), err)
+		n.e.t.Fatalf("%s: compose %s failed: %v (exit %d)\n%s", n, strings.Join(args, " "), err, r.code, lastLines(r.output(), 15))
 	}
 	return r
 }

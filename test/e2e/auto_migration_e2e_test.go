@@ -695,7 +695,26 @@ func (m *migrationRun) step1() {
 func (m *migrationRun) step2() {
 	t, l, s := m.t(), m.l, m.s
 	began := time.Now()
-	r := l.synhaOK("auto", "join", "--peer", s.member+":7480", "--token", m.joins[l.id][0], "--ca-hash", m.pin)
+	// The hello is one request with a 5 s limit and changes nothing, and the
+	// token is used up only by the enroll step after it, so the same command
+	// is run again on exactly that message (CI run 51529691423, podman, pg 17:
+	// one hello timed out 15 s after the issuing agent's start; the runbook
+	// says the same). Any other failure is fatal.
+	var r cmdResult
+	for attempt := 1; ; attempt++ {
+		r = l.synha("auto", "join", "--peer", s.member+":7480", "--token", m.joins[l.id][0], "--ca-hash", m.pin)
+		out := r.output()
+		if r.code == 0 {
+			break
+		}
+		hello := strings.Contains(out, "cannot talk to the issuing node") && strings.Contains(out, "/v1/auto/hello") &&
+			strings.Contains(out, "context deadline exceeded") && strings.Contains(out, "nothing was changed")
+		if !hello || attempt == 3 {
+			t.Fatalf("%s: synha auto join failed (attempt %d):\n%s", l, attempt, r)
+		}
+		m.e.logf("%s: the hello timed out (attempt %d); the same join is run again in 5 s", l, attempt)
+		time.Sleep(5 * time.Second)
+	}
 	if !containsAll(r.stdout, "Enrolled node-a as the data of the cluster, with material from node-b") {
 		t.Fatalf("unexpected auto join output on %s:\n%s", l, r)
 	}

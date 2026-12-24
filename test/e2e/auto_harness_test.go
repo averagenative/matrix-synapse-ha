@@ -501,7 +501,23 @@ func (n *node) healLink() {
 func (n *node) upLinked(svcs ...string) {
 	n.composeMust(append([]string{"up", "--no-start"}, svcs...)...)
 	n.attachSite(svcs...)
-	n.composeMust(append([]string{"up", "-d"}, svcs...)...)
+	// podman's rootless port forwarder can refuse a start with "rootlessport
+	// conflict with ID 1" (CI run 51529691423, podman, pg 15, BringUp): the
+	// containers exist and are attached, so the same `up -d` is run once more
+	// on exactly that message. Any other failure is fatal.
+	ctx, cancel := ctxFor(5 * time.Minute)
+	r, err := n.compose(ctx, append([]string{"up", "-d"}, svcs...)...)
+	cancel()
+	n.e.logf("%s: %s", n, r)
+	if err == nil && r.code != 0 && strings.Contains(r.output(), "rootlessport conflict") {
+		n.e.logf("%s: rootlessport conflict; compose up -d is run once more", n)
+		time.Sleep(3 * time.Second)
+		n.composeMust(append([]string{"up", "-d"}, svcs...)...)
+		return
+	}
+	if err != nil || r.code != 0 {
+		n.e.t.Fatalf("%s: compose up -d %s failed: %v (exit %d)\n%s", n, strings.Join(svcs, " "), err, r.code, lastLines(r.output(), 15))
+	}
 }
 
 // --- etcd ------------------------------------------------------------------------

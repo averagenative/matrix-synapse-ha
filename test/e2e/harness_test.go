@@ -558,6 +558,12 @@ func (n *node) prepare() {
 	if v := os.Getenv("SYNHA_E2E_SSHD_IMAGE"); v != "" {
 		vars = append(vars, "SYNHA_SSHD_IMAGE="+v)
 	}
+	// The manual pair's Postgres (make e2e, and the migration suite's manual
+	// pair). The Patroni image of the automatic suites is built from the same
+	// image: make image-patroni BASE_IMAGE=$SYNHA_E2E_POSTGRES_IMAGE.
+	if v := os.Getenv("SYNHA_E2E_POSTGRES_IMAGE"); v != "" {
+		vars = append(vars, "POSTGRES_IMAGE="+v)
+	}
 	n.envVars = vars
 	if err := os.WriteFile(n.envFile, []byte(strings.Join(vars, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)

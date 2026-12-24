@@ -1,0 +1,250 @@
+name: e2e-extended
+
+# The automatic-mode suites that the main workflow does not run (the degraded
+# scenarios, the migration from manual mode, the timeline scenarios), and the
+# automatic suite, on Postgres 15 and 17 (17 is the control: these suites have
+# only run on a workstation so far, so a red 15 job is read against the same
+# job on 17).
+#
+# Runs when dispatched by hand (Actions > e2e-extended > Run workflow; the
+# input is the list of Postgres majors), and on a pull request that changes
+# this file, so that the pull request that changes it runs it once. Never on
+# an ordinary push or pull request.
+#
+# Every job builds the Patroni image and starts the manual pair (the migration
+# suite) from the same Postgres major, and the suites fail at bring-up when a
+# node runs another major than SYNHA_E2E_PG_MAJOR.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pg:
+        description: Postgres majors to run, comma separated
+        default: "15,17"
+  pull_request:
+    paths:
+      - .github/workflows/e2e-extended.yml
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      pgs: ${{ steps.plan.outputs.pgs }}
+    steps:
+      - id: plan
+        env:
+          PG: ${{ inputs.pg || '15,17' }}
+        run: |
+          pgs=$(printf '%s' "$PG" | tr -d ' ' | jq -R -c 'split(",") | map(select(length > 0))')
+          echo "pgs=$pgs" >> "$GITHUB_OUTPUT"
+          echo "Postgres majors: $pgs"
+
+  suite:
+    name: ${{ matrix.suite }} (${{ matrix.engine }}, pg ${{ matrix.pg }})
+    needs: plan
+    runs-on: ubuntu-24.04
+    continue-on-error: false
+    # The real bound of each suite is its go test timeout, set in the "Plan"
+    # step (60 to 150 minutes); the job's limit is the largest of them plus 15
+    # minutes for the set-up and the logs. The runner limit is 6 hours.
+    timeout-minutes: 165
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ${{ fromJSON(needs.plan.outputs.pgs) }}
+        engine: [podman]
+        suite: [auto, migration, degraded-a, degraded-b, timeline, collision]
+        include:
+          # Docker, for the automatic suite on 15 only (it runs whenever the
+          # workflow does, also when the input leaves 15 out).
+          - {pg: "15", engine: docker, suite: auto}
+    env:
+      SYNHA_TEST_ENGINE: ${{ matrix.engine }}
+      SYNHA_E2E_LOG_DIR: ${{ github.workspace }}/e2e-logs
+      SYNHA_E2E_PG_MAJOR: ${{ matrix.pg }}
+      # The pinned tags are the repo's own (postgres:17-alpine); 15-alpine is
+      # the same family. The step "Record the Postgres image" writes what each
+      # resolved to into the job summary.
+      PG_IMAGE: docker.io/library/postgres:${{ matrix.pg }}-alpine
+      SYNHA_E2E_POSTGRES_IMAGE: docker.io/library/postgres:${{ matrix.pg }}-alpine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Plan
+        # One place for what each suite runs, the reason for each scenario it
+        # leaves out, and how long it is given. The expected times are
+        # estimates: the degraded and migration suites have not run on a
+        # runner before, the automatic suite takes 18 to 28 minutes there.
+        #
+        # Left out of every degraded job, with the reason:
+        #   SlowDiskOnLeader, AgentDiskStallWithPatroniFrozen: they write the
+        #     io.max file of a container's cgroup, which needs the io
+        #     controller delegated to the user's cgroups and a whole-disk
+        #     device; a runner's rootless Podman has neither.
+        #   TimelineRollingUpgrade: needs a Patroni image built without the
+        #     timeline hook (a second image build); not a Postgres question.
+        # Run on their own (collision) or conditionally (SlowLink), see below.
+        id: plan
+        run: |
+          case "${{ matrix.suite }}" in
+            auto)
+              target=e2e-auto; scenarios=""; go_timeout=70m; expect="20-30 min" ;;
+            migration)
+              target=e2e-auto-migration; scenarios=""; go_timeout=75m; expect="25-40 min" ;;
+            degraded-a)
+              # The repair and replica scenarios: etcd members lost, a replica
+              # that cannot catch up (slots, wal_status, pg_basebackup, the
+              # rewind), certificates, the loss of all of etcd (the restore
+              # reads pg_controldata and WAL), a replica stuck starting.
+              target=e2e-auto-degraded
+              scenarios="EtcdMemberLosesData,ReplicaTooFarBehind,EtcdNoSpace,CertExpiry,EtcdLeaderRestart,ExpiredEtcdLeader,WholeEtcdLost,ReplicaStuckStarting"
+              go_timeout=140m; expect="50-80 min" ;;
+            degraded-b)
+              # The scenarios that need a host feature: a whole site frozen
+              # (engine pause), the engine socket stalled (a proxy), tmpfs
+              # volumes for the disk-full scenarios, netem for SlowLink. Kept
+              # apart so that a runner without one of them does not hide the
+              # repair scenarios.
+              target=e2e-auto-degraded
+              scenarios="FrozenWholeNode,FrozenStaleLock,EngineStallOnLeader,EngineStallWithPatroniFrozen,LeaderDiskFullStaysUp,LeaderDiskFullCrashes,SlowLink"
+              go_timeout=150m; expect="60-90 min" ;;
+            timeline)
+              # D45, the scenarios that read Postgres's timeline history files
+              # and walreceiver: the most version-sensitive ones.
+              target=e2e-auto-degraded
+              scenarios="TimelineSkip,TimelinePlaceholderStart,TimelineReseed,HungWalReceiver,TimelineStaleReplicaPromotes"
+              go_timeout=80m; expect="25-40 min" ;;
+            collision)
+              # TimelineCollision names itself: the whole run then uses a lock
+              # ttl of 60 s (auto_degraded_e2e_test.go), so it has its own
+              # job, and it needs netem on the link.
+              target=e2e-auto-degraded; scenarios="TimelineCollision"
+              go_timeout=60m; expect="20-35 min" ;;
+            *) echo "unknown suite" >&2; exit 1 ;;
+          esac
+          {
+            echo "TARGET=$target"
+            echo "SYNHA_E2E_SCENARIOS=$scenarios"
+            echo "GO_TIMEOUT=$go_timeout"
+          } >> "$GITHUB_ENV"
+          echo "suite ${{ matrix.suite }}: make $target, scenarios [$scenarios], go test timeout $go_timeout, expected $expect"
+
+      - name: Install podman-compose
+        if: matrix.engine == 'podman'
+        run: pipx install podman-compose
+      - run: ${{ matrix.engine }} version
+      - name: Pull the third-party images
+        run: |
+          for i in docker.io/matrixdotorg/synapse:v1.130.0 "$PG_IMAGE" docker.io/library/alpine:3.22 quay.io/coreos/etcd:v3.5.37 quay.io/coreos/etcd:v3.5.21; do
+            ${{ matrix.engine }} pull -q "$i"
+          done
+      - name: Record the Postgres image
+        run: |
+          {
+            echo "### ${{ matrix.suite }} (${{ matrix.engine }}, pg ${{ matrix.pg }})"
+            echo "- image: \`$PG_IMAGE\`"
+            echo "- resolved: \`$(${{ matrix.engine }} image inspect --format '{{index .RepoDigests 0}}' "$PG_IMAGE")\`"
+            echo "- server: \`$(${{ matrix.engine }} run --rm --entrypoint postgres "$PG_IMAGE" --version)\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the host features the scenarios need
+        # Probes, so that a scenario a runner cannot run is named and left out
+        # (or the job fails, for a job that is only that scenario), and not
+        # skipped by the harness without anyone noticing. Podman only.
+        id: host
+        if: matrix.engine == 'podman' && (startsWith(matrix.suite, 'degraded') || matrix.suite == 'collision')
+        shell: bash
+        run: |
+          set -u
+          e=podman
+          excluded=""
+          fail=""
+          note() { echo "::warning::$1"; echo "- $1" >> "$GITHUB_STEP_SUMMARY"; }
+          $e run -d --name probe docker.io/library/alpine:3.22 sleep 300 >/dev/null
+          trap '$e rm -f probe >/dev/null 2>&1; $e volume rm -f probe-vol >/dev/null 2>&1' EXIT
+          # Freeze: FrozenWholeNode, FrozenStaleLock, WholeEtcdLost,
+          # TimelineCollision pause containers.
+          if ! { $e pause probe && $e unpause probe; } >/dev/null 2>&1; then
+            fail="$fail the engine cannot pause a container (cgroup freezer);"
+          fi
+          # tmpfs volumes: LeaderDiskFullStaysUp, LeaderDiskFullCrashes.
+          if ! { $e volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=64m probe-vol \
+                 && $e run --rm -v probe-vol:/v docker.io/library/alpine:3.22 df /v; } >/dev/null 2>&1; then
+            excluded="$excluded LeaderDiskFullStaysUp LeaderDiskFullCrashes"
+            note "LeaderDiskFullStaysUp and LeaderDiskFullCrashes left out: a tmpfs volume cannot be created and mounted here"
+          fi
+          # netem on a container's interface, the way the harness does it
+          # (podman unshare nsenter -t PID -n tc): SlowLink, TimelineCollision.
+          pid=$($e inspect -f '{{.State.Pid}}' probe)
+          sudo modprobe sch_netem sch_prio cls_u32 >/dev/null 2>&1 || true
+          if ! { $e unshare nsenter -t "$pid" -n tc qdisc add dev eth0 root netem delay 1ms \
+                 && $e unshare nsenter -t "$pid" -n tc qdisc del dev eth0 root; } >/dev/null 2>&1; then
+            if [ "${{ matrix.suite }}" = collision ]; then
+              fail="$fail netem cannot be set on a container's interface (TimelineCollision is only that);"
+            else
+              excluded="$excluded SlowLink"
+              note "SlowLink left out: netem cannot be set on a container's interface here"
+            fi
+          fi
+          if [ -n "$fail" ]; then
+            echo "::error::this runner cannot run the suite:$fail"
+            exit 1
+          fi
+          # Remove the left-out scenarios from the list.
+          list="$SYNHA_E2E_SCENARIOS"
+          for x in $excluded; do
+            list=$(printf '%s' "$list" | tr ',' '\n' | grep -vx "$x" | paste -sd, -)
+          done
+          echo "SYNHA_E2E_SCENARIOS=$list" >> "$GITHUB_ENV"
+          echo "scenarios now: $list"
+
+      - name: Build the agent, sidecar and Patroni images (Patroni on ${{ env.PG_IMAGE }})
+        run: make image image-sshd image-patroni ENGINE=${{ matrix.engine }} BASE_IMAGE="$PG_IMAGE"
+
+      - name: End-to-end test
+        shell: bash
+        run: |
+          # pipefail is bash's here: the exit status is go test's, not tee's.
+          # The target depends on image-patroni: without BASE_IMAGE it would
+          # rebuild the Patroni image on Postgres 17 over the one just built.
+          make "$TARGET" ENGINE=${{ matrix.engine }} BASE_IMAGE="$PG_IMAGE" \
+            E2E_AUTO_TIMEOUT="$GO_TIMEOUT" E2E_AUTO_DEGRADED_TIMEOUT="$GO_TIMEOUT" E2E_AUTO_MIGRATION_TIMEOUT="$GO_TIMEOUT" \
+            2>&1 | tee e2e.log
+
+      - name: Fail when the engine tests were skipped
+        # A skipped suite reports success (run 51475429730). The Go side fails
+        # such a run; this keeps the job red if it regresses. On Podman a
+        # scenario that the harness skipped by itself (it needs `podman
+        # unshare`, io.max, ...) is also a failure here: this workflow names
+        # the scenarios it wants, and a silent skip is a missing one.
+        run: |
+          if grep -nE 'NO-ENGINE:|no container engine available|no podman API socket' e2e.log; then
+            echo "::error::the engine tests were skipped because no container engine was usable"
+            exit 1
+          fi
+          if [ "${{ matrix.engine }}" = podman ] && grep -nE -- '--- SKIP: TestE2EAuto[A-Za-z]*/' e2e.log; then
+            echo "::error::a scenario this job asked for was skipped by the harness"
+            exit 1
+          fi
+          if ! grep -qE -- 'Postgres node-a [0-9]+\.[0-9]+' e2e.log; then
+            echo "::error::no bring-up reported the Postgres version"
+            exit 1
+          fi
+          grep -hE -- 'Postgres node-a [0-9]+\.[0-9]+' e2e.log | head -2
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-extended-${{ matrix.suite }}-${{ matrix.engine }}-pg${{ matrix.pg }}
+          path: |
+            e2e-logs
+            e2e.log
+          retention-days: 7
+          if-no-files-found: warn

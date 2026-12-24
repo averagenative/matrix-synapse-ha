@@ -503,6 +503,7 @@ func (m *migrationRun) manualBringUp() {
 	}
 	b.waitStandby(1)
 	a.waitLeader(1)
+	assertPostgresMajor(m.t(), "ManualBringUp", a, b)
 
 	// A Matrix user, a room, messages and media through the leader.
 	hs := a.cliExecMust(svcAgent, "cat", "/data/homeserver.yaml")

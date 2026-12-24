@@ -704,6 +704,32 @@ func (n *node) sqlCLI(query string) (string, error) {
 	return strings.TrimSpace(r.stdout), nil
 }
 
+// assertPostgresMajor reports the server version each node's Postgres runs
+// and fails when SYNHA_E2E_PG_MAJOR is set and a node runs another major, so
+// that a job asked for Postgres 15 cannot silently run 17 (a mistyped image,
+// a stale local tag).
+func assertPostgresMajor(t *testing.T, when string, nodes ...*node) string {
+	t.Helper()
+	want := os.Getenv("SYNHA_E2E_PG_MAJOR")
+	var got []string
+	for _, n := range nodes {
+		num, err := n.sqlCLI("SHOW server_version_num")
+		v, _ := n.sqlCLI("SHOW server_version")
+		major, convErr := strconv.Atoi(num)
+		major /= 10000
+		if err != nil || convErr != nil || major == 0 {
+			t.Fatalf("%s: %s: cannot read the Postgres version: %q (%v, %v)", when, n, num, err, convErr)
+		}
+		if want != "" && strconv.Itoa(major) != want {
+			t.Fatalf("%s: %s runs Postgres %s (major %d), but SYNHA_E2E_PG_MAJOR asks for %s", when, n, v, major, want)
+		}
+		got = append(got, n.String()+" "+v)
+	}
+	out := strings.Join(got, ", ")
+	nodes[0].e.logf("%s: Postgres %s (SYNHA_E2E_PG_MAJOR=%q)", when, out, want)
+	return out
+}
+
 // fileExists reports whether a file exists in the agent container, which
 // mounts the Synapse volume at /data.
 func (n *node) fileExists(path string) bool {

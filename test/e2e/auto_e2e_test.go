@@ -344,6 +344,7 @@ func (c *autoCluster) bringUp() {
 		t.Fatalf("Synapse started on the standby %s during bring-up", b)
 	}
 	c.assertWALKeepSize("BringUp")
+	c.reportf("BringUp: Postgres %s", assertPostgresMajor(c.t(), "BringUp", a, b))
 
 	// A Matrix user, a room, messages and media through the leader.
 	hs := a.cliExecMust(svcAgent, "cat", "/data/homeserver.yaml")

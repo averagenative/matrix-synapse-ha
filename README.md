@@ -4,9 +4,10 @@
 
 High availability and automatic failover for self-hosted Matrix Synapse homeservers.
 
-Today, `matrix-synapse-ha` gives you operator-driven failover: you decide when
-to fail over, and one command does it. Automatic failover is planned and is
-not built yet.
+`matrix-synapse-ha` has two modes. In manual mode you decide when to fail
+over, and one command does it. In automatic mode a witness, Patroni and etcd
+elect the leader, and the standby takes over by itself. Automatic mode is
+built and tested, but it has not run a real homeserver yet.
 
 It is **active/passive**. Exactly one node serves at a time, never two. Two
 servers answering for the same Matrix server name corrupt federation, so the
@@ -17,9 +18,12 @@ by Element or the Matrix.org Foundation.
 
 ## Status
 
-The project is pre-1.0 and young. It runs one small real homeserver, where a
-live switchover and a live failover drill both passed. That is one
-deployment, not a track record. Treat it accordingly and keep backups.
+The project is pre-1.0 and young. Manual mode has run one small real
+homeserver since November 2026, through planned switchovers, a failover drill
+and unplanned reboots of one node. That is one deployment, not a track record.
+Automatic mode passes its test suites on Docker and Podman, and its serving
+logic is model-checked, but no real homeserver runs on it yet. Treat both
+accordingly and keep backups.
 
 | Capability | Status |
 |---|---|
@@ -27,7 +31,7 @@ deployment, not a track record. Treat it accordingly and keep backups.
 | Postgres streaming replication, file sync, fencing by epoch | Built |
 | Docker and Podman (rootless included) | Built, tested in CI |
 | End-to-end test suite with two full nodes | Built, still growing |
-| Automatic failover with a witness (Patroni and etcd) | Planned |
+| Automatic failover with a witness (Patroni and etcd) | Built, tested in CI, not yet run in production |
 | Three data nodes | Planned |
 | Kubernetes: a cluster as a node, with manifests and k3s examples | Planned |
 | DNS traffic backend | Planned |
@@ -70,6 +74,11 @@ checked way to move to it.
 
 For the details, read [How it works](docs/how-it-works.md).
 
+Automatic mode adds a third machine, the witness, and runs Postgres under
+Patroni with a three-member etcd. Start with
+[`deploy/compose/auto/README.md`](deploy/compose/auto/README.md) and the
+[Automatic mode runbooks](docs/auto-runbooks.md).
+
 ## Data-loss caveats
 
 - Failing over after you lose the leader can lose the last few seconds of
@@ -84,6 +93,8 @@ Read [Failure modes](docs/failure-modes.md) before you rely on this.
 
 - Two machines, each running Docker or Podman 4.4 or later. Rootless Podman
   works.
+- For automatic mode, a third small machine for the witness, at a different
+  site and provider than both data nodes.
 - A private link between them, such as WireGuard or Tailscale.
 - An existing Synapse on Postgres 14 or later, run with Compose.
 - A reverse proxy host for the public name.

@@ -4,7 +4,10 @@ This page explains the model behind `synha` in manual mode: one active node,
 one standby, and an operator who decides when to fail over. It describes what
 the agent does and what it does not do.
 
-Automatic failover with a witness node is planned and is not available.
+Automatic mode, where a witness, Patroni and etcd elect the leader, builds on
+the same model. Its setup is in
+[`deploy/compose/auto/README.md`](../deploy/compose/auto/README.md) and its
+runbooks are in [Automatic mode runbooks](auto-runbooks.md).
 
 ## Active/passive, never active-active
 

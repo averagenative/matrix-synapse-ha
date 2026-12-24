@@ -134,7 +134,7 @@ func (c *autoCluster) raftTermOn(n *node) uint64 {
 		if term > 0 {
 			return term
 		}
-		lastErr = fmt.Errorf("no member answered %s's etcdctl endpoint status (%d members listed): %v", n, len(states), err)
+		lastErr = fmt.Errorf("no member answered %s's etcdctl endpoint status (%d members listed): %w", n, len(states), err)
 		c.e.logf("raft term unreadable (read %d of %d): %v", i+1, raftTermReads, lastErr)
 	}
 	c.t().Fatalf("the raft term cannot be read from %s's etcd after %d reads %v apart (this is the harness's read, not an election): %v",

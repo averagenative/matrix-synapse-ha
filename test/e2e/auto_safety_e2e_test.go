@@ -609,6 +609,26 @@ type lockWindow struct {
 
 func (w lockWindow) width() time.Duration { return w.hi.Sub(w.lo) }
 
+// margin is how long before the earliest possible expiry the fence came, or
+// "unknown" when no reading gave a window (w.lo is then the zero time and the
+// difference would print as an overflowed duration).
+func (w lockWindow) margin(fence time.Time) string {
+	if w.lo.IsZero() {
+		return "unknown"
+	}
+	return w.lo.Sub(fence).Round(time.Millisecond).String()
+}
+
+// lastReadError is the error of the last reading that failed, or "".
+func (w lockWindow) lastReadError() string {
+	for i := len(w.samples) - 1; i >= 0; i-- {
+		if w.samples[i].failed != "" {
+			return w.samples[i].failed
+		}
+	}
+	return ""
+}
+
 // String describes the window relative to t0.
 func (w lockWindow) String(t0 time.Time) string {
 	if w.lo.IsZero() {
@@ -653,10 +673,15 @@ func (c *autoCluster) sampleLockExpiry(cluster string, limit time.Duration) lock
 	etcdctl := func(args ...string) (string, error) {
 		// Only the witness's own member: an endpoint on the far side of a
 		// cut would cost a dial timeout inside the measured interval.
+		// The dial and command timeouts are 5 s and 6 s because a Podman
+		// name lookup stalled for up to about 10 s around the cut in CI (every
+		// reading of one LeaderPaused run failed at 2 s); a slow success costs
+		// nothing in the window, which is taken from the times asked and
+		// returned.
 		full := append([]string{"etcdctl", fmt.Sprintf("--endpoints=https://%s:%d", c.w.member, c.e.etcdClientPort),
 			"--cacert=/etc/synha-etcd/ca.crt", "--cert=/etc/synha-etcd/node.crt", "--key=/etc/synha-etcd/node.key",
-			"--command-timeout=3s", "--dial-timeout=2s"}, args...)
-		r, err := c.w.cliExec(10*time.Second, svcEtcd, full...)
+			"--command-timeout=6s", "--dial-timeout=5s"}, args...)
+		r, err := c.w.cliExec(15*time.Second, svcEtcd, full...)
 		if err == nil && r.code != 0 {
 			err = fmt.Errorf("exit %d: %s", r.code, strings.TrimSpace(r.output()))
 		}
@@ -759,8 +784,8 @@ func (c *autoCluster) judgeFence(scenario, what string, t0, fence time.Time, w l
 	t.Logf("%s: the lock's expiry from t0 = the fault: %s%s", scenario, w.String(t0), readings)
 	switch {
 	case w.lo.IsZero():
-		t.Errorf("%s: inconclusive: no usable reading of the lock's lease after the fault; %s %s%s",
-			scenario, what, since(t0, fence), readings)
+		t.Errorf("%s: inconclusive: reading the lock's lease failed every time after the fault (%d readings), so the margin between the fence and the lock's expiry is unknown. Last read error: %s; %s %s%s",
+			scenario, len(w.samples), truncate(w.lastReadError(), 300), what, since(t0, fence), readings)
 	case !fence.Before(w.hi):
 		t.Errorf("%s: SAFETY: %s %s, after the lock had expired at the latest (%s)%s",
 			scenario, what, since(t0, fence), w.String(t0), readings)
@@ -1013,7 +1038,7 @@ func (c *autoCluster) patroniFrozen() {
 	})
 	w := lockExpiry()
 	c.reportf("PatroniFrozen: %s's agent killed its Postgres %s after the freeze, %v before the lock could expire, %s",
-		old, since(t0, killed), w.lo.Sub(killed).Round(time.Millisecond), w.String(t0))
+		old, since(t0, killed), w.margin(killed), w.String(t0))
 	c.judgeFence("PatroniFrozen", "the frozen leader's Postgres was killed", t0, killed, w)
 
 	// Usually the lock expires before the restarted Patroni is back, and the
@@ -1119,7 +1144,7 @@ func (c *autoCluster) leaderPaused() {
 	w := lockExpiry()
 	c.reportf("LeaderPaused: timeline from the cut (resumed on %s %s): %s's Synapse stopped %s, its Postgres killed %s "+
 		"(%v before the lock could expire, %s); %s writable %s (last seen not writable %s), its Synapse started %s (epoch %d)",
-		nw, since(t0, resumed), old, since(t0, synStop), since(t0, killed), w.lo.Sub(killed).Round(time.Millisecond), w.String(t0),
+		nw, since(t0, resumed), old, since(t0, synStop), since(t0, killed), w.margin(killed), w.String(t0),
 		nw, since(t0, wb.from), since(t0, wb.notBefore), since(t0, start), st.Node.Epoch)
 	c.judgeFence("LeaderPaused", "the paused leader's Postgres was killed", t0, killed, w)
 	if wb.notBefore.IsZero() || !killed.Before(wb.notBefore) {

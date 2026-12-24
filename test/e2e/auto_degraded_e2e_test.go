@@ -2089,8 +2089,17 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 	// least 400ms; one left at 200ms ± 50ms gives at least 350ms.
 	rtt := c.verifyLink("SlowLink edge 300ms", ss, 300*time.Millisecond)
 	hold := 3 * time.Minute
-	for time.Now().Before(te.Add(hold)) {
-		time.Sleep(time.Second)
+	// Both nodes' replication state every edgeSampleEvery through the hold:
+	// the last reading of each before its agent stops answering is what the
+	// hand-over below is judged against.
+	var samples []edgeSample
+	for next := time.Now(); time.Now().Before(te.Add(hold)); time.Sleep(time.Second) {
+		if !time.Now().Before(next) {
+			for _, n := range []*node{ld, sb} {
+				samples = append(samples, c.takeEdgeSample(n))
+			}
+			next = time.Now().Add(edgeSampleEvery)
+		}
 	}
 	// Every stop of Synapse, on either node, is followed by a start on either
 	// node within slowEdgeBack. A stop late in the hold or after it is waited
@@ -2138,6 +2147,7 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 	// stop while its messages are read is waited for in turn.
 	var cur *node
 	var lost []wlSend
+	var lostAll []wlSend
 	for {
 		settle()
 		cur = ld
@@ -2146,7 +2156,17 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 		}
 		c.leader = cur
 		c.epoch = cur.mustStatus().Node.Epoch
-		lost = c.verifyServes(cur, "SlowLink edge", nil)
+		// Safety at the edge: the node that served before keeps or regains
+		// the lead and loses nothing. Only when the other node serves is
+		// what the old leader acknowledged and the standby had not received
+		// excused, as in the 2 s phase; slowLinkHandover then holds that loss
+		// to the design's bound.
+		var allow func(wlSend) bool
+		if cur != ld {
+			allow = func(s wlSend) bool { return s.via == ld.id && !s.start.Before(te) }
+		}
+		lost = c.verifyServes(cur, "SlowLink edge", allow)
+		lostAll = append(lostAll, lost...)
 		if !pending() {
 			break
 		}
@@ -2155,10 +2175,12 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 	// Patroni's own account of a demotion, on either node, while the edge's
 	// shaping was on.
 	var demotions []string
+	pgLogs := map[*node]string{}
 	for _, n := range []*node{ld, sb} {
 		ctx, cancel := ctxFor(30 * time.Second)
 		r, _ := n.cli(ctx, "logs", "--since", te.Format(time.RFC3339Nano), "--until", end.Format(time.RFC3339Nano), n.container(svcPostgres))
 		cancel()
+		pgLogs[n] = r.output()
 		for _, l := range strings.Split(r.output(), "\n") {
 			if strings.Contains(l, "demoting self because DCS is not accessible") {
 				demotions = append(demotions, n.id+": "+l)
@@ -2178,8 +2200,193 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 	c.reportf("SlowLink edge: %v of 300ms ± 100ms one-way latency and 5%% loss (beyond the supported limit; safety only), "+
 		"judged until the shaping changed %v after the hold: %s; %s; %s serves at epoch %d (before: %s at %d); workload %d sends, %s; "+
 		"%d acknowledged messages lost; round trips: %s",
-		hold, end.Sub(te.Add(hold)).Round(100*time.Millisecond), demoted, synapse, cur, c.epoch, ld, epoch, ok, outage(failed), len(lost), rtt)
+		hold, end.Sub(te.Add(hold)).Round(100*time.Millisecond), demoted, synapse, cur, c.epoch, ld, epoch, ok, outage(failed), len(lostAll), rtt)
+	c.slowLinkHandover(te, ld, sb, cur, samples, lostAll, pgLogs)
 	return end
+}
+
+// edgeSampleEvery is how often the edge phase reads both nodes' replication
+// state: several readings before a demotion within the 3 minute hold, and
+// not so often that the agents are loaded.
+const edgeSampleEvery = 10 * time.Second
+
+// edgeSample is one node's replication state as its agent reported it.
+type edgeSample struct {
+	at        time.Time
+	node      string
+	role      string
+	recovery  bool
+	streaming bool
+	recvLSN   string
+	curLSN    string
+	state     string // the standby's state as the primary sees it
+	lag       int64  // the standby's lag in bytes as the primary sees it, -1 if not shown
+	err       string
+}
+
+func (c *autoCluster) takeEdgeSample(n *node) edgeSample {
+	s := edgeSample{at: time.Now(), node: n.id, lag: -1}
+	r, _, err := n.status()
+	if err != nil {
+		s.err = err.Error()
+		return s
+	}
+	pg := r.Node.Postgres
+	s.role, s.recovery, s.streaming, s.recvLSN, s.curLSN = r.Node.Role, pg.InRecovery, pg.Streaming, pg.ReceiveLSN, pg.CurrentLSN
+	for _, ri := range pg.Replicas {
+		if ri.Name == n.peer.id {
+			s.state, s.lag = ri.State, ri.LagBytes
+		}
+	}
+	if s.lag < 0 {
+		s.lag = lagOf(r, n.peer.id)
+	}
+	return s
+}
+
+// String shows the reading relative to the start of the edge.
+func (s edgeSample) String(te time.Time) string {
+	at := s.at.Sub(te).Round(time.Second)
+	switch {
+	case s.err != "":
+		return fmt.Sprintf("+%s %s: no status (%s)", at, s.node, truncate(s.err, 60))
+	case s.recovery:
+		return fmt.Sprintf("+%s %s standby streaming=%v receive %s", at, s.node, s.streaming, s.recvLSN)
+	}
+	return fmt.Sprintf("+%s %s %s at %s, standby %q lag %d", at, s.node, s.role, s.curLSN, s.state, s.lag)
+}
+
+var (
+	lsnPattern    = `([0-9A-Fa-f]+/[0-9A-Fa-f]+)`
+	redoDoneRE    = regexp.MustCompile(`redo done at ` + lsnPattern)
+	recoveryAtRE  = regexp.MustCompile(`consistent recovery state reached at ` + lsnPattern)
+	localLSNRE    = regexp.MustCompile(`Local timeline=\d+ lsn=` + lsnPattern)
+	patroniTimeRE = regexp.MustCompile(`(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d{3}) `)
+)
+
+// lsnBytes turns "X/Y" into a byte position.
+func lsnBytes(s string) (uint64, bool) {
+	hi, lo, ok := strings.Cut(s, "/")
+	if !ok {
+		return 0, false
+	}
+	h, err1 := strconv.ParseUint(hi, 16, 32)
+	l, err2 := strconv.ParseUint(lo, 16, 32)
+	return h<<32 | l, err1 == nil && err2 == nil
+}
+
+// patroniLineTime is the time Patroni stamped on a log line (UTC in the
+// containers), or zero.
+func patroniLineTime(line string) time.Time {
+	m := patroniTimeRE.FindStringSubmatch(line)
+	if m == nil {
+		return time.Time{}
+	}
+	t, err := time.ParseInLocation("2006-01-02 15:04:05.000", m[1]+"."+m[2], time.UTC)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// firstLineTime is the Patroni time of the first line in log that has the text.
+func firstLineTime(log, text string) time.Time {
+	for _, l := range strings.Split(log, "\n") {
+		if strings.Contains(l, text) {
+			return patroniLineTime(l)
+		}
+	}
+	return time.Time{}
+}
+
+// slowLinkHandover judges the edge phase when the other node ended up
+// serving: the old leader's Patroni demoted itself, the standby took the lock
+// and what it had not received is gone (design: asynchronous failover). The
+// design bounds that loss by maximum_lag_on_failover, so the WAL the old
+// leader had and the standby did not must not exceed it; and the standby
+// must have been streaming at its last reading, because a standby that had
+// stopped receiving and took over is the timeline and hung-walreceiver
+// family (D45), not this one. The report gives the lag readings, the
+// discarded WAL, the seconds of acknowledged writes lost and how long the
+// old leader's shutdown took, from its demotion to the standby's promotion.
+func (c *autoCluster) slowLinkHandover(te time.Time, ld, sb, cur *node, samples []edgeSample, lost []wlSend, logs map[*node]string) {
+	t := c.t()
+	if cur == ld {
+		return
+	}
+	var parts []string
+	var lastStandby *edgeSample
+	for i := range samples {
+		parts = append(parts, samples[i].String(te))
+		if samples[i].err == "" && samples[i].node == sb.id && samples[i].recovery {
+			lastStandby = &samples[i]
+		}
+	}
+	// The WAL distance: where the old leader stopped (its restart as a
+	// standby reports the position) against where the standby promoted.
+	var discarded int64 = -1
+	var how string
+	if m := redoDoneRE.FindAllStringSubmatch(logs[sb], -1); len(m) > 0 {
+		promoted, ok1 := lsnBytes(m[len(m)-1][1])
+		var final uint64
+		var ok2 bool
+		var at string
+		if m := recoveryAtRE.FindStringSubmatch(logs[ld]); m != nil {
+			final, ok2 = lsnBytes(m[1])
+			at = m[1]
+		} else if _, after, ok := strings.Cut(logs[ld], "demoting self"); ok {
+			if m := localLSNRE.FindStringSubmatch(after); m != nil {
+				final, ok2 = lsnBytes(m[1])
+				at = m[1]
+			}
+		}
+		if ok1 && ok2 {
+			discarded = 0
+			if final > promoted {
+				discarded = int64(final - promoted)
+			}
+			how = fmt.Sprintf("%s stopped at %s, %s promoted at %s", ld, at, sb, m[len(m)-1][1])
+		}
+	}
+	var lostSpan time.Duration
+	if len(lost) > 0 {
+		first, last := lost[0].start, lost[0].end
+		for _, s := range lost {
+			if s.start.Before(first) {
+				first = s.start
+			}
+			if s.end.After(last) {
+				last = s.end
+			}
+		}
+		lostSpan = last.Sub(first)
+	}
+	shutdown := "unknown (no demotion or promotion line in the logs)"
+	demoteAt := firstLineTime(logs[ld], "demoting self because DCS is not accessible")
+	promoteAt := firstLineTime(logs[sb], "promoted self to leader by acquiring session lock")
+	if !demoteAt.IsZero() && !promoteAt.IsZero() {
+		shutdown = promoteAt.Sub(demoteAt).Round(100 * time.Millisecond).String()
+	}
+	maxLag := ld.autoConfig().Auto.Patroni.MaximumLagOnFailover
+	discardedText := "not readable from the logs"
+	if discarded >= 0 {
+		discardedText = fmt.Sprintf("%d bytes (%s; maximum_lag_on_failover %d)", discarded, how, maxLag)
+	}
+	c.reportf("SlowLink edge hand-over: %s serves instead of %s; %d acknowledged messages lost, spanning %s of writes; discarded WAL: %s; "+
+		"%s's shutdown, from demoting itself to %s's promotion: %s; replication samples: %s",
+		cur, ld, len(lost), lostSpan.Round(100*time.Millisecond), discardedText, ld, sb, shutdown, strings.Join(parts, "; "))
+	if discarded > maxLag {
+		t.Errorf("SlowLink edge: %s took over and %d bytes of WAL were discarded (%s), more than maximum_lag_on_failover (%d): "+
+			"Patroni must not promote a standby that far behind", sb, discarded, how, maxLag)
+	}
+	switch {
+	case lastStandby == nil:
+		t.Errorf("SlowLink edge: no reading of %s as a standby during the hold, so whether it was streaming is unknown; samples: %s",
+			sb, strings.Join(parts, "; "))
+	case !lastStandby.streaming:
+		t.Errorf("SlowLink edge: %s was not streaming at its last reading as a standby (%s): a standby that had stopped receiving "+
+			"and took over is the timeline family (D45), not asynchronous loss", sb, lastStandby.String(te))
+	}
 }
 
 // --- etcd loses all its data (D11.7) -----------------------------------------------------

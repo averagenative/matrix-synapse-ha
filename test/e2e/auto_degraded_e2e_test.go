@@ -48,6 +48,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1613,11 +1614,23 @@ func (c *autoCluster) etcdctlWitness(args ...string) (string, error) {
 	full := append([]string{"etcdctl", fmt.Sprintf("--endpoints=https://%s:%d", c.w.member, c.e.etcdClientPort),
 		"--cacert=/etc/synha-etcd/ca.crt", "--cert=/etc/synha-etcd/node.crt", "--key=/etc/synha-etcd/node.key",
 		"--command-timeout=5s", "--dial-timeout=3s"}, args...)
-	r, err := c.w.cliExec(time.Minute, svcEtcd, full...)
-	if err == nil && r.code != 0 {
-		err = fmt.Errorf("exit %d: %s", r.code, strings.TrimSpace(r.output()))
+	// A dial that does not complete within its 3 s is the runner's by-name
+	// stall, not an answer from etcd (CI run 51524433076, podman,
+	// TimelineCollision: one read 15 s after a container stop, while the
+	// witness's etcd logged nothing wrong). It is asked again, 3 attempts 5 s
+	// apart, on that message only; any other failure is returned at once.
+	var r cmdResult
+	var err error
+	for attempt := 1; ; attempt++ {
+		r, err = c.w.cliExec(time.Minute, svcEtcd, full...)
+		if err == nil && r.code != 0 {
+			err = fmt.Errorf("exit %d: %s", r.code, strings.TrimSpace(r.output()))
+		}
+		if err == nil || attempt == 3 || !strings.Contains(err.Error(), "context deadline exceeded while waiting for connections to become ready") {
+			return r.stdout, err
+		}
+		time.Sleep(5 * time.Second)
 	}
-	return r.stdout, err
 }
 
 // patroniTimeline is the timeline the node's Patroni reports, 0 when its
@@ -2008,24 +2021,32 @@ func (c *autoCluster) slowLink() {
 
 	// The edge's report covers everything up to t1, when its shaping changes.
 	t1 := c.slowLinkEdge(ss)
-	// The 2 s phase starts from a healthy pair, as in the runs where the edge
-	// phase did not hand over: after a hand-over the old leader is not a
-	// streaming standby yet, and with the new leader alone on the link the 2 s
-	// phase failed over back to the un-rewound old leader (CI run
-	// 51517809203, pg 17: 84 acknowledged messages lost) or fenced the new
-	// leader while the old one was rewinding from it (pg 15: pg_rewind hung 13
-	// minutes). The link keeps the edge's shaping while the old leader catches
-	// up, as the 2 s phase's own start did before.
-	c.slowLinkRejoinIfStranded(t0, "before the 2 s phase")
+	// The 2 s phase starts from a healthy, caught-up pair. After a hand-over
+	// the old leader is not a streaming standby yet, and with the new leader
+	// alone on the link the 2 s phase failed over back to the un-rewound old
+	// leader (CI run 51517809203, pg 17: 84 acknowledged messages lost) or
+	// fenced the new leader while the old one was rewinding from it (pg 15:
+	// pg_rewind hung 13 minutes). And with nothing handed over the 5% loss
+	// still starves the standby: CI run 51524433076 (pg 17) entered the 2 s
+	// phase with a backlog of about 7 MB, and the failover discarded 104 s of
+	// acknowledged writes. So the link goes back to the supported limit, the
+	// old leader gets to stream (rejoin only for the documented strand), and
+	// the leader's own pg_stat_replication must show the standby streaming
+	// within 64 KB for three reads in a row before the 2 s shaping begins.
+	handedOver := ld != c.leader
+	c.slowLinkCatchUp(ss, t0, handedOver)
 	ld, sb = c.leader, c.leader.peer
 
 	// 2 s of latency: recorded, not required to keep serving.
 	c.e.mon.note("SlowLink: 2s latency between the sites")
 	c.changeLink(ss, "delay", "2000ms")
+	// The 2 s phase lasts 2 minutes from its own start, not from t1: the
+	// catch-up above can take minutes.
+	t2 := time.Now()
 	// 2 s each way: 4 s; an interface left at 300ms ± 100ms gives about 2.3 s.
 	rtt2 := c.verifyLink("SlowLink 2s", ss, 3*time.Second)
 	sampled = nil
-	for end := t1.Add(2 * time.Minute); time.Now().Before(end); time.Sleep(20 * time.Second) {
+	for end := t2.Add(2 * time.Minute); time.Now().Before(end); time.Sleep(20 * time.Second) {
 		var parts []string
 		for _, n := range c.e.dataNodes() {
 			r, _, err := n.status()
@@ -2048,8 +2069,8 @@ func (c *autoCluster) slowLink() {
 		sampled = append(sampled, time.Now().Format("15:04:05")+" "+strings.Join(parts, " | "))
 	}
 	term2 := c.raftTerm()
-	ok, failed = c.wl.window(t1, time.Time{})
-	stops, starts := c.e.mon.synapseStopsSince(ld, t1), c.e.mon.synapseStartsSince(sb, t1)
+	ok, failed = c.wl.window(t2, time.Time{})
+	stops, starts := c.e.mon.synapseStopsSince(ld, t2), c.e.mon.synapseStartsSince(sb, t2)
 	c.reportf("SlowLink: 2s one-way latency for 2m: %s's Synapse stopped %d time(s), %s's started %d time(s); etcd raft term %d -> %d; "+
 		"workload %d sends, %s; round trips measured after the change: %s; samples: %s", ld, len(stops), sb, len(starts), term1, term2, ok,
 		outage(failed), rtt2, strings.Join(sampled, "; "))
@@ -2063,7 +2084,7 @@ func (c *autoCluster) slowLink() {
 	c.reportf("SlowLink: after the link was restored %s leads at epoch %d (%v later); %d acknowledged messages lost",
 		leader, c.epoch, time.Since(healed).Round(time.Second), len(lost))
 	c.peerSummary("SlowLink", t0, healed)
-	c.slowLinkRejoinIfStranded(t0, "after the restore")
+	c.slowLinkRejoinIfStranded(t0, "after the restore", false)
 	c.assertFullHealth("SlowLink")
 }
 
@@ -2079,7 +2100,7 @@ func (c *autoCluster) slowLink() {
 // timelines 5 and 6, and "pg_rewind: error: could not find common ancestor of
 // the source and target cluster's timelines" at every retry. Any other reason
 // for not streaming still fails, in assertFullHealth.
-func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time, when string) {
+func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time, when string, handedOver bool) {
 	t := c.t()
 	ld, sb := c.leader, c.leader.peer
 	ld.waitAutoLeader(3*time.Minute, c.epoch)
@@ -2092,8 +2113,12 @@ func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time, when string) {
 			ok, w := cond(rep)
 			if ok {
 				if when != "after the restore" {
-					c.reportf("SlowLink: %s, %s streams from %s again %v after the edge phase handed over (no rejoin needed)", when, sb, ld,
-						time.Since(began).Round(time.Second))
+					after := "after the edge phase (nothing handed over)"
+					if handedOver {
+						after = "after the edge phase handed over"
+					}
+					c.reportf("SlowLink: %s, %s streams from %s again %v %s (no rejoin needed)", when, sb, ld,
+						time.Since(began).Round(time.Second), after)
 				}
 				return
 			}
@@ -2134,6 +2159,68 @@ func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time, when string) {
 		"since the scenario began and pg_rewind on %s found no common ancestor; `synha rejoin --yes` made it a streaming standby %v later "+
 		"(%v after the wait began)",
 		sb, when, ld, promotions, sb, time.Since(rj).Round(time.Second), time.Since(began).Round(time.Second))
+}
+
+// slowLinkCatchUpMax bounds the catch-up before the 2 s phase. At the
+// supported limit (200 ms ± 50 ms each way, 2% loss: round trips of 400 ms) one
+// TCP stream carries about 30 KB/s by the Mathis estimate (MSS 1460 * 1.22 /
+// (RTT 0.4 s * sqrt(0.02))), so the 7.4 MB backlog of CI run 51524433076 needs
+// about 4 minutes; 10 minutes leaves room for two such backlogs.
+const slowLinkCatchUpMax = 10 * time.Minute
+
+// slowLinkCatchUpLag and slowLinkCatchUpReads are what "caught up" means for
+// the 2 s phase: the leader's pg_stat_replication lists the standby as
+// streaming with lag under 64 KB (a few seconds of the workload's WAL, far
+// under the 16 MiB failover bound, so a failover then loses at most a few
+// messages) on 3 reads 5 s apart (two Patroni loops, so one lucky reading is
+// not enough).
+const (
+	slowLinkCatchUpLag   = 64 * 1024
+	slowLinkCatchUpReads = 3
+)
+
+// slowLinkCatchUp prepares the 2 s phase (see slowLink): the link goes back to
+// the supported limit, the old leader streams again (slowLinkRejoinIfStranded,
+// with its rejoin fallback), and the leader's own view must show the standby
+// streaming and caught up. It reports how long that took and the peak lag.
+func (c *autoCluster) slowLinkCatchUp(ss []*shaped, t0 time.Time, handedOver bool) {
+	t := c.t()
+	began := time.Now()
+	c.e.mon.note("SlowLink: back to 200ms ± 50ms and 2%% loss until the standby has caught up")
+	c.changeLink(ss, "delay", "200ms", "50ms", "loss", "2%")
+	c.slowLinkRejoinIfStranded(t0, "before the 2 s phase", handedOver)
+	ld, sb := c.leader, c.leader.peer
+	var peak int64
+	good := 0
+	var last string
+	for deadline := time.Now().Add(slowLinkCatchUpMax); ; time.Sleep(5 * time.Second) {
+		lag, state := int64(-1), "no status"
+		if r, _, err := ld.status(); err == nil {
+			state = "standby not listed by the leader"
+			for _, ri := range r.Node.Postgres.Replicas {
+				if ri.Name == sb.id {
+					lag, state = ri.LagBytes, ri.State
+				}
+			}
+		}
+		if lag > peak {
+			peak = lag
+		}
+		last = fmt.Sprintf("%s: state %q, lag %d", time.Now().Format("15:04:05"), state, lag)
+		if state == "streaming" && lag >= 0 && lag < slowLinkCatchUpLag {
+			if good++; good >= slowLinkCatchUpReads {
+				break
+			}
+		} else {
+			good = 0
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("SlowLink: %s was not caught up on %s's view within %v at the supported link (last reading %s; peak lag %d)",
+				sb, ld, slowLinkCatchUpMax, last, peak)
+		}
+	}
+	c.reportf("SlowLink: before the 2 s phase %s was streaming from %s with lag under %d bytes on %d reads 5 s apart after %v at the supported limit; peak lag %d bytes; last reading %s",
+		sb, ld, slowLinkCatchUpLag, slowLinkCatchUpReads, time.Since(began).Round(time.Second), peak, last)
 }
 
 // slowLinkLogs logs what ld's Postgres (Patroni) and agent said from 40 s
@@ -2297,9 +2384,9 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 		synapse = fmt.Sprintf("Synapse was down %v in all (%s)", down.Round(100*time.Millisecond), strings.Join(downs, ", "))
 	}
 	c.reportf("SlowLink edge: %v of 300ms ± 100ms one-way latency and 5%% loss (beyond the supported limit; safety only), "+
-		"judged until the shaping changed %v after the hold: %s; %s; %s serves at epoch %d (before: %s at %d); workload %d sends, %s; "+
+		"judged until the shaping changed %v after the hold: %s; Patroni's demotions and promotions in all: %s; %s; %s serves at epoch %d (before: %s at %d); workload %d sends, %s; "+
 		"%d acknowledged messages lost; round trips: %s",
-		hold, end.Sub(te.Add(hold)).Round(100*time.Millisecond), demoted, synapse, cur, c.epoch, ld, epoch, ok, outage(failed), len(lostAll), rtt)
+		hold, end.Sub(te.Add(hold)).Round(100*time.Millisecond), demoted, patroniEvents(te, pgLogs), synapse, cur, c.epoch, ld, epoch, ok, outage(failed), len(lostAll), rtt)
 	c.slowLinkHandover(te, ld, sb, cur, samples, lostAll, pgLogs)
 	return end
 }
@@ -2388,14 +2475,50 @@ func patroniLineTime(line string) time.Time {
 	return t
 }
 
-// firstLineTime is the Patroni time of the first line in log that has the text.
-func firstLineTime(log, text string) time.Time {
+// lastLineTime is the Patroni time of the last line in log that has the text.
+func lastLineTime(log, text string) time.Time {
+	var at time.Time
 	for _, l := range strings.Split(log, "\n") {
 		if strings.Contains(l, text) {
-			return patroniLineTime(l)
+			at = patroniLineTime(l)
 		}
 	}
-	return time.Time{}
+	return at
+}
+
+// patroniEvents lists every Patroni demotion for a lost store and every
+// promotion by the lock in the nodes' logs, in time order, relative to te:
+// "node-a demoted +1m5s, node-a promoted +1m30s, ...".
+func patroniEvents(te time.Time, logs map[*node]string) string {
+	type ev struct {
+		at   time.Time
+		text string
+	}
+	var evs []ev
+	for n, log := range logs {
+		for _, l := range strings.Split(log, "\n") {
+			what := ""
+			switch {
+			case strings.Contains(l, "demoting self because DCS is not accessible"):
+				what = "demoted"
+			case strings.Contains(l, "promoted self to leader"):
+				what = "promoted"
+			default:
+				continue
+			}
+			at := patroniLineTime(l)
+			evs = append(evs, ev{at, fmt.Sprintf("%s %s +%s", n.id, what, at.Sub(te).Round(time.Second))})
+		}
+	}
+	sort.Slice(evs, func(i, j int) bool { return evs[i].at.Before(evs[j].at) })
+	var out []string
+	for _, e := range evs {
+		out = append(out, e.text)
+	}
+	if len(out) == 0 {
+		return "none"
+	}
+	return strings.Join(out, ", ")
 }
 
 // slowLinkHandover judges the edge phase when the other node ended up
@@ -2421,30 +2544,49 @@ func (c *autoCluster) slowLinkHandover(te time.Time, ld, sb, cur *node, samples 
 			lastStandby = &samples[i]
 		}
 	}
-	// The WAL distance: where the old leader stopped (its restart as a
-	// standby reports the position) against where the standby promoted.
+	// The old leader's shutdown that the standby's promotion answers is the
+	// LAST demotion before that promotion: with the link at the edge the old
+	// leader can demote, win the lock back and demote again before the
+	// standby promotes (CI run 51524433076, pg 15: two demotions, the first
+	// stopped at 0/44EA750 and the second at 0/4BB9DE8; the report took the
+	// first and printed 120 bytes for 335 lost messages). Where it stopped is
+	// the first "consistent recovery state reached at" after that demotion
+	// (its restart as a standby reports the position).
+	promoteAt := lastLineTime(logs[sb], "promoted self to leader by acquiring session lock")
+	ldLines := strings.Split(logs[ld], "\n")
+	demoteIdx := -1
+	for i, l := range ldLines {
+		if strings.Contains(l, "demoting self because DCS is not accessible") {
+			if at := patroniLineTime(l); promoteAt.IsZero() || at.IsZero() || at.Before(promoteAt) {
+				demoteIdx = i
+			}
+		}
+	}
+	demoteAt := time.Time{}
+	if demoteIdx >= 0 {
+		demoteAt = patroniLineTime(ldLines[demoteIdx])
+	}
 	var discarded int64 = -1
 	var how string
-	if m := redoDoneRE.FindAllStringSubmatch(logs[sb], -1); len(m) > 0 {
+	if m := redoDoneRE.FindAllStringSubmatch(logs[sb], -1); len(m) > 0 && demoteIdx >= 0 {
 		promoted, ok1 := lsnBytes(m[len(m)-1][1])
 		var final uint64
 		var ok2 bool
 		var at string
-		if m := recoveryAtRE.FindStringSubmatch(logs[ld]); m != nil {
+		after := strings.Join(ldLines[demoteIdx:], "\n")
+		if m := recoveryAtRE.FindStringSubmatch(after); m != nil {
 			final, ok2 = lsnBytes(m[1])
 			at = m[1]
-		} else if _, after, ok := strings.Cut(logs[ld], "demoting self"); ok {
-			if m := localLSNRE.FindStringSubmatch(after); m != nil {
-				final, ok2 = lsnBytes(m[1])
-				at = m[1]
-			}
+		} else if m := localLSNRE.FindStringSubmatch(after); m != nil {
+			final, ok2 = lsnBytes(m[1])
+			at = m[1]
 		}
 		if ok1 && ok2 {
 			discarded = 0
 			if final > promoted {
 				discarded = int64(final - promoted)
 			}
-			how = fmt.Sprintf("%s stopped at %s, %s promoted at %s", ld, at, sb, m[len(m)-1][1])
+			how = fmt.Sprintf("%s stopped at %s after its last demotion before the promotion, %s promoted at %s", ld, at, sb, m[len(m)-1][1])
 		}
 	}
 	var lostSpan time.Duration
@@ -2461,8 +2603,6 @@ func (c *autoCluster) slowLinkHandover(te time.Time, ld, sb, cur *node, samples 
 		lostSpan = last.Sub(first)
 	}
 	shutdown := "unknown (no demotion or promotion line in the logs)"
-	demoteAt := firstLineTime(logs[ld], "demoting self because DCS is not accessible")
-	promoteAt := firstLineTime(logs[sb], "promoted self to leader by acquiring session lock")
 	if !demoteAt.IsZero() && !promoteAt.IsZero() {
 		shutdown = promoteAt.Sub(demoteAt).Round(100 * time.Millisecond).String()
 	}
@@ -2472,7 +2612,7 @@ func (c *autoCluster) slowLinkHandover(te time.Time, ld, sb, cur *node, samples 
 		discardedText = fmt.Sprintf("%d bytes (%s; maximum_lag_on_failover %d)", discarded, how, maxLag)
 	}
 	c.reportf("SlowLink edge hand-over: %s serves instead of %s; %d acknowledged messages lost, spanning %s of writes; discarded WAL: %s; "+
-		"%s's shutdown, from demoting itself to %s's promotion: %s; replication samples: %s",
+		"%s's shutdown, from its last demotion before %s's promotion to that promotion: %s; replication samples: %s",
 		cur, ld, len(lost), lostSpan.Round(100*time.Millisecond), discardedText, ld, sb, shutdown, strings.Join(parts, "; "))
 	if discarded > maxLag {
 		t.Errorf("SlowLink edge: %s took over and %d bytes of WAL were discarded (%s), more than maximum_lag_on_failover (%d): "+

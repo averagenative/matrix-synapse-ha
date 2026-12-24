@@ -166,6 +166,23 @@ func (c *autoCluster) postgresKilledSince(n *node, t time.Time) []time.Time {
 	return c.e.mon.diesSince(n.container(svcPostgres), t)
 }
 
+// postgresKilledWithin is postgresKilledSince that waits up to within for
+// the die event. Postgres can stop accepting writes before the agent's kill
+// ends the container (Patroni demotes it as the lock lapses, and the agent's
+// fence follows): the monitor sees the stop on its own session, and a check
+// made at that moment read "killed never" although the die event came 0.6 s
+// later (run 51487832949, FrozenStaleLock on Postgres 17: writes ended +0.94 s
+// after the thaw, the agent logged its kill at +0.56 s, and the die event is
+// stamped +1.2 s). A container that is not killed never gets the event, so a
+// scenario that expects a kill still fails, after within.
+func (c *autoCluster) postgresKilledWithin(n *node, t time.Time, within time.Duration) []time.Time {
+	for end := time.Now().Add(within); ; time.Sleep(250 * time.Millisecond) {
+		if kills := c.postgresKilledSince(n, t); len(kills) > 0 || time.Now().After(end) {
+			return kills
+		}
+	}
+}
+
 // The conmon watch (watchConmon) guards against an exec loop: every exec
 // into a Postgres container leaves two of Podman's conmon helpers alive for
 // about five minutes after it ends, so an agent whose psql session retried

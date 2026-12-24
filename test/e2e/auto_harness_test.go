@@ -263,6 +263,9 @@ func (n *node) prepareAuto() {
 		"SYNHA_E2E_AGENT_IMAGE":   "SYNHA_IMAGE",
 		"SYNHA_E2E_SSHD_IMAGE":    "SYNHA_SSHD_IMAGE",
 		"SYNHA_E2E_PATRONI_IMAGE": "SYNHA_PATRONI_IMAGE",
+		// The migration suite's manual pair (deploy/compose/compose.yaml).
+		// The automatic compose file has no such variable and ignores it.
+		"SYNHA_E2E_POSTGRES_IMAGE": "POSTGRES_IMAGE",
 		// Every node runs etcd; unset, the compose files' default.
 		"SYNHA_E2E_ETCD_IMAGE": "SYNHA_ETCD_IMAGE",
 	} {

@@ -643,6 +643,14 @@ func (c *autoCluster) replicaTooFarBehind() {
 			ld, sb, ldStatus)
 	}
 	if strings.Contains(slots, slot+"|f|lost") && !strings.Contains(ldCheck.stdout, "was invalidated") {
+		// The check ran before the slots were read, and a checkpoint can
+		// invalidate the slot between the two (run 51487832949, Postgres 17:
+		// the check said "unreserved: about to lose WAL", 0.4 s later the
+		// slot was lost). An invalidated slot stays lost, so a check that
+		// runs now must say so; one that still does not is the failure.
+		_, ldCheck, _ = c.degradedReport("ReplicaTooFarBehind", ld, "--patroni")
+	}
+	if strings.Contains(slots, slot+"|f|lost") && !strings.Contains(ldCheck.stdout, "was invalidated") {
 		t.Errorf("ReplicaTooFarBehind: %s's slot %s is lost, but `synha auto check` on %s does not FAIL on it:\n%s", sb, slot, ld, ldCheck)
 	}
 
@@ -1459,7 +1467,7 @@ func (c *autoCluster) frozenStaleLock() {
 	}
 	release()
 	released = true
-	kills := c.postgresKilledSince(old, thaw)
+	kills := c.postgresKilledWithin(old, thaw, 30*time.Second)
 	if len(kills) == 0 {
 		t.Errorf("FrozenStaleLock: %s's agent did not kill its Postgres after the thaw", old)
 	}
@@ -3032,13 +3040,21 @@ const diskFullStaysUpBound = 150 * time.Second
 
 // diskStepDownLog is the order in which the full node's agent logs the
 // step-down (internal/agent/disk_stepdown.go).
-var diskStepDownLog = []struct{ name, line string }{
-	{"the decision", "handing leadership to the other data node: the Postgres data volume is full"},
-	{"Synapse stopped", "Synapse stopped"},
-	{"the catch-up", "the standby has everything this node acknowledged"},
-	{"the kill", "KILLING POSTGRES: the data volume is full"},
-	{"the key delete", "deleted Patroni's leader key, which named this node"},
-	{"the restart", "started the Postgres container again after the hold for the full data volume"},
+//
+// alt is a second line that is the same step. Two parts of the agent stop a
+// Synapse that must not run, in the same tick: the lease watcher logs "Synapse
+// stopped: it must not run here" only when it did the stop itself; when the
+// gate stopped it first, the gate's "stopping Synapse: it must not run on this
+// node" is the record of the stop and the watcher finds it down and logs
+// nothing (run 51487832949, Postgres 15: the gate's line at +0.012 s after the
+// decision, no watcher line; the rest of the order was as asserted).
+var diskStepDownLog = []struct{ name, line, alt string }{
+	{"the decision", "handing leadership to the other data node: the Postgres data volume is full", ""},
+	{"Synapse stopped", "Synapse stopped", "stopping Synapse: it must not run on this node"},
+	{"the catch-up", "the standby has everything this node acknowledged", ""},
+	{"the kill", "KILLING POSTGRES: the data volume is full", ""},
+	{"the key delete", "deleted Patroni's leader key, which named this node", ""},
+	{"the restart", "started the Postgres container again after the hold for the full data volume", ""},
 }
 
 // logLineTime is the time= field of an agent log line.
@@ -3148,7 +3164,7 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 	next := 0
 	for i, step := range diskStepDownLog {
 		for ; next < len(lines); next++ {
-			if strings.Contains(lines[next], step.line) {
+			if strings.Contains(lines[next], step.line) || (step.alt != "" && strings.Contains(lines[next], step.alt)) {
 				at[i], _ = logLineTime(lines[next])
 				break
 			}

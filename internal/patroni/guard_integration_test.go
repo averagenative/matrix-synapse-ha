@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/averagenative/matrix-synapse-ha/internal/testenv"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,7 +45,7 @@ func TestIntegrationBootstrapGuard(t *testing.T) {
 	}
 	path, err := exec.LookPath(bin)
 	if err != nil {
-		t.Skipf("%s not on PATH", bin)
+		testenv.SkipOrFail(t, bin, "%s not on PATH", bin)
 	}
 	e := &engine{t: t, bin: path}
 

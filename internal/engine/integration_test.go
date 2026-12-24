@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/averagenative/matrix-synapse-ha/internal/testenv"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,26 +44,26 @@ func newHarness(t *testing.T) *harness {
 		if path, lookErr := exec.LookPath("podman"); lookErr == nil {
 			sock := filepath.Join(t.TempDir(), "podman.sock")
 			svc := exec.Command(path, "system", "service", "--time=0", "unix://"+sock)
+			svcLog := &testenv.Log{}
+			svc.Stdout, svc.Stderr = svcLog, svcLog
 			if startErr := svc.Start(); startErr != nil {
 				t.Fatalf("start podman service: %v", startErr)
 			}
 			t.Cleanup(func() { _ = svc.Process.Kill(); _, _ = svc.Process.Wait() })
-			for range 50 {
-				if _, statErr := os.Stat(sock); statErr == nil {
-					break
-				}
-				time.Sleep(100 * time.Millisecond)
-			}
-			eng, err = Discover(ctx, KindPodman, sock)
+			err = testenv.Wait(testenv.ServiceBudget, svcLog, func() error {
+				var derr error
+				eng, derr = Discover(ctx, KindPodman, sock)
+				return derr
+			})
 		}
 	}
 	if err != nil {
-		t.Skipf("no container engine available: %v", err)
+		testenv.SkipOrFail(t, wantKind(want), "no container engine available: %v", err)
 	}
 
 	h := &harness{eng: eng, cli: eng.Info().Kind}
 	if _, err := exec.LookPath(h.cli); err != nil {
-		t.Skipf("%s CLI not found, needed to create test containers", h.cli)
+		testenv.SkipOrFail(t, h.cli, "%s CLI not found, needed to create test containers", h.cli)
 	}
 	t.Logf("engine: %+v", eng.Info())
 	if info := eng.Info(); info.Kind == KindPodman && os.Getenv("SYNHA_TEST_SOCKET") == "" && info.Rootless != (os.Geteuid() != 0) {
@@ -321,4 +322,12 @@ func TestIntegrationEvents(t *testing.T) {
 			t.Fatalf("did not see start and die events; saw %v", seen)
 		}
 	}
+}
+
+// wantKind is the engine kind a SYNHA_TEST_ENGINE value names, "" for any.
+func wantKind(want string) string {
+	if want == "auto" {
+		return ""
+	}
+	return want
 }

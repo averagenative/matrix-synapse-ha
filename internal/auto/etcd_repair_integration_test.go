@@ -5,6 +5,7 @@ package auto
 import (
 	"context"
 	"fmt"
+	"github.com/averagenative/matrix-synapse-ha/internal/testenv"
 	"net"
 	"strings"
 	"testing"
@@ -31,7 +32,7 @@ import (
 // removes them all.
 func TestIntegrationAutoEtcdSealAndRepair(t *testing.T) {
 	if _, err := engineRun(t, "version"); err != nil {
-		t.Skip("podman not usable")
+		testenv.SkipOrFail(t, "podman", "podman not usable")
 	}
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano()%1e9)
 	base := testPrefix + "repair-" + suffix

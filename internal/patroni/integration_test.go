@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/averagenative/matrix-synapse-ha/internal/testenv"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -79,7 +80,7 @@ func TestIntegrationPatroniFailover(t *testing.T) {
 	if err != nil {
 		path, err = exec.LookPath("podman")
 		if err != nil {
-			t.Skip("no container engine (podman or docker) on PATH")
+			testenv.SkipOrFail(t, "", "no container engine (podman or docker) on PATH")
 		}
 	}
 	e := &engine{t: t, bin: path}

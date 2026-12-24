@@ -15,6 +15,7 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"github.com/averagenative/matrix-synapse-ha/internal/testenv"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -82,18 +83,18 @@ func discover() {
 			shared.dir = dir
 			sock := filepath.Join(dir, "p.sock")
 			svc := exec.Command(path, "system", "service", "--time=0", "unix://"+sock)
+			svcLog := &testenv.Log{}
+			svc.Stdout, svc.Stderr = svcLog, svcLog
 			if startErr := svc.Start(); startErr != nil {
 				shared.err = fmt.Errorf("start podman service: %w", startErr)
 				return
 			}
 			shared.svc = svc
-			for range 50 {
-				if _, statErr := os.Stat(sock); statErr == nil {
-					break
-				}
-				time.Sleep(100 * time.Millisecond)
-			}
-			eng, err = engine.Discover(ctx, engine.KindPodman, sock)
+			err = testenv.Wait(testenv.ServiceBudget, svcLog, func() error {
+				var derr error
+				eng, derr = engine.Discover(ctx, engine.KindPodman, sock)
+				return derr
+			})
 		}
 	}
 	if err != nil {
@@ -116,7 +117,7 @@ func newHarness(t *testing.T) *harness {
 	t.Helper()
 	shared.once.Do(discover)
 	if shared.err != nil {
-		t.Skipf("no container engine available: %v", shared.err)
+		testenv.SkipOrFail(t, "", "no container engine available: %v", shared.err)
 	}
 	return &harness{eng: shared.eng, cli: shared.cli}
 }

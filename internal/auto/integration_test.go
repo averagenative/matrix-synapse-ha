@@ -5,6 +5,7 @@ package auto
 import (
 	"context"
 	"fmt"
+	"github.com/averagenative/matrix-synapse-ha/internal/testenv"
 	"net"
 	"os"
 	"os/exec"
@@ -48,7 +49,7 @@ func enginePull(t *testing.T, image string) (string, error) {
 // containers and one network, and removes them all.
 func TestIntegrationAutoEtcdCluster(t *testing.T) {
 	if _, err := exec.LookPath("podman"); err != nil {
-		t.Skip("podman not found")
+		testenv.SkipOrFail(t, "podman", "podman not found")
 	}
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano()%1e9)
 	base := testPrefix + suffix

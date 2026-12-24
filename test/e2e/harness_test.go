@@ -59,6 +59,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/averagenative/matrix-synapse-ha/internal/testenv"
 	"io"
 	"net"
 	"net/http"
@@ -291,17 +292,19 @@ func (e *env) openEngine(want, socket string) *engineHandle {
 				// providers that use the socket) log to files too.
 				svc.Env = append(os.Environ(), "CONTAINERS_CONF_OVERRIDE="+conf)
 			}
+			svcLog := &testenv.Log{}
+			svc.Stdout, svc.Stderr = svcLog, svcLog
 			if startErr := svc.Start(); startErr != nil {
 				t.Fatalf("start podman service: %v", startErr)
 			}
 			h.svc = svc
-			for range 100 {
-				if _, statErr := os.Stat(sock); statErr == nil {
-					break
-				}
-				time.Sleep(100 * time.Millisecond)
-			}
-			eng, err = engine.Discover(ctx, engine.KindPodman, sock)
+			// The socket exists at once; the service answers when its setup
+			// is done, which took over 5 s on a CI runner. Ask until it does.
+			err = testenv.Wait(testenv.ServiceBudget, svcLog, func() error {
+				var derr error
+				eng, derr = engine.Discover(ctx, engine.KindPodman, sock)
+				return derr
+			})
 		}
 	}
 	if err != nil {
@@ -309,7 +312,7 @@ func (e *env) openEngine(want, socket string) *engineHandle {
 			_ = h.svc.Process.Kill()
 			_, _ = h.svc.Process.Wait()
 		}
-		t.Skipf("no container engine available: %v", err)
+		testenv.SkipOrFail(t, wantKind(want), "no container engine available: %v", err)
 	}
 	h.eng = eng
 	h.cli = eng.Info().Kind
@@ -318,7 +321,7 @@ func (e *env) openEngine(want, socket string) *engineHandle {
 		h.logConf = podmanLogConf(e.dir)
 	}
 	if _, err := exec.LookPath(h.cli); err != nil {
-		t.Skipf("%s CLI not found", h.cli)
+		testenv.SkipOrFail(t, h.cli, "%s CLI not found", h.cli)
 	}
 	switch c := os.Getenv("SYNHA_TEST_COMPOSE"); {
 	case c != "" && len(e.engines) == 0:
@@ -1349,4 +1352,12 @@ func (n *node) fileDigests(paths ...string) map[string]string {
 
 func containsAll(s string, subs ...string) bool {
 	return !slices.ContainsFunc(subs, func(sub string) bool { return !strings.Contains(s, sub) })
+}
+
+// wantKind is the engine kind a SYNHA_TEST_ENGINE value names, "" for any.
+func wantKind(want string) string {
+	if want == "auto" {
+		return ""
+	}
+	return want
 }

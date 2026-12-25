@@ -727,9 +727,38 @@ func (c *autoCluster) leaderSiteLost() {
 	// The old leader could not release its record: the takeover waits (D32 rule 3).
 	c.checkTakeoverWait("LeaderSiteLost", nw, killed, synStart)
 
-	ws := c.w.mustStatus()
-	if rec := ws.Auto.LeaderRecord; rec == nil || rec.Node != nw.id || rec.Epoch != c.epoch {
-		t.Fatalf("the leader record is %+v, want %s at epoch %d", rec, nw.id, c.epoch)
+	// The witness's status reads the record within its own 5 s budget, so
+	// one call can end with no record because the read timed out (CI: status
+	// calls of 5 to 9 s after the site loss, against under 0.45 s normally).
+	// It is asked again for up to a minute; a record that is there but not
+	// node-b at this epoch is not retried, and fails at once.
+	wsFrom := time.Now()
+	var wsCalls int
+	var wsLast time.Duration
+	c.e.waitFor(time.Minute, fmt.Sprintf("LeaderSiteLost: the witness shows the leader record %s at epoch %d", nw.id, c.epoch), func() (bool, string) {
+		began := time.Now()
+		rep, _, err := c.w.statusQuiet()
+		wsLast = time.Since(began)
+		wsCalls++
+		if err != nil {
+			return false, fmt.Sprintf("witness status failed after %v: %v", wsLast.Round(time.Millisecond), err)
+		}
+		if rep.Auto == nil {
+			return false, "the witness's status has no auto section"
+		}
+		if rec := rep.Auto.LeaderRecord; rec != nil {
+			if rec.Node != nw.id || rec.Epoch != c.epoch {
+				t.Fatalf("the leader record is %+v, want %s at epoch %d (status read in %v; leader record error %q; etcd quorum %+v)",
+					rec, nw.id, c.epoch, wsLast.Round(time.Millisecond), rep.Auto.LeaderRecordError, quorumOf(rep))
+			}
+			return true, ""
+		}
+		return false, fmt.Sprintf("no leader record in the witness's status (a failed read, an absent key or no etcd client): leader record error %q; etcd quorum %+v; the call took %v",
+			rep.Auto.LeaderRecordError, quorumOf(rep), wsLast.Round(time.Millisecond))
+	})
+	if wsCalls > 1 || wsLast > 2*time.Second {
+		c.reportf("LeaderSiteLost: the witness showed the leader record %s at epoch %d after %v and %d status calls (the last took %v)",
+			nw, c.epoch, time.Since(wsFrom).Round(time.Millisecond), wsCalls, wsLast.Round(time.Millisecond))
 	}
 	c.assertLeaderEndpoints()
 

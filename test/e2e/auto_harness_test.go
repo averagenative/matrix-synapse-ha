@@ -524,8 +524,35 @@ func (n *node) upLinked(svcs ...string) {
 
 // etcdctl runs etcdctl in the witness's etcd container, with that member's
 // certificate, against every member.
+//
+// A call that ends in a dial or deadline error (the runner's by-name stall,
+// which has outlasted a witness container for 27 s or more) is asked again
+// there, 3 attempts 5 s apart, and then in each data node's etcd container;
+// the monitor notes which answered. It fails when none does. A caller that
+// needs one specific member uses etcdctlOn, which is strict. move-leader is
+// never moved to another container: it is asked once, as its caller judges.
 func (e *env) etcdctl(args ...string) (string, error) {
-	return e.etcdctlOn(e.w, args...)
+	out, err := e.etcdctlOn(e.w, args...)
+	if err == nil || len(args) == 0 || args[0] == "move-leader" || !etcdctlDialError(err) {
+		return out, err
+	}
+	for attempt := 2; attempt <= 3 && err != nil && etcdctlDialError(err); attempt++ {
+		time.Sleep(5 * time.Second)
+		out, err = e.etcdctlOn(e.w, args...)
+	}
+	if err == nil || !etcdctlDialError(err) {
+		return out, err
+	}
+	errs := []string{e.w.id + ": " + err.Error()}
+	for _, n := range e.dataNodes() {
+		o, nerr := e.etcdctlOn(n, args...)
+		if nerr == nil {
+			e.mon.note("etcdctl %s: the witness did not answer; %s's etcd container did", args[0], n)
+			return o, nil
+		}
+		errs = append(errs, n.id+": "+nerr.Error())
+	}
+	return "", fmt.Errorf("no etcd container answered (%s)", strings.Join(errs, "; "))
 }
 
 // etcdctlOn is etcdctl in another node's etcd container, for when the

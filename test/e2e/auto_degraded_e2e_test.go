@@ -2912,8 +2912,12 @@ func (c *autoCluster) wholeEtcdLost() {
 	empty := time.Now()
 	initKey := "/service/" + cluster + "/initialize"
 	noCluster := func(when string) {
-		if out, err := c.e.etcdctl("get", initKey); err != nil || strings.TrimSpace(out) != "" {
-			t.Fatalf("WholeEtcdLost: %s, etcd holds %s = %q (%v): a Patroni created a cluster by itself", when, initKey, out, err)
+		out, err := c.e.etcdctl("get", initKey)
+		if err != nil {
+			t.Fatalf("WholeEtcdLost: %s, could not read %s from etcd (nothing was read, so nothing is claimed about a cluster): %v", when, initKey, err)
+		}
+		if strings.TrimSpace(out) != "" {
+			t.Fatalf("WholeEtcdLost: %s, etcd holds %s = %q: a Patroni created a cluster by itself", when, initKey, out)
 		}
 		for _, n := range c.e.dataNodes() {
 			if b, _ := c.e.mon.writableSince(n, gone); len(b) > 0 {

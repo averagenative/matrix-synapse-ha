@@ -47,8 +47,9 @@ primary's walsender fails when one is missing.
 
 The functions without I/O (chain, next_timeline, plan_reservation,
 plan_cleanup, is_placeholder, control_timeline, server_data_dir,
-record_acceptance, acceptance_matches, local_replication_kwargs) are the
-shared logic; timeline_test.py tests them table by table.
+record_acceptance, acceptance_matches, local_replication_kwargs,
+hook_budget) are the shared logic; timeline_test.py tests them table by
+table.
 """
 
 import os
@@ -70,12 +71,25 @@ NODE_RECORD_KEY = "/synha/%s/nodes/%s"
 
 HISTORY_RE = re.compile(r"^([0-9A-F]{8})\.history$")
 
-# The whole hook stays below Patroni's default loop_wait (10 s), so the lock is
-# renewed at most once while it runs; each etcd request gets at most
-# REQUEST_TIMEOUT of it.
-HOOK_BUDGET = 8.0
-REQUEST_TIMEOUT = 3.0
+# How the hook spends its time (design D51). Patroni 4.1.5 puts no bound on a
+# pre_promote script and renews the leader lock while it runs (ha.py,
+# handle_long_action_in_progress), so the budget is not drawn from the lock's
+# life. It is ttl - loop_wait from patroni.yml's bootstrap.dcs (hook_budget),
+# at most MAX_HOOK_BUDGET and at least MIN_HOOK_BUDGET: the hook ends while the
+# lock Patroni took or renewed just before it, even if never renewed since,
+# has a loop_wait left for Patroni to act on the hook's exit. A connection to
+# one member gets CONNECT_TIMEOUT for TCP and TLS, a request on it
+# REQUEST_TIMEOUT for its answer, and a read asks the next member as well when
+# none has answered within HEDGE_DELAY.
+MAX_HOOK_BUDGET = 20.0
+MIN_HOOK_BUDGET = 8.0
+CONNECT_TIMEOUT = 3.0
+REQUEST_TIMEOUT = 5.0
+HEDGE_DELAY = 1.0
 ATTEMPTS = 5
+# The IDENTIFY_SYSTEM read of this node's own Postgres (D49), a local
+# connection.
+LOCAL_TIMEOUT = 3.0
 
 
 def log(msg, prefix=PREFIX):
@@ -244,6 +258,29 @@ def describe_reservation(rec):
     return "it is reserved"
 
 
+def hook_budget(conf):
+    """The hook's budget in seconds (design D51): ttl - loop_wait from
+    patroni.yml's bootstrap.dcs, with Patroni's defaults (30 and 10) for a
+    value that is missing or not a number, at most MAX_HOOK_BUDGET and at
+    least MIN_HOOK_BUDGET."""
+    boot = conf.get("bootstrap")
+    dcs = boot.get("dcs") if isinstance(boot, dict) else None
+    if not isinstance(dcs, dict):
+        dcs = {}
+
+    def seconds(key, default):
+        v = dcs.get(key)
+        if isinstance(v, bool):
+            return default
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return default
+        return v if v > 0 else default
+
+    return max(MIN_HOOK_BUDGET, min(MAX_HOOK_BUDGET, seconds("ttl", 30.0) - seconds("loop_wait", 10.0)))
+
+
 def split_listen(listen):
     """(listen_addresses, port) from postgresql.listen, as Patroni's
     split_host_port(listen, 5432) reads it."""
@@ -383,7 +420,7 @@ def read_control_timeline(data_dir, controldata="pg_controldata", timeout=10):
     return control_timeline(parse_controldata(res.stdout))
 
 
-def read_replay_timeline(conf, timeout=REQUEST_TIMEOUT):
+def read_replay_timeline(conf, timeout=LOCAL_TIMEOUT):
     """This node's timeline as its running Postgres gives it to a physical
     replication connection: the second column of IDENTIFY_SYSTEM, which on a
     standby is the timeline it replays (design D49). Patroni's own
@@ -455,18 +492,38 @@ class Terminated(BaseException):
     BaseException, so that no `except Exception` on the way swallows it."""
 
 
+class Unanswered(Refused):
+    """No member of etcd gave a reply that counts (each refused, timed out, was
+    cut off or answered with an HTTP error), or the budget ran out first. For
+    a write, whether it was applied is not known."""
+
+
 class Gateway:
     """etcd's v3 JSON gateway, reached like Patroni's etcd3 client: same hosts,
-    protocol and certificates."""
+    protocol and certificates (design D51 for how it spends the hook's time).
+
+    Connections stay open between requests (HTTP/1.1 keep-alive), so the
+    write after a read reuses the read's TCP and TLS connection. A request
+    asks first the member that last answered, then the others in the
+    configured order (synha renders this node's own member first), and last
+    those the hook could not connect to in this run, or that stayed silent
+    while a member asked after them answered. A read asks the next member as
+    well when none has answered within HEDGE_DELAY, or at once when one
+    fails, and takes the first reply; every member's read is linearizable. A
+    write goes to one member at a time, and to the next only when it could
+    not connect to the one before: once sent, it may land, and the hook reads
+    the counter again (its nonce) instead. Each request runs in a thread of
+    its own, so the caller's deadline holds whatever a member does."""
 
     def __init__(self, etcd):
         import ssl
+        import threading
         hosts = etcd.get("hosts") or etcd.get("host")
         if isinstance(hosts, str):
             hosts = [h.strip() for h in hosts.split(",") if h.strip()]
         if not hosts:
             raise Refused("the configuration lists no etcd hosts (etcd3.hosts)")
-        self.hosts = hosts
+        self.hosts = list(hosts)
         self.protocol = etcd.get("protocol") or "http"
         self.ctx = None
         if self.protocol == "https":
@@ -474,40 +531,171 @@ class Gateway:
             if etcd.get("cert"):
                 ctx.load_cert_chain(etcd["cert"], etcd.get("key"))
             self.ctx = ctx
+        self.cur = 0          # the member that last answered
+        self.failed = set()   # members asked last (see above)
+        self._idle = {}       # member -> a kept connection
+        self._lock = threading.Lock()
+        self._closed = False
 
-    def txn(self, body, deadline):
-        """The decoded reply of the first host that answers; Refused when none
-        does before the deadline."""
+    def order(self):
+        """The members in the order a request asks them."""
+        first = [self.cur] + [i for i in range(len(self.hosts)) if i != self.cur]
+        return [i for i in first if i not in self.failed] + [i for i in first if i in self.failed]
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            idle, self._idle = list(self._idle.values()), {}
+        for conn in idle:
+            conn.close()
+
+    def _take(self, i):
+        with self._lock:
+            return self._idle.pop(i, None)
+
+    def _keep(self, i, conn):
+        with self._lock:
+            if not self._closed and i not in self._idle:
+                self._idle[i] = conn
+                return
+        conn.close()
+
+    def _attempt(self, i, data, deadline):
+        """POSTs data to member i: (reply, error, sent); sent is False only
+        when the request certainly did not reach the member (no
+        connection)."""
+        import http.client
         import json
+        import socket
         import time
-        import urllib.error
-        import urllib.request
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None, "no time left", False
+        conn = self._take(i)
+        if conn is None:
+            ct = min(CONNECT_TIMEOUT, left)
+            try:
+                if self.protocol == "https":
+                    conn = http.client.HTTPSConnection(self.hosts[i], timeout=ct, context=self.ctx)
+                else:
+                    conn = http.client.HTTPConnection(self.hosts[i], timeout=ct)
+                conn.connect()
+            except Exception as e:  # refused, unreachable, TLS
+                if conn is not None:
+                    conn.close()
+                return None, "could not connect within %.1f s: %s" % (ct, str(e) or type(e).__name__), False
+        rt = min(REQUEST_TIMEOUT, max(deadline - time.monotonic(), 0.01))
+        try:
+            conn.sock.settimeout(rt)
+            conn.request("POST", "/v3/kv/txn", body=data, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            raw = resp.read()
+        except socket.timeout:
+            conn.close()
+            return None, "no answer within %.1f s" % rt, True
+        except Exception as e:  # cut off
+            conn.close()
+            return None, "%s: %s" % (type(e).__name__, e), True
+        if resp.will_close:
+            conn.close()
+        else:
+            self._keep(i, conn)
+        if resp.status != 200:
+            return None, "HTTP %d %s" % (resp.status, raw.decode(errors="replace")[:200].strip()), True
+        try:
+            reply = json.loads(raw.decode() or "{}")
+        except ValueError as e:
+            return None, "unreadable reply: %s" % e, True
+        if not isinstance(reply, dict):
+            return None, "reply is not a JSON object", True
+        return reply, None, True
+
+    def _start(self, i, data, deadline, results):
+        import threading
+
+        def run():
+            results.put((i,) + self._attempt(i, data, deadline))
+        threading.Thread(target=run, daemon=True).start()
+
+    def read(self, body, deadline):
+        """The reply of the first member that answers a read-only txn;
+        Unanswered when none does before the deadline."""
+        import json
+        import queue
+        import time
+        data = json.dumps(body).encode()
+        order = self.order()
+        results = queue.Queue()
+        asked, pending, errors = [], set(), []
+        if deadline - time.monotonic() <= 0:
+            raise Unanswered("no time left")
+
+        def ask():
+            i = order[len(asked)]
+            asked.append(i)
+            pending.add(i)
+            self._start(i, data, deadline, results)
+            return time.monotonic() + HEDGE_DELAY
+
+        hedge_at = ask()
+        while pending:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            more = len(asked) < len(order)
+            wait = min(deadline - now, max(0.0, hedge_at - now)) if more else deadline - now
+            try:
+                i, reply, err, sent = results.get(timeout=wait)
+            except queue.Empty:
+                if more and time.monotonic() >= hedge_at:
+                    hedge_at = ask()
+                continue
+            pending.discard(i)
+            if err is None:
+                self.cur = i
+                self.failed.discard(i)
+                for j in asked[:asked.index(i)]:
+                    if j in pending:  # asked before the one that answered, and silent
+                        self.failed.add(j)
+                return reply
+            errors.append("%s: %s" % (self.hosts[i], err))
+            if not sent:
+                self.failed.add(i)
+            if len(asked) < len(order):
+                hedge_at = ask()
+        errors += ["%s: no answer before the hook's deadline" % self.hosts[j] for j in asked if j in pending]
+        raise Unanswered("; ".join(errors) or "no time left")
+
+    def write(self, body, deadline):
+        """The reply of one member to a txn that writes. Unanswered when there
+        is none; once the request may have been sent, whether it was applied
+        is not known, and no other member is asked."""
+        import json
+        import queue
+        import time
         data = json.dumps(body).encode()
         errors = []
-        for host in self.hosts:
+        for i in self.order():
             left = deadline - time.monotonic()
             if left <= 0:
-                errors.append("%s: no time left" % host)
+                errors.append("%s: no time left" % self.hosts[i])
                 break
-            req = urllib.request.Request("%s://%s/v3/kv/txn" % (self.protocol, host), data=data,
-                                         headers={"Content-Type": "application/json"})
+            results = queue.Queue()
+            self._start(i, data, deadline, results)
             try:
-                with urllib.request.urlopen(req, timeout=min(REQUEST_TIMEOUT, left), context=self.ctx) as resp:
-                    reply = json.loads(resp.read().decode() or "{}")
-            except urllib.error.HTTPError as e:
-                try:
-                    detail = e.read().decode(errors="replace")[:200].strip()
-                finally:
-                    e.close()
-                errors.append("%s: HTTP %d %s" % (host, e.code, detail))
-                continue
-            except Exception as e:  # refused, TLS, timeout, bad JSON
-                errors.append("%s: %s" % (host, e))
-                continue
-            if isinstance(reply, dict):
+                _, reply, err, sent = results.get(timeout=left)
+            except queue.Empty:
+                errors.append("%s: no answer before the hook's deadline" % self.hosts[i])
+                raise Unanswered("; ".join(errors) + " (the write may have been applied)")
+            if err is None:
+                self.cur = i
+                self.failed.discard(i)
                 return reply
-            errors.append("%s: reply is not a JSON object" % host)
-        raise Refused("etcd did not answer: " + "; ".join(errors))
+            errors.append("%s: %s" % (self.hosts[i], err))
+            if sent:
+                raise Unanswered("; ".join(errors) + " (the write may have been applied)")
+            self.failed.add(i)
+        raise Unanswered("; ".join(errors) or "no time left")
 
 
 def b64(s):
@@ -614,11 +802,17 @@ def pre_promote(conf, controldata="pg_controldata", now=None, out=log, replay_ti
     returns the reserved number. Raises Refused (or Terminated) after removing
     any placeholder it wrote. replay_timeline(seconds_left) returns this
     node's own timeline (read_replay_timeline by default); it is called at
-    most once, and only when another node's reservation is to be checked."""
+    most once, and only when another node's reservation is to be checked.
+    Its etcd requests and that read end within hook_budget(conf) seconds of
+    its start (design D51): a request that gets no answer is logged and the
+    counter read again, and the hook refuses once the budget or ATTEMPTS is
+    used up."""
     import json
     import time
     now = now or time.time
-    deadline = time.monotonic() + HOOK_BUDGET
+    started = time.monotonic()
+    budget = hook_budget(conf)
+    deadline = started + budget
     scope, name = conf.get("scope"), conf.get("name")
     if not scope or not name:
         raise Refused("the configuration must set scope and name")
@@ -647,14 +841,25 @@ def pre_promote(conf, controldata="pg_controldata", now=None, out=log, replay_ti
             left = deadline - time.monotonic()
             if left <= 0:
                 raise Refused("no time left to read this node's timeline")
-            mine.append(replay_timeline(min(REQUEST_TIMEOUT, left)))
+            mine.append(replay_timeline(min(LOCAL_TIMEOUT, left)))
         return mine[0]
 
+    # The transport failure that ended the last attempt, if one did.
+    unanswered = None
+    attempts = 0
     try:
-        for _ in range(ATTEMPTS):
-            reply = gw.txn({"success": [{"request_range": {"key": b64(counter_key)}},
-                                        {"request_range": {"key": b64(leader_key)}},
-                                        {"request_range": {"key": b64(node_key)}}]}, deadline)
+        while attempts < ATTEMPTS and time.monotonic() < deadline:
+            attempts += 1
+            unanswered = None
+            try:
+                reply = gw.read({"success": [{"request_range": {"key": b64(counter_key)}},
+                                             {"request_range": {"key": b64(leader_key)}},
+                                             {"request_range": {"key": b64(node_key)}}]}, deadline)
+            except Unanswered as e:
+                unanswered = e
+                out("etcd did not answer the read of the reservation (attempt %d, %.1f s of the %g s budget): %s" % (
+                    attempts, time.monotonic() - started, budget, e))
+                continue
             raw, rev = range_result(reply, 0)
             leader, _ = range_result(reply, 1)
             if leader != name:
@@ -693,13 +898,18 @@ def pre_promote(conf, controldata="pg_controldata", now=None, out=log, replay_ti
                 value = json.dumps({"timeline": t, "node": name, "nonce": nonce, "at": int(now())},
                                    separators=(",", ":"))
                 try:
-                    reply = gw.txn({
+                    reply = gw.write({
                         "compare": [cmp_, {"key": b64(leader_key), "target": "VALUE", "result": "EQUAL",
                                            "value": b64(name)}, node_cmp],
                         "success": [{"request_put": {"key": b64(counter_key), "value": b64(value)}}],
                     }, deadline)
-                except Refused:
-                    continue  # read again: the write may have landed
+                except Unanswered as e:
+                    # Read again: the write may have landed, and the nonce
+                    # tells.
+                    unanswered = e
+                    out("etcd did not answer the reservation of timeline %d (attempt %d, %.1f s of the %g s budget): "
+                        "%s; reading the counter again" % (t, attempts, time.monotonic() - started, budget, e))
+                    continue
                 if reply.get("succeeded") is not True:
                     continue
             first = next_timeline(base, set(files))
@@ -713,15 +923,22 @@ def pre_promote(conf, controldata="pg_controldata", now=None, out=log, replay_ti
                     written.pop()
             got = next_timeline(base, set(scan_wal(wal)))
             if got == t:
-                out("reserved timeline %d for %s (reserved before: %d, this node's next number: %d)%s" % (
+                out("reserved timeline %d for %s (reserved before: %d, this node's next number: %d)%s; took %.1f s" % (
                     t, name, counter, first,
-                    "; placeholders for " + ", ".join(str(n) for n in written) if written else ""))
+                    "; placeholders for " + ", ".join(str(n) for n in written) if written else "",
+                    time.monotonic() - started))
                 return t
             # A history file for t appeared meanwhile: Postgres would take a
             # higher number, so reserve above it.
             out("a history file for timeline %d appeared while reserving it; reserving a higher number" % t)
             floor = t
-        raise Refused("could not reserve a timeline in %d attempts" % ATTEMPTS)
+        used = "%d attempt%s in %.1f s of the hook's %g s budget (D51)" % (
+            attempts, "" if attempts == 1 else "s", time.monotonic() - started, budget)
+        if unanswered is not None:
+            raise Refused("etcd did not answer: %s; %s" % (unanswered, used))
+        if attempts < ATTEMPTS:
+            raise Refused("no time left to reserve a timeline: %s" % used)
+        raise Refused("could not reserve a timeline: %s" % used)
     except BaseException:
         for n in reversed(written):
             try:
@@ -734,6 +951,8 @@ def pre_promote(conf, controldata="pg_controldata", now=None, out=log, replay_ti
             except OSError:
                 pass
         raise
+    finally:
+        gw.close()
 
 
 def main_pre_promote(conf_path):

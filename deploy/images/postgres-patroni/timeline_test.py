@@ -22,7 +22,8 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import socket
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -248,6 +249,50 @@ class LogicTest(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(tl.server_data_dir(args, env), want)
 
+    def test_hook_budget(self):
+        def conf(**dcs):
+            return {"bootstrap": {"dcs": dcs}}
+        cases = [
+            ("no bootstrap section", {}, 20),
+            ("synha's defaults", conf(ttl=30, loop_wait=10, retry_timeout=10), 20),
+            ("a longer ttl is capped", conf(ttl=60, loop_wait=10), 20),
+            ("ttl - loop_wait", conf(ttl=25, loop_wait=10), 15),
+            ("at least the budget before D51", conf(ttl=20, loop_wait=14, retry_timeout=3), 8),
+            ("numbers as strings", conf(ttl="26", loop_wait="10"), 16),
+            ("only ttl", conf(ttl=24), 14),
+            ("not a number", conf(ttl="soon", loop_wait=None), 20),
+            ("a boolean is not a number", conf(ttl=25, loop_wait=True), 15),
+            ("not positive", conf(ttl=0, loop_wait=-5), 20),
+            ("dcs is not a map", {"bootstrap": {"dcs": "x"}}, 20),
+            ("bootstrap is not a map", {"bootstrap": ["x"]}, 20),
+        ]
+        for name, c, want in cases:
+            with self.subTest(name):
+                self.assertEqual(tl.hook_budget(c), want)
+
+    def test_budget_arithmetic(self):
+        # D51: with this node's own member first (no time to connect), the
+        # budget holds a read, a write that gets no answer, the read that
+        # looks for its nonce and a second write; a read over a new
+        # connection fits the smallest budget; the next member is asked
+        # well before one gives up.
+        self.assertLessEqual(4 * tl.REQUEST_TIMEOUT, tl.MAX_HOOK_BUDGET)
+        self.assertLessEqual(tl.CONNECT_TIMEOUT + tl.REQUEST_TIMEOUT, tl.MIN_HOOK_BUDGET)
+        self.assertLess(2 * tl.HEDGE_DELAY, tl.REQUEST_TIMEOUT)
+
+    def test_gateway_order(self):
+        gw = tl.Gateway({"hosts": "a:1, b:2,c:3"})
+        self.assertEqual(gw.hosts, ["a:1", "b:2", "c:3"])
+        self.assertEqual(gw.order(), [0, 1, 2])
+        gw.cur = 2
+        self.assertEqual(gw.order(), [2, 0, 1])   # then the configured order
+        gw.failed = {0}
+        self.assertEqual(gw.order(), [2, 1, 0])
+        gw.cur, gw.failed = 1, {1}
+        self.assertEqual(gw.order(), [0, 2, 1])
+        with self.assertRaisesRegex(tl.Refused, "lists no etcd hosts"):
+            tl.Gateway({"hosts": []})
+
 
 # --- files -------------------------------------------------------------------
 
@@ -380,51 +425,76 @@ class FilesTest(unittest.TestCase):
 
 class FakeEtcd:
     """The part of etcd's v3 JSON gateway the hook uses: txn with VALUE, MOD
-    and CREATE compares, request_range and request_put. before_txn(body) runs
-    before each transaction; drop_reply makes the next put apply and then fail
-    with 503, as a reply lost on the way."""
+    and CREATE compares, request_range and request_put, over HTTP/1.1 with
+    keep-alive as etcd's gateway. before_txn(body) runs before each
+    transaction; drop_reply makes the next put apply and then fail with 503,
+    as a reply lost on the way. FakeEtcd(share=other) is another member of
+    the same store: the keys, the revision, before_txn, drop_reply and txns
+    are other's, and each member has its own fail, fail_next (the next n
+    requests get 503), delay (before a request is looked at), put_delay
+    (between applying a put and its reply), connections and requests."""
 
-    def __init__(self):
-        self.kv = {}          # key -> (value, create_revision, mod_revision)
-        self.rev = 10
+    def __init__(self, share=None):
+        self.store = share.store if share else self
+        if share is None:
+            self.kv = {}          # key -> (value, create_revision, mod_revision)
+            self.rev = 10
+            self.drop_reply = False
+            self.before_txn = None
+            self.txns = []
+            self.lock = threading.Lock()
         self.fail = False
-        self.drop_reply = False
+        self.fail_next = 0
         self.delay = 0
-        self.before_txn = None
-        self.txns = []
+        self.put_delay = 0
+        self.connections = 0
+        self.requests = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def setup(self):
+                BaseHTTPRequestHandler.setup(self)
+                outer.connections += 1
+
             def log_message(self, *args):
                 pass
 
+            def reply(self, code, body=b""):
+                self.send_response(code)
+                if code == 200:
+                    self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.requests.append(body)
                 if outer.delay:
                     time.sleep(outer.delay)
-                if outer.fail or self.path != "/v3/kv/txn":
-                    self.send_response(503)
-                    self.end_headers()
-                    self.wfile.write(b'{"error":"etcdserver: no leader"}')
-                    return
-                if outer.before_txn:
-                    outer.before_txn(body)
-                outer.txns.append(body)
-                reply, dropped = outer.apply(body)
-                if dropped:
-                    self.send_response(503)
-                    self.end_headers()
-                    return
-                out = json.dumps(reply).encode()
                 try:
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(out)
+                    if outer.fail or outer.fail_next or self.path != "/v3/kv/txn":
+                        outer.fail_next = max(0, outer.fail_next - 1)
+                        self.reply(503, b'{"error":"etcdserver: no leader"}')
+                        return
+                    st = outer.store
+                    with st.lock:
+                        if st.before_txn:
+                            st.before_txn(body)
+                        st.txns.append(body)
+                        reply, dropped = st.apply(body)
+                    if dropped:
+                        self.reply(503)
+                        return
+                    if "compare" in body and outer.put_delay:
+                        time.sleep(outer.put_delay)
+                    self.reply(200, json.dumps(reply).encode())
                 except (BrokenPipeError, ConnectionResetError):
-                    pass   # the client was killed while waiting
+                    pass   # the client was killed while waiting, or gave up
 
-        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -479,6 +549,75 @@ class FakeEtcd:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+class SilentMember:
+    """A member that takes connections and requests and never answers, like
+    an etcd whose process hangs after the TLS handshake."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.sock.settimeout(0.1)
+        self.conns = []
+        self.stop = False
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.stop:
+            try:
+                conn, _ = self.sock.accept()
+            except (socket.timeout, OSError):
+                continue
+            self.conns.append(conn)
+
+    @property
+    def connections(self):
+        return len(self.conns)
+
+    @property
+    def host(self):
+        return "127.0.0.1:%d" % self.sock.getsockname()[1]
+
+    def close(self):
+        self.stop = True
+        self.thread.join()
+        self.sock.close()
+        for c in self.conns:
+            c.close()
+
+
+def refusing_host():
+    """An address on which nothing listens: a connection is refused at once."""
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    host = "127.0.0.1:%d" % s.getsockname()[1]
+    s.close()
+    return host
+
+
+def make_certs(d):
+    """A CA, a server certificate for 127.0.0.1 and a client certificate in
+    d, ECDSA P-256 as synha issues them, made with the openssl command."""
+    def run(*args):
+        subprocess.run(["openssl"] + list(args), cwd=d, check=True, capture_output=True, timeout=60)
+    with open(os.path.join(d, "req.cnf"), "w") as f:
+        f.write("[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=ca\n[dn]\nCN=synha-test-ca\n"
+                "[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+                "subjectKeyIdentifier=hash\n")
+    key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
+    run("req", "-x509", "-config", "req.cnf", *key, "-keyout", "ca.key", "-out", "ca.crt", "-days", "1")
+    for name, ext in (("server", "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n"),
+                      ("client", "extendedKeyUsage=clientAuth\n")):
+        with open(os.path.join(d, name + ".ext"), "w") as f:
+            f.write("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                    "authorityKeyIdentifier=keyid\nsubjectKeyIdentifier=hash\n" + ext)
+        run("req", "-new", "-config", "req.cnf", "-subj", "/CN=" + name, *key, "-keyout", name + ".key",
+            "-out", name + ".csr")
+        run("x509", "-req", "-in", name + ".csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
+            "-out", name + ".crt", "-days", "1", "-extfile", name + ".ext")
 
 
 class HookTest(unittest.TestCase):
@@ -589,7 +728,7 @@ class HookTest(unittest.TestCase):
         self.assertEqual(self.puts(), [])
         self.assertEqual(tl.scan_wal(self.wal), {n: False for n in range(2, 6)})
         self.assertEqual(len(self.replay_reads), 1)
-        self.assertLessEqual(self.replay_reads[0], tl.REQUEST_TIMEOUT)
+        self.assertLessEqual(self.replay_reads[0], tl.LOCAL_TIMEOUT)
 
     def test_refuses_across_a_gap(self):
         # The gap case: node-a reserved 7 over a placeholder for 6, so the
@@ -750,9 +889,167 @@ class HookTest(unittest.TestCase):
     def test_etcd_down_refuses_without_files(self):
         self.counter(2)
         self.etcd.fail = True
-        with self.assertRaisesRegex(tl.Refused, "etcd did not answer"):
+        with self.assertRaisesRegex(tl.Refused, "etcd did not answer: 127.0.0.1:[0-9]+: HTTP 503 .*no leader.*; "
+                                    "5 attempts in [0-9.]+ s of the hook's 20 s budget \\(D51\\)"):
             self.run_hook()
         self.assertEqual(os.listdir(self.wal), [])
+        self.assertEqual(len(self.logs), 5, self.logs)   # each attempt's failure
+
+    # --- the time the hook needs (D51) ---
+
+    def patch(self, **kw):
+        for k, v in kw.items():
+            self.addCleanup(setattr, tl, k, getattr(tl, k))
+            setattr(tl, k, v)
+
+    def members(self, *hosts):
+        self.conf["etcd3"]["hosts"] = list(hosts)
+
+    def test_the_write_reuses_the_reads_connection(self):
+        self.assertEqual(self.run_hook(), 2)
+        self.assertEqual(len(self.etcd.txns), 2)
+        self.assertEqual(self.etcd.connections, 1)
+
+    def test_a_member_that_refuses_is_passed_over_at_once(self):
+        # This node's own member is down: the next one is asked at once,
+        # not after HEDGE_DELAY, and the write goes to it.
+        self.patch(HEDGE_DELAY=30.0)
+        self.members(refusing_host(), self.etcd.host)
+        t0 = time.monotonic()
+        self.assertEqual(self.run_hook(), 2)
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertEqual(len(self.puts()), 1)
+        self.assertEqual(self.etcd.connections, 1)
+
+    def test_a_silent_member_is_hedged_and_not_asked_to_write(self):
+        # This node's own member hangs: after HEDGE_DELAY the next one is
+        # asked too, its reply is taken, and the write goes to it, not to
+        # the silent one, whose attempt is still waiting.
+        self.patch(HEDGE_DELAY=0.2, REQUEST_TIMEOUT=30.0)
+        silent = SilentMember()
+        self.addCleanup(silent.close)
+        self.members(silent.host, self.etcd.host)
+        t0 = time.monotonic()
+        self.assertEqual(self.run_hook(), 2)
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertEqual(silent.connections, 1)
+        self.assertEqual(len(self.etcd.requests), 2)
+        self.assertEqual(self.etcd.connections, 1)
+
+    def test_a_write_without_an_answer_is_read_back_not_sent_elsewhere(self):
+        # The write lands on this node's member, and its reply comes after
+        # the request timeout. The hook does not send it to another member;
+        # it reads the counter again and finds its nonce.
+        self.patch(REQUEST_TIMEOUT=0.5)
+        other = FakeEtcd(share=self.etcd)
+        self.addCleanup(other.close)
+        self.members(self.etcd.host, other.host)
+        self.counter(2, node=NAME)
+        self.etcd.put_delay = 1.5
+        self.assertEqual(self.run_hook(), 3)
+        self.assertEqual(len(self.puts()), 1)
+        self.assertEqual(self.reserved()["timeline"], 3)
+        self.assertEqual([b for b in other.requests if "compare" in b], [])
+        self.assertTrue(any("etcd did not answer the reservation of timeline 3 (attempt 1" in l and
+                            "no answer within 0.5 s (the write may have been applied); reading the counter again" in l
+                            for l in self.logs), self.logs)
+        self.assertEqual(tl.scan_wal(self.wal), {2: True})
+
+    def test_a_read_without_an_answer_is_tried_again(self):
+        # Before D51 a read that no member answered refused at once.
+        self.etcd.fail_next = 1
+        self.assertEqual(self.run_hook(), 2)
+        self.assertTrue(any("etcd did not answer the read of the reservation (attempt 1" in l for l in self.logs),
+                        self.logs)
+
+    def test_the_budget_bounds_the_hook(self):
+        # A member that never answers, with a request timeout longer than
+        # the budget: the hook refuses at its deadline, with what it got.
+        self.patch(MIN_HOOK_BUDGET=1.0, MAX_HOOK_BUDGET=1.0, REQUEST_TIMEOUT=30.0)
+        silent = SilentMember()
+        self.addCleanup(silent.close)
+        self.members(silent.host)
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(tl.Refused, "etcd did not answer: 127.0.0.1:[0-9]+: no answer before the hook's "
+                                    "deadline; 1 attempt in [0-9.]+ s of the hook's 1 s budget \\(D51\\)"):
+            self.run_hook()
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertEqual(os.listdir(self.wal), [])
+
+    def test_the_budget_comes_from_the_configuration(self):
+        self.conf["bootstrap"] = {"dcs": {"ttl": 25, "loop_wait": 10, "retry_timeout": 7}}
+        self.etcd.fail = True
+        with self.assertRaisesRegex(tl.Refused, "of the hook's 15 s budget"):
+            self.run_hook()
+
+    def gateway(self, *hosts):
+        gw = tl.Gateway({"hosts": list(hosts)})
+        self.addCleanup(gw.close)
+        return gw
+
+    def read_body(self):
+        return {"success": [{"request_range": {"key": tl.b64(LEADER_KEY)}}]}
+
+    def test_gateway_asks_last_the_members_that_failed(self):
+        self.patch(HEDGE_DELAY=0.2, REQUEST_TIMEOUT=30.0)
+        silent = SilentMember()
+        self.addCleanup(silent.close)
+        refusing = refusing_host()
+        gw = self.gateway(refusing, silent.host, self.etcd.host)
+        reply = gw.read(self.read_body(), time.monotonic() + 10)
+        self.assertEqual(tl.range_result(reply, 0)[0], NAME)
+        # Refused at once, then silent while the third answered.
+        self.assertEqual((gw.cur, gw.failed, gw.order()), (2, {0, 1}, [2, 0, 1]))
+        # The next request goes to the one that answered, on its connection.
+        gw.read(self.read_body(), time.monotonic() + 10)
+        self.assertEqual((silent.connections, self.etcd.connections), (1, 1))
+
+    def test_gateway_write_moves_on_only_when_not_sent(self):
+        other = FakeEtcd(share=self.etcd)
+        self.addCleanup(other.close)
+        body = {"success": [{"request_put": {"key": tl.b64("/k"), "value": tl.b64("v")}}]}
+        gw = self.gateway(refusing_host(), self.etcd.host, other.host)
+        self.assertIn("succeeded", gw.write(body, time.monotonic() + 10))
+        self.assertEqual((gw.cur, gw.failed), (1, {0}))
+        # A member that answers with an error may have applied the write:
+        # no other member is asked.
+        self.etcd.fail = True
+        with self.assertRaisesRegex(tl.Unanswered, "HTTP 503 .*\\(the write may have been applied\\)"):
+            gw.write(body, time.monotonic() + 10)
+        self.assertEqual(other.requests, [])
+        # A read is asked of the next member at once.
+        reply = gw.read(self.read_body(), time.monotonic() + 10)
+        self.assertEqual((tl.range_result(reply, 0)[0], gw.cur), (NAME, 2))
+        # No member at all: Unanswered with each member's error.
+        gw = self.gateway(refusing_host(), refusing_host())
+        with self.assertRaisesRegex(tl.Unanswered, "^127.0.0.1:[0-9]+: could not connect within 3.0 s: .*; "
+                                    "127.0.0.1:[0-9]+: could not connect within 3.0 s: "):
+            gw.write(body, time.monotonic() + 10)
+        with self.assertRaisesRegex(tl.Unanswered, "^no time left$"):
+            gw.read(body, time.monotonic())
+
+    @unittest.skipUnless(shutil.which("openssl"), "no openssl")
+    def test_over_tls_with_a_client_certificate(self):
+        # As synha renders etcd3: https, the cluster CA, a client
+        # certificate; the write reuses the read's TLS connection.
+        import ssl
+        d = os.path.join(self.tmp.name, "tls")
+        os.makedirs(d)
+        make_certs(d)
+        sctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=os.path.join(d, "ca.crt"))
+        sctx.load_cert_chain(os.path.join(d, "server.crt"), os.path.join(d, "server.key"))
+        sctx.verify_mode = ssl.CERT_REQUIRED
+        self.etcd.server.socket = sctx.wrap_socket(self.etcd.server.socket, server_side=True)
+        self.conf["etcd3"].update(protocol="https", cacert=os.path.join(d, "ca.crt"),
+                                  cert=os.path.join(d, "client.crt"), key=os.path.join(d, "client.key"))
+        self.assertEqual(self.run_hook(), 2)
+        self.assertEqual(self.etcd.connections, 1)
+        # Without the client certificate the member refuses the handshake.
+        self.conf["etcd3"].pop("cert")
+        self.conf["etcd3"].pop("key")
+        self.etcd.put(LEADER_KEY, NAME)
+        with self.assertRaisesRegex(tl.Refused, "etcd did not answer: 127.0.0.1:[0-9]+: "):
+            self.run_hook()
 
     def hold_record(self, hold=True):
         rec = {"node": NAME, "mode": "auto", "led": {"timeline": 2, "epoch": 4}}

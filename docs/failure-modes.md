@@ -280,6 +280,19 @@ leader start with every write. `synha status` counts the cuts on the
 says `cut Patroni's shutdown of this primary short`. To keep the old
 behavior, set `auto.patroni.demote_stop_margin: 0s`.
 
+Before Patroni promotes a node, the `pre_promote` hook in the Patroni image
+reserves a timeline number in etcd (design D45). On a slow link that takes
+longer, and the hook has up to `ttl` minus `loop_wait` for it (20 seconds with
+the defaults; design D51) while Patroni keeps renewing the lock. If etcd does
+not answer in that time, the hook refuses the promotion: Patroni releases the
+lock and stays out of the leader race for `ttl` seconds, so no node may lead
+for that long. The Postgres container log then says `promotion refused: etcd
+did not answer: ...`, with what each etcd member returned and how much of the
+time was used. Each etcd request that got no answer is logged before that
+(`etcd did not answer the read of the reservation` or `etcd did not answer
+the reservation of timeline ...`), and a reservation that succeeds ends with
+`took N s`.
+
 `synha status` shows the lag while the nodes are connected. `synha promote`
 shows the lag at last contact before you confirm, and the age of the last
 transaction the standby replayed. After the leader is lost, these numbers are

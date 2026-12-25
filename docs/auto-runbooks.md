@@ -1783,6 +1783,21 @@ Do one member at a time, the witness first.
 Never recreate two etcd members at once. With two members down the cluster
 has no quorum, and no failover can happen.
 
+Before you restart or recreate the member on the serving node, move etcd's
+leadership off it, or switch over so that the other data node serves. A
+member that leads and goes down costs an etcd election, and the serving
+node's Patroni may demote and restart Synapse meanwhile. The normal order
+avoids this: do the standby's member first, and switch over before you do the
+serving node's. To move leadership by hand, find the leader with `../synha
+status` and run `etcdctl move-leader <member ID>` against the leader's client
+URL with a member on another node as the target.
+
+`etcd.env` is rendered again after the cluster's first start (the initial
+cluster state changes from `new` to `existing`), so a plain `compose up -d`
+on a node whose etcd container was created before that wants to recreate it.
+Make that recreate on purpose, with the steps above, while the other node
+leads. Do not let a general `compose up -d` do it on the serving node.
+
 Recreating the standby's member hands etcd's leadership to another member.
 The serving node's agent moves it back within about a minute (design D43).
 If the member it keeps leadership on loses it twice in a row, without

@@ -113,6 +113,15 @@ def rescue_dir(root):
     except OSError as e:
         say("not keeping what this push deletes: %s: %s" % (path, e.strerror))
         return None
+    # Give it the owner of the data directory, so a backup that runs as that
+    # owner can read it (best effort; the agent does the same).
+    if stat.S_ISDIR(st.st_mode):
+        try:
+            pst = os.stat(root)
+            if (st.st_uid, st.st_gid) != (pst.st_uid, pst.st_gid):
+                os.chown(path, pst.st_uid, pst.st_gid, follow_symlinks=False)
+        except OSError:
+            pass
     if not stat.S_ISDIR(st.st_mode):
         say("not keeping what this push deletes: %s is not a directory" % path)
         return None

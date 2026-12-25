@@ -118,6 +118,62 @@ nothing about location, so you must check the placement yourself.
   Use your own Postgres image as `BASE_IMAGE`. It must have the major version
   of any existing data directory. The witness needs only the agent image.
 
+  Podman finds the `Containerfile` in the build directory by itself. Docker
+  looks for a `Dockerfile` and does not, so on Docker name the file:
+
+  ```sh
+  docker build -f deploy/images/postgres-patroni/Containerfile \
+    --build-arg BASE_IMAGE=docker.io/library/postgres:17-alpine \
+    -t localhost/synha-postgres-patroni:latest deploy/images/postgres-patroni
+  ```
+
+  `make image image-sshd image-patroni` does this for the engine in `ENGINE`.
+- etcd's peers must see each other's real source address. The peer port is
+  served with TLS, and a member checks the certificate of each peer that
+  connects against the address the connection comes from. Anything that
+  masquerades traffic in front of the peer port breaks that check. An example
+  is a VPN node that advertises subnet routes and rewrites the source address
+  (SNAT) of the traffic it forwards to a published container port. The
+  member then refuses its peers' connections with `tls: "<address>" does not
+  match any of DNSNames`. The cluster can keep quorum through that member's
+  outbound streams, so it looks healthy, but the etcd leader cannot read that
+  member's version and etcd's cluster version stays at 3.0. Patroni then
+  refuses to start with `Detected Etcd version 3.0.0 is lower than 3.1.0`, and
+  `synha auto check` fails in the row `etcd cluster version`. The way out is to
+  run that etcd member with host networking and `ETCD_LISTEN_PEER_URLS` and
+  `ETCD_LISTEN_CLIENT_URLS` bound to the node's own address on the private
+  link, so that no published-port translation sits in front of it. See
+  [etcd's cluster version stays at 3.0](../../../docs/failure-modes.md#known-limits-in-automatic-mode).
+- Podman with netavark 2.1.0: a new bridge that reuses the interface name of
+  a deleted internal network (`podman1`, say) can come up with forwarding off,
+  because a file from the deleted network is left in `/run/sysctl.d`
+  (containers/netavark issue 1497). Containers on it then cannot reach
+  anything outside. Remove the leftover file and turn forwarding on:
+
+  ```sh
+  sudo rm /run/sysctl.d/10-netavark-podman1.conf
+  sudo sysctl -w net.ipv4.conf.podman1.forwarding=1
+  ```
+
+  Use the interface's own name in both commands.
+- `etcd.env` is rendered again after the cluster's first start. Once the agent
+  has seen a member in a running cluster, it seals the member's etcd state:
+  the initial cluster state changes from `new` to `existing` and the initial
+  cluster becomes that member alone. The env file is read only when the
+  container is created, so a later plain `compose up -d` sees a changed
+  `etcd.env` and wants to recreate the etcd container. Do that recreate on
+  purpose, on one node at a time, while the other data node leads. Never let
+  it happen by accident on the serving node: it takes that node's etcd member
+  down. See [Steps: etcd](../../../docs/auto-runbooks.md#steps-etcd).
+- Backups that archive the Synapse data directory (`sync.root`) should
+  exclude `.synha-rescue`, for example `tar --exclude=.synha-rescue`. It holds
+  what pushes deleted, for up to `sync.rescue_keep`, and it is not part of the
+  media. The agent gives it the owner and group of the data directory and
+  mode 0700, so a backup that runs as that owner can read it, but the copy is
+  not needed. A directory made by an older release is root-owned: the agent
+  corrects it the next time a rescue window is open, or run
+  `sudo chown "$(stat -c %u:%g <data dir>)" <data dir>/.synha-rescue` once.
+
 ## What each file holds
 
 `synha auto init`, `auto join` and `witness init` write into

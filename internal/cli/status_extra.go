@@ -80,6 +80,10 @@ func (a *app) addAutoHealth(ctx context.Context, rep *agent.StatusReport) {
 		}
 	}
 
+	if row := clusterVersionRow(cl.ClusterVersions(ctx)); row.result == resFail {
+		problem(row.name + ": " + row.detail)
+	}
+
 	var slots []postgres.Slot
 	for _, s := range rep.Node.Postgres.Slots {
 		slots = append(slots, postgres.Slot{Name: s.Name, Active: s.Active, WALStatus: s.WALStatus, RetainedBytes: s.RetainedBytes})

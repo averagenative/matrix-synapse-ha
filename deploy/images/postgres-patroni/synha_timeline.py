@@ -790,10 +790,16 @@ def newer_reservation(counter, rec, rev, node_raw, name, now, replay):
                       "it (D49); `synha promote --yes` on this node accepts promoting over it" % (
                           type(e).__name__, e, counter, describe_reservation(rec)))
     if counter > mine:
+        # What to do differs by node (D53): the node on the newer timeline
+        # leads, by itself or after its agent's failover; this node follows
+        # it, and only a lost node there makes `synha promote --yes` here the
+        # answer. `synha rejoin` here needs a leader to copy from.
         raise Refused("the reservation of timeline %d is above this node's timeline %d, and %s (D49): writes "
-                      "accepted there would be lost. When that node runs again, Patroni makes this node its "
-                      "replica; `synha rejoin` on this node copies it from the leader; `synha promote --yes` on "
-                      "this node accepts losing those writes" % (counter, mine, describe_reservation(rec)))
+                      "accepted there would be lost. The node on that timeline leads when it runs: if it runs as a "
+                      "replica and Patroni defers to this node, its agent asks Patroni for a failover to it after "
+                      "a wait (D53), or run `synha promote --yes` on it; Patroni then rewinds this node to follow it. "
+                      "Only if that node is lost: `synha promote --yes` on this node accepts losing those writes"
+                      % (counter, mine, describe_reservation(rec)))
     return None
 
 

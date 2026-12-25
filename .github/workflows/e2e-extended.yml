@@ -118,7 +118,7 @@ jobs:
               # D45, the scenarios that read Postgres's timeline history files
               # and walreceiver: the most version-sensitive ones.
               target=e2e-auto-degraded
-              scenarios="TimelineSkip,TimelinePlaceholderStart,TimelineReseed,HungWalReceiver,TimelineStaleReplicaPromotes"
+              scenarios="TimelineSkip,TimelinePlaceholderStart,TimelineReseed,HungWalReceiver,TimelineStaleReplicaPromotes,TimelineGapRefused,TimelineStandoff"
               go_timeout=80m; expect="25-40 min" ;;
             collision)
               # TimelineCollision names itself: the whole run then uses a lock

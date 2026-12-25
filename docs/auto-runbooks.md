@@ -742,6 +742,10 @@ Symptoms:
   because the pre-promote script failed`.
 
 No node serves until you act or the node named in the reservation runs again.
+When the named node runs again as a replica and Patroni defers to the node
+that is behind, the named node's agent asks Patroni for a failover to it once
+no node has held the lock for `ttl` + 2 x `loop_wait`, 50 seconds by default
+(design D53).
 
 ### Before you start
 
@@ -765,12 +769,20 @@ Run the commands in `deploy/compose/auto`.
 
    Its Patroni takes the lock and leads again, and the node that was behind
    follows it. If that node does not stream after a few minutes, run
-   `../synha rejoin` on it.
+   `../synha rejoin` on it. Run `synha rejoin` only once a node leads: with no
+   leader, it has nothing to copy from.
 2. If the named node runs as a replica and still no node takes the lock,
    `status` says `<node> runs on that timeline but does not take the lock`.
    Patroni defers to the node that is behind, because its WAL position is
-   ahead on its older timeline. On the named node, run `../synha promote
-   --yes`. Its own reservation does not refuse it, and nothing is lost.
+   ahead on its older timeline. Wait about a minute: the named node's agent
+   asks Patroni for a failover to it. On the named node, `../synha status`
+   shows a `Standoff` line with when it asks, or asked, and Patroni's answer.
+   The line says `NOT NOW` and why when the agent does not ask, for example
+   while the other node is not listed in Patroni's view. To end the standoff
+   at once, run `../synha promote --yes` on the named node. Its own reservation
+   does not refuse it, and nothing acknowledged is lost: the node that was
+   behind loses only what it wrote after the newer timeline forked off, which
+   the failover to the named node already gave up.
 3. If the named node is lost and you accept losing its writes, on the node
    that is behind, run:
 
@@ -802,6 +814,12 @@ Run the commands in `deploy/compose/auto`.
   refusal, Patroni keeps the node out of the race for `ttl` seconds. Run
   `../synha status`, and look for the hook's refusal in the node's Postgres
   container log with `compose logs postgres`. Then run the command again.
+- **The named node runs but does not lead, and its `Standoff` line says `NOT
+  NOW`.** The agent acts only when it can show that its node holds everything
+  on the reserved timeline and that the other node cannot have served since.
+  Read the reason on the line. With three or more data nodes, the agent does
+  not act. If you know the reason does not apply, run `../synha promote --yes`
+  on the named node.
 - **The reservation names a node that never ran on that timeline.** A
   promotion that was cancelled after its hook reserved the number (the node
   lost the lock, or crashed) leaves the reservation naming it. If that node is

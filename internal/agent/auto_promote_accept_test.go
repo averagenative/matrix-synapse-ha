@@ -185,7 +185,9 @@ func TestPromotionWithheldNewerReserverRuns(t *testing.T) {
 	counter := etcdgw.KV{Value: []byte(`{"timeline":6,"node":"a","nonce":"n","at":1}`), ModRevision: 9}
 	msg := b.agent().promotionWithheldNewer(cl, counter, nil)
 	for _, want := range []string{"above the timeline of b (on timeline 5)", "a runs on that timeline but does not take the lock",
-		"run `synha promote --yes` on a, which has the newest timeline"} {
+		"run `synha promote --yes` on a, which has the newest timeline",
+		"The agent on a asks Patroni for a failover to it once no member has held the lock for 50s (D53)",
+		"run `synha rejoin` on it once a leads"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("does not say %q: %s", want, msg)
 		}

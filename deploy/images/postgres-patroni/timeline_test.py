@@ -721,9 +721,12 @@ class HookTest(unittest.TestCase):
         self.counter(6)
         before = self.etcd.kv[COUNTER_KEY]
         with self.assertRaisesRegex(tl.Refused, "the reservation of timeline 6 is above this node's timeline 5, and "
-                                    "node-a's promotion reserved it \\(D49\\).*`synha rejoin` on this node.*"
-                                    "`synha promote --yes` on this node accepts losing those writes"):
+                                    "node-a's promotion reserved it \\(D49\\).*its agent asks Patroni for a failover to "
+                                    "it after a wait \\(D53\\), or run `synha promote --yes` on it.*Only if that node is "
+                                    "lost: `synha promote --yes` on this node accepts losing those writes") as cm:
             self.run_hook()
+        # No `synha rejoin` here: with no leader there is nothing to copy from.
+        self.assertNotIn("rejoin", str(cm.exception))
         self.assertEqual(self.etcd.kv[COUNTER_KEY], before)
         self.assertEqual(self.puts(), [])
         self.assertEqual(tl.scan_wal(self.wal), {n: False for n in range(2, 6)})

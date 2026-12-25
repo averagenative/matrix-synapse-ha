@@ -3,7 +3,12 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -752,5 +757,147 @@ func TestRejoinCopiesOnTheSameTimeline(t *testing.T) {
 				t.Errorf("no copy:\n%s", joined)
 			}
 		})
+	}
+}
+
+// The cut script signals only a postmaster whose postmaster.pid says
+// "stopping" and whose control file says "shut down" (D50). It runs here
+// against a stand-in postmaster (sleep under the title postgres) and a
+// pg_controldata that prints the state the test sets.
+func TestCutScript(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not found")
+	}
+	bin := t.TempDir()
+	stateFile := filepath.Join(bin, "state")
+	fake := "#!/bin/sh\necho \"pg_control version number:            1300\"\necho \"Database cluster state:               $(cat " + stateFile + ")\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "pg_controldata"), []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	start := func(title string) *exec.Cmd {
+		c := exec.Command("bash", "-c", `exec -a "$0" sleep 60`, title)
+		if err := c.Start(); err != nil {
+			t.Skipf("bash: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Process.Kill(); _, _ = c.Process.Wait() })
+		for i := 0; i < 100; i++ {
+			if b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", c.Process.Pid)); strings.HasPrefix(string(b), title) {
+				return c
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("the title of %d did not change", c.Process.Pid)
+		return nil
+	}
+	run := func(dir string) (ShutdownCut, string) {
+		cmd := exec.Command("sh", "-c", cutScript, "sh", dir)
+		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "LC_ALL=C")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("script: %v\n%s", err, out)
+		}
+		got, detail, err := parseCut(string(out))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got, detail
+	}
+	pidfile := func(dir string, pid int, status string) {
+		body := fmt.Sprintf("%d\n%s\n1700000000\n5432\n/var/run/postgresql\n*\n  5432001  0\n%-12s\n", pid, dir, status)
+		if err := os.WriteFile(filepath.Join(dir, "postmaster.pid"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setState := func(s string) {
+		if err := os.WriteFile(stateFile, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dir := t.TempDir()
+	if got, _ := run(dir); got != CutNotStopping {
+		t.Fatalf("no postmaster.pid: %s", got)
+	}
+	pm := start("postgres -D /var/lib/postgresql/data")
+	other := start("sleeper")
+	setState("shut down")
+	for name, c := range map[string]struct {
+		pid    int
+		status string
+		state  string
+		want   ShutdownCut
+	}{
+		"running":            {pm.Process.Pid, "ready", "shut down", CutNotStopping},
+		"starting":           {pm.Process.Pid, "starting", "shut down", CutNotStopping},
+		"not a postmaster":   {other.Process.Pid, "stopping", "shut down", CutNotStopping},
+		"checkpoint pending": {pm.Process.Pid, "stopping", "in production", CutCheckpoint},
+		"checkpoint begun":   {pm.Process.Pid, "stopping", "shutting down", CutCheckpoint},
+		"a standby stopping": {pm.Process.Pid, "stopping", "shut down in recovery", CutCheckpoint},
+	} {
+		pidfile(dir, c.pid, c.status)
+		setState(c.state)
+		if got, detail := run(dir); got != c.want {
+			t.Errorf("%s: %s (%s), want %s", name, got, detail, c.want)
+		}
+	}
+	if err := pm.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("the stand-in postmaster was signalled: %v", err)
+	}
+
+	pidfile(dir, pm.Process.Pid, "stopping")
+	setState("shut down")
+	if got, detail := run(dir); got != CutSent {
+		t.Fatalf("past the checkpoint: %s (%s)", got, detail)
+	}
+	st, err := pm.Process.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws, ok := st.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGQUIT {
+		t.Fatalf("the stand-in postmaster ended with %v, want SIGQUIT", st)
+	}
+	if got, _ := run(dir); got != CutNotStopping {
+		t.Fatalf("after it is gone: %s", got)
+	}
+}
+
+func TestParseCut(t *testing.T) {
+	for out, want := range map[string]ShutdownCut{
+		"result=sent\ndetail=SIGQUIT sent to postmaster 7\n":        CutSent,
+		"result=checkpoint\ndetail=the control file says 'x'\n":     CutCheckpoint,
+		"result=not-stopping\ndetail=postmaster.pid says 'ready'\n": CutNotStopping,
+		"result=failed\ndetail=kill -QUIT 7 failed\n":               CutFailed,
+	} {
+		if got, detail, err := parseCut(out); err != nil || got != want || detail == "" {
+			t.Errorf("%q: %s %q %v", out, got, detail, err)
+		}
+	}
+	if _, _, err := parseCut("sh: pg_controldata: not found\n"); err == nil {
+		t.Error("garbage parsed")
+	}
+}
+
+func TestCutShutdownExec(t *testing.T) {
+	f, m := newFake(t, true)
+	var got engine.ExecOptions
+	f.ExecFunc = func(_ string, o engine.ExecOptions) (engine.Result, error) {
+		got = o
+		return engine.Result{Stdout: "result=sent\ndetail=SIGQUIT sent to postmaster 42\n"}, nil
+	}
+	r, detail, err := m.CutShutdown(context.Background())
+	if err != nil || r != CutSent || !strings.Contains(detail, "42") {
+		t.Fatalf("%s %q %v", r, detail, err)
+	}
+	// The container's own user: pg_ctl and su are not involved.
+	if got.User != "" || len(got.Cmd) != 5 || got.Cmd[4] != "/var/lib/postgresql/data" {
+		t.Fatalf("exec %+v", got)
+	}
+	f2, m2 := newFake(t, false)
+	f2.ExecFunc = func(string, engine.ExecOptions) (engine.Result, error) {
+		t.Fatal("exec in a stopped container")
+		return engine.Result{}, nil
+	}
+	if r, _, err := m2.CutShutdown(context.Background()); err != nil || r != CutNotStopping {
+		t.Fatalf("stopped container: %s %v", r, err)
 	}
 }

@@ -113,6 +113,15 @@ type AutoPatroni struct {
 	// MaximumLagOnFailover is how far behind, in bytes, a standby may be
 	// and still be promoted automatically.
 	MaximumLagOnFailover int64 `yaml:"maximum_lag_on_failover"`
+	// DemoteStopMargin bounds the shutdown of a primary whose Patroni
+	// demotes it because it cannot reach the store (design D50). Patroni
+	// does not renew the leader lock during that shutdown, and Postgres
+	// waits in it until the standby has received all the WAL. When the
+	// shutdown checkpoint is written and the lock this node holds has this
+	// little left, the agent ends the wait with an immediate shutdown, so
+	// that Patroni can start Postgres again and renew the lock before it
+	// lapses. Zero turns it off; it applies only with FencePostgres.
+	DemoteStopMargin time.Duration `yaml:"demote_stop_margin"`
 	// PollInterval is how often the agent asks Patroni who leads.
 	PollInterval time.Duration `yaml:"poll_interval"`
 	// HandoverAfterRestarts hands leadership to the other data node when
@@ -132,6 +141,13 @@ type AutoPatroni struct {
 	Parameters map[string]string `yaml:"parameters"`
 }
 
+// DefaultDemoteStopMargin is auto.patroni.demote_stop_margin's default (D50):
+// a Patroni that cannot reach the store demotes about 23 s after its last
+// renewal of a 30 s lock, so about 7 s are left; 8 s cuts the wait as soon as
+// the shutdown checkpoint is written, which leaves the restart and Patroni's
+// next renewal all the time there is.
+const DefaultDemoteStopMargin = 8 * time.Second
+
 // Patroni watchdog modes.
 const (
 	WatchdogOff       = "off"
@@ -150,6 +166,7 @@ func defaultAuto() Auto {
 			LoopWait:              10 * time.Second,
 			RetryTimeout:          10 * time.Second,
 			MaximumLagOnFailover:  16 << 20,
+			DemoteStopMargin:      DefaultDemoteStopMargin,
 			PollInterval:          time.Second,
 			HandoverAfterRestarts: 3,
 			Watchdog:              WatchdogOff,
@@ -373,6 +390,13 @@ func (c Config) validateAuto(add func(format string, args ...any)) {
 	}
 	if p.MaximumLagOnFailover < 0 {
 		add("auto.patroni.maximum_lag_on_failover must not be negative")
+	}
+	// The lock's remaining life is read in whole seconds, and a margin of a
+	// whole ttl or more would cut every such shutdown however long the lock
+	// has left (D50).
+	if p.DemoteStopMargin < 0 || p.DemoteStopMargin%time.Second != 0 || (p.DemoteStopMargin > 0 && p.DemoteStopMargin >= p.TTL) {
+		add("auto.patroni.demote_stop_margin %s must be 0 (off) or a whole number of seconds below auto.patroni.ttl (%s)",
+			p.DemoteStopMargin, p.TTL)
 	}
 	if p.HandoverAfterRestarts < 0 {
 		add("auto.patroni.handover_after_restarts must not be negative")

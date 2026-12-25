@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +31,51 @@ func leaderKey(cluster string) string { return "/synha/" + cluster + "/leader" }
 // patroniLeaderKey is Patroni's leader lock (default namespace /service),
 // whose value is the name of the member holding it.
 func patroniLeaderKey(cluster string) string { return "/service/" + cluster + "/leader" }
+
+// patroniFailoverKey is Patroni's failover key: a switchover or failover
+// asked for and not yet done (D50).
+func patroniFailoverKey(cluster string) string { return "/service/" + cluster + "/failover" }
+
+// patroniFailoverPending reports whether a value of Patroni's failover key
+// names a switchover or failover, as Patroni reads it (Failover.from_node and
+// its len in patroni/dcs/__init__.py): a JSON object with a leader or a
+// member, or a value that is not JSON, read as "leader:member". "{}", which
+// Patroni writes when it is done, names none.
+func patroniFailoverPending(v []byte) bool {
+	if len(v) == 0 {
+		return false
+	}
+	var data any
+	if err := json.Unmarshal(v, &data); err != nil {
+		leader, member, _ := strings.Cut(string(v), ":")
+		member, _, _ = strings.Cut(member, ":")
+		return strings.TrimSpace(leader) != "" || strings.TrimSpace(member) != ""
+	}
+	m, ok := data.(map[string]any)
+	if !ok {
+		return false
+	}
+	return jsonTruthy(m["leader"]) || jsonTruthy(m["member"])
+}
+
+// jsonTruthy is Python's truth value of a decoded JSON value.
+func jsonTruthy(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return x
+	case float64:
+		return x != 0
+	case string:
+		return x != ""
+	case []any:
+		return len(x) > 0
+	case map[string]any:
+		return len(x) > 0
+	}
+	return true
+}
 
 var errBadRecord = errors.New("the leader record is not valid")
 

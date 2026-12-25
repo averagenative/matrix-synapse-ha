@@ -423,6 +423,10 @@ func (a *Agent) autoTick(ctx context.Context) error {
 		// the watcher interrupted this tick and the next one acts.
 		return err
 	}
+	// A demoting primary's shutdown that would outlast the lock is cut
+	// short (D50), beside the serving machine, which may be stopping
+	// Synapse on the same answer meanwhile.
+	cutWait := a.demoteCapStart(ctx, v, sv)
 	// The store's read, then Patroni's answer: an explicit no from either
 	// gives the record up and wakes the lease guard before the watchdog
 	// below looks at Postgres. The store's word comes first: a hung Patroni
@@ -434,6 +438,7 @@ func (a *Agent) autoTick(ctx context.Context) error {
 		a.log.Error("Patroni answers that this node holds the leader lock, but the store says otherwise",
 			"store", sv.notHolder(a.cfg.NodeID))
 	}
+	cutWait()
 	// The watchdog acts on what this poll saw, whoever serves.
 	a.autoFence(ctx, v, sv, "poll")
 	tr.step("database watchdog")
@@ -709,6 +714,11 @@ type storeView struct {
 	counterFound bool
 	counterVal   []byte
 	counterRev   int64
+	// failoverPending: Patroni's failover key, read in the same transaction,
+	// names a switchover or failover that is not done (D50); failoverVal is
+	// its value.
+	failoverPending bool
+	failoverVal     string
 	// seenBefore is the highest leader-record epoch this node knew before
 	// this read (autoPoll; 0 for reads outside the loop).
 	seenBefore uint64
@@ -765,12 +775,16 @@ func (a *Agent) readStore(ctx context.Context, ec EtcdClient) storeView {
 		}()
 	}
 	start := time.Now()
-	counterKey := auto.TimelineKey(a.cfg.Auto.Cluster)
-	kvs, hdr, err := ec.GetKeysAt(rctx, recKey, lockKey, counterKey)
+	counterKey, failoverKey := auto.TimelineKey(a.cfg.Auto.Cluster), patroniFailoverKey(a.cfg.Auto.Cluster)
+	kvs, hdr, err := ec.GetKeysAt(rctx, recKey, lockKey, counterKey, failoverKey)
 	a.recordRead(start, err)
 	if err != nil {
 		sv.err = err
 		return sv
+	}
+	if kv, ok := kvs[failoverKey]; ok {
+		sv.failoverVal = string(kv.Value)
+		sv.failoverPending = patroniFailoverPending(kv.Value)
 	}
 	if kv, ok := kvs[recKey]; ok {
 		sv.recFound, sv.recRev, sv.recVal = true, kv.ModRevision, kv.Value

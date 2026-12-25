@@ -210,6 +210,38 @@ certificate has expired. Until you renew that certificate, the cluster runs
 with the other placement. See
 [Renew certificates](auto-runbooks.md#renew-certificates).
 
+## `auto.patroni.demote_stop_margin`
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `auto.patroni.demote_stop_margin` | `8s` | How little time the leader lock may have left before the agent cuts short the shutdown of a primary whose Patroni demotes it because it cannot reach etcd (design D50). `0s` turns the cut off. It must be a whole number of seconds below `auto.patroni.ttl`, and it applies only with `auto.fence_postgres: true`. An agent from before this key refuses a configuration that names it. |
+
+When Patroni loses etcd on the leader, it shuts Postgres down, and Postgres
+waits until the standby has received all of its WAL. Patroni does not renew
+the lock during that wait, which on a slow link took up to 35 seconds in the
+tests, so the lock could expire and a standby that was behind could take
+over. The agent ends the shutdown at once (it sends the postmaster SIGQUIT,
+as `pg_ctl stop -m immediate` does) when all of these are true:
+
+- Patroni reports this node's Postgres as a primary that is stopping.
+- The agent's read of etcd shows that the lock this node holds has
+  `demote_stop_margin` or less left, or that no node holds it.
+- No switchover or failover is pending in Patroni's failover key, and no
+  handover of the agent's own is running.
+- Postgres has written its shutdown checkpoint, so it starts again without
+  crash recovery.
+
+Patroni then starts Postgres as a replica with all of its WAL, and keeps the
+lock and promotes the same node again if it reaches etcd before the lock
+ends. With the default timings, Patroni begins such a demotion about 23
+seconds after it last renewed its 30-second lock, so `8s` cuts the shutdown as
+soon as its checkpoint is written. A smaller value leaves Patroni less time to
+start Postgres and renew the lock. A larger one cuts shutdowns that could
+still have finished in time. If the lock ends anyway, the standby takes over
+as it did without the cut, and it also lacks what the leader would have sent
+in those last seconds. See
+[asynchronous failover](failure-modes.md#asynchronous-failover-can-lose-the-last-seconds-of-writes).
+
 ## `auto.patroni.parameters`
 
 Postgres parameters for the whole cluster in automatic mode, as strings in

@@ -47,6 +47,15 @@ func TestAutoConfigDefaultsAndHelpers(t *testing.T) {
 	if c.Auto.Etcd.PlaceLeader != PlaceStandby {
 		t.Fatalf("place_leader %q", c.Auto.Etcd.PlaceLeader)
 	}
+	if c.Auto.Patroni.DemoteStopMargin != 8*time.Second {
+		t.Fatalf("demote_stop_margin %s", c.Auto.Patroni.DemoteStopMargin)
+	}
+	for _, v := range []string{"0s", "1s", "29s"} {
+		y := strings.Replace(autoBase, "auto:\n", "auto:\n  patroni: {demote_stop_margin: "+v+"}\n", 1)
+		if _, err := Parse([]byte(y)); err != nil {
+			t.Errorf("demote_stop_margin %s: %v", v, err)
+		}
+	}
 	if got := c.SynapseStopBudget(); got != 7*time.Second {
 		t.Fatalf("stop budget: %s", got)
 	}
@@ -86,6 +95,9 @@ func TestAutoConfigValidation(t *testing.T) {
 		{"leader placement as a bool", "auto:\n", "auto:\n  etcd: {place_leader: true}\n", `auto.etcd.place_leader "true"`},
 		{"leader placement empty", "auto:\n", "auto:\n  etcd: {place_leader: \"\"}\n", `auto.etcd.place_leader ""`},
 		{"ttl too small for the loop", "auto:\n", "auto:\n  patroni: {ttl: 20s, loop_wait: 10s, retry_timeout: 10s}\n", "must not exceed ttl"},
+		{"demote stop margin negative", "auto:\n", "auto:\n  patroni: {demote_stop_margin: -1s}\n", "auto.patroni.demote_stop_margin -1s must be 0 (off)"},
+		{"demote stop margin not whole seconds", "auto:\n", "auto:\n  patroni: {demote_stop_margin: 7500ms}\n", "demote_stop_margin 7.5s"},
+		{"demote stop margin a whole ttl", "auto:\n", "auto:\n  patroni: {demote_stop_margin: 30s}\n", "below auto.patroni.ttl (30s)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

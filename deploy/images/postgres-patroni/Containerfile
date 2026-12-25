@@ -43,8 +43,19 @@ COPY synha-guard.py /usr/local/lib/synha/guard.py
 # Patroni's virtualenv (D49); the build checks that it imports there.
 COPY synha_timeline.py /usr/local/lib/synha/synha_timeline.py
 COPY synha-postgres.py /usr/local/lib/synha/postgres
+# libpq keepalives (synha design D52): the guard points PGSERVICEFILE and PGSERVICE at this file
+# for Patroni, so that pg_rewind, base backups, the walreceiver and Patroni's own connections end
+# when their peer is gone without a reset, instead of waiting for the kernel (15 minutes or more).
+# A key that a libpq does not know would fail every connection: the build checks that Postgres's
+# libpq (pg_isready: 2 is "no response", 3 "no attempt", which a bad service file gives) and the
+# one psycopg loads (tcp_user_timeout needs libpq 12) accept it.
+COPY pg_service.conf /usr/local/lib/synha/pg_service.conf
 RUN chmod 0755 /usr/local/bin/synha-patroni-entrypoint /usr/local/lib/synha/postgres; \
-    chmod 0644 /usr/local/lib/synha/guard.py /usr/local/lib/synha/synha_timeline.py; \
+    chmod 0644 /usr/local/lib/synha/guard.py /usr/local/lib/synha/synha_timeline.py /usr/local/lib/synha/pg_service.conf; \
+    rc=0; PGSERVICEFILE=/usr/local/lib/synha/pg_service.conf PGSERVICE=synha pg_isready -q -h /nonexistent || rc=$?; \
+    test "$rc" -eq 2 || { echo "pg_isready with pg_service.conf exited with $rc, want 2: libpq refuses the file" >&2; exit 1; }; \
+    /opt/patroni/bin/python -I -c 'import sys, psycopg; v = psycopg.pq.version(); print("psycopg libpq", v); sys.exit(v < 120000)' \
+        || { echo "psycopg loads a libpq older than 12, which lacks tcp_user_timeout" >&2; exit 1; }; \
     real=$(command -v postgres); \
     test -x "$real"; \
     printf '%s\n' "$real" > /usr/local/lib/synha/postgres.path; \

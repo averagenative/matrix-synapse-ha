@@ -864,6 +864,155 @@ class GuardTest(unittest.TestCase):
         c = conf_with(None)
         self.assertIn("no postgresql section", guard.enable_timeline_hook(self.conf_path, c, settings, {}))
 
+    # --- libpq keepalives (design D52) ------------------------------------------
+
+    def service_lib(self, content=None):
+        lib = os.path.join(self.tmp.name, "lib")
+        os.makedirs(lib, exist_ok=True)
+        if content is None:
+            with open(os.path.join(HERE, "pg_service.conf")) as f:
+                content = f.read()
+        with open(os.path.join(lib, "pg_service.conf"), "w") as f:
+            f.write(content)
+        return lib
+
+    def test_libpq_keepalives(self):
+        empty = os.path.join(self.tmp.name, "nolib")
+        os.makedirs(empty)
+        self.assertEqual(guard.libpq_keepalives({}, lib=empty), ({}, None))
+        lib = self.service_lib()
+        path = os.path.join(lib, "pg_service.conf")
+        env, msg = guard.libpq_keepalives({"PATH": "/bin"}, lib=lib)
+        self.assertEqual(env, {"PGSERVICEFILE": path, "PGSERVICE": "synha"})
+        self.assertIn("libpq keepalives on", msg)
+        env, msg = guard.libpq_keepalives({"SYNHA_LIBPQ_KEEPALIVES": "off"}, lib=lib)
+        self.assertEqual(env, {})
+        self.assertIn("SYNHA_LIBPQ_KEEPALIVES=off", msg)
+        for own in ({"PGSERVICE": "mine"}, {"PGSERVICEFILE": "/etc/pg_service.conf"}):
+            with self.subTest(own=own):
+                env, msg = guard.libpq_keepalives(own, lib=lib)
+                self.assertEqual(env, {})
+                self.assertIn("stay off", msg)
+
+    def test_libpq_service_file(self):
+        """The shipped file as libpq reads it (parseServiceFile): one group,
+        key=value lines with nothing around the "=", only connection
+        parameters, and the bound the design states: a user timeout of 120 s,
+        which the keepalive probes reach too where it is not available."""
+        groups, cur = {}, None
+        with open(os.path.join(HERE, "pg_service.conf")) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("["):
+                    self.assertTrue(line.endswith("]"), line)
+                    cur = groups.setdefault(line[1:-1], {})
+                    continue
+                self.assertIsNotNone(cur, "a setting outside a group: " + line)
+                key, sep, val = line.partition("=")
+                self.assertEqual(sep, "=", line)
+                self.assertEqual(key, key.strip(), line)
+                self.assertNotIn(key, cur, "set twice: " + key)
+                cur[key] = val
+        self.assertEqual(list(groups), [guard.LIBPQ_SERVICE])
+        s = groups[guard.LIBPQ_SERVICE]
+        self.assertEqual(set(s), {"keepalives", "keepalives_idle", "keepalives_interval", "keepalives_count",
+                                  "tcp_user_timeout"})
+        v = {k: int(x) for k, x in s.items()}
+        self.assertEqual(v["keepalives"], 1)
+        self.assertEqual(v["tcp_user_timeout"], 120000)
+        self.assertEqual(v["keepalives_idle"] + v["keepalives_count"] * v["keepalives_interval"], 120)
+        self.assertLessEqual(v["keepalives_idle"], 10)
+
+    def test_libpq_takes_the_service_file(self):
+        """A real libpq, when the host has one: the service file's settings
+        are those of a connection that sets none, an explicit setting wins,
+        and a file that libpq refuses gives the no-attempt answer the image
+        build tests for (pg_isready exits 3, not 2)."""
+        import ctypes
+        import ctypes.util
+        name = ctypes.util.find_library("pq")
+        if not name:
+            self.skipTest("no libpq on this host")
+        try:
+            pq = ctypes.CDLL(name)
+        except OSError as e:
+            self.skipTest("cannot load %s: %s" % (name, e))
+
+        class Option(ctypes.Structure):
+            _fields_ = [("keyword", ctypes.c_char_p), ("envvar", ctypes.c_char_p), ("compiled", ctypes.c_char_p),
+                        ("val", ctypes.c_char_p), ("label", ctypes.c_char_p), ("dispchar", ctypes.c_char_p),
+                        ("dispsize", ctypes.c_int)]
+
+        pq.PQconnectdb.restype = ctypes.c_void_p
+        pq.PQconnectdb.argtypes = [ctypes.c_char_p]
+        pq.PQconninfo.restype = ctypes.POINTER(Option)
+        pq.PQconninfo.argtypes = [ctypes.c_void_p]
+        pq.PQconninfoFree.argtypes = [ctypes.POINTER(Option)]
+        pq.PQfinish.argtypes = [ctypes.c_void_p]
+        pq.PQping.argtypes = [ctypes.c_char_p]
+        pq.PQping.restype = ctypes.c_int
+
+        saved = {k: os.environ.get(k) for k in ("PGSERVICE", "PGSERVICEFILE")}
+
+        def with_service(lib):
+            env, _ = guard.libpq_keepalives({}, lib=lib)
+            os.environ.update(env)
+
+        def effective(conninfo):
+            conn = pq.PQconnectdb(conninfo)
+            opts = pq.PQconninfo(conn)
+            out, i = {}, 0
+            while opts and opts[i].keyword:
+                if opts[i].val is not None:
+                    out[opts[i].keyword.decode()] = opts[i].val.decode()
+                i += 1
+            if opts:
+                pq.PQconninfoFree(opts)
+            pq.PQfinish(conn)
+            return out
+
+        try:
+            with_service(self.service_lib())
+            got = effective(b"host=/nonexistent")
+            for k, want in (("keepalives", "1"), ("keepalives_idle", "10"), ("keepalives_interval", "10"),
+                            ("keepalives_count", "11"), ("tcp_user_timeout", "120000")):
+                self.assertEqual(got.get(k), want, k)
+            self.assertEqual(effective(b"host=/nonexistent keepalives_idle=3").get("keepalives_idle"), "3")
+            self.assertEqual(pq.PQping(b"host=/nonexistent"), 2)  # PQPING_NO_RESPONSE
+            with_service(self.service_lib("[synha]\nkeepalives_idle=10\nno_such_parameter=1\n"))
+            self.assertEqual(pq.PQping(b"host=/nonexistent"), 3)  # PQPING_NO_ATTEMPT
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_main_starts_patroni_with_the_service(self):
+        self.make_data()
+        self.etcd.kv[INIT_KEY] = SYSID
+        lib = self.service_lib()
+        ran = []
+        orig_exec, orig_lib = guard.os.execvp, guard.SYNHA_LIB
+        saved = {k: os.environ.get(k) for k in ("PGSERVICE", "PGSERVICEFILE", "SYNHA_LIBPQ_KEEPALIVES")}
+        for k in saved:
+            os.environ.pop(k, None)
+        guard.os.execvp = lambda f, args: ran.append((args, os.environ.get("PGSERVICEFILE"),
+                                                      os.environ.get("PGSERVICE")))
+        guard.SYNHA_LIB = lib
+        try:
+            guard.main(["guard", self.conf_path, self.data, "patroni", "x"])
+        finally:
+            guard.os.execvp, guard.SYNHA_LIB = orig_exec, orig_lib
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(ran, [(["patroni", "x"], os.path.join(lib, "pg_service.conf"), "synha")])
+
     def test_waits_and_stops_on_sigterm(self):
         self.make_data(standby=True)
         p = subprocess.Popen([sys.executable, "-I", GUARD_PATH, self.conf_path, self.data,

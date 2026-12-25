@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -284,5 +286,87 @@ func TestAutoRejoin(t *testing.T) {
 	}
 	if aw.pat("b").reinits != 1 {
 		t.Fatalf("reinitialize called %d times", aw.pat("b").reinits)
+	}
+	if got := aw.pat("b").reinitForced; !slices.Equal(got, []bool{false}) {
+		t.Fatalf("reinitialize force %v, want one request without force", got)
+	}
+}
+
+// Patroni refuses a reinitialize without force while pg_rewind runs, and a
+// rewind whose source is gone without a reset can run for many minutes
+// (D52). The rejoin then asks again with force, which stops the rewind, and
+// says so. Any other refusal is not forced.
+func TestAutoRejoinDuringARewind(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refusal string
+		forced  bool
+	}{
+		{"a rewind runs", "running pg_rewind from a already in progress", true},
+		{"a reinitialize runs", "reinitialize already in progress", false},
+		{"Postgres starts", "starting as a secondary already in progress", false},
+		{"the cluster has no leader", "Cluster has no leader, can not reinitialize", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastOps(t)
+			aw := newAutoWorld(t)
+			a := aw.addData("a", autoOpts{leader: true})
+			b := aw.addData("b", autoOpts{})
+			serving(t, aw, a)
+			mustAutoTick(t, b)
+			aw.pat("b").set(func(p *fakePatroni) {
+				p.state = "stopped"
+				p.reinitRefusal = &patroni.APIError{Method: "POST", Path: "/reinitialize", Status: 503, Message: tc.refusal}
+				p.onReinit = func() {
+					go func() {
+						time.Sleep(20 * time.Millisecond)
+						aw.pat("b").set(func(p *fakePatroni) { p.state = "streaming" })
+					}()
+				}
+			})
+			res, err := b.agent().Rejoin(ctx, RejoinRequest{Confirm: true})
+			forced := aw.pat("b").reinitForced
+			if !tc.forced {
+				if err == nil || !strings.Contains(err.Error(), "the rebuild did not start") ||
+					!strings.Contains(err.Error(), tc.refusal) {
+					t.Fatalf("rejoin: %+v %v", res, err)
+				}
+				if !slices.Equal(forced, []bool{false}) || aw.pat("b").reinits != 0 {
+					t.Fatalf("force %v, %d accepted; want one request without force, none accepted", forced, aw.pat("b").reinits)
+				}
+				return
+			}
+			if err != nil || !res.Streaming || res.Leader != "a" {
+				t.Fatalf("rejoin: %+v %v", res, err)
+			}
+			if !slices.Equal(forced, []bool{false, true}) || aw.pat("b").reinits != 1 {
+				t.Fatalf("force %v, %d accepted; want without, then with force, accepted once", forced, aw.pat("b").reinits)
+			}
+			if !slices.ContainsFunc(res.Warnings, func(w string) bool {
+				return strings.Contains(w, "Patroni was running pg_rewind from a; the rejoin cancelled it")
+			}) {
+				t.Fatalf("warnings %q", res.Warnings)
+			}
+		})
+	}
+}
+
+func TestRewindRunning(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		action string
+		ok     bool
+	}{
+		{&patroni.APIError{Status: 503, Message: "running pg_rewind from node-a already in progress"}, "running pg_rewind from node-a", true},
+		{fmt.Errorf("wrapped: %w", &patroni.APIError{Status: 503, Message: "running pg_rewind from b already in progress"}), "running pg_rewind from b", true},
+		{&patroni.APIError{Status: 500, Message: "running pg_rewind from b already in progress"}, "", false},
+		{&patroni.APIError{Status: 503, Message: "reinitialize already in progress"}, "", false},
+		{&patroni.APIError{Status: 503, Message: "running pg_rewind from b"}, "", false},
+		{errors.New("running pg_rewind from b already in progress"), "", false},
+		{nil, "", false},
+	} {
+		if action, ok := rewindRunning(tc.err); action != tc.action || ok != tc.ok {
+			t.Errorf("rewindRunning(%v) = %q, %v; want %q, %v", tc.err, action, ok, tc.action, tc.ok)
+		}
 	}
 }

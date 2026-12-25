@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/auto"
@@ -424,10 +426,13 @@ func (a *Agent) autoRejoin(ctx context.Context, req RejoinRequest) (RejoinResult
 		}
 	}
 	a.log.Warn("asking Patroni to rebuild this replica from the leader", "op", "rejoin", "leader", res.Leader, "held", hold != nil)
-	reinitAt, err := a.reinitialize(ctx, pc, hold != nil)
+	reinitAt, cancelled, err := a.reinitialize(ctx, pc, hold != nil)
 	if err != nil {
 		undo()
 		return res, fmt.Errorf("the rebuild did not start: %w", err)
+	}
+	if cancelled != "" {
+		res.Warnings = append(res.Warnings, "Patroni was "+cancelled+"; the rejoin cancelled it and copies the database instead")
 	}
 	a.autoNote(func(s *autoStateDisk) { s.RejoinReinit = reinitAt })
 	held = false
@@ -485,7 +490,16 @@ func (a *Agent) tlRejoinStart(ctx context.Context, pc PatroniClient) error {
 // tlRejoinStartWait passes (a Patroni that just started may refuse while it
 // starts Postgres), else one try. It returns when the accepted request was
 // sent: the rebuilt database's postmaster starts after it.
-func (a *Agent) reinitialize(ctx context.Context, pc PatroniClient, retry bool) (time.Time, error) {
+//
+// Patroni refuses a reinitialize without force while it runs pg_rewind
+// ("running pg_rewind from <leader> already in progress"), and a rewind whose
+// source is gone without a reset waits until its connection gives up (D52).
+// On that refusal it asks once more at once with force, which makes Patroni
+// stop pg_rewind first: the operator confirmed that this node's database is
+// deleted and copied again, which also discards what the rewind did. It then
+// returns the action it cancelled. Other refusals (a reinitialize already
+// running, a start of Postgres) are not forced.
+func (a *Agent) reinitialize(ctx context.Context, pc PatroniClient, retry bool) (time.Time, string, error) {
 	deadline := time.Now().Add(tlRejoinStartWait)
 	for {
 		at := a.now().UTC()
@@ -493,18 +507,45 @@ func (a *Agent) reinitialize(ctx context.Context, pc PatroniClient, retry bool) 
 		err := pc.Reinitialize(rctx, false)
 		cancel()
 		if err == nil {
-			return at, nil
+			return at, "", nil
+		}
+		if running, ok := rewindRunning(err); ok {
+			a.log.Warn("Patroni runs pg_rewind and refuses the reinitialization; asking again with force, which stops the rewind",
+				"op", "rejoin", "refusal", err)
+			at = a.now().UTC()
+			rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			err = pc.Reinitialize(rctx, true)
+			cancel()
+			if err == nil {
+				return at, running, nil
+			}
 		}
 		if !retry || time.Now().After(deadline) {
-			return time.Time{}, err
+			return time.Time{}, "", err
 		}
 		a.log.Info("Patroni does not accept the reinitialization yet; asking again", "error", err)
 		select {
 		case <-ctx.Done():
-			return time.Time{}, ctx.Err()
+			return time.Time{}, "", ctx.Err()
 		case <-time.After(5 * autoOpPoll):
 		}
 	}
+}
+
+// rewindRunning reports whether err is Patroni 4.1.5's refusal of a
+// reinitialize without force because its running task is a rewind
+// (Ha.reinitialize: "<action> already in progress", HTTP 503, with the
+// action "running pg_rewind from <leader>"), and returns that action.
+func rewindRunning(err error) (string, bool) {
+	var ae *patroni.APIError
+	if !errors.As(err, &ae) || ae.Status != http.StatusServiceUnavailable {
+		return "", false
+	}
+	action, ok := strings.CutSuffix(ae.Message, " already in progress")
+	if !ok || !strings.HasPrefix(action, "running pg_rewind from ") {
+		return "", false
+	}
+	return action, true
 }
 
 // tlPromoteHeld ends a timeline hold (D45) on the operator's word: this node

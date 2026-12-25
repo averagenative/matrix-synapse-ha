@@ -229,6 +229,9 @@ witness in `deploy/compose/auto/witness`, with `../../synha`.
 - **`member replace` refuses because `X` still answers.** The old machine is
   still on. Turn it off, or use `--force` only when you are sure it will not
   come back.
+- **`member replace` waits with `etcd refuses the add for now (unhealthy
+  cluster)`, or then fails.** See [An etcd member lost its
+  data](#an-etcd-member-lost-its-data): running it again is safe.
 - **`member replace` refuses because there is no quorum.** Two members are
   down. Do not continue. Use
   [Restore after losing etcd entirely](#restore-after-losing-etcd-entirely)
@@ -445,6 +448,16 @@ The old data stays in the volume, under `/etcd-data` or under the previous
   not broken. Look for another cause. Use `--force` only when you are sure.
 - **`member replace` refuses because there is no quorum.** Another member is
   down too. Fix that one first, or restore etcd.
+- **`member replace` waits with `etcd refuses the add for now (unhealthy
+  cluster)`.** etcd adds a member only once the member that takes the
+  request has been connected to the other members for 5 seconds, which right
+  after the removal, or on a poor link, takes a moment. The command asks
+  again every 2 seconds for up to a minute. If it then fails with `etcd still
+  refused after ...; the cluster now has 2 members: run this command again`,
+  check the link between the remaining members (`../synha auto check`, and
+  `compose logs etcd` for `rejecting member add request`), then run
+  `../synha auto member replace <id>` again: it lists the members first and
+  only adds the member back.
 - **`member replace` says the outcome of the removal is unknown.** etcd did
   not answer the membership change in time, usually because a disk is slow
   (etcd logs `slow fdatasync`). Run `../synha auto member replace <id>`
@@ -517,6 +530,16 @@ Symptoms:
   sits on top of the standby's history: see [Look for a timeline
   placeholder](#look-for-a-timeline-placeholder) first, because a restart
   fixes that without a copy.
+- On the replica, `status` says `Patroni reports Postgres stopped` for
+  minutes, and the replica's Postgres log repeats `running pg_rewind from
+  <node> in progress` every 10 seconds while `<node>` is down or cut off.
+  The node that the rewind copies from was lost during the rewind. With the
+  Patroni image's libpq keepalives (design D52) the rewind ends within 2
+  minutes and Patroni tries again by itself. If it still waits after 5
+  minutes (a Patroni image from before them, or rootless Podman between
+  hosts, see [known limits](failure-modes.md#known-limits-in-automatic-mode)),
+  run the [Steps](#steps) on the replica once a leader runs again: `synha
+  rejoin` stops the rewind and copies the database instead.
 - On the replica, `status` says `its walreceiver has not connected to the
   primary in <duration>`, or that it `says streaming but has received nothing
   from the primary for <duration>`. The network, or the leader's Postgres,
@@ -599,6 +622,9 @@ Run the commands on a data node in `deploy/compose/auto`.
 
    The command asks Patroni to reinitialize the member. After you confirm,
    Patroni deletes this node's database and copies it again from the leader.
+   If Patroni is running `pg_rewind`, the command stops it first and warns
+   `Patroni was running pg_rewind from <node>; the rejoin cancelled it and
+   copies the database instead`.
 2. Follow the copy:
 
    ```sh
@@ -1863,6 +1889,14 @@ image, `../synha status` warns that a node `runs a Patroni image without the
 timeline hook`, and `auto check` warns in its `timelines` row. After a
 promotion on the old image, that node's agent raises the reservation to its
 timeline about 15 seconds after it claims the leader record.
+
+The release with libpq keepalives in the Patroni image (design D52) needs
+only the steps above: nothing in `config.yaml`, `patroni.yml` or etcd
+changes. Each node uses them from the recreate of its Postgres container, and
+the nodes can be done apart. The container's log then says `libpq keepalives
+on`. To turn them off on a node, set `SYNHA_LIBPQ_KEEPALIVES=off` in the
+Postgres container's environment (see
+[configuration](configuration.md#libpq-keepalives-in-the-patroni-image)).
 
 A clean stop of the leader's Patroni is also a switchover: Patroni hands over
 only to a replica that has the shutdown checkpoint. Still, prefer

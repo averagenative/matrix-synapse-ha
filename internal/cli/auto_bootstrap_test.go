@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -800,6 +801,105 @@ func TestMemberReplaceWaitsForASlowMembershipChange(t *testing.T) {
 	if !strings.HasPrefix(got, "remove ") || !strings.Contains(got, "; add https://") ||
 		!strings.Contains(out, "Removed vps") || !strings.Contains(out, "Added vps back") {
 		t.Fatalf("membership changes %q, output:\n%s", got, out)
+	}
+}
+
+// setMemberAddTiming sets the add's retry bound and pause for one test.
+func setMemberAddTiming(t *testing.T, wait, retry time.Duration) {
+	t.Helper()
+	oldC, oldW, oldR := etcdCheckTimeout, memberAddWait, memberAddRetry
+	etcdCheckTimeout, memberAddWait, memberAddRetry = 500*time.Millisecond, wait, retry
+	t.Cleanup(func() { etcdCheckTimeout, memberAddWait, memberAddRetry = oldC, oldW, oldR })
+}
+
+func membershipOf(g *gateway) []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.membership)
+}
+
+// Right after the removal etcd may refuse the add as "unhealthy cluster"
+// until the member that takes it has been connected to the others for 5 s
+// (seen in the end-to-end suite, twice in a row 5 s apart): `member replace`
+// asks again by itself and says once what it waits for.
+func TestMemberReplaceRetriesAnUnhealthyAdd(t *testing.T) {
+	setMemberAddTiming(t, 5*time.Second, 20*time.Millisecond)
+	var g *gateway
+	n := healthyNode(t, func(n autoNode) *gateway {
+		g = newGateway(n)
+		g.addRefusals = 3
+		return g
+	}, [3]bool{true, true, true})
+	out, _, err := run(t, false, "", "--config", n.path, "auto", "member", "replace", "vps", "--force")
+	if err != nil {
+		t.Fatalf("member replace with three refused adds: %v\n%s", err, out)
+	}
+	got := membershipOf(g)
+	if len(got) != 5 || !strings.HasPrefix(got[0], "remove ") || got[4] != "add "+got[1][len("refused add "):] {
+		t.Fatalf("membership changes %q", got)
+	}
+	for _, c := range got[1:4] {
+		if !strings.HasPrefix(c, "refused add https://") {
+			t.Fatalf("membership changes %q", got)
+		}
+	}
+	if c := strings.Count(out, "etcd refuses the add for now (unhealthy cluster)"); c != 1 {
+		t.Errorf("the wait is said %d times, want once:\n%s", c, out)
+	}
+	if !strings.Contains(out, "Removed vps") || !strings.Contains(out, "Added vps back") || !strings.Contains(out, "member rejoin") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+// Past the bound the command gives up with the old guidance, and running it
+// again is safe: once the removal went through it only adds the member.
+func TestMemberReplaceGivesUpOnAnUnhealthyAddAndARerunAddsOnly(t *testing.T) {
+	setMemberAddTiming(t, 200*time.Millisecond, 20*time.Millisecond)
+	var g *gateway
+	n := healthyNode(t, func(n autoNode) *gateway {
+		g = newGateway(n)
+		g.addRefusals = 1 << 20
+		return g
+	}, [3]bool{true, true, true})
+	start := time.Now()
+	out, _, err := run(t, false, "", "--config", n.path, "auto", "member", "replace", "vps", "--force")
+	took := time.Since(start)
+	if err == nil {
+		t.Fatalf("member replace succeeded although etcd refused every add:\n%s", out)
+	}
+	for _, want := range []string{"add vps back", "etcd still refused after", "unhealthy cluster",
+		"the cluster now has 2 members: run this command again"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err lacks %q: %v", want, err)
+		}
+	}
+	got := membershipOf(g)
+	refused := 0
+	for _, c := range got[1:] {
+		if !strings.HasPrefix(c, "refused add ") {
+			t.Fatalf("membership changes %q", got)
+		}
+		refused++
+	}
+	// 200 ms at one try per 20 ms, and none once the next pause would end
+	// past the bound.
+	if !strings.HasPrefix(got[0], "remove ") || refused < 2 || refused > 11 || took > 5*time.Second {
+		t.Fatalf("%d refused adds in %s: %q", refused, took, got)
+	}
+
+	// The removal went through: etcd lists vps no more, and accepts adds.
+	g.mu.Lock()
+	g.addRefusals, g.dropMember, g.membership = 0, "vps", nil
+	g.mu.Unlock()
+	out, _, err = run(t, false, "", "--config", n.path, "auto", "member", "replace", "vps")
+	if err != nil {
+		t.Fatalf("rerun: %v\n%s", err, out)
+	}
+	if got := membershipOf(g); len(got) != 1 || !strings.HasPrefix(got[0], "add https://") {
+		t.Fatalf("rerun's membership changes %q, want one add", got)
+	}
+	if strings.Contains(out, "Removed vps") || !strings.Contains(out, "Added vps back") {
+		t.Errorf("rerun output:\n%s", out)
 	}
 }
 

@@ -168,7 +168,9 @@ func (a *app) memberReplaceCommand() *cobra.Command {
 		Long: "Run on a node whose etcd is healthy. Refuses unless the cluster has quorum without NODE_ID, and unless " +
 			"NODE_ID's etcd does not answer (it lost its data or its machine; --force overrides the second check). " +
 			"Then removes NODE_ID from the etcd cluster and adds it back with the peer URL from auto.members, so it " +
-			"can rejoin empty. Run `synha auto member rejoin` on NODE_ID next.",
+			"can rejoin empty. While etcd refuses the add as \"unhealthy cluster\" (it does until the member that " +
+			"takes it has been connected to the others for 5 s) it asks again every 2 s for up to a minute. Run " +
+			"`synha auto member rejoin` on NODE_ID next.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, _, err := a.loadAutoAny()
@@ -226,7 +228,7 @@ func (a *app) memberReplaceCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			mctx, mcancel := context.WithTimeout(cmd.Context(), 2*etcdMemberTimeout+10*time.Second)
+			mctx, mcancel := context.WithTimeout(cmd.Context(), 2*etcdMemberTimeout+memberAddWait+10*time.Second)
 			defer mcancel()
 			out := &printer{w: cmd.OutOrStdout()}
 			if found {
@@ -236,7 +238,7 @@ func (a *app) memberReplaceCommand() *cobra.Command {
 				}
 				out.f("Removed %s (etcd member %s) from the cluster.\n", target.NodeID, old.ID)
 			}
-			added, after, err := mcl.MemberAdd(mctx, []string{peerURL})
+			added, after, err := addMemberBack(mctx, mcl, peerURL, out)
 			if err != nil {
 				return fmt.Errorf("add %s back with peer URL %s: %w; the cluster now has %d members: run this command again", target.NodeID, peerURL, err, n)
 			}
@@ -251,6 +253,50 @@ func (a *app) memberReplaceCommand() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&force, "force", false, "replace the member although its etcd answers")
 	return cmd
+}
+
+// memberAddWait bounds how long `member replace` asks etcd again to add the
+// member back while etcd refuses with "unhealthy cluster", and memberAddRetry
+// is the pause between two tries; variables for tests. etcd refuses an add
+// until the member that takes it has been connected for 5 s (HealthInterval)
+// to the other members that remain; right after a removal, or while a peer
+// stream reconnects over a poor link, that takes a moment. A minute is 12
+// such intervals, and also covers an etcd election (one or two election
+// timeouts, 5 to 10 s with auto.etcd's 5 s) that may break a stream on the
+// way. Connections that cannot last 5 s within a minute are something to
+// look at, not to wait out.
+var (
+	memberAddWait  = time.Minute
+	memberAddRetry = 2 * time.Second
+)
+
+// addMemberBack adds a member with peerURL. While etcd answers "unhealthy
+// cluster", a refusal it gives before it proposes the change
+// (etcdgw.UnhealthyCluster), it asks again every memberAddRetry for up to
+// memberAddWait and says once what it waits for. Any other failure, and the
+// refusal past the bound, it returns at once.
+func addMemberBack(ctx context.Context, cl *etcdgw.Client, peerURL string, out *printer) (etcdgw.Member, []etcdgw.Member, error) {
+	start := time.Now()
+	for tries := 1; ; tries++ {
+		added, after, err := cl.MemberAdd(ctx, []string{peerURL})
+		if err == nil || !etcdgw.UnhealthyCluster(err) {
+			return added, after, err
+		}
+		if time.Since(start)+memberAddRetry > memberAddWait {
+			return etcdgw.Member{}, nil, fmt.Errorf("etcd still refused after %d tries in %s, because the member that took "+
+				"the request had not been connected to the other members for 5 s: %w", tries,
+				time.Since(start).Round(100*time.Millisecond), err)
+		}
+		if tries == 1 {
+			out.f("etcd refuses the add for now (unhealthy cluster): the member that takes it must have been connected to "+
+				"the other members for 5 s first. Asking again every %s for up to %s.\n", memberAddRetry, memberAddWait)
+		}
+		select {
+		case <-ctx.Done():
+			return etcdgw.Member{}, nil, fmt.Errorf("%w (etcd had refused %d tries as unhealthy: %w)", ctx.Err(), tries, err)
+		case <-time.After(memberAddRetry):
+		}
+	}
 }
 
 func (a *app) memberRemoveCommand() *cobra.Command {

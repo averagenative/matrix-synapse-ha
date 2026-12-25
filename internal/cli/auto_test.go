@@ -652,6 +652,10 @@ type gateway struct {
 	// on a slow disk; membership records the member removals and additions.
 	memberDelay time.Duration
 	membership  []string
+	// addRefusals is how many member adds etcd refuses as "unhealthy
+	// cluster" (HTTP 503) before it accepts one; each refusal is recorded in
+	// membership as "refused add ...".
+	addRefusals int
 	// statusDelay is how long a member takes to answer status, and
 	// firstStatus when the first answer was sent.
 	statusDelay time.Duration
@@ -827,6 +831,13 @@ func (g *gateway) handler(cfg config.Config, id, node string) http.Handler {
 			if r.URL.Path == "/v3/cluster/member/remove" {
 				g.membership = append(g.membership, "remove "+req.ID)
 				api.WriteJSON(w, http.StatusOK, map[string]any{"members": g.members(cfg)})
+				break
+			}
+			if g.addRefusals > 0 {
+				g.addRefusals--
+				g.membership = append(g.membership, "refused add "+strings.Join(req.PeerURLs, ","))
+				api.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "etcdserver: unhealthy cluster",
+					"code": 14, "message": "etcdserver: unhealthy cluster"})
 				break
 			}
 			g.membership = append(g.membership, "add "+strings.Join(req.PeerURLs, ","))

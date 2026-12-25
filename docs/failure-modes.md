@@ -151,6 +151,7 @@ unit and model tests; no end-to-end scenario produces that failure yet.
 | etcd is restored from an older snapshot, or a majority of its members loses writes it had acknowledged | A node whose read shows the leader record at a lower revision, or a lower epoch, than an earlier read showed holds the store as lost, as in the row above, until `synha auto accept-store`. Some restores go unseen; see the limits below. | Not measured end to end; the model checker and unit tests. | `status` exits 1: `the coordination store is held as lost (the store's leader record is at revision ..., although this node read it at revision ...: ...)`. |
 | The old leader's file sync still runs when the other node takes over (its tick is late, or its agent is stuck) | The old leader's agent cancels the sync cycle at its stop point, without its tick. Whatever the old leader does, the new leader stops the push before its Synapse starts and takes no other push until it is a standby again with Synapse stopped: its agent removes the marker that lets pushes in, and the sync sidecar stops a push within about a second once the marker is gone. What the push completed lands before the new leader's Synapse starts, and it deletes nothing unless its transfer had ended. | The start waits up to 3 seconds for a push to stop. Not measured end to end; from unit tests and a test of the sidecar's forced command. | While a push holds the start back, the warning `sync.receive`. On the old leader, the failed cycle says `refusing to write: this node serves, or is about to`. |
 | The disk under the agent's state file stops taking writes | The watchdog's kills, the reads of etcd and the ticks do not wait for it: the agent keeps its state in memory and writes it in the background. A release of the leader record and a start of Synapse wait for the state file, at most 5 seconds each, and are not made while it cannot be written: a leader that gives up its record does not release it, so the other node takes over after the wait instead of at once. | Each release or start attempt waits at most 5 seconds. Not measured end to end; from unit tests. | The warning `auto.state`: `writing the auto-mode state file ... has taken more than 5s`, or `cannot write the auto-mode state file`. |
+| The node that a rewind copies from is lost during the rewind (its host dies, or the link drops traffic without a reset) | Patroni on the rewound node waits for `pg_rewind`, and its Postgres stays stopped. With the Patroni image's libpq keepalives (design D52), the connection ends after 2 minutes in which the other side answered nothing, `pg_rewind` fails, and Patroni tries again in its next cycle, from whichever node leads then. A slow link that still answers is not cut. On rootless Podman between hosts the container's connection ends at Podman's network helper (pasta or slirp4netns), and the wait can last as long as before; `synha rejoin` then stops the rewind and copies the database instead. | About 2 to 2.5 minutes until Patroni acts again. Without the keepalives: about 15 minutes or more (13 min 48 s seen in the degraded suite, SlowLink). Not measured end to end with them. | `Patroni reports Postgres stopped`. Patroni does not report that a rewind runs; the Postgres container's log repeats `running pg_rewind from <node> in progress` every 10 seconds. |
 
 ### Known limits in automatic mode
 
@@ -234,6 +235,16 @@ unit and model tests; no end-to-end scenario produces that failure yet.
   with host networking and listen URLs bound to the node's address on the
   private link. The cluster version rises by itself after the
   leader can read every member again.
+- **A lost peer on rootless Podman between hosts.** The Patroni image ends
+  a `pg_rewind`, base backup or walreceiver connection whose other side has
+  answered nothing for 2 minutes (design D52). On rootless Podman, traffic to
+  the other host leaves through Podman's network helper (pasta or
+  slirp4netns), which answers the container's keepalive probes itself. A
+  connection that waits for an answer with nothing of its own outstanding
+  then waits until the kernel gives up, as before: a rewind can hold the
+  node's Postgres stopped for 15 minutes or more. Run `synha rejoin` on that
+  node to stop the rewind and copy the database (see
+  [A replica cannot catch up](auto-runbooks.md#a-replica-cannot-catch-up)).
 - **The sync sidecar and the agent upgraded apart.** A sync sidecar from the
   release that adds the receive marker (design D40) refuses every push until
   its node's agent runs that release too. See

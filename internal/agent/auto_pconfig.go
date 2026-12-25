@@ -30,12 +30,21 @@ const patroniConfigEvery = 5 * time.Minute
 // show that error for the whole of patroniConfigEvery.
 const patroniConfigRetry = 10 * time.Second
 
+// patroniConfigRetries is how many failed reads in a row are tried again that
+// soon. The read waits for Patroni inside the tick, so while Patroni does not
+// answer at all every early retry costs the tick its timeout: after a minute
+// of failures the read goes back to patroniConfigEvery (a new term still asks
+// for one at once).
+const patroniConfigRetries = 6
+
 // patroniConfigState is the last read. Guarded by autoMode.mu.
 type patroniConfigState struct {
 	// due asks for a read at the next tick (a new term).
-	due   bool
-	at    time.Time
-	err   error
+	due bool
+	at  time.Time
+	err error
+	// fails counts the failed reads in a row.
+	fails int
 	cfg   patroni.DynamicConfig
 	diffs []string
 	// converged says what the leader last changed.
@@ -124,8 +133,13 @@ func (a *Agent) autoCheckPatroniConfig(ctx context.Context, pc PatroniClient) {
 	am.mu.Lock()
 	am.pcfg.due, am.pcfg.at, am.pcfg.err, am.pcfg.cfg, am.pcfg.diffs = false, now, err, dc, diffs
 	if err != nil {
-		// Read again soon, on any role (read-only: only a leader writes).
-		am.pcfg.at = now.Add(-patroniConfigEvery + patroniConfigRetry)
+		// Read again soon, on any role (read-only: only a leader writes),
+		// but not for ever.
+		if am.pcfg.fails++; am.pcfg.fails <= patroniConfigRetries {
+			am.pcfg.at = now.Add(-patroniConfigEvery + patroniConfigRetry)
+		}
+	} else {
+		am.pcfg.fails = 0
 	}
 	am.mu.Unlock()
 	if err != nil || len(patch) == 0 || !leader {

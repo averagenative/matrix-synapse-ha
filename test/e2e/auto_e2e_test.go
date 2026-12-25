@@ -27,6 +27,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -487,8 +488,22 @@ func (c *autoCluster) waitConfigSynced(n *node) {
 // there too unless allow accepts its loss (it is then recorded as excused),
 // and that every media file is intact. It returns the newly excused sends.
 func (c *autoCluster) verifyServes(n *node, scenario string, allow func(wlSend) bool) []wlSend {
+	return c.verifyServesTolerating(n, scenario, allow, 0)
+}
+
+// verifyServesTolerating is verifyServes for a phase in which Patroni may
+// stop the serving node's Postgres while the history is read (SlowLink's
+// edge phase, beyond the supported limit): Synapse then answers 5xx for the
+// seconds until the node serves again. A read of the history that fails with
+// a 5xx is asked again, for at most tolerate, until the node answers; the
+// same loss checks then run on the history finally read. When the node does
+// not answer within tolerate, the test fails and says that no node served,
+// which is a different failure from one 5xx. Any other error, and every
+// check of what the history holds, is as strict as in verifyServes. With
+// tolerate 0 a 5xx is fatal.
+func (c *autoCluster) verifyServesTolerating(n *node, scenario string, allow func(wlSend) bool, tolerate time.Duration) []wlSend {
 	t := c.t()
-	ctx, cancel := ctxFor(3 * time.Minute)
+	ctx, cancel := ctxFor(3*time.Minute + tolerate)
 	defer cancel()
 	mx := c.client(n)
 	c.e.waitFor(2*time.Minute, n.id+": Synapse answers on its published port", func() (bool, string) {
@@ -505,6 +520,30 @@ func (c *autoCluster) verifyServes(n *node, scenario string, allow func(wlSend) 
 	}
 	asOf := time.Now()
 	got, err := mx.history(ctx, c.room)
+	if tolerate > 0 {
+		var me *matrixError
+		first := err
+		for deadline := time.Now().Add(tolerate); errors.As(err, &me) && me.Status >= 500; {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: %s: no node served: the room history still failed %v after the first error (%v), last: %v",
+					scenario, n, tolerate, first, err)
+			}
+			c.e.mon.note("%s: %s answered the history read with %v while its Postgres is between a stop and a start; asked again", scenario, n, err)
+			time.Sleep(3 * time.Second)
+			c.e.waitFor(tolerate, n.id+": Synapse answers on its published port again", func() (bool, string) {
+				if herr := mx.health(ctx); herr != nil {
+					return false, herr.Error()
+				}
+				return true, ""
+			})
+			// Only sends answered before this read can be expected in it.
+			if c.wl != nil {
+				sends = c.wl.snapshot()
+			}
+			asOf = time.Now()
+			got, err = mx.history(ctx, c.room)
+		}
+	}
 	if err != nil {
 		t.Fatalf("%s: %v", n, err)
 	}
@@ -688,9 +727,38 @@ func (c *autoCluster) leaderSiteLost() {
 	// The old leader could not release its record: the takeover waits (D32 rule 3).
 	c.checkTakeoverWait("LeaderSiteLost", nw, killed, synStart)
 
-	ws := c.w.mustStatus()
-	if rec := ws.Auto.LeaderRecord; rec == nil || rec.Node != nw.id || rec.Epoch != c.epoch {
-		t.Fatalf("the leader record is %+v, want %s at epoch %d", rec, nw.id, c.epoch)
+	// The witness's status reads the record within its own 5 s budget, so
+	// one call can end with no record because the read timed out (CI: status
+	// calls of 5 to 9 s after the site loss, against under 0.45 s normally).
+	// It is asked again for up to a minute; a record that is there but not
+	// node-b at this epoch is not retried, and fails at once.
+	wsFrom := time.Now()
+	var wsCalls int
+	var wsLast time.Duration
+	c.e.waitFor(time.Minute, fmt.Sprintf("LeaderSiteLost: the witness shows the leader record %s at epoch %d", nw.id, c.epoch), func() (bool, string) {
+		began := time.Now()
+		rep, _, err := c.w.statusQuiet()
+		wsLast = time.Since(began)
+		wsCalls++
+		if err != nil {
+			return false, fmt.Sprintf("witness status failed after %v: %v", wsLast.Round(time.Millisecond), err)
+		}
+		if rep.Auto == nil {
+			return false, "the witness's status has no auto section"
+		}
+		if rec := rep.Auto.LeaderRecord; rec != nil {
+			if rec.Node != nw.id || rec.Epoch != c.epoch {
+				t.Fatalf("the leader record is %+v, want %s at epoch %d (status read in %v; leader record error %q; etcd quorum %+v)",
+					rec, nw.id, c.epoch, wsLast.Round(time.Millisecond), rep.Auto.LeaderRecordError, quorumOf(rep))
+			}
+			return true, ""
+		}
+		return false, fmt.Sprintf("no leader record in the witness's status (a failed read, an absent key or no etcd client): leader record error %q; etcd quorum %+v; the call took %v",
+			rep.Auto.LeaderRecordError, quorumOf(rep), wsLast.Round(time.Millisecond))
+	})
+	if wsCalls > 1 || wsLast > 2*time.Second {
+		c.reportf("LeaderSiteLost: the witness showed the leader record %s at epoch %d after %v and %d status calls (the last took %v)",
+			nw, c.epoch, time.Since(wsFrom).Round(time.Millisecond), wsCalls, wsLast.Round(time.Millisecond))
 	}
 	c.assertLeaderEndpoints()
 

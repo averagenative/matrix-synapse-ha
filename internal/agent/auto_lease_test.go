@@ -557,6 +557,32 @@ func TestAutoPatroniConfigRetriesAfterError(t *testing.T) {
 	}
 }
 
+// The early retry of a failed read stops after patroniConfigRetries failures
+// in a row: the read waits for Patroni inside the tick, and a Patroni that does
+// not answer must not cost every tick its timeout.
+func TestAutoPatroniConfigRetriesAreBounded(t *testing.T) {
+	aw := newAutoWorld(t)
+	aw.addData("a", autoOpts{leader: true})
+	b := aw.addData("b", autoOpts{})
+	pb := aw.pat("b")
+	pb.mu.Lock()
+	pb.cfgErr = errors.New("connection refused")
+	pb.mu.Unlock()
+	mustAutoTick(t, b)
+	aw.ticks(t, b, patroniConfigRetries, patroniConfigRetry+time.Second)
+	pb.mu.Lock()
+	pb.cfgErr = nil
+	pb.mu.Unlock()
+	aw.ticks(t, b, 1, patroniConfigRetry+time.Second)
+	if r := b.agent().Status(ctx); r.Auto.PatroniConfig == nil || r.Auto.PatroniConfig.Error == "" {
+		t.Fatalf("read again early after %d failures: %+v", patroniConfigRetries+1, r.Auto.PatroniConfig)
+	}
+	aw.ticks(t, b, 1, patroniConfigEvery)
+	if r := b.agent().Status(ctx); r.Auto.PatroniConfig == nil || r.Auto.PatroniConfig.Error != "" {
+		t.Fatalf("the error stays after the normal interval: %+v", r.Auto.PatroniConfig)
+	}
+}
+
 // A cluster created before D49 has no check_timeline in its dynamic
 // configuration, and one can be turned off with `patronictl edit-config`: the
 // standby reports it, the leader writes true back.

@@ -130,6 +130,7 @@ unit and model tests; no end-to-end scenario produces that failure yet.
 | Failure | What happens | How long | What `synha status` shows |
 | --- | --- | --- | --- |
 | The leader host dies | Patroni's lock expires, and the standby's Patroni promotes. The standby's agent claims the leader record, which the dead leader did not release, so it waits 22 seconds before it starts Synapse. Writes that the standby had not received are lost; see [asynchronous failover](#asynchronous-failover-can-lose-the-last-seconds-of-writes). When the old leader boots again, it rejoins as a replica by itself. With `auto.etcd.place_leader: standby` (the default), the leader's agent keeps etcd's leadership on the standby's etcd member (design D43), so the leader's loss costs no etcd election, and the lock expires one `ttl` after Patroni last renewed it. With `serving`, the leader's own member leads, and its loss costs an election, which renews the lock for a full `ttl`. | Measured (LeaderSiteLost) in runs where the dead leader's etcd member did not lead, as with `standby`: the standby writable after 29 to 33 seconds, and healthy after 58 to 63 seconds. In runs where it led, as with `serving`, the election gave the lock a full `ttl` again: the standby writable after 48 to 53 seconds and healthy after 74 to 80 seconds; clients got errors for up to 80 seconds. The old leader streamed again 8 seconds after it booted (OldLeaderReturns). | On the new leader, the `Lease` line says `WAITING ... more before Synapse may start (the previous leader did not release the record)` during the wait, and the warning `auto.wait` explains it. The warning `auto.quorum` says that etcd tolerates no further failure while the old leader is down. |
+| The leader is lost before the other node has joined its timeline (for example, after a switchover whose old leader never reached the new one) | Patroni does not promote the node that is behind (design D49). Its timeline is below the cluster's, so Patroni's `check_timeline` keeps it out of the leader race. When Patroni cannot see that (a timeline number was skipped), the node's `pre_promote` hook refuses the promotion: the timeline reservation in etcd names the lost node and is above this node's timeline. No node serves until the lost node runs again; it then leads again, and the other node follows it. If the lost node does not come back, `synha promote --yes` on the other node makes it the leader and loses what the lost node wrote on its timeline. See [A promotion withheld for a newer timeline](auto-runbooks.md#a-promotion-withheld-for-a-newer-timeline). | Until the lost node runs again or you run `synha promote --yes`. Before D49, the node that was behind promoted, and the new leader's writes were discarded when it returned (TimelineStaleReplicaPromotes). Not measured end to end with D49 yet. | The warning `auto.lock`, and the line `Promotion WITHHELD`: `no member holds the leader lock, and the timeline reservation N (node-b's promotion reserved it) is above the timeline of node-a (on timeline M): Patroni does not promote a replica behind it ...`, with what to do. The Postgres container log of the node that is behind says `My timeline M is behind last known cluster timeline N`, or `promotion refused: the reservation of timeline N is above this node's timeline M`. |
 | The leader is cut off from etcd and from the standby | The leader cannot confirm its lease, so it stops Synapse. Patroni demotes Postgres when it cannot renew the lock. The other side promotes once the lock expires and starts Synapse after the wait. Writes that the cut-off leader acknowledged after the standby's last received write are lost. When the link returns, the old leader rejoins as a replica by itself. | Measured (LeaderIsolated): the old Synapse stopped after 13.0s, the old Postgres read-only after 22.3s, the new primary writable after 29.3s, and the new Synapse started after 51.7s; clients got errors for 42 seconds. In that run, 64 acknowledged messages were lost, all acknowledged by the cut-off leader. It streamed again 24 seconds after the link returned. | On the cut-off node, `status` exits 1 with the problem `the coordination store has no quorum`, and the `Lease` line says `ENDED: the leader record was last confirmed ... ago`. The other node shows the wait, as in the row above. |
 | etcd loses its quorum (two of the three nodes are down) | No node can hold the lock. The leader stops Synapse, and Patroni demotes Postgres. Nothing serves until a second etcd member returns. Then Patroni elects a leader, and its agent claims and starts Synapse. | Measured (NoQuorum): Synapse stopped 12.6s after the quorum was lost, and Postgres was read-only after 23.5s. The leader served again 9 seconds after the other nodes came back. | `status` exits 1: `the coordination store has no quorum (N of 3 members healthy): no node can hold the leader lock`. |
 | The witness is lost | The leader keeps serving. etcd's leadership is on a data node's member (D43), so etcd holds no election. If the witness's member led, which happens only while the leader's agent cannot reach that member or its placement is held or turned off, etcd has no leader for up to about 10 seconds, and the leader's Patroni may demote while it lasts, as in the next row. | Measured (WitnessLost): no failed request. Measured once with the witness's member leading: etcd had no leader for 9.6s; Patroni demoted 11.4s after the loss and promoted again 1.8s later; Synapse restarted on the same node at the next epoch, and 36 requests failed over about 7 seconds. | The warning `auto.quorum`: `the coordination store tolerates no further failure: 2 of 3 members are healthy (unreachable: ...); losing one more member stops the homeserver`. Under the etcd members, `leadership: <node>'s member (term N)`. |
@@ -342,6 +343,33 @@ delayed, not lost, because remote servers retry.
 With a proxy that has a stable address in front, the address does not change at
 failover, so this delay does not apply. The proxy remains a single point of
 failure.
+
+### A promotion over a newer timeline discards that timeline's writes
+
+In automatic mode, a node that is behind another node's newer timeline does not
+become the leader by itself (design D49). This happens when the newer leader is
+lost before the other node has received its timeline, for example when that
+node's replication connection never reached it. Without this rule, the node
+that is behind would promote, and every write the newer leader acknowledged
+would be discarded when it returned.
+
+The cost is availability: no node serves until the newer leader runs again. If
+it is lost for good, `synha promote --yes` on the other node makes it the
+leader. Its prompt says that the writes on the newer timeline are lost. The
+command records your acceptance in the node's record for 10 minutes, and it
+lets exactly one promotion through. See
+[A promotion withheld for a newer timeline](auto-runbooks.md#a-promotion-withheld-for-a-newer-timeline).
+
+The same rule can hold back a node that lacks nothing:
+
+- A promotion that was cancelled after it reserved its timeline number leaves
+  the reservation naming a node that never ran on that number. If that node is
+  then lost, the other node is refused. `synha promote --yes` on it ends this
+  without losing anything.
+- Patroni defers to a replica whose WAL position is ahead, whatever its
+  timeline. A refused replica that is ahead on an older timeline can keep the
+  node with the newer timeline from taking the lock. `synha status` then says to
+  run `synha promote --yes` on the node with the newer timeline.
 
 ### The old leader's changes are discarded on rejoin
 

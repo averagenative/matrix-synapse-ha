@@ -53,6 +53,10 @@ type NodeRecord struct {
 	// set.
 	Led          *auto.TimelineLed  `json:"led,omitempty"`
 	TimelineHold *auto.TimelineHold `json:"timeline_hold,omitempty"`
+	// PromoteAccepted is the operator's acceptance of a promotion over
+	// another node's newer timeline reservation (D49): the pre_promote hook
+	// reads it as "promote_accepted".
+	PromoteAccepted *auto.PromoteAcceptance `json:"promote_accepted,omitempty"`
 }
 
 // nodeRecord is the record this node publishes now.
@@ -62,6 +66,7 @@ func (a *Agent) nodeRecord(started time.Time, hook string) NodeRecord {
 	if a.am != nil && !a.am.witness {
 		rec.TimelineHook = hook
 		rec.Led, rec.TimelineHold = a.tlPublished()
+		rec.PromoteAccepted = a.promoteAccepted()
 	}
 	return rec
 }

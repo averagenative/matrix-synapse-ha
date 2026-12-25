@@ -21,10 +21,13 @@ package e2e
 //     with 30s it would be close), so L's Patroni promotes it again: its hook
 //     reserves timeline N, and L promotes to N from P. L's agent serves
 //     again, and the scenario writes rows on L.
-//  4. L's Postgres container is stopped, so Patroni releases the lock. S's
-//     Patroni takes it and promotes S: its hook finds N reserved by L, writes
-//     a placeholder history file for N and reserves N+1, so S promotes to N+1
-//     from P. S's agent claims and serves, and the scenario writes rows on S.
+//  4. L's Postgres container is stopped, so Patroni releases the lock. S, on
+//     the timeline below N, does not take it (D49): Patroni's /history shows
+//     N, and check_timeline keeps S out of the race, as L's writes on N would
+//     be lost. `synha promote --yes` on S accepts that: its hook finds N
+//     reserved by L and the acceptance in S's record, writes a placeholder
+//     history file for N and reserves N+1, so S promotes to N+1 from P. S's
+//     agent claims and serves, and the scenario writes rows on S.
 //  5. The filter goes and L's Postgres container starts. S's history has no
 //     line for N, so Patroni runs pg_rewind, and L streams from S on N+1. The
 //     scenario reports Patroni's and Postgres's log lines, pg_controldata, the
@@ -233,42 +236,54 @@ func (c *autoCluster) timelineCollision() {
 	c.reportf("%s: Patroni's /history while %s leads: %s", name, ld, hist)
 	c.reportf("%s: pg_controldata on %s before its stop: %s", name, ld, controlData(ld))
 
-	// 4. L's Postgres stops; S's Patroni takes the lock and promotes S.
+	// 4. L's Postgres stops; S stays a replica (D49) until `synha promote
+	// --yes` on it.
 	c.e.mon.note("%s: stop %s's Postgres container", name, ld)
 	stopAt := time.Now()
 	ld.composeMust("stop", svcPostgres)
 	stopTook := time.Since(stopAt)
+	withheld := c.wantNoPromotion(name, sb, stopAt, 2*c.ttl, withheldNewer(tlL, ld.id, sb))
+	refusal := postgresLogLine(sb, stopAt, checkTimelineLine(tlBefore, tlL), 10*time.Second)
+	if strings.HasPrefix(refusal, "(no line") {
+		t.Fatalf("%s: %s's Patroni does not log %q since %s's stop: %s", name, sb, checkTimelineLine(tlBefore, tlL), ld, refusal)
+	}
+	c.reportf("%s: %s's Postgres stopped; %s not writable for %v: %s; its status: %s", name, ld, sb, 2*c.ttl, refusal,
+		truncate(withheld, 500))
+	promoteAt := time.Now()
+	pr := sb.promoteYes(name)
+	c.reportf("%s: `synha promote --yes` on %s: %s", name, sb, truncate(strings.TrimSpace(pr.stdout), 300))
 	var tookOver time.Time
-	c.e.waitFor(3*time.Minute, sb.id+" is writable", func() (bool, string) {
-		began, _ := c.e.mon.writableSince(sb, stopAt)
+	c.e.waitFor(4*time.Minute, sb.id+" is writable", func() (bool, string) {
+		began, _ := c.e.mon.writableSince(sb, promoteAt)
 		if len(began) == 0 {
-			return false, "not writable since the stop"
+			return false, "not writable since `synha promote --yes`"
 		}
 		tookOver = began[0]
 		return true, ""
 	})
 	tlS, _ := primaryTimeline(sb)
-	race := postgresLogLine(sb, stopAt, "promoted self to leader", 10*time.Second)
+	race := postgresLogLine(sb, promoteAt, "promoted self to leader", 10*time.Second)
 	stS := sb.waitAutoLeader(3*time.Minute, 0)
 	c.leader, c.epoch = sb, stS.Node.Epoch
 	labWrite(sb, "new-leader")
 	_, lsnS := primaryTimeline(sb)
-	c.reportf("%s: %s's Postgres container stopped in %v; %s writable %v after the stop, on timeline %d (%s's is %d): %s; "+
-		"it serves at epoch %d, wrote %d rows and is at %s", name, ld, stopTook.Round(time.Second), sb,
-		tookOver.Sub(stopAt).Round(time.Second), tlS, ld, tlL, race, c.epoch, labRows, lsnS)
+	c.reportf("%s: %s's Postgres container stopped in %v; %s writable %v after `synha promote --yes`, on timeline %d (%s's is %d): "+
+		"%s; it serves at epoch %d, wrote %d rows and is at %s", name, ld, stopTook.Round(time.Second), sb,
+		tookOver.Sub(promoteAt).Round(time.Second), tlS, ld, tlL, race, c.epoch, labRows, lsnS)
 	if tlS != tlL+1 {
 		t.Fatalf("%s: %s promoted to timeline %d after %s's promotion to %d; want %d, the number above the reserved one", name,
 			sb, tlS, ld, tlL, tlL+1)
 	}
 	c.wantReservation(name, tlS, sb)
-	hookS := requireLog(name, sb, stopAt, reservedLine(tlS, sb.id))
+	acceptedS := requireLog(name, sb, promoteAt, hookAcceptedLine(tlL, ld.id))
+	hookS := requireLog(name, sb, promoteAt, reservedLine(tlS, sb.id))
 	if !strings.Contains(hookS, fmt.Sprintf("; placeholders for %d", tlL)) {
 		t.Fatalf("%s: %s's hook wrote no placeholder for %d: %s", name, sb, tlL, hookS)
 	}
 	if hs := historyState(sb, tlL); hs != "placeholder" {
 		t.Fatalf("%s: %s's history file for timeline %d: %s, want the placeholder", name, sb, tlL, hs)
 	}
-	c.reportf("%s: %s's hook: %s", name, sb, hookS)
+	c.reportf("%s: %s's hook: %s; %s", name, sb, acceptedS, hookS)
 	c.reportf("%s: Patroni's /history while %s leads: %s", name, sb, c.waitHistory(cluster, 0, 0))
 
 	// 5. The filter goes; L's Postgres container starts.
@@ -354,8 +369,8 @@ func (c *autoCluster) timelineCollision() {
 		hooksAre(map[*node]string{ld: auto.TimelineHookOn, sb: auto.TimelineHookOn}), fmt.Sprintf("reserved up to %d by %s's promotion", tlS, sb.id))
 	c.reportf("%s: timelines in %s's status: %s", name, ld, timelineOf(stT).Message)
 	lost := c.verifyServes(sb, name, func(s wlSend) bool { return s.via == ld.id && !s.start.Before(t0) })
-	c.reportf("%s: %d acknowledged messages that %s took on timeline %d are not on %s (excused: the double promotion "+
-		"loses them, and the rewind discards them on %s)", name, len(lost), ld, tlL, sb, ld)
+	c.reportf("%s: %d acknowledged messages that %s took on timeline %d are not on %s (excused: `synha promote --yes` on %s "+
+		"accepted losing them, and the rewind discards them on %s)", name, len(lost), ld, tlL, sb, sb, ld)
 	sb.psqlMust(time.Minute, "postgres", "DROP TABLE "+labTable)
 	c.assertFullHealth(name)
 }

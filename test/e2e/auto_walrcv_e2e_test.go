@@ -27,7 +27,8 @@ package e2e
 //
 // TimelineStaleReplicaPromotes: the shape of d44-deg2, where a node whose
 // walreceiver never reached the new leader fetched none of its history and
-// later promoted on the number that leader had taken.
+// later promoted, discarding the new leader's writes (G2). Since D49 it must
+// not promote by itself.
 //
 //  1. A filter on the standby S's Postgres container drops every segment
 //     without SYN from its port 5432 to the leader L's Postgres container.
@@ -35,16 +36,46 @@ package e2e
 //  2. `synha switchover` on L: S promotes to timeline N and serves. L
 //     restarts as S's replica, and its walreceiver connects for good: L
 //     never fetches N's history file. S writes rows.
-//  3. S's Postgres container stops. S's Patroni releases the leader key as
-//     it shuts down. No replica has S's shutdown checkpoint, but L is within
-//     maximum_lag_on_failover and takes the lock within seconds (4 s in the
-//     first run). Without the reservation L would promote to N as well; its
-//     hook finds N reserved by S, writes a placeholder for N, and L promotes
-//     to N+1. L serves and writes rows.
-//  4. The filter goes, and S's Postgres container starts: Patroni rewinds S
-//     onto N+1 (L's history has no line for N), and S streams from L with
-//     L's rows. What S took after the switchover is gone: Patroni promoted a
-//     replica that lacked it, within maximum_lag_on_failover.
+//  3. S's Postgres container stops. L is within maximum_lag_on_failover, but
+//     Patroni's /history shows N, and check_timeline keeps L, on N-1, out of
+//     the leader race ("My timeline N-1 is behind last known cluster timeline
+//     N"). No member holds the lock for 3 ttl, and L's status says why
+//     (D49).
+//  4. The filter goes, and S's Postgres container starts: S, ahead of L,
+//     takes the lock again and promotes to N+1 on its own reservation, and L
+//     follows it. S's rows are on both nodes, and no acknowledged message is
+//     lost.
+//  5. The override: the reservation is set by hand to N+2 by S (as a
+//     promotion of S cancelled after its hook's write leaves), and S's
+//     Postgres container stops. L streams on N+1 and passes check_timeline,
+//     so it takes the lock, and its pre_promote hook refuses: N+2 is above
+//     its timeline. `synha promote --yes` on L publishes the acceptance, and
+//     L promotes to N+3 over a placeholder for N+2. S starts again and
+//     follows L; nothing is lost.
+//
+// TimelineGapRefused: the gap case that check_timeline misses (G2 run 6's
+// shape), which only the pre_promote hook refuses (D49).
+//
+//  1. As TimelineStaleReplicaPromotes 1 to 3: S promotes to N and writes
+//     rows, L stays on N-1 without reaching it, and S's Postgres container
+//     stops; L stays a replica.
+//  2. `synha promote --yes` on L: L promotes to N+1 over a placeholder for N
+//     (the acceptance in its record). Its history file's last line names
+//     N-1, so Patroni's /history ends with N-1 and its cluster timeline is N:
+//     the gap. L serves and writes rows.
+//  3. A filter on L's Postgres container drops every segment without SYN
+//     from its port 5432 to S's Postgres container, and S's Postgres
+//     container starts: Patroni's rewind check cannot reach L ("Exception
+//     when working with leader"), and S runs as a replica on N, the abandoned
+//     number, without pg_rewind.
+//  4. L writes rows, and L's Postgres container stops. S, on N, passes
+//     check_timeline (the cluster timeline is N), takes the lock, and its
+//     hook refuses: N+1 is reserved by L, above S's timeline. No member
+//     holds the lock for 2 ttl.
+//  5. L's Postgres container starts (its filter went with its stop): L leads
+//     again (or, when Patroni defers to S, whose WAL position on N can be
+//     ahead, after `synha promote --yes` on L), S is rewound onto L's
+//     timeline, and L's rows are on both. What S took on N was given up in 2.
 
 import (
 	"fmt"
@@ -202,6 +233,70 @@ func firstField(s string) string {
 	return f
 }
 
+// Lines that the D49 refusals log: Patroni's check_timeline
+// (patroni/ha.py), and the pre_promote hook (synha_timeline.py) through
+// Patroni.
+func checkTimelineLine(mine, cluster int64) string {
+	return fmt.Sprintf("My timeline %d is behind last known cluster timeline %d", mine, cluster)
+}
+
+func hookRefusedLine(reserved, mine int64, by string) string {
+	return fmt.Sprintf("synha-timeline: promotion refused: the reservation of timeline %d is above this node's timeline %d, and "+
+		"%s's promotion reserved it (D49)", reserved, mine, by)
+}
+
+func hookAcceptedLine(reserved int64, by string) string {
+	return fmt.Sprintf("synha-timeline: the reservation of timeline %d (%s's promotion reserved it) is above this node's timeline, "+
+		"and `synha promote --yes` accepted promoting over it", reserved, by)
+}
+
+const prePromoteReleaseLine = "Releasing the leader key voluntarily because the pre-promote script failed"
+
+// withheldNewer is the text of status's promotion_withheld that names the
+// reservation of reserved by by above n's timeline (D49).
+func withheldNewer(reserved int64, by string, n *node) string {
+	return fmt.Sprintf("the timeline reservation %d (%s's promotion reserved it) is above the timeline of %s (on ", reserved, by, n.id)
+}
+
+// wantNoPromotion requires that n does not become writable from since for
+// d, and returns its status's promotion_withheld at the end.
+func (c *autoCluster) wantNoPromotion(scenario string, n *node, since time.Time, d time.Duration, want string) string {
+	t := c.t()
+	for deadline := time.Now().Add(d); time.Now().Before(deadline); time.Sleep(3 * time.Second) {
+		if began, _ := c.e.mon.writableSince(n, since); len(began) > 0 {
+			t.Fatalf("%s: %s became writable %v after %s (D49 refuses its promotion)", scenario, n, began[0].Sub(since).Round(time.Second),
+				c.e.mon.rel(since))
+		}
+	}
+	r := n.waitStatus(time.Minute, n.id+"'s status says why no member takes the lock", func(r agent.StatusReport) (bool, string) {
+		if r.Auto == nil {
+			return false, "no auto section"
+		}
+		return strings.Contains(r.Auto.PromotionWithheld, want), r.Auto.PromotionWithheld
+	})
+	return r.Auto.PromotionWithheld
+}
+
+// promoteYes runs `synha promote --yes` on n. A refusal because Patroni
+// lists n as the leader for the moment its pre_promote hook runs, between
+// two refusals, is tried again.
+func (n *node) promoteYes(scenario string) cmdResult {
+	n.e.t.Helper()
+	var r cmdResult
+	for i := 0; i < 5; i++ {
+		r = n.synha("promote", "--yes")
+		if r.code == 0 {
+			return r
+		}
+		if !strings.Contains(r.output(), "does not list this node as a replica") && !strings.Contains(r.output(), "is busy with") {
+			break
+		}
+		time.Sleep(3 * time.Second)
+	}
+	n.e.t.Fatalf("%s: synha promote --yes on %s failed:\n%s", scenario, n, r)
+	return r
+}
+
 func (c *autoCluster) timelineStaleReplicaPromotes() {
 	const name = "TimelineStaleReplicaPromotes"
 	t := c.t()
@@ -237,80 +332,268 @@ func (c *autoCluster) timelineStaleReplicaPromotes() {
 	}
 	labWrite(sb, "switchover-leader")
 	c.wl.waitAcked(time.Minute, t0, 5, fmt.Sprintf("the workload writes through %s on timeline %d", sb, tlN))
-	c.reportf("%s: `synha switchover` on %s: %s; %s serves on timeline %d at epoch %d and wrote %d rows; %s: %s", name, ld,
-		truncate(strings.TrimSpace(sw.stdout), 200), sb, tlN, c.epoch, labRows, ld, truncate(problemWith(r, walrcvConnectText), 300))
+	hist := c.waitHistory(cluster, tlBefore, time.Minute)
+	if last, _ := historyLast(hist); last != tlBefore {
+		t.Fatalf("%s: Patroni's /history ends with timeline %d, not %d, a minute after %s promoted: %s", name, last, tlBefore, sb, hist)
+	}
+	c.reportf("%s: `synha switchover` on %s: %s; %s serves on timeline %d at epoch %d and wrote %d rows; %s: %s; /history: %s",
+		name, ld, truncate(strings.TrimSpace(sw.stdout), 200), sb, tlN, c.epoch, labRows, ld,
+		truncate(problemWith(r, walrcvConnectText), 300), hist)
 
-	// 3. S's Postgres stops; L takes the lock and promotes past N.
+	// 3. S's Postgres stops; L stays a replica: check_timeline.
 	c.e.mon.note("%s: stop %s's Postgres container", name, sb)
 	stopAt := time.Now()
 	sb.composeMust("stop", svcPostgres)
-	var tookOver time.Time
-	c.e.waitFor(3*time.Minute, ld.id+" is writable", func() (bool, string) {
-		began, _ := c.e.mon.writableSince(ld, stopAt)
-		if len(began) == 0 {
-			return false, "not writable since the stop; " + postgresLogLine(ld, stopAt, "maximum replication lag", time.Second)
-		}
-		tookOver = began[0]
-		return true, ""
-	})
-	tlL, _ := primaryTimeline(ld)
-	if tlL != tlN+1 {
-		t.Fatalf("%s: %s promoted to timeline %d after %s's promotion to %d; want %d, the number above the reserved one", name,
-			ld, tlL, sb, tlN, tlN+1)
+	withheld := c.wantNoPromotion(name, ld, stopAt, 3*c.ttl, withheldNewer(tlN, sb.id, ld))
+	refusal := postgresLogLine(ld, stopAt, checkTimelineLine(tlBefore, tlN), 10*time.Second)
+	if strings.HasPrefix(refusal, "(no line") {
+		t.Fatalf("%s: %s's Patroni does not log %q since %s's stop: %s", name, ld, checkTimelineLine(tlBefore, tlN), sb, refusal)
 	}
-	c.wantReservation(name, tlL, ld)
-	hookL := requireLog(name, ld, stopAt, reservedLine(tlL, ld.id))
-	if !strings.Contains(hookL, fmt.Sprintf("; placeholders for %d", tlN)) {
-		t.Fatalf("%s: %s's hook wrote no placeholder for %d: %s", name, ld, tlN, hookL)
-	}
-	if hs := historyState(ld, tlN); hs != "placeholder" {
-		t.Fatalf("%s: %s's history file for timeline %d: %s, want the placeholder", name, ld, tlN, hs)
-	}
-	stL := ld.waitAutoLeader(3*time.Minute, 0)
-	c.leader, c.epoch = ld, stL.Node.Epoch
-	labWrite(ld, "stale-leader")
-	c.reportf("%s: %s's Postgres stopped; %s writable %v later on timeline %d, serves at epoch %d; its hook: %s", name, sb, ld,
-		tookOver.Sub(stopAt).Round(time.Second), tlL, c.epoch, hookL)
+	c.wantReservation(name, tlN, sb)
+	c.reportf("%s: %s's Postgres stopped; %s not writable for %v: %s; its status: %s", name, sb, ld, 3*c.ttl, refusal,
+		truncate(withheld, 500))
 
-	// 4. S starts again and is rewound onto N+1.
+	// 4. S comes back and leads again; L follows it with S's rows.
 	unblock()
 	c.e.mon.note("%s: start %s's Postgres container", name, sb)
 	startAt := time.Now()
 	sb.composeMust("start", svcPostgres)
+	stS := sb.waitAutoLeader(5*time.Minute, 0)
+	c.leader, c.epoch = sb, stS.Node.Epoch
+	// Patroni starts S as a replica and promotes it on its own reservation
+	// (N+1); a start as the primary would keep N.
+	tlS, _ := primaryTimeline(sb)
+	if tlS != tlN && tlS != tlN+1 {
+		t.Fatalf("%s: %s leads on timeline %d after its start, want %d or %d", name, sb, tlS, tlN, tlN+1)
+	}
+	c.wantReservation(name, tlS, sb)
+	ld.waitAutoStandby(5*time.Minute, c.epoch)
+	standbyTimeline(name, ld, tlS, 3*time.Minute)
+	if began, _ := c.e.mon.writableSince(ld, stopAt); len(began) > 0 {
+		t.Fatalf("%s: %s was writable at %s", name, ld, c.e.mon.rel(began[0]))
+	}
+	rowsS, err := labState(sb)
+	if err != nil {
+		t.Fatalf("%s: the lab table on %s: %v", name, sb, err)
+	}
+	if rowsS["switchover-leader"].count != labRows || rowsS["common"].count != labRows {
+		t.Fatalf("%s: the lab rows on %s: %s; want common and switchover-leader", name, sb, describeLab(rowsS))
+	}
+	var rowsL map[string]labTag
+	c.e.waitFor(2*time.Minute, ld.id+" has the leader's lab rows", func() (bool, string) {
+		var err error
+		if rowsL, err = labState(ld); err != nil {
+			return false, err.Error()
+		}
+		e, m := labDiff(rowsL, rowsS)
+		return e+m == 0, describeLab(rowsL)
+	})
+	c.verifyServes(sb, name, nil) // no acknowledged message may be missing
+	c.reportf("%s: %s leads again on timeline %d, %v after its start; %s streams from it with its rows (%s); no acknowledged "+
+		"message lost", name, sb, tlS, time.Since(startAt).Round(time.Second), ld, describeLab(rowsL))
+
+	// 5. The override, over a reservation only the hook refuses.
+	ld.waitAutoStandby(3*time.Minute, c.epoch)
+	stale := tlS + 1
+	c.putReservation(auto.TimelineRecord{Timeline: stale, Node: sb.id, Nonce: "e2e-d49", At: time.Now().Unix()})
+	c.e.mon.note("%s: the reservation is %d by %s; stop %s's Postgres container", name, stale, sb, sb)
+	stopAt = time.Now()
+	sb.composeMust("stop", svcPostgres)
+	withheld = c.wantNoPromotion(name, ld, stopAt, 2*c.ttl, withheldNewer(stale, sb.id, ld))
+	hookLine := requireLog(name, ld, stopAt, hookRefusedLine(stale, tlS, sb.id))
+	release := postgresLogLine(ld, stopAt, prePromoteReleaseLine, 10*time.Second)
+	if line := postgresLogLine(ld, stopAt, "is behind last known cluster timeline", time.Second); !strings.HasPrefix(line, "(no line") {
+		t.Fatalf("%s: check_timeline refused %s, which streams on the cluster's timeline: %s", name, ld, line)
+	}
+	c.reportf("%s: reservation %d by %s; %s's Postgres stopped; %s's hook: %s; Patroni: %s; its status: %s", name, stale, sb, sb,
+		ld, hookLine, release, truncate(withheld, 500))
+	promoteAt := time.Now()
+	pr := ld.promoteYes(name)
+	stL := ld.waitAutoLeader(4*time.Minute, 0)
+	c.leader, c.epoch = ld, stL.Node.Epoch
+	tlL, _ := primaryTimeline(ld)
+	if tlL != stale+1 {
+		t.Fatalf("%s: %s promoted to timeline %d over the reservation %d, want %d", name, ld, tlL, stale, stale+1)
+	}
+	c.wantReservation(name, tlL, ld)
+	accepted := requireLog(name, ld, promoteAt, hookAcceptedLine(stale, sb.id))
+	reserved := requireLog(name, ld, promoteAt, reservedLine(tlL, ld.id))
+	if !strings.Contains(reserved, fmt.Sprintf("; placeholders for %d", stale)) {
+		t.Fatalf("%s: %s's hook wrote no placeholder for %d: %s", name, ld, stale, reserved)
+	}
+	labWrite(ld, "override-leader")
+	c.reportf("%s: `synha promote --yes` on %s: %s; it leads on timeline %d at epoch %d, %v later; its hook: %s; %s", name, ld,
+		truncate(strings.TrimSpace(pr.stdout), 300), tlL, c.epoch, time.Since(promoteAt).Round(time.Second), accepted, reserved)
+	startAt = time.Now()
+	sb.composeMust("start", svcPostgres)
 	sb.waitAutoStandby(5*time.Minute, c.epoch)
 	standbyTimeline(name, sb, tlL, 3*time.Minute)
-	rawS := podLog(sb, startAt)
-	for _, l := range digestLines(rawS, labLogPatterns) {
-		c.reportf("%s: %s's log since its start: %s", name, sb, l)
+	rowsL, err = labState(ld)
+	if err != nil {
+		t.Fatalf("%s: the lab table on %s: %v", name, ld, err)
 	}
-	if !strings.Contains(rawS, "running pg_rewind") {
-		t.Fatalf("%s: Patroni did not run pg_rewind on %s (timeline %d) before it followed %s (timeline %d)", name, sb, tlN, ld, tlL)
+	c.e.waitFor(2*time.Minute, sb.id+" has the leader's lab rows", func() (bool, string) {
+		got, err := labState(sb)
+		if err != nil {
+			return false, err.Error()
+		}
+		e, m := labDiff(got, rowsL)
+		return e+m == 0, describeLab(got)
+	})
+	// L streamed on the timeline S led on: no acknowledged message may be
+	// missing.
+	c.verifyServes(ld, name, nil)
+	stT := c.wantTimelineStatus(name, sb, time.Minute, auto.TimelineOK,
+		hooksAre(map[*node]string{ld: auto.TimelineHookOn, sb: auto.TimelineHookOn}), fmt.Sprintf("reserved up to %d by %s's promotion", tlL, ld.id))
+	c.reportf("%s: %s follows %s on timeline %d (%v after its start) with its rows (%s); timelines in %s's status: %s; "+
+		"Patroni's /history: %s", name, sb, ld, tlL, time.Since(startAt).Round(time.Second), describeLab(rowsL), sb,
+		timelineOf(stT).Message, c.waitHistory(cluster, 0, 0))
+	ld.psqlMust(time.Minute, "postgres", "DROP TABLE "+labTable)
+	c.assertFullHealth(name)
+}
+
+func (c *autoCluster) timelineGapRefused() {
+	const name = "TimelineGapRefused"
+	t := c.t()
+	ld, sb := c.leader, c.leader.peer
+	cluster := ld.autoConfig().Auto.Cluster
+	sb.waitAutoStandby(time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before "+name)
+	ld.psqlMust(time.Minute, "postgres", fmt.Sprintf("DROP TABLE IF EXISTS %[1]s; CREATE TABLE %[1]s (tag text, n int, PRIMARY KEY (tag, n))", labTable))
+	labWrite(ld, "common")
+	tlBefore, _ := primaryTimeline(ld)
+
+	// 1. S promotes to N; L stays on N-1; S's Postgres stops.
+	unblockS := c.blockAnswers(name, sb, ld)
+	defer unblockS()
+	t0 := time.Now()
+	ld.synhaOK("switchover")
+	c.epoch++
+	c.leader = sb
+	sb.waitAutoLeader(2*time.Minute, c.epoch)
+	tlN, _ := primaryTimeline(sb)
+	if tlN != tlBefore+1 {
+		t.Fatalf("%s: %s promoted to timeline %d from %d", name, sb, tlN, tlBefore)
 	}
+	ld.waitStatus(3*time.Minute, ld.id+" says its walreceiver has not connected", func(r agent.StatusReport) (bool, string) {
+		return problemWith(r, walrcvConnectText) != "", fmt.Sprintf("problems %v", r.Problems)
+	})
+	labWrite(sb, "abandoned")
+	c.wl.waitAcked(time.Minute, t0, 5, fmt.Sprintf("the workload writes through %s on timeline %d", sb, tlN))
+	c.waitHistory(cluster, tlBefore, time.Minute)
+	c.e.mon.note("%s: stop %s's Postgres container", name, sb)
+	stopS := time.Now()
+	sb.composeMust("stop", svcPostgres)
+	unblockS() // the filter went with the container
+	c.wantNoPromotion(name, ld, stopS, c.ttl+20*time.Second, withheldNewer(tlN, sb.id, ld))
+
+	// 2. The override makes the gap.
+	promoteAt := time.Now()
+	ld.promoteYes(name)
+	stL := ld.waitAutoLeader(4*time.Minute, 0)
+	c.leader, c.epoch = ld, stL.Node.Epoch
+	tlL, _ := primaryTimeline(ld)
+	if tlL != tlN+1 {
+		t.Fatalf("%s: %s promoted to timeline %d over %s's reservation of %d, want %d", name, ld, tlL, sb, tlN, tlN+1)
+	}
+	c.wantReservation(name, tlL, ld)
+	requireLog(name, ld, promoteAt, hookAcceptedLine(tlN, sb.id))
+	hookL := requireLog(name, ld, promoteAt, reservedLine(tlL, ld.id))
+	if !strings.Contains(hookL, fmt.Sprintf("; placeholders for %d", tlN)) {
+		t.Fatalf("%s: %s's hook wrote no placeholder for %d: %s", name, ld, tlN, hookL)
+	}
+	hist := c.waitHistory(cluster, tlBefore, time.Minute)
+	if last, _ := historyLast(hist); last != tlBefore {
+		t.Fatalf("%s: Patroni's /history ends with %d, want %d (the parent of %s's timeline %d, below the gap): %s", name, last,
+			tlBefore, ld, tlL, hist)
+	}
+	// What S took on N is given up here: the operator accepted it.
+	given := c.verifyServes(ld, name, func(s wlSend) bool { return s.via == sb.id && !s.start.Before(t0) })
+	labWrite(ld, "newer-leader")
+	c.reportf("%s: `synha promote --yes` on %s: timeline %d over a placeholder for %d (%s); /history: %s; %d acknowledged "+
+		"messages %s took on %d given up", name, ld, tlL, tlN, hookL, hist, len(given), sb, tlN)
+
+	// 3. S starts without reaching L, and stays on N.
+	unblockL := c.blockAnswers(name, ld, sb)
+	defer unblockL()
+	startS := time.Now()
+	sb.composeMust("start", svcPostgres)
+	check := requireLog(name, sb, startS, "Exception when working with leader")
+	c.e.waitFor(3*time.Minute, sb.id+" runs in recovery on timeline "+fmt.Sprint(tlN), func() (bool, string) {
+		out, err := sb.psqlOn(30*time.Second, "postgres", "SELECT pg_is_in_recovery(), timeline_id FROM pg_control_checkpoint()")
+		if err != nil {
+			return false, err.Error()
+		}
+		return strings.TrimSpace(out.stdout) == fmt.Sprintf("t|%d", tlN), out.output()
+	})
+	if strings.Contains(podLog(sb, startS), "running pg_rewind") {
+		t.Fatalf("%s: Patroni rewound %s although it could not reach %s", name, sb, ld)
+	}
+	c.reportf("%s: %s started as a replica on timeline %d without reaching %s: %s", name, sb, tlN, ld, check)
+
+	// 4. L stops; S passes check_timeline, and its hook refuses.
+	labWrite(ld, "gap-leader")
+	c.wl.waitAcked(time.Minute, time.Now(), 5, fmt.Sprintf("the workload writes through %s on timeline %d", ld, tlL))
 	rowsL, err := labState(ld)
 	if err != nil {
 		t.Fatalf("%s: the lab table on %s: %v", name, ld, err)
 	}
-	var rowsS map[string]labTag
+	c.e.mon.note("%s: stop %s's Postgres container", name, ld)
+	stopL := time.Now()
+	ld.composeMust("stop", svcPostgres)
+	unblockL()
+	withheld := c.wantNoPromotion(name, sb, stopL, 2*c.ttl, withheldNewer(tlL, ld.id, sb))
+	refused := requireLog(name, sb, stopL, hookRefusedLine(tlL, tlN, ld.id))
+	if line := postgresLogLine(sb, stopL, "is behind last known cluster timeline", time.Second); !strings.HasPrefix(line, "(no line") {
+		t.Fatalf("%s: check_timeline refused %s across the gap: %s; the scenario needs the cluster timeline at %d", name, sb, line, tlN)
+	}
+	c.reportf("%s: %s's Postgres stopped; %s, on %d, passed check_timeline and its hook refused: %s; status: %s", name, ld, sb,
+		tlN, refused, truncate(withheld, 500))
+
+	// 5. L comes back and leads; S is rewound onto its timeline.
+	startL := time.Now()
+	ld.composeMust("start", svcPostgres)
+	how := "by itself"
+	if l := c.waitLeaderWithin(ld, 3*time.Minute); !l {
+		how = "after `synha promote --yes` (Patroni deferred to " + sb.id + ", whose WAL position is ahead)"
+		ld.promoteYes(name)
+	}
+	stL = ld.waitAutoLeader(4*time.Minute, 0)
+	c.leader, c.epoch = ld, stL.Node.Epoch
+	tlL2, _ := primaryTimeline(ld)
+	if tlL2 != tlL && tlL2 != tlL+1 {
+		t.Fatalf("%s: %s leads on timeline %d after its start, want %d or %d", name, ld, tlL2, tlL, tlL+1)
+	}
+	sb.waitAutoStandby(5*time.Minute, c.epoch)
+	standbyTimeline(name, sb, tlL2, 3*time.Minute)
+	if !strings.Contains(podLog(sb, startL), "running pg_rewind") {
+		t.Fatalf("%s: Patroni did not run pg_rewind on %s (timeline %d) before it followed %s (timeline %d)", name, sb, tlN, ld, tlL2)
+	}
 	c.e.waitFor(2*time.Minute, sb.id+" has the leader's lab rows", func() (bool, string) {
-		var err error
-		if rowsS, err = labState(sb); err != nil {
+		got, err := labState(sb)
+		if err != nil {
 			return false, err.Error()
 		}
-		e, m := labDiff(rowsS, rowsL)
-		return e+m == 0, describeLab(rowsS)
+		e, m := labDiff(got, rowsL)
+		return e+m == 0, describeLab(got)
 	})
-	if rowsL["switchover-leader"].count != 0 || rowsL["stale-leader"].count != labRows || rowsL["common"].count != labRows {
-		t.Fatalf("%s: the lab rows on %s: %s; want common and stale-leader, not switchover-leader", name, ld, describeLab(rowsL))
+	if rowsL["abandoned"].count != 0 || rowsL["gap-leader"].count != labRows || rowsL["newer-leader"].count != labRows {
+		t.Fatalf("%s: the lab rows on %s: %s; want common, newer-leader and gap-leader", name, ld, describeLab(rowsL))
 	}
-	stT := c.wantTimelineStatus(name, sb, time.Minute, auto.TimelineOK,
-		hooksAre(map[*node]string{ld: auto.TimelineHookOn, sb: auto.TimelineHookOn}), fmt.Sprintf("reserved up to %d by %s's promotion", tlL, ld.id))
-	c.reportf("%s: after pg_rewind (%v after its start) %s streams from %s on timeline %d with its lab rows (%s); the rows "+
-		"%s took on timeline %d are gone on both; timelines in %s's status: %s; Patroni's /history: %s", name,
-		time.Since(startAt).Round(time.Second), sb, ld, tlL, describeLab(rowsS), sb, tlN, sb, timelineOf(stT).Message,
-		c.waitHistory(cluster, 0, 0))
-	lost := c.verifyServes(ld, name, func(s wlSend) bool { return s.via == sb.id && !s.start.Before(t0) })
-	c.reportf("%s: %d acknowledged messages that %s took on timeline %d are not on %s (excused: Patroni promoted a replica "+
-		"that lacked them, within maximum_lag_on_failover)", name, len(lost), sb, tlN, ld)
+	c.verifyServes(ld, name, nil)
+	c.reportf("%s: %s leads on timeline %d %s, %v after its start; %s was rewound and follows with %s's rows (%s)", name, ld,
+		tlL2, how, time.Since(startL).Round(time.Second), sb, ld, describeLab(rowsL))
 	ld.psqlMust(time.Minute, "postgres", "DROP TABLE "+labTable)
 	c.assertFullHealth(name)
+}
+
+// waitLeaderWithin reports whether n is writable within d.
+func (c *autoCluster) waitLeaderWithin(n *node, d time.Duration) bool {
+	since := time.Now()
+	for deadline := since.Add(d); time.Now().Before(deadline); time.Sleep(3 * time.Second) {
+		if began, _ := c.e.mon.writableSince(n, since); len(began) > 0 {
+			return true
+		}
+	}
+	return false
 }

@@ -259,7 +259,10 @@ type DynamicConfig struct {
 	TTL, LoopWait, RetryTimeout int // seconds
 	MaximumLagOnFailover        int64
 	SynchronousMode             bool
-	Paused                      bool
+	// CheckTimeline is check_timeline: a replica behind the cluster's timeline does not
+	// take the lock in a leader race (design D49).
+	CheckTimeline bool
+	Paused        bool
 	// Missing names the fields above that the document did not have.
 	Missing []string
 	// Parameters is postgresql.parameters, each value as its text: a JSON string as it is,
@@ -371,6 +374,7 @@ func (c *Client) Config(ctx context.Context) (DynamicConfig, error) {
 	out.TTL, out.LoopWait, out.RetryTimeout = int(num("ttl")), int(num("loop_wait")), int(num("retry_timeout"))
 	out.MaximumLagOnFailover = num("maximum_lag_on_failover")
 	out.SynchronousMode = flag("synchronous_mode", true)
+	out.CheckTimeline = flag("check_timeline", true)
 	out.Paused = flag("pause", false)
 	out.Parameters, out.ParametersErr = parameters(raw)
 	return out, nil

@@ -39,7 +39,8 @@ COPY entrypoint.sh /usr/local/bin/synha-patroni-entrypoint
 COPY synha-guard.py /usr/local/lib/synha/guard.py
 # Unique timeline numbers (synha design D45): the guard adds the pre_promote hook (in
 # synha_timeline.py) and the postgres wrapper to patroni.yml. The wrapper replaces itself with
-# the postgres named in postgres.path.
+# the postgres named in postgres.path. The hook reads this node's timeline with psycopg, from
+# Patroni's virtualenv (D49); the build checks that it imports there.
 COPY synha_timeline.py /usr/local/lib/synha/synha_timeline.py
 COPY synha-postgres.py /usr/local/lib/synha/postgres
 RUN chmod 0755 /usr/local/bin/synha-patroni-entrypoint /usr/local/lib/synha/postgres; \
@@ -51,6 +52,7 @@ RUN chmod 0755 /usr/local/bin/synha-patroni-entrypoint /usr/local/lib/synha/post
     for f in guard.py synha_timeline.py postgres; do \
         /opt/patroni/bin/python -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "/usr/local/lib/synha/$f"; \
     done; \
+    /opt/patroni/bin/python -I -c 'import psycopg, yaml'; \
     /usr/local/lib/synha/postgres --version
 LABEL io.github.averagenative.synha.timeline-reservation="1"
 

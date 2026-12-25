@@ -582,8 +582,9 @@ func lapseRow(cfg config.Config) checkRow {
 }
 
 // patroniChecks asks the local Patroni and, through its cluster view, the
-// other data node's for their versions, and compares the wal_keep_size in
-// Patroni's dynamic configuration with this node's (walKeepCheck).
+// other data node's for their versions, compares the wal_keep_size in
+// Patroni's dynamic configuration with this node's (walKeepCheck), and
+// checks its check_timeline (checkTimelineRow).
 func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needPatroni bool) []checkRow {
 	var rows []checkRow
 	pc := &patroni.Client{BaseURL: cfg.PatroniURL(), Username: s.PatroniRESTUser, Password: s.PatroniRESTPassword}
@@ -602,7 +603,8 @@ func patroniChecks(ctx context.Context, cfg config.Config, s auto.Secrets, needP
 	default:
 		return append(rows, checkRow{"patroni", resSkip, fmt.Sprintf("%s does not answer yet (%v); start the Patroni container, then run again with --patroni", pc.BaseURL, err)})
 	}
-	rows = append(rows, walKeepCheck(ctx, cfg, pc))
+	dc, dcErr := readDynamicConfig(ctx, pc)
+	rows = append(rows, walKeepCheckWith(cfg, dc, dcErr), checkTimelineRow(dc, dcErr))
 
 	cctx, cancel := context.WithTimeout(ctx, 2*patroniCheckTimeout)
 	defer cancel()

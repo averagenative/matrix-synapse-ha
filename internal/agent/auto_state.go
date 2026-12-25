@@ -128,7 +128,12 @@ type autoStateDisk struct {
 	TimelineHold *auto.TimelineHold `json:"timeline_hold,omitempty"`
 	Rejoining    time.Time          `json:"rejoining,omitzero"`
 	RejoinReinit time.Time          `json:"rejoin_reinitialized,omitzero"`
-	UpdatedAt    time.Time          `json:"updated_at"`
+	// PromoteAccepted is the operator's one-shot acceptance of a promotion
+	// over another node's newer timeline reservation (D49,
+	// auto_promote_accept.go), published in the node record until the
+	// reservation changes or it expires.
+	PromoteAccepted *auto.PromoteAcceptance `json:"promote_accepted,omitempty"`
+	UpdatedAt       time.Time               `json:"updated_at"`
 }
 
 func loadAutoState(path, nodeID string) (autoStateDisk, error) {

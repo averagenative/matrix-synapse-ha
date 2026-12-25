@@ -1,6 +1,7 @@
 package auto
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -174,5 +175,68 @@ func TestAssessTimeline(t *testing.T) {
 				t.Errorf("%s: message %q does not say %q", c.name, got.Message, s)
 			}
 		}
+	}
+}
+
+// The acceptance (D49) as the hook reads it: synha_timeline.py's
+// record_acceptance and acceptance_matches take these JSON names, Unix
+// seconds and the key's mod revision.
+func TestPromoteAcceptance(t *testing.T) {
+	now := time.Unix(1797000000, 0)
+	other := []byte(`{"timeline":6,"node":"node-a","nonce":"x","at":1}`)
+	raise := []byte(`{"timeline":6,"seeded_by":"node-a","at":1}`)
+	acc := PromoteAcceptanceFor(other, true, 40, "node-b", now, 10*time.Minute)
+	want := PromoteAcceptance{Timeline: 6, Node: "node-a", CounterRevision: 40, At: 1797000000, Until: 1797000600}
+	if acc == nil || *acc != want {
+		t.Fatalf("PromoteAcceptanceFor = %+v", acc)
+	}
+	b, _ := json.Marshal(acc)
+	if string(b) != `{"timeline":6,"node":"node-a","counter_revision":40,"at":1797000000,"until":1797000600}` {
+		t.Errorf("JSON %s", b)
+	}
+	for _, c := range []struct {
+		name  string
+		cur   []byte
+		found bool
+		rev   int64
+	}{
+		{"missing", nil, false, 0},
+		{"unreadable", []byte("garbage"), true, 40},
+		{"self's own reservation", []byte(`{"timeline":6,"node":"node-b"}`), true, 40},
+	} {
+		if a := PromoteAcceptanceFor(c.cur, c.found, c.rev, "node-b", now, time.Minute); a != nil {
+			t.Errorf("%s: %+v", c.name, a)
+		}
+	}
+	ra := PromoteAcceptanceFor(raise, true, 41, "node-b", now, time.Minute)
+	if ra == nil || ra.Node != "" || ra.Timeline != 6 {
+		t.Fatalf("for a raise: %+v", ra)
+	}
+	if b, _ := json.Marshal(ra); strings.Contains(string(b), `"node"`) {
+		t.Errorf("a raise's acceptance names a node: %s", b)
+	}
+	for _, c := range []struct {
+		name string
+		acc  *PromoteAcceptance
+		cur  []byte
+		rev  int64
+		at   time.Time
+		want bool
+	}{
+		{"same", acc, other, 40, now, true},
+		{"later revision", acc, other, 41, now, false},
+		{"another timeline", acc, []byte(`{"timeline":7,"node":"node-a"}`), 40, now, false},
+		{"another node", acc, []byte(`{"timeline":6,"node":"node-c"}`), 40, now, false},
+		{"expired", acc, other, 40, now.Add(10 * time.Minute), false},
+		{"a raise", ra, raise, 41, now, true},
+		{"a raise for a reservation", ra, other, 41, now, false},
+		{"none", nil, other, 40, now, false},
+	} {
+		if got := c.acc.Matches(c.cur, true, c.rev, c.at); got != c.want {
+			t.Errorf("%s: Matches = %v", c.name, got)
+		}
+	}
+	if acc.Matches(other, false, 40, now) {
+		t.Error("matches a missing key")
 	}
 }

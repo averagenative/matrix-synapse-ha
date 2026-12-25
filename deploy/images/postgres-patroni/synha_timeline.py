@@ -1,4 +1,5 @@
-"""Unique timeline numbers at promotion (synha design D45).
+"""Unique timeline numbers at promotion (synha design D45), and no promotion
+below another node's newer timeline (D49).
 
 Postgres gives a promoted standby the timeline one above the newest history
 file of the consecutive chain above its own timeline (xlog.c, StartupXLOG:
@@ -20,6 +21,16 @@ This module is the logic three callers share, and the hook itself:
   hold: the agent stopped this node after Patroni made it a replica on the very
   timeline it had led on, and only `synha rejoin` (or `synha promote --yes`)
   may end that; while a rejoin runs, the old database runs for a moment.
+  It also refuses the promotion when the reserved number is above this node's
+  own timeline and another node's promotion (or an agent's raise) reserved it
+  (design D49): the other node may have accepted writes on that timeline that
+  this node never received, and promoting this node would discard them. This
+  node's timeline is the one its running Postgres replays on, read with
+  IDENTIFY_SYSTEM over a local replication connection, as Patroni's own
+  check_timeline does; when it cannot be read, the hook refuses. A one-shot
+  acceptance in this node's record ("promote_accepted", written by
+  `synha promote --yes`) lets one promotion over exactly that reservation
+  through.
 - cleanup, run by the start guard at container start and by the postgres
   wrapper that Patroni starts every postmaster through: removes placeholders
   on top of the consecutive chain. A standby that starts with one there takes
@@ -35,7 +46,8 @@ its primary's (walreceiver.c, WalRcvFetchTimeLineHistoryFiles), and the
 primary's walsender fails when one is missing.
 
 The functions without I/O (chain, next_timeline, plan_reservation,
-plan_cleanup, is_placeholder, control_timeline, server_data_dir) are the
+plan_cleanup, is_placeholder, control_timeline, server_data_dir,
+record_acceptance, acceptance_matches, local_replication_kwargs) are the
 shared logic; timeline_test.py tests them table by table.
 """
 
@@ -50,7 +62,10 @@ PREFIX = "synha-timeline: "
 COUNTER_KEY = "/synha/%s/timeline"
 
 # The agent's node record (agent.NodeRecord); "timeline_hold" set means the
-# node is held for a timeline collision (design D45).
+# node is held for a timeline collision (design D45), and "promote_accepted"
+# (auto.PromoteAcceptance: {"timeline": N, "node": ..., "counter_revision":
+# ..., "at": ..., "until": unix seconds}) is the operator's one-shot
+# acceptance of a promotion over that one reservation of N (design D49).
 NODE_RECORD_KEY = "/synha/%s/nodes/%s"
 
 HISTORY_RE = re.compile(r"^([0-9A-F]{8})\.history$")
@@ -182,6 +197,100 @@ def server_data_dir(args, environ):
     return data_dir
 
 
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def record_acceptance(raw):
+    """The "promote_accepted" object of this node's record as read, None when
+    the record is missing, unreadable or has none (design D49)."""
+    import json
+    if raw is None:
+        return None
+    try:
+        rec = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(rec, dict):
+        return None
+    acc = rec.get("promote_accepted")
+    return acc if isinstance(acc, dict) else None
+
+
+def acceptance_matches(acc, counter, rec, rev, now):
+    """Whether the acceptance acc lets this node promote over the reservation
+    counter (its record rec, at mod revision rev) at unix time now: it names
+    the same timeline, the same node ("" for an agent's raise) and the same
+    revision of the key, and has not expired. Bound to the reservation, it is
+    one-shot: the promotion it lets through reserves a higher number for this
+    node, and a reservation made later is not the one the operator
+    accepted."""
+    if not isinstance(acc, dict) or not isinstance(rec, dict):
+        return False
+    t, until, r = acc.get("timeline"), acc.get("until"), acc.get("counter_revision")
+    if not _is_int(t) or not _is_int(until) or not _is_int(r):
+        return False
+    if t != counter or r != rev or now >= until:
+        return False
+    return (acc.get("node") or "") == (rec.get("node") or "")
+
+
+def describe_reservation(rec):
+    """Who reserved the counter's number, for messages."""
+    if rec.get("node"):
+        return "%s's promotion reserved it" % rec["node"]
+    if rec.get("seeded_by"):
+        return "%s's agent raised it to the highest timeline that node knows" % rec["seeded_by"]
+    return "it is reserved"
+
+
+def split_listen(listen):
+    """(listen_addresses, port) from postgresql.listen, as Patroni's
+    split_host_port(listen, 5432) reads it."""
+    host, sep, port = str(listen).rpartition(":")
+    if not sep:
+        return str(listen), 5432
+    if ":" in host:  # IPv6 addresses, possibly in brackets
+        host = ",".join(h.strip().strip("[]") for h in host.split(","))
+    return host, int(port)
+
+
+def local_replication_kwargs(conf):
+    """The connection keywords of Patroni's own replication connection to this
+    node's Postgres (ConfigHandler.resolve_connection_addresses and
+    Postgresql.get_replication_connection_cursor in Patroni 4.1.5): the TCP
+    address from postgresql.listen (localhost when Postgres listens on every
+    address or on the loopback), or with use_unix_socket_repl the socket
+    directory; the credentials of postgresql.authentication.replication; and
+    replication=1, a physical replication connection. KeyError or ValueError
+    when the configuration lacks them."""
+    pg = conf.get("postgresql") or {}
+    addresses, port = split_listen(pg["listen"])
+    las = addresses.split(",")
+    tcp = las[0].strip()
+    for la in las:
+        if la.strip().lower() in ("*", "localhost", "0.0.0.0", "127.0.0.1"):
+            tcp = "localhost"
+            break
+    kw = {"port": str(port)}
+    if pg.get("use_unix_socket_repl"):
+        dirs = (pg.get("parameters") or {}).get("unix_socket_directories")
+        if dirs is not None:
+            socket_dir = next((d.strip() for d in str(dirs).split(",") if d.strip().startswith("/")), "")
+            kw["host"] = socket_dir or tcp
+    else:
+        kw["host"] = tcp
+    auth = ((pg.get("authentication") or {}).get("replication")) or {}
+    if not isinstance(auth, dict) or not auth.get("username"):
+        raise ValueError("postgresql.authentication.replication has no username")
+    for k, v in auth.items():
+        if k in ("options", "connect_timeout") or v is None:
+            continue
+        kw["user" if k == "username" else k] = str(v)
+    kw["replication"] = "1"
+    return kw
+
+
 # ---------------------------------------------------------------------------
 # Files.
 
@@ -272,6 +381,42 @@ def read_control_timeline(data_dir, controldata="pg_controldata", timeout=10):
         raise RuntimeError("%s -D %s exited with %d: %s" % (controldata, data_dir, res.returncode,
                                                            res.stderr.strip()[:200]))
     return control_timeline(parse_controldata(res.stdout))
+
+
+def read_replay_timeline(conf, timeout=REQUEST_TIMEOUT):
+    """This node's timeline as its running Postgres gives it to a physical
+    replication connection: the second column of IDENTIFY_SYSTEM, which on a
+    standby is the timeline it replays (design D49). Patroni's own
+    check_timeline reads it the same way (Postgresql.get_replica_timeline).
+    The control file is not used: its timeline is the last checkpoint's,
+    which lags a timeline switch. Raises on any failure."""
+    kw = local_replication_kwargs(conf)
+    kw["connect_timeout"] = str(max(2, int(timeout)))
+    try:
+        import psycopg
+    except ImportError:
+        psycopg = None
+    if psycopg is not None:
+        # A physical replication connection takes only the simple query
+        # protocol, outside a transaction: autocommit, no parameters.
+        with psycopg.connect(autocommit=True, **kw) as conn:
+            row = conn.execute("IDENTIFY_SYSTEM").fetchone()
+    else:
+        import psycopg2
+        conn = psycopg2.connect(**kw)
+        try:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute("IDENTIFY_SYSTEM")
+                row = cur.fetchone()
+        finally:
+            conn.close()
+    if not row or len(row) < 2:
+        raise ValueError("IDENTIFY_SYSTEM returned %r" % (row,))
+    tli = int(row[1])
+    if tli < 1:
+        raise ValueError("IDENTIFY_SYSTEM returned timeline %d" % tli)
+    return tli
 
 
 def cleanup(data_dir, controldata="pg_controldata"):
@@ -433,10 +578,43 @@ def describe_hold(hold):
     return "%.80r" % (hold,)
 
 
-def pre_promote(conf, controldata="pg_controldata", now=None, out=log):
+def newer_reservation(counter, rec, rev, node_raw, name, now, replay):
+    """Refused when the reservation counter, which this node did not make, is
+    above this node's own timeline (design D49): the node that reserved it may
+    have accepted writes on it that this node never received, and this
+    promotion would discard them. replay() is this node's timeline (the one
+    its Postgres replays on); it is called only when the reservation is
+    another node's and the operator did not accept it."""
+    if counter < 1 or rec is None or rec.get("node") == name:
+        return None
+    acc = record_acceptance(node_raw)
+    if acceptance_matches(acc, counter, rec, rev, int(now())):
+        return ("the reservation of timeline %d (%s) is above this node's timeline, and `synha promote --yes` "
+                "accepted promoting over it (until %d): its writes on that timeline are lost" % (
+                    counter, describe_reservation(rec), acc["until"]))
+    try:
+        mine = replay()
+    except Refused:
+        raise
+    except Exception as e:
+        raise Refused("this node's timeline could not be read from its running Postgres (IDENTIFY_SYSTEM over a "
+                      "local replication connection: %s: %s), and the reservation of timeline %d (%s) may be above "
+                      "it (D49); `synha promote --yes` on this node accepts promoting over it" % (
+                          type(e).__name__, e, counter, describe_reservation(rec)))
+    if counter > mine:
+        raise Refused("the reservation of timeline %d is above this node's timeline %d, and %s (D49): writes "
+                      "accepted there would be lost. When that node runs again, Patroni makes this node its "
+                      "replica; `synha rejoin` on this node copies it from the leader; `synha promote --yes` on "
+                      "this node accepts losing those writes" % (counter, mine, describe_reservation(rec)))
+    return None
+
+
+def pre_promote(conf, controldata="pg_controldata", now=None, out=log, replay_timeline=None):
     """Reserves this node's promotion timeline and writes the placeholders;
     returns the reserved number. Raises Refused (or Terminated) after removing
-    any placeholder it wrote."""
+    any placeholder it wrote. replay_timeline(seconds_left) returns this
+    node's own timeline (read_replay_timeline by default); it is called at
+    most once, and only when another node's reservation is to be checked."""
     import json
     import time
     now = now or time.time
@@ -461,6 +639,17 @@ def pre_promote(conf, controldata="pg_controldata", now=None, out=log):
     nonce = os.urandom(8).hex()
     floor = 0
     written = []
+    replay_timeline = replay_timeline or (lambda left: read_replay_timeline(conf, left))
+    mine = []  # this node's timeline, read once
+
+    def replay():
+        if not mine:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise Refused("no time left to read this node's timeline")
+            mine.append(replay_timeline(min(REQUEST_TIMEOUT, left)))
+        return mine[0]
+
     try:
         for _ in range(ATTEMPTS):
             reply = gw.txn({"success": [{"request_range": {"key": b64(counter_key)}},
@@ -491,6 +680,12 @@ def pre_promote(conf, controldata="pg_controldata", now=None, out=log):
                 # An earlier attempt's write landed although its reply did not.
                 t = counter
             else:
+                # Another node's reservation above this node's timeline
+                # (D49) refuses; the write's compare on the key's revision
+                # makes a reservation made meanwhile seen on the next attempt.
+                accepted = newer_reservation(counter, rec, rev, node_raw, name, now, replay)
+                if accepted:
+                    out(accepted)
                 t, _ = plan_reservation(base, set(files), max(counter, floor))
                 cmp_ = ({"key": b64(counter_key), "target": "MOD", "result": "EQUAL", "mod_revision": str(rev)}
                         if rev else

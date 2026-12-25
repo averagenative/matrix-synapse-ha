@@ -31,9 +31,9 @@ package e2e
 // design D45 (auto_timeline_lab_e2e_test.go), which gives the whole run a
 // lock ttl of 60s: with the suite's 30s, the agent's database watchdog can
 // kill the old leader's second promotion during the loss of quorum, which
-// makes another variant (SlowLink's). TimelineStaleReplicaPromotes, a
-// regular scenario, requires the same of the reservation and the rewind at
-// the suite's ttl.
+// makes another variant (SlowLink's). TimelineStaleReplicaPromotes and
+// TimelineGapRefused, regular scenarios, require D49's refusals and
+// `synha promote --yes` at the suite's ttl.
 
 import (
 	"context"
@@ -146,6 +146,8 @@ func TestE2EAutoDegraded(t *testing.T) {
 		// older scenario.
 		{"HungWalReceiver", c.hungWalReceiver},
 		{"TimelineStaleReplicaPromotes", c.timelineStaleReplicaPromotes},
+		// The gap case of D49, which only the pre_promote hook refuses.
+		{"TimelineGapRefused", c.timelineGapRefused},
 	}
 	// Only when named: TimelineRollingUpgrade needs a run started on a
 	// Patroni image without the timeline hook, and TimelineCollision a lock

@@ -533,22 +533,27 @@ func (n *node) upLinked(svcs ...string) {
 // never moved to another container: it is asked once, as its caller judges.
 func (e *env) etcdctl(args ...string) (string, error) {
 	out, err := e.etcdctlOn(e.w, args...)
-	if err == nil || len(args) == 0 || args[0] == "move-leader" || !etcdctlDialError(err) {
+	// A command over several endpoints (endpoint status, endpoint health)
+	// exits non-zero when one member is down and still prints the others:
+	// that partial answer is the caller's to judge, so anything printed is
+	// returned as it is. Only a call that printed nothing is asked again.
+	silent := func() bool { return err != nil && strings.TrimSpace(out) == "" && etcdctlDialError(err) }
+	if len(args) == 0 || args[0] == "move-leader" || !silent() {
 		return out, err
 	}
-	for attempt := 2; attempt <= 3 && err != nil && etcdctlDialError(err); attempt++ {
+	for attempt := 2; attempt <= 3 && silent(); attempt++ {
 		time.Sleep(5 * time.Second)
 		out, err = e.etcdctlOn(e.w, args...)
 	}
-	if err == nil || !etcdctlDialError(err) {
+	if !silent() {
 		return out, err
 	}
 	errs := []string{e.w.id + ": " + err.Error()}
 	for _, n := range e.dataNodes() {
 		o, nerr := e.etcdctlOn(n, args...)
-		if nerr == nil {
+		if nerr == nil || strings.TrimSpace(o) != "" {
 			e.mon.note("etcdctl %s: the witness did not answer; %s's etcd container did", args[0], n)
-			return o, nil
+			return o, nerr
 		}
 		errs = append(errs, n.id+": "+nerr.Error())
 	}

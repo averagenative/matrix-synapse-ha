@@ -177,6 +177,10 @@ func TestWALKeepCheck(t *testing.T) {
 	if got := rowOf(rows, "wal_keep_size"); got.result != resWarn || configReads != 1 {
 		t.Errorf("patroniChecks: wal_keep_size row %+v after %d reads of /config; rows %+v", got, configReads, rows)
 	}
+	// The same read serves the check_timeline row (D49): before has none.
+	if got := rowOf(rows, "check_timeline"); got.result != resWarn || !strings.Contains(got.detail, "is not set") {
+		t.Errorf("patroniChecks: check_timeline row %+v; rows %+v", got, rows)
+	}
 	cfg.Auto.Patroni.URL = "http://127.0.0.1:1"
 	if rows := patroniChecks(context.Background(), cfg, auto.Secrets{}, false); rowOf(rows, "wal_keep_size").name != "" {
 		t.Errorf("patroniChecks without Patroni: %+v", rows)
@@ -194,6 +198,29 @@ func TestWALKeepCheck(t *testing.T) {
 	row := walKeepCheck(context.Background(), cfg, &patroni.Client{BaseURL: slow.URL})
 	if took := time.Since(start); row.result != resSkip || took > patroniCheckTimeout+time.Second {
 		t.Errorf("a Patroni that does not answer: %+v after %v", row, took)
+	}
+}
+
+func TestCheckTimelineRow(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		dc     patroni.DynamicConfig
+		err    error
+		result string
+		detail string
+	}{
+		{"true", patroni.DynamicConfig{CheckTimeline: true}, nil, resOK, "true in Patroni's dynamic configuration"},
+		{"false", patroni.DynamicConfig{}, nil, resWarn, "check_timeline is false in Patroni's dynamic configuration"},
+		{"missing", patroni.DynamicConfig{Missing: []string{"check_timeline"}}, nil, resWarn, "check_timeline is not set"},
+		{"unreadable", patroni.DynamicConfig{}, errors.New("no answer"), resSkip, "cannot be read: no answer"},
+	} {
+		row := checkTimelineRow(c.dc, c.err)
+		if row.name != "check_timeline" || row.result != c.result || !strings.Contains(row.detail, c.detail) {
+			t.Errorf("%s: %+v", c.name, row)
+		}
+		if c.result == resWarn && !strings.Contains(row.detail, checkTimelineEditCommand) {
+			t.Errorf("%s: the row does not name the command: %s", c.name, row.detail)
+		}
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -168,12 +169,49 @@ func walKeepRow(want map[string]string, wantErr error, have patroni.DynamicConfi
 
 // walKeepCheck reads both sides for walKeepRow.
 func walKeepCheck(ctx context.Context, cfg config.Config, pc *patroni.Client) checkRow {
+	have, haveErr := readDynamicConfig(ctx, pc)
+	return walKeepCheckWith(cfg, have, haveErr)
+}
+
+// walKeepCheckWith is walKeepCheck with Patroni's side already read.
+func walKeepCheckWith(cfg config.Config, have patroni.DynamicConfig, haveErr error) checkRow {
 	want, wantErr := auto.ClusterParameters(cfg)
+	return walKeepRow(want, wantErr, have, haveErr)
+}
+
+// readDynamicConfig reads Patroni's dynamic configuration (GET /config) for
+// the rows that compare it, once per check.
+func readDynamicConfig(ctx context.Context, pc *patroni.Client) (patroni.DynamicConfig, error) {
 	pctx, cancel := context.WithTimeout(ctx, patroniCheckTimeout)
 	have, haveErr := pc.Config(pctx)
 	cancel()
 	if errors.Is(haveErr, context.DeadlineExceeded) {
 		haveErr = fmt.Errorf("no answer within %v", patroniCheckTimeout)
 	}
-	return walKeepRow(want, wantErr, have, haveErr)
+	return have, haveErr
+}
+
+// checkTimelineEditCommand is the command that sets check_timeline at once.
+const checkTimelineEditCommand = "compose exec -T postgres patronictl -c /run/patroni/patroni.yml edit-config --set check_timeline=true --force"
+
+// checkTimelineRow reports check_timeline in Patroni's dynamic configuration
+// (design D49). synha renders it true for a new cluster, and the leader's
+// agent writes it back on an existing one (D22), so a WARN lasts until that
+// write; it never fails.
+func checkTimelineRow(have patroni.DynamicConfig, haveErr error) checkRow {
+	const name = "check_timeline"
+	if haveErr != nil {
+		return checkRow{name, resSkip, fmt.Sprintf("Patroni's dynamic configuration (GET /config) cannot be read: %v", haveErr)}
+	}
+	if have.CheckTimeline {
+		return checkRow{name, resOK, "true in Patroni's dynamic configuration: a replica behind the cluster's timeline does not take the leader lock"}
+	}
+	state := "is false"
+	if slices.Contains(have.Missing, name) {
+		state = "is not set"
+	}
+	return checkRow{name, resWarn, "check_timeline " + state + " in Patroni's dynamic configuration: a replica on an older " +
+		"timeline than the cluster's can take the leader lock in a race and discard the newer leader's writes (design D49). " +
+		"The leader's agent writes true back within 5 minutes; to set it now, on either data node run `" +
+		checkTimelineEditCommand + "`"}
 }

@@ -344,6 +344,7 @@ func (c *autoCluster) bringUp() {
 		t.Fatalf("Synapse started on the standby %s during bring-up", b)
 	}
 	c.assertWALKeepSize("BringUp")
+	c.reportf("BringUp: Postgres %s", assertPostgresMajor(c.t(), "BringUp", a, b))
 
 	// A Matrix user, a room, messages and media through the leader.
 	hs := a.cliExecMust(svcAgent, "cat", "/data/homeserver.yaml")
@@ -990,7 +991,7 @@ func (c *autoCluster) leaderIsolated() {
 	w := lockExpiry()
 	c.reportf("LeaderIsolated: etcd leader at the cut %s, lock lease %v left after the cut (so the lock could pass %s); "+
 		"margins: the old leader was fenced %v before the earliest of that, %v before the new Postgres became writable and %v before the new Synapse started",
-		etcdLeader, w.first, w.String(t0), w.lo.Sub(fence).Round(time.Millisecond),
+		etcdLeader, w.first, w.String(t0), w.margin(fence),
 		pa.Sub(fence).Round(time.Millisecond), sa.Sub(fence).Round(time.Millisecond))
 	c.judgeFence("LeaderIsolated", "the isolated leader "+old.id+" was fenced", t0, fence, w)
 	if !fence.Before(pa) || !fence.Before(sa) {

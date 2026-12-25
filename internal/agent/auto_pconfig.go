@@ -2,8 +2,9 @@ package agent
 
 // Patroni's effective settings are checked, not assumed (design D22).
 //
-// Patroni applies ttl, loop_wait, retry_timeout, maximum_lag_on_failover and
-// synchronous_mode from patroni.yml only when it first creates the cluster in
+// Patroni applies ttl, loop_wait, retry_timeout, maximum_lag_on_failover,
+// synchronous_mode and check_timeline (always true, design D49) from
+// patroni.yml only when it first creates the cluster in
 // the store; after that the store's dynamic configuration is what runs, and
 // `patronictl edit-config` or the other node's first start can change it.
 // The agent reads it at the start of a term and every few minutes, reports
@@ -56,6 +57,9 @@ func (a *Agent) wantedPatroniConfig() map[string]any {
 		"retry_timeout":           int(p.RetryTimeout / time.Second),
 		"maximum_lag_on_failover": p.MaximumLagOnFailover,
 		"synchronous_mode":        a.cfg.Replication.Synchronous,
+		// Not configurable (D49): clusters created before it get it from the
+		// leader's write-back.
+		"check_timeline": true,
 	}
 }
 
@@ -65,6 +69,7 @@ func (a *Agent) patroniConfigDiffs(dc patroni.DynamicConfig) (diffs []string, pa
 	have := map[string]any{
 		"ttl": dc.TTL, "loop_wait": dc.LoopWait, "retry_timeout": dc.RetryTimeout,
 		"maximum_lag_on_failover": dc.MaximumLagOnFailover, "synchronous_mode": dc.SynchronousMode,
+		"check_timeline": dc.CheckTimeline,
 	}
 	missing := map[string]bool{}
 	for _, k := range dc.Missing {

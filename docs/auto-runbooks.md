@@ -49,6 +49,7 @@ Runbooks in this page:
 - [An etcd member lost its data](#an-etcd-member-lost-its-data)
 - [A replica cannot catch up](#a-replica-cannot-catch-up)
 - [A node held for a timeline collision](#a-node-held-for-a-timeline-collision)
+- [A promotion withheld for a newer timeline](#a-promotion-withheld-for-a-newer-timeline)
 - [A rejoin does not complete](#a-rejoin-does-not-complete)
 - [etcd is out of space](#etcd-is-out-of-space)
 - [Disk full on the leader](#disk-full-on-the-leader)
@@ -713,6 +714,108 @@ after 30 seconds. If that happened, run `../synha rejoin`, which ends it.
   run `../synha rejoin` again.
 - **`synha promote --yes` refuses.** Another node holds the leader lock. Run
   `../synha rejoin` instead.
+
+## A promotion withheld for a newer timeline
+
+### When to use it
+
+Use this when no node holds the leader lock because the data node that runs is
+behind another node's newer timeline (design D49). This happens when the
+leader is lost before the other node received its timeline, for example after
+a switchover whose old leader never reached the new one. Patroni does not
+promote the node that is behind, because every write the lost leader
+acknowledged on its timeline would be lost. Patroni's `check_timeline` setting
+keeps the node out of the leader race, and the node's `pre_promote` hook
+refuses a promotion while the timeline reservation in etcd names another node
+and is above this node's timeline.
+
+Symptoms:
+
+- `status` shows `Promotion WITHHELD (see warnings)`, and the warning
+  `auto.lock` says `no member holds the leader lock, and the timeline
+  reservation <n> (<node>'s promotion reserved it) is above the timeline of
+  <replica> (on timeline <m>)`, followed by what to do.
+- The Postgres container log of the node that is behind says `My timeline <m>
+  is behind last known cluster timeline <n>`. Or, every `ttl` seconds, it says
+  `promotion refused: the reservation of timeline <n> is above this node's
+  timeline <m>`, followed by Patroni's `Releasing the leader key voluntarily
+  because the pre-promote script failed`.
+
+No node serves until you act or the node named in the reservation runs again.
+
+### Before you start
+
+Run the commands in `deploy/compose/auto`.
+
+1. Find out whether the node named in the reservation can run again. If it
+   can, starting it loses nothing.
+2. Decide which data you keep. `synha promote --yes` on the node that is
+   behind keeps that node's database and loses every write the named node
+   accepted on its timeline. Use it only when the named node is lost for
+   good.
+
+### Steps
+
+1. If the named node can run, start its Postgres container. On that node,
+   run:
+
+   ```sh
+   compose up -d postgres
+   ```
+
+   Its Patroni takes the lock and leads again, and the node that was behind
+   follows it. If that node does not stream after a few minutes, run
+   `../synha rejoin` on it.
+2. If the named node runs as a replica and still no node takes the lock,
+   `status` says `<node> runs on that timeline but does not take the lock`.
+   Patroni defers to the node that is behind, because its WAL position is
+   ahead on its older timeline. On the named node, run `../synha promote
+   --yes`. Its own reservation does not refuse it, and nothing is lost.
+3. If the named node is lost and you accept losing its writes, on the node
+   that is behind, run:
+
+   ```sh
+   ../synha promote --yes
+   ```
+
+   The prompt says that the timeline reservation is above this node's
+   timeline and that those writes are lost. After you confirm, the command
+   records your acceptance in the node's record in etcd and asks Patroni for
+   the failover. The hook lets this one promotion through and logs that
+   `synha promote --yes` accepted promoting over the reservation. The acceptance ends with the
+   promotion, or after 10 minutes: another promotion over a newer
+   reservation needs the command again.
+
+### Verify
+
+1. Run `../synha status` on the new leader. Expect it to lead with Synapse
+   running, and no `Promotion` line.
+2. Run `../synha auto check --patroni` on a data node. Expect the row
+   `check_timeline` as OK and the row `timelines` without FAIL.
+3. When the other node runs again, expect it to stream from the leader. After
+   step 3, Patroni rewinds it onto the leader's timeline, which discards its
+   writes from the newer timeline.
+
+### What can go wrong
+
+- **`synha promote --yes` reports `Patroni has not promoted <node>`.** After a
+  refusal, Patroni keeps the node out of the race for `ttl` seconds. Run
+  `../synha status`, and look for the hook's refusal in the node's Postgres
+  container log with `compose logs postgres`. Then run the command again.
+- **The reservation names a node that never ran on that timeline.** A
+  promotion that was cancelled after its hook reserved the number (the node
+  lost the lock, or crashed) leaves the reservation naming it. If that node is
+  then lost, the other node is refused although it lacks nothing. In that
+  case, `synha promote --yes` on it loses nothing.
+- **The hook cannot read this node's timeline.** It refuses with `this node's
+  timeline could not be read from its running Postgres`. The hook connects to
+  its own Postgres over TCP to localhost with the replication user. Check
+  that Postgres runs and that `pg_hba.conf` allows that connection. `synha
+  promote --yes` lets the promotion through anyway.
+- **`auto check` warns on the row `check_timeline`.** The cluster was created
+  before this release, or someone changed the setting. The leader's agent
+  writes `true` back within 5 minutes. To set it at once, run the command
+  that the row names.
 
 ## A rejoin does not complete
 

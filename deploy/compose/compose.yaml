@@ -34,7 +34,7 @@ services:
       - "${SYNAPSE_PORT:-8008}:8008"
 
   postgres:
-    image: docker.io/library/postgres:17-alpine
+    image: ${POSTGRES_IMAGE:-docker.io/library/postgres:17-alpine}
     container_name: ${CONTAINER_PREFIX:-}synapse-postgres
     # The agent decides when Postgres runs and whether it is a primary or a
     # replica, so the engine must not start it on its own after a reboot.

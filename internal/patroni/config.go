@@ -428,6 +428,10 @@ func Render(c Config) ([]byte, error) {
 		"retry_timeout", num(int64(c.RetryTimeout)),
 		"maximum_lag_on_failover", num(c.MaximumLagOnFailover),
 		"synchronous_mode", boolean(c.SynchronousMode),
+		// A replica whose timeline is behind the cluster's (Patroni's
+		// /history) does not take the lock in a leader race (design D49);
+		// the pre_promote hook covers the timelines /history does not show.
+		"check_timeline", boolean(true),
 		"postgresql", mapNode(
 			"use_pg_rewind", boolean(true),
 			"use_slots", boolean(true),

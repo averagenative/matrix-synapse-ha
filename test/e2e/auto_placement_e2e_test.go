@@ -207,6 +207,7 @@ type placementSeen struct {
 	waited   time.Duration
 	// moving and moved are the serving agent's log lines of the move, if it
 	// logged one: the reason is on moving's, the time it took on moved's.
+	lost    string // the agent's line that leadership left the member it kept it on
 	moving  string
 	moved   string
 	failed  []wlSend
@@ -219,7 +220,22 @@ type placementSeen struct {
 // meantime cost: the workload's sends from the wait's start to 5 s after,
 // and Patroni's demotions.
 func (c *autoCluster) waitPlacement(scenario string, want *node, timeout time.Duration) placementSeen {
-	start := time.Now()
+	return c.waitPlacementSince(scenario, want, timeout, time.Now(), nil)
+}
+
+// waitPlacementSince is waitPlacement for a move by hand that the caller made
+// at since, to handTo's member: the window of sends and demotions starts at
+// since, and the agent's log is read from since whether or not leadership is
+// seen away from want's member afterwards. What leadership was on when the
+// wait began is not the question: etcdctl's move-leader can return only at its
+// own 5 s timeout, by when the agent has moved leadership back (CI run
+// 51524433076, docker: the hand move at 06:14:48.5, the agent's move back at
+// 06:14:49.1, the call's return at 06:14:54), and a wait that started there
+// saw nothing to wait for. With handTo set, from is handTo when the agent's
+// log since the hand move says leadership left its member or that it moved
+// it, and waited runs from since to the agent's "moved" line.
+func (c *autoCluster) waitPlacementSince(scenario string, want *node, timeout time.Duration, since time.Time, handTo *node) placementSeen {
+	start := since
 	s := placementSeen{scenario: scenario, to: want}
 	first := true
 	c.e.waitFor(timeout, "etcd leadership on "+want.id+"'s member (D43)", func() (bool, string) {
@@ -229,7 +245,7 @@ func (c *autoCluster) waitPlacement(scenario string, want *node, timeout time.Du
 		}
 		if first {
 			first = false
-			if leader != want {
+			if leader != want && handTo == nil {
 				s.from = leader
 			}
 		}
@@ -240,22 +256,40 @@ func (c *autoCluster) waitPlacement(scenario string, want *node, timeout time.Du
 		return false, "leader " + leader.id
 	})
 	s.waited = s.at.Sub(start)
-	if s.from != nil {
+	if s.from != nil || handTo != nil {
 		time.Sleep(5 * time.Second)
+		var movedAt time.Time
 		for _, l := range strings.Split(c.leader.logsSince(svcAgent, start), "\n") {
 			switch {
+			case strings.Contains(l, "etcd leadership left the member"):
+				s.lost = truncate(l, 400)
 			case strings.Contains(l, "moving etcd leadership"):
 				s.moving = truncate(l, 600)
 			case strings.Contains(l, "etcd leadership moved"):
 				s.moved = truncate(l, 300)
+				ts, _, _ := strings.Cut(l, " ")
+				if at, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+					movedAt = at
+				}
+			}
+		}
+		if handTo != nil {
+			if s.lost != "" || s.moving != "" {
+				s.from = handTo
+			}
+			if !movedAt.IsZero() {
+				s.waited = movedAt.Sub(start)
 			}
 		}
 	}
 	s.sends, s.failed = c.wl.window(start, time.Now())
 	s.demoted = c.demotionsSince(start)
 	from := "in place already"
-	if s.from != nil {
+	switch {
+	case s.from != nil:
 		from = fmt.Sprintf("moved from %s's member after %v (%s)", s.from, s.waited.Round(100*time.Millisecond), orNone(s.moved))
+	case handTo != nil:
+		from = fmt.Sprintf("moved by hand to %s's member, and the serving agent's log since then shows no loss of leadership and no move", handTo)
 	}
 	c.reportf("%s: etcd leadership on %s's member: %s; %d sends, %d failed; Patroni demotions: %d", scenario, want, from,
 		s.sends, len(s.failed), len(s.demoted))
@@ -345,10 +379,15 @@ func (c *autoCluster) etcdLeaderPlacement() {
 		}
 	}
 	c.e.mon.note("etcd leadership moved to %s by hand", c.w)
+	tHand := time.Now()
 	c.e.moveEtcdLeader(c.w)
-	s := c.waitPlacement("EtcdLeaderPlacement", sb, 2*time.Minute).check(c)
-	if s.from == nil || s.moved == "" {
-		t.Errorf("EtcdLeaderPlacement: no move of the agent's seen (from %v, log %q)", s.from, s.moved)
+	s := c.waitPlacementSince("EtcdLeaderPlacement", sb, 2*time.Minute, tHand, c.w).check(c)
+	// The agent's own lines since the hand move: it saw leadership leave the
+	// member it kept it on, moved it, and finished the move. Leadership being
+	// on the standby's member again is the end state, whenever etcdctl returned.
+	if s.from == nil || s.lost == "" || s.moving == "" || s.moved == "" {
+		t.Errorf("EtcdLeaderPlacement: no move of the agent's seen after the hand move (from %v; loss line %q, moving line %q, moved line %q)",
+			s.from, s.lost, s.moving, s.moved)
 	}
 	if r := ld.mustStatus(); hasWarning(r, "etcd leadership has not been where") {
 		t.Errorf("EtcdLeaderPlacement: the placement warns after a move back within the minute: %s", describe(r))

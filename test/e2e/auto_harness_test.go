@@ -263,6 +263,9 @@ func (n *node) prepareAuto() {
 		"SYNHA_E2E_AGENT_IMAGE":   "SYNHA_IMAGE",
 		"SYNHA_E2E_SSHD_IMAGE":    "SYNHA_SSHD_IMAGE",
 		"SYNHA_E2E_PATRONI_IMAGE": "SYNHA_PATRONI_IMAGE",
+		// The migration suite's manual pair (deploy/compose/compose.yaml).
+		// The automatic compose file has no such variable and ignores it.
+		"SYNHA_E2E_POSTGRES_IMAGE": "POSTGRES_IMAGE",
 		// Every node runs etcd; unset, the compose files' default.
 		"SYNHA_E2E_ETCD_IMAGE": "SYNHA_ETCD_IMAGE",
 	} {
@@ -438,7 +441,7 @@ func (e *env) unsealNetworks() {
 // containers keep running and keep their address network.
 func (n *node) cutLink() {
 	for _, s := range n.linked() {
-		n.cliMust(context.Background(), "network", "disconnect", linkName, n.container(s))
+		n.disconnectLink(s)
 	}
 }
 
@@ -498,7 +501,23 @@ func (n *node) healLink() {
 func (n *node) upLinked(svcs ...string) {
 	n.composeMust(append([]string{"up", "--no-start"}, svcs...)...)
 	n.attachSite(svcs...)
-	n.composeMust(append([]string{"up", "-d"}, svcs...)...)
+	// podman's rootless port forwarder can refuse a start with "rootlessport
+	// conflict with ID 1" (CI run 51529691423, podman, pg 15, BringUp): the
+	// containers exist and are attached, so the same `up -d` is run once more
+	// on exactly that message. Any other failure is fatal.
+	ctx, cancel := ctxFor(5 * time.Minute)
+	r, err := n.compose(ctx, append([]string{"up", "-d"}, svcs...)...)
+	cancel()
+	n.e.logf("%s: %s", n, r)
+	if err == nil && r.code != 0 && strings.Contains(r.output(), "rootlessport conflict") {
+		n.e.logf("%s: rootlessport conflict; compose up -d is run once more", n)
+		time.Sleep(3 * time.Second)
+		n.composeMust(append([]string{"up", "-d"}, svcs...)...)
+		return
+	}
+	if err != nil || r.code != 0 {
+		n.e.t.Fatalf("%s: compose up -d %s failed: %v (exit %d)\n%s", n, strings.Join(svcs, " "), err, r.code, lastLines(r.output(), 15))
+	}
 }
 
 // --- etcd ------------------------------------------------------------------------
@@ -565,9 +584,22 @@ func (e *env) etcdLeader() (*node, map[*node]uint64, error) {
 	return nil, ids, fmt.Errorf("no member leads: %s", out)
 }
 
-// moveEtcdLeader makes to's etcd member the etcd leader.
+// moveEtcdLeader makes to's etcd member the etcd leader. It sends
+// `etcdctl move-leader` again only when the raft term has not risen since
+// before the previous send: a term that rose means that leadership moved,
+// whatever the command said (it waits for the transferee to stay leader and
+// ends with its 5 s command timeout when the serving node's placement agent
+// moved leadership away again meanwhile), and a second move then counts as a
+// second loss in a row for the placement, which backs off for 10 minutes
+// (CI run 51517809203, docker pg 15, EtcdLeaderPlacement: moves at
+// 05:33:44.5 and 05:33:50.1). After a send that raised the term it returns
+// once leadership was seen on `to`, or, when it was not seen there, after
+// the term rose and the command had ended: the move happened and who leads
+// now is the caller's to check. A term that cannot be read counts as not
+// risen.
 func (e *env) moveEtcdLeader(to *node) {
 	e.t.Helper()
+	var sentAt uint64 // the term before the last send, 0 when none was sent
 	e.waitFor(time.Minute, "etcd leadership on "+to.id, func() (bool, string) {
 		leader, ids, err := e.etcdLeader()
 		switch {
@@ -576,9 +608,31 @@ func (e *env) moveEtcdLeader(to *node) {
 		case leader == to:
 			return true, ""
 		}
+		term := e.etcdTerm()
+		if sentAt != 0 && term > sentAt {
+			e.logf("move-leader to %s: the raft term rose from %d to %d after it was sent; leadership is on %s now, not sent again", to, sentAt, term, leader)
+			return true, ""
+		}
+		sentAt = term
 		out, err := e.etcdctl("move-leader", strconv.FormatUint(ids[to], 16))
 		return false, fmt.Sprintf("leader %s; move-leader: %s %v", leader, strings.TrimSpace(out), err)
 	})
+}
+
+// etcdTerm is the highest raft term any member reports, 0 when none answers.
+func (e *env) etcdTerm() uint64 {
+	out, _ := e.etcdctl("endpoint", "status", "-w", "json")
+	var st []struct {
+		Status struct {
+			RaftTerm uint64 `json:"raftTerm"`
+		} `json:"Status"`
+	}
+	_ = json.Unmarshal([]byte(out), &st)
+	var term uint64
+	for _, s := range st {
+		term = max(term, s.Status.RaftTerm)
+	}
+	return term
 }
 
 // lockTTL returns the remaining time to live of the lease that holds
@@ -704,6 +758,32 @@ func (n *node) sqlCLI(query string) (string, error) {
 	return strings.TrimSpace(r.stdout), nil
 }
 
+// assertPostgresMajor reports the server version each node's Postgres runs
+// and fails when SYNHA_E2E_PG_MAJOR is set and a node runs another major, so
+// that a job asked for Postgres 15 cannot silently run 17 (a mistyped image,
+// a stale local tag).
+func assertPostgresMajor(t *testing.T, when string, nodes ...*node) string {
+	t.Helper()
+	want := os.Getenv("SYNHA_E2E_PG_MAJOR")
+	var got []string
+	for _, n := range nodes {
+		num, err := n.sqlCLI("SHOW server_version_num")
+		v, _ := n.sqlCLI("SHOW server_version")
+		major, convErr := strconv.Atoi(num)
+		major /= 10000
+		if err != nil || convErr != nil || major == 0 {
+			t.Fatalf("%s: %s: cannot read the Postgres version: %q (%v, %v)", when, n, num, err, convErr)
+		}
+		if want != "" && strconv.Itoa(major) != want {
+			t.Fatalf("%s: %s runs Postgres %s (major %d), but SYNHA_E2E_PG_MAJOR asks for %s", when, n, v, major, want)
+		}
+		got = append(got, n.String()+" "+v)
+	}
+	out := strings.Join(got, ", ")
+	nodes[0].e.logf("%s: Postgres %s (SYNHA_E2E_PG_MAJOR=%q)", when, out, want)
+	return out
+}
+
 // fileExists reports whether a file exists in the agent container, which
 // mounts the Synapse volume at /data.
 func (n *node) fileExists(path string) bool {
@@ -794,7 +874,12 @@ func (n *node) waitAutoLeader(timeout time.Duration, epoch uint64) agent.StatusR
 // run Synapse and knows the epoch, with nothing wrong in its status.
 func (n *node) waitAutoStandby(timeout time.Duration, epoch uint64) agent.StatusReport {
 	n.e.t.Helper()
-	return n.waitStatus(timeout, fmt.Sprintf("streaming standby at epoch %d", epoch), func(r agent.StatusReport) (bool, string) {
+	return n.waitStatus(timeout, fmt.Sprintf("streaming standby at epoch %d", epoch), autoStandbyCond(epoch))
+}
+
+// autoStandbyCond is waitAutoStandby's condition on a status report.
+func autoStandbyCond(epoch uint64) func(agent.StatusReport) (bool, string) {
+	return func(r agent.StatusReport) (bool, string) {
 		switch {
 		case r.Node.Role != "standby":
 			return false, "role " + r.Node.Role
@@ -808,7 +893,7 @@ func (n *node) waitAutoStandby(timeout time.Duration, epoch uint64) agent.Status
 			return false, "problems: " + strings.Join(r.Problems, "; ")
 		}
 		return true, ""
-	})
+	}
 }
 
 // waitPatroniStreaming waits until Patroni's cluster view, as this node's agent

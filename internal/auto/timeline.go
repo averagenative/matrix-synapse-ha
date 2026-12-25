@@ -122,6 +122,63 @@ type TimelineHold struct {
 	Rejoin time.Time `json:"rejoin,omitzero"`
 }
 
+// PromoteAcceptance is the operator's acceptance (`synha promote --yes`) of a
+// promotion of a data node over one reservation of TimelineKey that the node
+// did not make (D49). The node's pre_promote hook refuses a promotion when
+// the reservation is above the node's own timeline, since the node that
+// reserved it may have accepted writes there that this node never received;
+// the node record publishes the acceptance as "promote_accepted", and the
+// hook, which reads the record in the transaction that reserves the next
+// number, lets the promotion through when the acceptance names the
+// reservation's timeline, node ("" for an agent's raise) and the key's mod
+// revision, before Until. The promotion it lets through reserves a higher
+// number for the node, so it applies once. Times are Unix seconds, as the
+// hook reads them.
+type PromoteAcceptance struct {
+	Timeline        int64  `json:"timeline"`
+	Node            string `json:"node,omitempty"`
+	CounterRevision int64  `json:"counter_revision"`
+	At              int64  `json:"at"`
+	Until           int64  `json:"until"`
+}
+
+// PromoteAcceptanceFor is the acceptance of the reservation cur (TimelineKey's
+// value at mod revision rev, found when the key exists) for a promotion of
+// self, from now for d; nil when there is no reservation another made: the
+// key is missing or unreadable (the hook overwrites it), or self's own hook
+// wrote it.
+func PromoteAcceptanceFor(cur []byte, found bool, rev int64, self string, now time.Time, d time.Duration) *PromoteAcceptance {
+	if !found || rev <= 0 {
+		return nil
+	}
+	r, err := ParseTimelineRecord(cur)
+	if err != nil || r.Node == self {
+		return nil
+	}
+	return &PromoteAcceptance{Timeline: r.Timeline, Node: r.Node, CounterRevision: rev, At: now.Unix(), Until: now.Add(d).Unix()}
+}
+
+// Matches reports whether the hook would still take acc for the reservation
+// cur at rev, at now: the same timeline, node and revision, and not expired.
+func (acc *PromoteAcceptance) Matches(cur []byte, found bool, rev int64, now time.Time) bool {
+	if acc == nil || !found || rev != acc.CounterRevision || now.Unix() >= acc.Until {
+		return false
+	}
+	r, err := ParseTimelineRecord(cur)
+	return err == nil && r.Timeline == acc.Timeline && r.Node == acc.Node
+}
+
+// DescribeReservation says who reserved r's number, for messages.
+func DescribeReservation(r TimelineRecord) string {
+	switch {
+	case r.Node != "":
+		return r.Node + "'s promotion reserved it"
+	case r.SeededBy != "":
+		return r.SeededBy + "'s agent raised it to the highest timeline that node knows"
+	}
+	return "it is reserved"
+}
+
 // Levels of a TimelineAssessment.
 const (
 	TimelineOK      = "ok"

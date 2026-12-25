@@ -95,7 +95,7 @@ func (aw *autoWorld) setPeer(id string, p PeerClient) {
 func newAutoWorld(t *testing.T) *autoWorld {
 	t.Helper()
 	aw := &autoWorld{world: newWorld(t), patroni: map[string]*fakePatroni{}, hangHealth: map[string]*atomic.Bool{},
-		dcs: patroni.DynamicConfig{TTL: 30, LoopWait: 10, RetryTimeout: 10, MaximumLagOnFailover: 16 << 20}}
+		dcs: patroni.DynamicConfig{TTL: 30, LoopWait: 10, RetryTimeout: 10, MaximumLagOnFailover: 16 << 20, CheckTimeline: true}}
 	aw.etcd = newFakeEtcd(aw)
 	aw.bootID, aw.bootAt = "boot-1", aw.clock.now().Add(-time.Hour)
 	aw.wallStep = map[string]time.Duration{}
@@ -751,6 +751,9 @@ func (p *fakePatroni) PatchConfig(ctx context.Context, patch map[string]any) err
 			p.aw.dcs.MaximumLagOnFailover = v.(int64)
 		case "synchronous_mode":
 			p.aw.dcs.SynchronousMode = v.(bool)
+		case "check_timeline":
+			p.aw.dcs.CheckTimeline = v.(bool)
+			p.aw.dcs.Missing = slices.DeleteFunc(slices.Clone(p.aw.dcs.Missing), func(m string) bool { return m == k })
 		}
 	}
 	p.aw.patches = append(p.aw.patches, p.node+":"+fmt.Sprint(patch))

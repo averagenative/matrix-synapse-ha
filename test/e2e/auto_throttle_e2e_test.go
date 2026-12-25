@@ -1132,7 +1132,7 @@ func (c *autoCluster) agentDiskStallWithPatroniFrozen() {
 	w := lockExpiry()
 	c.reportf("%s: the state file write stalled %v after the throttle (%s); Patroni frozen at t0; %s's agent killed its Postgres %s, "+
 		"%v before the lock could expire, %s; auto.state right after the kill: %s",
-		scenario, stalledAfter.Round(time.Second), stateWarn, old, since(t0, killed), w.lo.Sub(killed).Round(time.Millisecond),
+		scenario, stalledAfter.Round(time.Second), stateWarn, old, since(t0, killed), w.margin(killed),
 		w.String(t0), pending)
 	c.judgeFence(scenario, "the frozen leader's Postgres was killed while its agent could not write its state file", t0, killed, w)
 

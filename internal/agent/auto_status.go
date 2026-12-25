@@ -495,12 +495,19 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 				f.lockKnown, f.lockHolder = true, cl.Leader
 			}
 			as.PromotionWithheld = a.promotionWithheld(cl, clErr, f)
+			if kv, ok := tlKVs[auto.TimelineKey(clusterName)]; ok && tlErr == nil && as.PromotionWithheld != "" {
+				// The reason when it is the reservation (D49).
+				if why := a.promotionWithheldNewer(cl, kv, a.promoteAccepted()); why != "" {
+					as.PromotionWithheld = why
+				}
+			}
 			f.replica = replicaNotStreaming(a.cfg.NodeID, view, cl, clErr, snap, a.startingFor())
 			if ec != nil {
 				tf := timelineFacts(a.cfg, tlKVs, tlErr, cl, clErr, tlHook, true)
 				ownTimelineFacts(&tf, a.cfg.NodeID, ownLed, ownHold, view.leader, snap)
 				as.Timeline = timelineStatus(tf)
 				as.Timeline.Led, as.Timeline.Hold = ownLed, ownHold
+				as.Timeline.PromoteAccepted = a.promoteAccepted()
 				if as.Timeline.Level == auto.TimelineWarn {
 					a.warn.set(wAutoTimeline, as.Timeline.Message)
 				} else {

@@ -289,6 +289,23 @@ var conmonLimits = map[string]int{
 	"NoQuorum": 44,
 }
 
+// conmonRates is, for a scenario whose count of exec helpers grows with its
+// duration, the allowance per second on top of conmonRateBase (a helper of an
+// exec lives about five minutes). It is for the checks the scenario's own
+// `synha auto check` calls and the agents' sessions make: EtcdMemberLosesData
+// grew 0.15, 0.17 and 0.19 helpers a second in three runs (PR 12's CI runs,
+// 2026-12-25: 53 in 285 s against the old fixed 50, in a run that
+// took 294 s instead of 229 s because its checks were slow). The bound is
+// max(its conmonLimits figure, conmonRateBase + rate x seconds), at most
+// conmonRateCap. A loop of one exec a second makes 2 helpers a second, over
+// six times the rate allowed.
+var conmonRates = map[string]float64{"EtcdMemberLosesData": 0.3}
+
+const (
+	conmonRateBase = 15
+	conmonRateCap  = 110
+)
+
 // conmonDefaultLimit is the bound of a scenario conmonLimits does not name.
 const conmonDefaultLimit = 40
 
@@ -417,6 +434,9 @@ func (c *autoCluster) watchConmonLimit(scenario string, limit int) func() {
 				return "-"
 			}
 			return "+" + at.Sub(w.start).Round(time.Second).String()
+		}
+		if rate, ok := conmonRates[scenario]; ok {
+			limit = min(max(limit, conmonRateBase+int(rate*now.Sub(w.start).Seconds())), conmonRateCap)
 		}
 		c.reportf("%s: conmon exec helpers created during the scenario: at most %d alive at once (%s); without the test "+
 			"monitor's, at most %d (%s, when %d were the monitor's; limit %d); all conmon processes: %d at the start, peak %d, %d at the end",

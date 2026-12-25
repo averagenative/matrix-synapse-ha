@@ -170,3 +170,40 @@ func TestUpdateReceiveRescue(t *testing.T) {
 		t.Fatalf("after close: %v, open %v", err, ReceiveOpen(dir))
 	}
 }
+
+func TestEnsureRescueDirTakesTheParentsOwner(t *testing.T) {
+	var gotUID, gotGID, calls int
+	realOwner := ownerOf
+	t.Cleanup(func() {
+		ownerOf = realOwner
+		chownRescue = func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
+	})
+	// The rescue dir looks root-owned and its parent owned by 1000:1001.
+	ownerOf = func(fi os.FileInfo) (int, int, bool) {
+		if fi.Name() == "." { // the rescue dir, as opened by its handle
+			return 0, 0, true
+		}
+		return 1000, 1001, true
+	}
+	chownRescue = func(_ *os.File, uid, gid int) error {
+		gotUID, gotGID, calls = uid, gid, calls+1
+		return errors.New("not permitted")
+	}
+	dir := filepath.Join(t.TempDir(), RescueDirName)
+	if err := EnsureRescueDir(dir); err != nil { // a refused chown is not an error
+		t.Fatal(err)
+	}
+	if calls != 1 || gotUID != 1000 || gotGID != 1001 {
+		t.Errorf("chown calls %d to %d:%d; want one to 1000:1001", calls, gotUID, gotGID)
+	}
+	if fi, _ := os.Lstat(dir); fi.Mode().Perm() != 0o700 {
+		t.Errorf("mode %v; want 0700", fi.Mode().Perm())
+	}
+	// Already the parent's owner: no chown.
+	ownerOf = realOwner
+	calls = 0
+	must(t, EnsureRescueDir(dir))
+	if calls != 0 {
+		t.Errorf("chown called %d times for a dir that has the parent's owner", calls)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -324,5 +325,30 @@ func TestMemberRemove(t *testing.T) {
 	}
 	if req := decodeBody(t, f.lastBody()); f.hits[0] != "/v3/cluster/member/remove" || req["ID"] != "99" {
 		t.Errorf("request %s %v", f.hits[0], req)
+	}
+}
+
+func TestClusterVersions(t *testing.T) {
+	var method, path string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method, path = r.Method, r.URL.Path
+		_, _ = w.Write([]byte(`{"etcdserver":"3.5.37","etcdcluster":"3.0.0"}`))
+	}))
+	t.Cleanup(srv.Close)
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "nope", 500) }))
+	t.Cleanup(bad.Close)
+	dead := deadURL(t)
+	got := New([]string{srv.URL, bad.URL, dead}, nil, time.Second).ClusterVersions(context.Background())
+	if len(got) != 3 {
+		t.Fatalf("len = %d", len(got))
+	}
+	if method != http.MethodGet || path != "/version" {
+		t.Errorf("request = %s %s", method, path)
+	}
+	if got[0].Server != "3.5.37" || got[0].Cluster != "3.0.0" || got[0].Err != "" || got[0].Endpoint != srv.URL {
+		t.Errorf("first = %+v", got[0])
+	}
+	if got[1].Err == "" || got[2].Err == "" || got[1].Cluster != "" {
+		t.Errorf("failures = %+v %+v", got[1], got[2])
 	}
 }

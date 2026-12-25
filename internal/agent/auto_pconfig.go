@@ -24,6 +24,12 @@ import (
 // patroniConfigEvery is how often the dynamic configuration is read.
 const patroniConfigEvery = 5 * time.Minute
 
+// patroniConfigRetry is how soon a read that failed is tried again. The
+// first read of a start often comes before Patroni's REST API listens; a
+// standby never has a new term to ask for another, so without this it would
+// show that error for the whole of patroniConfigEvery.
+const patroniConfigRetry = 10 * time.Second
+
 // patroniConfigState is the last read. Guarded by autoMode.mu.
 type patroniConfigState struct {
 	// due asks for a read at the next tick (a new term).
@@ -117,6 +123,10 @@ func (a *Agent) autoCheckPatroniConfig(ctx context.Context, pc PatroniClient) {
 	}
 	am.mu.Lock()
 	am.pcfg.due, am.pcfg.at, am.pcfg.err, am.pcfg.cfg, am.pcfg.diffs = false, now, err, dc, diffs
+	if err != nil {
+		// Read again soon, on any role (read-only: only a leader writes).
+		am.pcfg.at = now.Add(-patroniConfigEvery + patroniConfigRetry)
+	}
 	am.mu.Unlock()
 	if err != nil || len(patch) == 0 || !leader {
 		return

@@ -1559,7 +1559,12 @@ Run the commands on the affected node in `deploy/compose/auto`.
 
 1. Fix the cause on the host first: free the disk, or wait for the storage to
    recover. Do not reboot the host while it is the leader unless the other
-   node serves (`../synha status` there): a reboot is a failover.
+   node serves (`../synha status` there): a reboot is a failover. To reboot
+   or stop the node that serves on purpose, run `synha switchover` first so
+   the other node takes over cleanly. A reboot without it works, but it is an
+   unplanned failover (about 80 s of unavailability observed, and a rewind of
+   the rebooted node, so the last moments of writes before shutdown can be
+   lost).
 2. If the engine still does not answer, restart it: `systemctl --user restart
    podman.socket` for rootless Podman, `sudo systemctl restart podman.socket`
    for rootful Podman, or `sudo systemctl restart docker` for Docker. Restarting

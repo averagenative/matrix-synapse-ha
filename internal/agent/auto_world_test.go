@@ -642,6 +642,8 @@ type fakePatroni struct {
 	name, scope string
 	// err makes every call fail; statusErr and lockErr only those.
 	err, statusErr, lockErr error
+	// cfgErr makes only GET /config fail.
+	cfgErr error
 	// hang makes every call wait for its context.
 	hang bool
 	// askDelay is how long GET /leader takes on the world clock.
@@ -725,7 +727,10 @@ func (p *fakePatroni) Leader(ctx context.Context) (patroni.LeaderAnswer, error) 
 
 // Config is the store's dynamic configuration, shared by both fakes.
 func (p *fakePatroni) Config(ctx context.Context) (patroni.DynamicConfig, error) {
-	if err := p.enter(ctx, nil); err != nil {
+	p.mu.Lock()
+	cfgErr := p.cfgErr
+	p.mu.Unlock()
+	if err := p.enter(ctx, cfgErr); err != nil {
 		return patroni.DynamicConfig{}, err
 	}
 	p.aw.mu.Lock()

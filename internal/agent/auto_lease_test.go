@@ -530,6 +530,33 @@ func TestAutoPatroniConfigChecked(t *testing.T) {
 	}
 }
 
+// A read of the dynamic configuration that fails (Patroni's REST API not yet
+// listening after a start) is tried again soon on a standby too, not after
+// the five minutes between good reads.
+func TestAutoPatroniConfigRetriesAfterError(t *testing.T) {
+	aw := newAutoWorld(t)
+	aw.addData("a", autoOpts{leader: true})
+	b := aw.addData("b", autoOpts{})
+	pb := aw.pat("b")
+	pb.mu.Lock()
+	pb.cfgErr = errors.New("connection refused")
+	pb.mu.Unlock()
+	mustAutoTick(t, b)
+	if r := b.agent().Status(ctx); r.Auto.PatroniConfig == nil || r.Auto.PatroniConfig.Error == "" {
+		t.Fatalf("no error shown: %+v", r.Auto.PatroniConfig)
+	}
+	pb.mu.Lock()
+	pb.cfgErr = nil
+	pb.mu.Unlock()
+	aw.ticks(t, b, 1, patroniConfigRetry+time.Second)
+	if r := b.agent().Status(ctx); r.Auto.PatroniConfig == nil || r.Auto.PatroniConfig.Error != "" {
+		t.Fatalf("the error stays: %+v", r.Auto.PatroniConfig)
+	}
+	if len(aw.patches) != 0 {
+		t.Fatalf("the standby wrote the configuration: %v", aw.patches)
+	}
+}
+
 // A cluster created before D49 has no check_timeline in its dynamic
 // configuration, and one can be turned off with `patronictl edit-config`: the
 // standby reports it, the leader writes true back.

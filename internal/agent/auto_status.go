@@ -637,8 +637,9 @@ func replicaNotStreaming(self string, v patroniView, cl patroni.Cluster, clErr e
 		// The walreceiver waits on a connection that does not answer.
 		return fmt.Sprintf("this node is a replica of %s but does not stream from it: its walreceiver %s. The network, or "+
 			"the leader's Postgres, does not answer its connection, and nothing in Postgres ends that wait: the agent stops a "+
-			"walreceiver hung for %s, and Postgres starts a new one (D45). It cannot take over, and what the leader writes now "+
-			"is not here (runbook \"A replica cannot catch up\")", cl.Leader, h.Describe(), walrcvStuckAfter)
+			"walreceiver hung for %s (D45), or the kernel ends its connection when what it sent has gone unacknowledged for 2 "+
+			"minutes (the Patroni image's libpq keepalives, D52), and Postgres starts a new one. It cannot take over, and what the "+
+			"leader writes now is not here (runbook \"A replica cannot catch up\")", cl.Leader, h.Describe(), walrcvStuckAfter)
 	}
 	if note := s.StreamingNote(); note != "" {
 		// Patroni's "streaming" is the walreceiver's flag: no answer here.

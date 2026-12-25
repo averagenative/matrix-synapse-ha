@@ -19,9 +19,16 @@ package e2e
 //     streaming, with what a failover to it now loses.
 //  3. The standby's `synha status` says that its walreceiver has not
 //     connected to the primary.
-//  4. The standby's agent stops the walreceiver once it has connected for 2
-//     minutes (a SIGTERM by PID): status warns about the stop, and
-//     pg_stat_activity shows another walreceiver process.
+//  4. The hung walreceiver ends within about 2 minutes, and
+//     pg_stat_activity shows another walreceiver process. Either of two
+//     things ends it, and the report says which and when: the standby's
+//     agent stops it once it has connected for 2 minutes (a SIGTERM by PID,
+//     D45), and status warns about the stop; or the kernel ends its
+//     connection once its first message has gone unacknowledged for the
+//     tcp_user_timeout of the image's libpq service (120 s, D52), and
+//     Postgres logs that the connection timed out. The kernel is usually
+//     first: it acts at 120 s, the agent at its first look after 2 minutes
+//     (it looks every 15 s).
 //  5. The filter goes: the standby streams again, and the leader's warning
 //     goes.
 //
@@ -34,8 +41,9 @@ package e2e
 //     without SYN from its port 5432 to the leader L's Postgres container.
 //     Nothing flows that way while L leads.
 //  2. `synha switchover` on L: S promotes to timeline N and serves. L
-//     restarts as S's replica, and its walreceiver connects for good: L
-//     never fetches N's history file. S writes rows.
+//     restarts as S's replica, and its walreceivers never get through (each
+//     connects until the kernel or the agent ends it, as in
+//     HungWalReceiver): L never fetches N's history file. S writes rows.
 //  3. S's Postgres container stops. L is within maximum_lag_on_failover, but
 //     Patroni's /history shows N, and check_timeline keeps L, on N-1, out of
 //     the leader race ("My timeline N-1 is behind last known cluster timeline
@@ -109,6 +117,66 @@ const (
 	walrcvStreamingSQL = "SELECT status FROM pg_stat_wal_receiver"
 )
 
+// How a hung walreceiver ended (walrcvEnd), and the longest the kernel's end
+// may take: the libpq service's tcp_user_timeout of 120 s
+// (deploy/images/postgres-patroni/pg_service.conf, D52) and a margin.
+const (
+	walrcvEndAgent  = "the agent stopped it"
+	walrcvEndKernel = "the kernel ended its connection"
+	walrcvKernelEnd = 150 * time.Second
+)
+
+// walrcvEnd reads n's Postgres log since since for how the walreceiver pid
+// ended: walrcvEndAgent for the SIGTERM that only the agent sends (D45),
+// walrcvEndKernel for a connection attempt that failed because it timed
+// out (the libpq service, D52), "" for anything else or nothing yet. It
+// also returns that log message, its lines joined, and the time Postgres
+// logged it (zero when the prefix does not parse). Postgres's default
+// log_line_prefix is "%m [%p] ", and a message's further lines start with
+// a tab.
+func walrcvEnd(n *node, since time.Time, pid string) (how, msg string, at time.Time) {
+	mark := "[" + pid + "] FATAL:  "
+	lines := strings.Split(podLog(n, since), "\n")
+	for i, l := range lines {
+		j := strings.Index(l, mark)
+		if j < 0 {
+			continue
+		}
+		parts := []string{strings.TrimSpace(l)}
+		for _, more := range lines[i+1:] {
+			if !strings.HasPrefix(more, "\t") && !strings.HasPrefix(more, " ") {
+				break
+			}
+			parts = append(parts, strings.TrimSpace(more))
+		}
+		msg = strings.Join(parts, " / ")
+		at, _ = time.Parse("2006-01-02 15:04:05.000 MST", strings.TrimSpace(l[:j]))
+		switch rest := l[j+len(mark):]; {
+		case strings.HasPrefix(rest, "terminating walreceiver process due to administrator command"):
+			return walrcvEndAgent, msg, at
+		case strings.HasPrefix(rest, "could not connect to the primary server") && strings.Contains(msg, "timed out"):
+			return walrcvEndKernel, msg, at
+		}
+		return "", msg, at
+	}
+	return "", "", time.Time{}
+}
+
+// walrcvStartOf is the backend_start of the first walreceiver in out (from
+// walrcvProcsSQL), zero when it does not parse.
+func walrcvStartOf(out string) time.Time {
+	line, _, _ := strings.Cut(strings.TrimSpace(out), "\n")
+	f := strings.Split(line, "|")
+	if len(f) < 3 {
+		return time.Time{}
+	}
+	at, err := time.Parse("2006-01-02 15:04:05.999999-07", f[2])
+	if err != nil {
+		return time.Time{}
+	}
+	return at
+}
+
 // warningWith is the message of r's warning with the key that contains
 // text, "" when there is none.
 func warningWith(r agent.StatusReport, key, text string) string {
@@ -177,34 +245,86 @@ func (c *autoCluster) hungWalReceiver() {
 		t.Errorf("%s: %s's warning does not name the loss: %s", name, ld, leaderWarn)
 	}
 
-	// 3. The standby's walreceiver connects for good.
+	// 3. The standby's walreceiver hangs while it connects.
 	r = sb.waitStatus(4*time.Minute, sb.id+" says its walreceiver has not connected", func(r agent.StatusReport) (bool, string) {
 		return problemWith(r, walrcvConnectText) != "", fmt.Sprintf("problems %v", r.Problems)
 	})
 	connecting := problemWith(r, walrcvConnectText)
-	procsBefore := sb.psqlMust(time.Minute, "postgres", walrcvProcsSQL)
 	// Postgres 15 spells the wait event LibPQWalReceiverConnect, 16 and later
 	// LibpqwalreceiverConnect: the same event, renamed. Nothing in the product
-	// compares the name (it is only shown in the status text).
-	if !strings.Contains(strings.ToLower(procsBefore), "libpqwalreceiverconnect") {
-		t.Errorf("%s: %s's walreceiver does not wait in LibpqwalreceiverConnect (spelled LibPQWalReceiverConnect on Postgres 15): %q", name, sb, procsBefore)
-	}
+	// compares the name (it is only shown in the status text). A walreceiver
+	// that has just ended leaves none for a moment: look again.
+	var procsBefore string
+	c.e.waitFor(time.Minute, sb.id+"'s walreceiver waits in LibpqwalreceiverConnect (spelled LibPQWalReceiverConnect on Postgres 15)",
+		func() (bool, string) {
+			out, err := sb.psqlOn(time.Minute, "postgres", walrcvProcsSQL)
+			if err != nil {
+				return false, err.Error()
+			}
+			procsBefore = strings.TrimSpace(out.stdout)
+			return strings.Contains(strings.ToLower(procsBefore), "libpqwalreceiverconnect"), out.output()
+		})
+	hung, hungStart := firstField(procsBefore), walrcvStartOf(procsBefore)
 
-	// 4. The agent stops it.
-	r = sb.waitStatus(5*time.Minute, sb.id+"'s agent stops its walreceiver", func(r agent.StatusReport) (bool, string) {
-		return warningWith(r, walrcvWarnKey, walrcvStoppedText) != "", fmt.Sprintf("warnings %v", r.Warnings)
-	})
-	stopped := warningWith(r, walrcvWarnKey, walrcvStoppedText)
-	stoppedAt := time.Since(t0)
-	stopLog := postgresLogLine(sb, t0, "terminating walreceiver process due to administrator command", 30*time.Second)
-	var procsAfter string
+	// 4. The hung walreceiver ends: the agent stops it (D45), or the kernel
+	// ends its connection (D52), whichever is first.
+	stoppedText := walrcvStoppedText + " " + hung + ")"
+	var stopped, procsAfter, lastWarnings string
+	c.e.waitFor(5*time.Minute, sb.id+"'s hung walreceiver (PID "+hung+") ends: its agent stops it, or the kernel ends its connection",
+		func() (bool, string) {
+			r, res, err := sb.status()
+			if err != nil {
+				return false, res.String()
+			}
+			lastWarnings = fmt.Sprint(r.Warnings)
+			if stopped = warningWith(r, walrcvWarnKey, stoppedText); stopped != "" {
+				return true, ""
+			}
+			out, err := sb.psqlOn(time.Minute, "postgres", walrcvProcsSQL)
+			if err != nil {
+				return false, err.Error()
+			}
+			procsAfter = strings.TrimSpace(out.stdout)
+			return procsAfter != "" && firstField(procsAfter) != hung, fmt.Sprintf("walreceiver %q; warnings %s", procsAfter, lastWarnings)
+		})
+	endedAt := time.Since(t0)
+	// The Postgres log says which ended it. A stop can show there before the
+	// agent's warning does.
+	var how, endLog string
+	var endTime time.Time
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(2 * time.Second) {
+		if how, endLog, endTime = walrcvEnd(sb, t0, hung); how != "" || time.Now().After(deadline) {
+			break
+		}
+	}
+	switch how {
+	case walrcvEndAgent:
+		if stopped == "" {
+			r = sb.waitStatus(30*time.Second, sb.id+" warns that its agent stopped the walreceiver", func(r agent.StatusReport) (bool, string) {
+				return warningWith(r, walrcvWarnKey, stoppedText) != "", fmt.Sprintf("warnings %v", r.Warnings)
+			})
+			stopped = warningWith(r, walrcvWarnKey, stoppedText)
+		}
+	case walrcvEndKernel:
+		// The agent's SIGTERM can reach a walreceiver that the kernel's
+		// timeout ends in the same moment: harmless, and reported.
+	default:
+		t.Fatalf("%s: %s's walreceiver %s ended, but its Postgres log since the block says neither that the agent stopped it nor "+
+			"that its connection timed out: %q; warnings %s", name, sb, hung, endLog, lastWarnings)
+	}
+	lived := "unknown (backend_start or the log prefix does not parse)"
+	if !hungStart.IsZero() && !endTime.IsZero() {
+		d := endTime.Sub(hungStart)
+		lived = d.Round(100 * time.Millisecond).String()
+		if how == walrcvEndKernel && d > walrcvKernelEnd {
+			t.Errorf("%s: the kernel ended %s's walreceiver %s after %s, not within %s of its start (tcp_user_timeout is 120 s)",
+				name, sb, hung, lived, walrcvKernelEnd)
+		}
+	}
 	c.e.waitFor(time.Minute, sb.id+" runs another walreceiver", func() (bool, string) {
 		procsAfter = sb.psqlMust(time.Minute, "postgres", walrcvProcsSQL)
-		return procsAfter != "" && firstField(procsAfter) != firstField(procsBefore), procsAfter
+		return procsAfter != "" && firstField(procsAfter) != hung, procsAfter
 	})
-	if !strings.Contains(stopped, "(PID "+firstField(procsBefore)+")") {
-		t.Errorf("%s: the stop names another PID than the hung walreceiver's (%s): %s", name, firstField(procsBefore), stopped)
-	}
 
 	// 5. The block goes: the standby streams, and the leader's warning goes.
 	unblock()
@@ -223,8 +343,15 @@ func (c *autoCluster) hungWalReceiver() {
 	})
 	c.reportf("%s: %s's answers to %s blocked; %s warned after %v: %s", name, ld, sb, ld, warnedAt.Round(time.Second), truncate(leaderWarn, 400))
 	c.reportf("%s: %s's problem: %s; its walreceiver: %s", name, sb, truncate(connecting, 300), procsBefore)
-	c.reportf("%s: %s's agent stopped it %v after the block: %s; Postgres: %s; walreceiver after: %s", name, sb,
-		stoppedAt.Round(time.Second), truncate(stopped, 400), stopLog, procsAfter)
+	ended := how
+	switch {
+	case stopped != "" && how == walrcvEndKernel:
+		ended += " (the agent's stop of it came in the same moment: " + truncate(stopped, 400) + ")"
+	case stopped != "":
+		ended += ": " + truncate(stopped, 400)
+	}
+	c.reportf("%s: %s's walreceiver %s ended %v after the block, %s after its start; %s; Postgres: %s; walreceiver after: %s",
+		name, sb, hung, endedAt.Round(time.Second), lived, ended, truncate(endLog, 400), procsAfter)
 	c.reportf("%s: unblocked; %s streams again after %v, and %s's warning went", name, sb, streamsAfter.Round(time.Second), ld)
 	c.assertFullHealth(name)
 }

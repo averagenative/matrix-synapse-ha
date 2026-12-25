@@ -544,14 +544,22 @@ Symptoms:
   primary in <duration>`, or that it `says streaming but has received nothing
   from the primary for <duration>`. The network, or the leader's Postgres,
   does not answer the walreceiver's connection, and nothing in Postgres ends
-  that wait. After 2 minutes the agent stops the walreceiver, and Postgres
-  starts a new one within 5 seconds; `status` warns about each stop (`the
-  agent stopped this node's walreceiver`). The agent waits 2, 4, 8, 16, then
-  30 minutes between stops. If the stops repeat, the link between the nodes
-  drops traffic to or from the leader's port 5432: fix the link. A copy does
-  not help while the link is broken. If the warning says that the agent
-  `could not stop this node's walreceiver`, it names the reason; the agent
-  tries again every 2 minutes.
+  that wait. After 2 minutes one of two things ends the walreceiver, and
+  Postgres starts a new one within 5 seconds:
+  - With the Patroni image's libpq keepalives (design D52), when the leader
+    acknowledges nothing, the kernel ends the connection after 120 seconds,
+    usually first. The replica's Postgres log says `could not connect to the
+    primary server: ... could not receive data from server: Operation timed
+    out` (or `Connection timed out`), about every 2 minutes while the link
+    stays broken, and `status` shows no stop.
+  - Otherwise the agent stops the walreceiver, and `status` warns about each
+    stop (`the agent stopped this node's walreceiver`). The agent waits 2, 4,
+    8, 16, then 30 minutes between stops.
+
+  If either repeats, the link between the nodes drops traffic to or from the
+  leader's port 5432: fix the link. A copy does not help while the link is
+  broken. If the warning says that the agent `could not stop this node's
+  walreceiver`, it names the reason; the agent tries again every 2 minutes.
 
 ### Look for a timeline placeholder
 

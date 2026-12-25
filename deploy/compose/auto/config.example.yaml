@@ -86,6 +86,14 @@ auto:
     # How far behind, in bytes, a standby may be and still be promoted
     # automatically. Above it, `synha promote` decides.
     maximum_lag_on_failover: 16777216
+    # A leader whose Patroni loses etcd shuts Postgres down, and Postgres
+    # waits until the standby has all of its WAL, while the lock is not
+    # renewed. Once the shutdown checkpoint is written and the lock has this
+    # little left, the agent ends that wait with an immediate shutdown, so
+    # that Patroni can start Postgres again and keep the lock (not during a
+    # switchover; needs fence_postgres). 0s turns it off. Whole seconds,
+    # below ttl.
+    demote_stop_margin: 8s
     poll_interval: 1s
     # Hand leadership to the other data node when Synapse stays unhealthy here
     # after this many restarts. 0 turns it off.

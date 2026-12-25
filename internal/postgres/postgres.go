@@ -431,6 +431,87 @@ func parseProbe(out string) (Recovery, string, error) {
 	return RecoveryUnknown, detail, nil
 }
 
+// ShutdownCut is what CutShutdown found or did.
+type ShutdownCut string
+
+const (
+	// CutSent: the postmaster was in its shutdown with the shutdown
+	// checkpoint written, and it was sent SIGQUIT.
+	CutSent ShutdownCut = "sent"
+	// CutCheckpoint: the postmaster is shutting down but the control file
+	// does not say "shut down" yet: the shutdown checkpoint is not written,
+	// and nothing was sent.
+	CutCheckpoint ShutdownCut = "checkpoint"
+	// CutNotStopping: no postmaster runs, or it is not shutting down
+	// (postmaster.pid does not say "stopping"); nothing was sent.
+	CutNotStopping ShutdownCut = "not-stopping"
+	// CutFailed: the signal could not be sent.
+	CutFailed ShutdownCut = "failed"
+)
+
+// cutScript ends a shutdown that is past its shutdown checkpoint (design
+// D50). Postgres's fast shutdown terminates the backends, writes the shutdown
+// checkpoint (the control file then says "shut down"), and only then waits
+// for every WAL sender to send the rest of the WAL and for its standby to
+// confirm it (postmaster.c, PM_SHUTDOWN_2; walsender.c, WalSndDone), with no
+// time limit. SIGQUIT, what `pg_ctl stop -m immediate` sends, turns a fast
+// shutdown into an immediate one (postmaster.c accepts the more aggressive
+// mode at any point), which ends the WAL senders at once. With the checkpoint
+// written, the next start needs no crash recovery. It is sent only to the
+// process postmaster.pid names, only when that file's status line says the
+// postmaster is shutting down and the process is a postgres (a file left by
+// a killed server may name a reused PID), and only when the control file says
+// "shut down": a server that runs, starts or writes its checkpoint is never
+// signalled. pg_ctl itself refuses to run as root, so the script signals
+// the postmaster directly, as the container's user (root, or the user the
+// postmaster runs as).
+const cutScript = `d=$1
+f="$d/postmaster.pid"
+if [ ! -r "$f" ]; then echo result=not-stopping; echo "detail=no postmaster.pid"; exit 0; fi
+pid=$(sed -n 1p "$f"); st=$(sed -n 8p "$f")
+case "$pid" in ''|*[!0-9]*) echo result=not-stopping; echo "detail=postmaster.pid names no process"; exit 0;; esac
+case "$st" in stopping*) ;; *) echo result=not-stopping; echo "detail=postmaster.pid says '$st'"; exit 0;; esac
+if ! kill -0 "$pid" 2>/dev/null; then echo result=not-stopping; echo "detail=postmaster $pid is gone"; exit 0; fi
+case "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" in *postgres*) ;; *) echo result=not-stopping; echo "detail=process $pid is not a postmaster"; exit 0;; esac
+cs=$(pg_controldata "$d" 2>&1 | sed -n 's/^Database cluster state: *//p')
+if [ "$cs" != "shut down" ]; then echo result=checkpoint; echo "detail=the control file says '$cs'"; exit 0; fi
+if kill -QUIT "$pid"; then echo result=sent; echo "detail=SIGQUIT sent to postmaster $pid"; else echo result=failed; echo "detail=kill -QUIT $pid failed"; fi`
+
+// CutShutdown turns a shutdown that is past its shutdown checkpoint into an
+// immediate one (see cutScript), in a one-shot exec in the container. The
+// detail says what it saw.
+func (m *Manager) CutShutdown(ctx context.Context) (ShutdownCut, string, error) {
+	ct, err := m.container(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	if !ct.Running {
+		return CutNotStopping, "the container is not running", nil
+	}
+	res, err := m.eng.Exec(ctx, ct.ID, engine.ExecOptions{Cmd: []string{"sh", "-c", cutScript, "sh", m.opts.DataDir}, Env: []string{"LC_ALL=C"}})
+	if err != nil {
+		return "", "", fmt.Errorf("cut the Postgres shutdown short: %w", err)
+	}
+	return parseCut(res.Stdout + res.Stderr)
+}
+
+func parseCut(out string) (ShutdownCut, string, error) {
+	var result, detail string
+	for _, line := range strings.Split(out, "\n") {
+		switch k, v, _ := strings.Cut(strings.TrimSpace(line), "="); k {
+		case "result":
+			result = v
+		case "detail":
+			detail = v
+		}
+	}
+	switch r := ShutdownCut(result); r {
+	case CutSent, CutCheckpoint, CutNotStopping, CutFailed:
+		return r, detail, nil
+	}
+	return "", "", fmt.Errorf("cut the Postgres shutdown short: unexpected output %q", strings.TrimSpace(out))
+}
+
 // Writable reports whether Postgres is running as a primary that accepts
 // writes. A stopped container is not writable and not an error.
 func (m *Manager) Writable(ctx context.Context) (bool, error) {

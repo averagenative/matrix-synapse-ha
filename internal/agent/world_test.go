@@ -853,6 +853,8 @@ type fakePG struct {
 	// wal, when set, answers WALPositions (D37); otherwise they cannot be
 	// read.
 	wal func() (postgres.WALPositions, error)
+	// cut, when set, is what CutShutdown finds (D50).
+	cut postgres.ShutdownCut
 }
 
 var _ Postgres = (*fakePG)(nil)
@@ -860,6 +862,29 @@ var _ Postgres = (*fakePG)(nil)
 var _ DiskProber = (*fakePG)(nil)
 
 var _ WALPositioner = (*fakePG)(nil)
+
+var _ ShutdownCutter = (*fakePG)(nil)
+
+// CutShutdown records "pg.cut" and finds cut, or CutSent when it is not set:
+// a sent cut ends the server, as SIGQUIT ends the postmaster (D50).
+func (p *fakePG) CutShutdown(ctx context.Context) (postgres.ShutdownCut, string, error) {
+	if err := p.enter(ctx, "pg.cut"); err != nil {
+		return "", "", err
+	}
+	defer p.leave()
+	p.w.recordLocked(p.id, "pg.cut")
+	res := p.cut
+	if res == "" {
+		res = postgres.CutSent
+	}
+	if !p.running {
+		res = postgres.CutNotStopping
+	}
+	if res == postgres.CutSent {
+		p.running, p.primary = false, false
+	}
+	return res, "set by the test", nil
+}
 
 // WALPositions answers from wal and records "pg.wal".
 func (p *fakePG) WALPositions(ctx context.Context) (postgres.WALPositions, error) {

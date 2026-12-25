@@ -2375,11 +2375,40 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 			}
 		}
 	}
+	// The agent's demote cap (D50), reported: a cut ends such a shutdown
+	// after its shutdown checkpoint, so the restart that follows should
+	// show no crash recovery ("automatic recovery in progress"; a kill by
+	// the watchdog in the phase shows it too).
+	var cuts []string
+	var cutNodes []string
+	for _, n := range []*node{ld, sb} {
+		ctx, cancel := ctxFor(30 * time.Second)
+		r, _ := n.cli(ctx, "logs", "--since", te.Format(time.RFC3339Nano), "--until", end.Format(time.RFC3339Nano), n.container(svcAgent))
+		cancel()
+		mine := 0
+		for _, l := range strings.Split(r.output(), "\n") {
+			// The cut's own line, not "could not cut ...".
+			if strings.Contains(l, "cut Patroni's shutdown of this primary short: immediate shutdown") {
+				cuts = append(cuts, n.id+": "+l)
+				mine++
+			}
+		}
+		if mine > 0 {
+			cutNodes = append(cutNodes, fmt.Sprintf("%s %d (crash recovery in its Postgres log in the phase: %v)", n, mine,
+				strings.Contains(pgLogs[n], "automatic recovery in progress")))
+		}
+	}
 	ok, failed := c.wl.window(te, end)
 	demoted := "Patroni did not demote itself"
 	if len(demotions) > 0 {
 		demoted = fmt.Sprintf("Patroni demoted itself %d time(s) (\"DCS is not accessible\"), first: %s", len(demotions),
 			truncate(demotions[0], 160))
+	}
+	if len(cuts) > 0 {
+		demoted += fmt.Sprintf("; the agent cut the shutdown short %d time(s) (D50: %s), first: %s", len(cuts),
+			strings.Join(cutNodes, ", "), truncate(cuts[0], 200))
+	} else if len(demotions) > 0 {
+		demoted += "; the agent did not cut a shutdown short"
 	}
 	synapse := "Synapse did not stop"
 	if len(downs) > 0 {

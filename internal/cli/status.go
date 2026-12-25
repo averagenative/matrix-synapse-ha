@@ -453,6 +453,10 @@ func fenceLine(f *agent.PostgresFenceStatus) string {
 	if f.Kills > 0 {
 		out += fmt.Sprintf(", KILLED Postgres %d time(s), last %s: %s", f.Kills, f.LastKill.UTC().Format(time.RFC3339), f.LastKillReason)
 	}
+	if f.ShutdownCuts > 0 {
+		out += fmt.Sprintf(", cut Patroni's shutdown short %d time(s), last %s: %s", f.ShutdownCuts,
+			f.LastShutdownCut.UTC().Format(time.RFC3339), f.LastShutdownCutReason)
+	}
 	out += "; Patroni watchdog " + orUnknown(f.PatroniWatchdog)
 	if f.PatroniWatchdogFailed {
 		out += " (FAILED: the device is unhealthy)"

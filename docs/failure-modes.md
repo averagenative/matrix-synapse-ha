@@ -261,11 +261,24 @@ setting, not by time. A lower value stops such a takeover, but then ordinary
 bursts of lag can leave the cluster without a leader until the old one returns
 or you run `synha promote`.
 
-Known limit: while the leader demotes itself, its Postgres waits to send the
-last WAL to the standby, and on a slow link that wait took 18 seconds in the
-test. During it the leader does not renew its lock, so the lock can expire and
-the standby can take over before the shutdown ends. Whether to limit that wait
-has not been decided.
+When the leader's Patroni cannot reach etcd, it demotes the leader by shutting
+Postgres down, and Postgres waits to send the last WAL to the standby before
+it stops. On a slow link that wait took 15 to 35 seconds in the tests, and
+Patroni does not renew its lock during it, so the lock expired and the standby
+took over. The agent therefore limits that wait (design D50): once Postgres
+has written its shutdown checkpoint and the lock has
+`auto.patroni.demote_stop_margin` (8 seconds by default) or less left, the
+agent ends the shutdown at once. Patroni then starts Postgres again as a
+replica and, if it can reach etcd before the lock ends, keeps the lock and
+promotes the same node again: nothing is lost, and Synapse restarts on the
+same node at the next epoch. If the lock ends anyway, the standby takes over
+as before, and it also lacks what the leader would have sent in those last
+seconds. The agent does not limit the shutdown of a switchover or failover
+that you or the agent asked for, because that shutdown is what lets the new
+leader start with every write. `synha status` counts the cuts on the
+`Fencing` line (`cut Patroni's shutdown short N time(s)`), and the agent log
+says `cut Patroni's shutdown of this primary short`. To keep the old
+behavior, set `auto.patroni.demote_stop_margin: 0s`.
 
 `synha status` shows the lag while the nodes are connected. `synha promote`
 shows the lag at last contact before you confirm, and the age of the last

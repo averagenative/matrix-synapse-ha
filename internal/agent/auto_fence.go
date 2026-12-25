@@ -266,6 +266,13 @@ type pgFenceState struct {
 	// is kept stopped for a lapse (D36): fenceHeldEnded rewrites it when the
 	// container runs again.
 	held string
+	// The demote cap (D50): when it last tried, what that try found, and the
+	// cuts it made.
+	cutTry     time.Time
+	cutSeen    string
+	cuts       int
+	lastCut    time.Time
+	lastCutWhy string
 }
 
 // PostgresFenceStatus is the database watchdog in status.
@@ -286,6 +293,11 @@ type PostgresFenceStatus struct {
 	// Patroni's own report that its watchdog device is unhealthy.
 	PatroniWatchdog       string `json:"patroni_watchdog"`
 	PatroniWatchdogFailed bool   `json:"patroni_watchdog_failed,omitempty"`
+	// ShutdownCuts counts the demote cap's cuts of Patroni's shutdown of
+	// this primary (D50), with the last one and why it was made.
+	ShutdownCuts          int       `json:"shutdown_cuts,omitempty"`
+	LastShutdownCut       time.Time `json:"last_shutdown_cut,omitzero"`
+	LastShutdownCutReason string    `json:"last_shutdown_cut_reason,omitempty"`
 }
 
 // fenceDecision is what the watchdog acts on.
@@ -1174,7 +1186,8 @@ func (a *Agent) fenceStatus(v patroniView) *PostgresFenceStatus {
 	am.mu.Unlock()
 	fs := &PostgresFenceStatus{Enabled: a.cfg.Auto.FencePostgres, Armed: f.sawSelf || f.sawPrimary, Kills: f.kills,
 		LastKill: f.lastKill, LastKillReason: f.lastKillWhy, LastCheck: f.lastCheck,
-		PatroniWatchdog: a.cfg.Auto.Patroni.Watchdog, PatroniWatchdogFailed: v.status.WatchdogFailed}
+		PatroniWatchdog: a.cfg.Auto.Patroni.Watchdog, PatroniWatchdogFailed: v.status.WatchdogFailed,
+		ShutdownCuts: f.cuts, LastShutdownCut: f.lastCut, LastShutdownCutReason: f.lastCutWhy}
 	if !f.deadline.IsZero() && f.deadlineAt.Equal(f.freshAt) {
 		fs.LockDeadlineIn = f.deadline.Sub(a.now()).Round(100 * time.Millisecond).String()
 	}

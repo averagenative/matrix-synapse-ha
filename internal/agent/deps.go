@@ -132,14 +132,16 @@ type EtcdClient interface {
 
 // The real implementations satisfy the interfaces.
 var (
-	_ Leadership    = (*leadership.Manual)(nil)
-	_ Gate          = (*synapse.Gate)(nil)
-	_ Postgres      = (*postgres.Manager)(nil)
-	_ Syncer        = (*filesync.Syncer)(nil)
-	_ PeerClient    = (*api.PeerClient)(nil)
-	_ PeerClient    = (*apiPeer)(nil)
-	_ PatroniClient = (*patroni.Client)(nil)
-	_ EtcdClient    = (*etcdgw.Client)(nil)
+	_ Leadership     = (*leadership.Manual)(nil)
+	_ Gate           = (*synapse.Gate)(nil)
+	_ Postgres       = (*postgres.Manager)(nil)
+	_ WALPositioner  = (*postgres.Manager)(nil)
+	_ ShutdownCutter = (*postgres.Manager)(nil)
+	_ Syncer         = (*filesync.Syncer)(nil)
+	_ PeerClient     = (*api.PeerClient)(nil)
+	_ PeerClient     = (*apiPeer)(nil)
+	_ PatroniClient  = (*patroni.Client)(nil)
+	_ EtcdClient     = (*etcdgw.Client)(nil)
 )
 
 // apiPeer is the production PeerClient. Reads use a short timeout; requests

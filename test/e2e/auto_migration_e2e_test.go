@@ -569,8 +569,22 @@ func (m *migrationRun) beforeYouStart() {
 	// `../synha status` on both data nodes shows a healthy leader and a
 	// streaming standby. L is the leader.
 	for _, n := range []*node{l, s} {
-		if r := n.synha("status"); r.code != 0 {
-			t.Fatalf("%s: `synha status` is not healthy before the migration:\n%s", n, r)
+		// One failed Synapse health probe (1 of 3) right after a start, with
+		// the workload and Synapse's background updates running, made a
+		// single read exit 1 although the next probe passed 16 ms later (CI
+		// run of PR 13, pg17). The status is asked again for up to 2 minutes.
+		var last cmdResult
+		ok := false
+		deadline := time.Now().Add(2 * time.Minute)
+		for !ok {
+			last = n.synha("status")
+			if ok = last.code == 0; ok {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: `synha status` is not healthy before the migration, still not after 2 minutes; the last output:\n%s", n, last)
+			}
+			time.Sleep(3 * time.Second)
 		}
 	}
 	m.manualEpoch = l.waitLeader(1).Node.Epoch

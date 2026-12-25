@@ -3840,25 +3840,85 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 	} else {
 		c.reportf("%s: %s's status was not read during the hold (it lasts from the kill until %s holds the lock)", scenario, small, other)
 	}
-	sr, _, err := small.status()
-	if err != nil {
-		t.Errorf("%s: status on %s: %v", scenario, small, err)
-	}
-	// The node that stepped down says so until a test write works there
-	// again; a volume with less than one block free reads full, never
-	// almost full (sub1).
-	handedText := ""
-	for _, p := range sr.Problems {
-		if strings.Contains(p, "this node gave up leadership at ") && strings.Contains(p, " to "+other.id+" because its Postgres data volume was full") {
-			handedText = p
+	// Two paths, both honest. A: the data volume is still full after the
+	// container restarted, and status names the full volume and the
+	// step-down. B: the killed container's tmpfs volume came back empty
+	// (the filler went with it), Patroni cloned the node, and its agent
+	// found a test write working again and dropped the note ("the handover
+	// for the full volume is history", CI run of PR 13, pg17); then the
+	// agent's log, which is read below, holds the step-down from before the
+	// restart, and the node must end as a streaming replica. A "Patroni does
+	// not answer" problem is no verdict on either path: the wait goes on.
+	// The first path whose evidence is complete is taken; neither by the
+	// bound fails the scenario.
+	var sr agent.StatusReport
+	path, handedText := "", ""
+	emptied := func() string {
+		ctx, cancel := ctxFor(30 * time.Second)
+		defer cancel()
+		r, _ := small.cli(ctx, "logs", "--since", t0.Format(time.RFC3339Nano), small.container(svcPostgres))
+		for _, l := range strings.Split(r.output(), "\n") {
+			if strings.Contains(l, "this data directory is empty") {
+				return strings.TrimSpace(l)
+			}
 		}
-		if strings.Contains(p, "almost full") {
-			t.Errorf("%s: %s's full volume reads almost full: %q", scenario, small, p)
+		return ""
+	}
+	var emptyLine, historyLine string
+	waitEnd := time.Now().Add(time.Minute)
+	for path == "" {
+		rep, _, err := small.status()
+		why := ""
+		if err != nil {
+			why = fmt.Sprintf("status on %s: %v", small, err)
+		} else {
+			sr = rep
+			handedText = ""
+			for _, p := range rep.Problems {
+				if strings.Contains(p, "this node gave up leadership at ") && strings.Contains(p, " to "+other.id+" because its Postgres data volume was full") {
+					handedText = p
+				}
+				if strings.Contains(p, "almost full") {
+					t.Errorf("%s: %s's full volume reads almost full: %q", scenario, small, p)
+				}
+			}
+			switch {
+			case handedText != "" && hasProblem(rep, "the Postgres data volume is full"):
+				path = "A: the volume was still full after the restart and status names the full volume and the step-down"
+			default:
+				if emptyLine == "" {
+					emptyLine = emptied()
+				}
+				if emptyLine != "" {
+					for _, l := range strings.Split(c.containerLogs(small, svcAgent, t0), "\n") {
+						if strings.Contains(l, "the handover for the full volume is history") {
+							historyLine = l
+						}
+					}
+					if historyLine != "" && autoStandbyOK(rep) {
+						path = "B: the data directory came back empty and Patroni cloned the node (" + emptyLine + "); its agent logged that the handover for the full volume is history"
+					} else if historyLine == "" {
+						why = "the data directory came back empty, but the agent has not logged that the handover is history; problems " + strings.Join(rep.Problems, "; ")
+					} else {
+						why = "the data directory came back empty; the node is not yet a streaming replica"
+					}
+				} else {
+					why = fmt.Sprintf("status names neither the full volume with the step-down nor an emptied data directory; problems %v", rep.Problems)
+				}
+			}
 		}
+		if path != "" {
+			break
+		}
+		if time.Now().After(waitEnd) {
+			t.Errorf("%s: %s's status after the handover must name the full volume and the step-down (path A), or the data directory must have come back empty with the step-down in the agent's log and the node streaming (path B); neither within a minute: %s; problems %v, warnings %v",
+				scenario, small, why, sr.Problems, sr.Warnings)
+			path = "neither (failed)"
+			break
+		}
+		time.Sleep(3 * time.Second)
 	}
-	if handedText == "" || !hasProblem(sr, "the Postgres data volume is full") {
-		t.Errorf("%s: %s's status after the handover must name the full volume and the step-down; problems %v, warnings %v", scenario, small, sr.Problems, sr.Warnings)
-	}
+	c.reportf("%s: path %s", scenario, path)
 	or, _, err := other.status()
 	if err != nil || or.Node.Role != "leader" || !or.Healthy {
 		t.Errorf("%s: %s's status after the handover: role %s, healthy %v, problems %v (%v)", scenario, other, or.Node.Role, or.Healthy, or.Problems, err)
@@ -3878,6 +3938,12 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 	})
 	c.reportf("%s: %s's note of the step-down cleared %v after it streamed again", scenario, small, time.Since(freed).Round(time.Second))
 	c.assertFullHealth(scenario)
+}
+
+// autoStandbyOK reports whether the status is a streaming replica without
+// Synapse.
+func autoStandbyOK(r agent.StatusReport) bool {
+	return r.Node.Role == "standby" && r.Node.Postgres.InRecovery && r.Node.Postgres.Streaming && !r.Node.Synapse.Running
 }
 
 // diskFullCrashBound is the longest the workload may fail from Postgres

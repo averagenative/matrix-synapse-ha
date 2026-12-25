@@ -111,6 +111,10 @@ const (
 	// from it (D45, auto_walrcv.go).
 	wAutoWalReceiver   = "auto.walreceiver"
 	wAutoReplicaStream = "auto.replica_stream"
+	// wAutoStandoff: the agent asked Patroni for a failover to this node,
+	// which reserved the newest timeline, in the WAL position standoff (D53,
+	// auto_standoff.go).
+	wAutoStandoff = "auto.standoff"
 )
 
 // warnings is the registry that feeds status.

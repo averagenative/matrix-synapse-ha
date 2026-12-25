@@ -155,6 +155,33 @@ func TestRejoinLine(t *testing.T) {
 	}
 }
 
+// The WAL position standoff (D53): the run, why the agent does not ask, and
+// its last request.
+func TestStandoffLine(t *testing.T) {
+	since := time.Date(2026, 12, 24, 18, 24, 22, 0, time.UTC)
+	s := &agent.StandoffStatus{Since: since, Due: since.Add(50 * time.Second), Blocked: "a is not in Patroni's view of the cluster"}
+	want := "no member has held the leader lock since 2026-12-24T18:24:22Z; the agent asks Patroni for a failover to this node " +
+		"from 2026-12-24T18:25:12Z, NOT NOW: a is not in Patroni's view of the cluster"
+	if got := standoffLine(s); got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	s = &agent.StandoffStatus{Asked: &agent.StandoffAsk{At: since.Add(50 * time.Second), LeaderlessSeconds: 50, Timeline: 8, Other: "a",
+		OtherTimeline: 6, Result: "Patroni confirmed the failover"}}
+	want = "asked Patroni for a failover to this node at 2026-12-24T18:25:12Z, after 50s without a leader (D53): Patroni confirmed the failover"
+	if got := standoffLine(s); got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	r := autoReport(true)
+	r.Auto.Timeline = &agent.TimelineStatus{Level: "ok", Standoff: s}
+	var b strings.Builder
+	if err := renderStatus(&b, r); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), "Standoff") {
+		t.Errorf("the standoff is not rendered:\n%s", b.String())
+	}
+}
+
 // The agent's reads of the store in the last minute, against their budget.
 func TestStoreReadsLine(t *testing.T) {
 	got := storeReadsLine(&agent.StoreReadStatus{Budget: "3.5s", Last: "1.2s", Max: "2.1s", Reads: 40, Failed: 1, Slow: true,

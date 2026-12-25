@@ -855,6 +855,9 @@ type fakePG struct {
 	wal func() (postgres.WALPositions, error)
 	// cut, when set, is what CutShutdown finds (D50).
 	cut postgres.ShutdownCut
+	// known, when set, is the highest timeline the database knows
+	// (KnownTimeline, auto mode's strictPG); otherwise its timeline.
+	known int64
 }
 
 var _ Postgres = (*fakePG)(nil)

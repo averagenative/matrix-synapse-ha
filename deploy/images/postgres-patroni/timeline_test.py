@@ -1,4 +1,5 @@
-"""Unit tests of synha_timeline.py (unique timeline numbers, design D45) and
+"""Unit tests of synha_timeline.py (unique timeline numbers, design D45, and
+the refusal of a promotion below another node's reservation, D49) and
 of the postgres wrapper synha-postgres.py. Run with: python3 -I
 timeline_test.py (the hook tests need PyYAML). The Go test
 internal/patroni/guard_script_test.go runs it as part of `go test`.
@@ -153,6 +154,76 @@ class LogicTest(unittest.TestCase):
             ('"text"', (None, True)),
         ]:
             self.assertEqual(tl.record_hold(raw), want, raw)
+
+    def test_record_acceptance(self):
+        acc = {"timeline": 6, "node": "node-a", "counter_revision": 40, "at": 1, "until": 2}
+        for raw, want in [
+            (None, None),
+            ("garbage", None),
+            ("[1]", None),
+            ('{"node":"node-b"}', None),
+            ('{"node":"node-b","promote_accepted":null}', None),
+            ('{"node":"node-b","promote_accepted":6}', None),
+            (json.dumps({"node": "node-b", "promote_accepted": acc}), acc),
+        ]:
+            self.assertEqual(tl.record_acceptance(raw), want, raw)
+
+    def test_acceptance_matches(self):
+        now = 1797000000
+        acc = {"timeline": 6, "node": "node-a", "counter_revision": 40, "at": now - 60, "until": now + 600}
+        rec = {"timeline": 6, "node": "node-a", "nonce": "x"}
+        raise_ = {"timeline": 6, "seeded_by": "node-a"}
+        for name, a, counter, r, rev, want in [
+            ("match", acc, 6, rec, 40, True),
+            ("other timeline", acc, 7, dict(rec, timeline=7), 40, False),
+            ("other node", acc, 6, dict(rec, node="node-c"), 40, False),
+            ("other revision", acc, 6, rec, 41, False),
+            ("expired", dict(acc, until=now), 6, rec, 40, False),
+            ("no until", {k: v for k, v in acc.items() if k != "until"}, 6, rec, 40, False),
+            ("no revision", {k: v for k, v in acc.items() if k != "counter_revision"}, 6, rec, 40, False),
+            ("timeline as text", dict(acc, timeline="6"), 6, rec, 40, False),
+            ("timeline as bool", dict(acc, timeline=True), 1, dict(rec, timeline=1), 40, False),
+            ("a raise", {k: v for k, v in acc.items() if k != "node"}, 6, raise_, 40, True),
+            ("a raise, node named", acc, 6, raise_, 40, False),
+            ("no acceptance", None, 6, rec, 40, False),
+        ]:
+            with self.subTest(name):
+                self.assertEqual(tl.acceptance_matches(a, counter, r, rev, now), want)
+
+    def test_local_replication_kwargs(self):
+        auth = {"username": "replicator", "password": "pw"}
+
+        def conf(listen, **pg):
+            return {"postgresql": dict({"listen": listen, "authentication": {"replication": dict(auth)}}, **pg)}
+        base = {"port": "5432", "user": "replicator", "password": "pw", "replication": "1"}
+        for name, c, want in [
+            # synha renders listen 0.0.0.0:5432 and use_unix_socket (not _repl).
+            ("synha", conf("0.0.0.0:5432", use_unix_socket=True,
+                           parameters={"unix_socket_directories": "/var/run/postgresql"}), dict(base, host="localhost")),
+            ("every address", conf("*:5432"), dict(base, host="localhost")),
+            ("loopback", conf("127.0.0.1:5432"), dict(base, host="localhost")),
+            ("loopback second", conf("10.0.0.5,127.0.0.1:5432"), dict(base, host="localhost")),
+            ("one address", conf("10.0.0.5:5433"), dict(base, host="10.0.0.5", port="5433")),
+            ("IPv6", conf("[fd00::5]:5432"), dict(base, host="fd00::5")),
+            ("no port", conf("10.0.0.5"), dict(base, host="10.0.0.5")),
+            ("unix socket", conf("0.0.0.0:5432", use_unix_socket_repl=True,
+                                 parameters={"unix_socket_directories": "@abstract, /run/postgresql"}),
+             dict(base, host="/run/postgresql")),
+            ("unix socket, no absolute directory", conf("0.0.0.0:5432", use_unix_socket_repl=True,
+                                                        parameters={"unix_socket_directories": "@abstract"}),
+             dict(base, host="localhost")),
+            ("unix socket, libpq's default", conf("0.0.0.0:5432", use_unix_socket_repl=True), base),
+        ]:
+            with self.subTest(name):
+                self.assertEqual(tl.local_replication_kwargs(c), want)
+        c = conf("0.0.0.0:5432")
+        c["postgresql"]["authentication"]["replication"].update(
+            sslmode="verify-full", options="-c x=1", connect_timeout=99, sslkey=None)
+        self.assertEqual(tl.local_replication_kwargs(c), dict(base, host="localhost", sslmode="verify-full"))
+        with self.assertRaises(KeyError):
+            tl.local_replication_kwargs({"postgresql": {"authentication": {"replication": auth}}})
+        with self.assertRaises(ValueError):
+            tl.local_replication_kwargs({"postgresql": {"listen": "0.0.0.0:5432"}})
 
     def test_server_data_dir(self):
         d = "/var/lib/postgresql/data"
@@ -424,12 +495,35 @@ class HookTest(unittest.TestCase):
                      "postgresql": {"data_dir": self.data}}
         self.etcd.put(LEADER_KEY, NAME)
         self.logs = []
+        # This node's timeline as its running Postgres reports it (D49); an
+        # exception instance is raised instead.
+        self.replay = 1
+        self.replay_reads = []
 
     def counter(self, t, node="node-a", nonce="x"):
         self.etcd.put(COUNTER_KEY, json.dumps({"timeline": t, "node": node, "nonce": nonce, "at": 1}))
 
+    def read_replay(self, left):
+        self.replay_reads.append(left)
+        if isinstance(self.replay, BaseException):
+            raise self.replay
+        return self.replay
+
     def run_hook(self):
-        return tl.pre_promote(self.conf, controldata=self.cd, now=lambda: 1797000000, out=self.logs.append)
+        return tl.pre_promote(self.conf, controldata=self.cd, now=lambda: 1797000000, out=self.logs.append,
+                              replay_timeline=self.read_replay)
+
+    def on_timeline(self, tli):
+        """This node's control file and running Postgres are on tli, which it
+        reached with real history files."""
+        self.cd, _ = controldata_script(os.path.join(self.tmp.name, "bin-%d" % tli), tli=tli)
+        for n in range(2, tli + 1):
+            with open(tl.history_path(self.wal, n), "w") as f:
+                f.write("%d\t0/%X000000\tno recovery target specified\n" % (n - 1, n))
+        self.replay = tli
+
+    def puts(self):
+        return [b for b in self.etcd.txns if "compare" in b]
 
     def reserved(self):
         return json.loads(self.etcd.value(COUNTER_KEY))
@@ -441,13 +535,24 @@ class HookTest(unittest.TestCase):
         self.assertEqual(tl.scan_wal(self.wal), {})
         self.assertIn("reserved timeline 2 for node-b", self.logs[-1])
 
-    def test_skips_a_number_another_node_took(self):
-        # tlc1: node-a re-promoted itself on 2 while node-b never saw it.
-        self.counter(2)
+    def test_skips_a_number_this_node_reserved_before(self):
+        # An earlier promotion of node-b reserved 2 and did not happen.
+        self.counter(2, node=NAME)
         self.assertEqual(self.run_hook(), 3)
         self.assertEqual(self.reserved()["timeline"], 3)
         self.assertEqual(tl.scan_wal(self.wal), {2: True})
         self.assertEqual(tl.next_timeline(1, set(tl.scan_wal(self.wal))), 3)
+        self.assertIn("placeholders for 2", self.logs[-1])
+        self.assertEqual(self.replay_reads, [])   # its own reservation is not checked
+
+    def test_skips_a_number_another_node_took_when_accepted(self):
+        # tlc1: node-a re-promoted itself on 2 while node-b never saw it; the
+        # operator accepted losing node-a's writes (`synha promote --yes`).
+        self.counter(2)
+        self.accept(2, "node-a")
+        self.assertEqual(self.run_hook(), 3)
+        self.assertEqual(self.reserved()["timeline"], 3)
+        self.assertEqual(tl.scan_wal(self.wal), {2: True})
         self.assertIn("placeholders for 2", self.logs[-1])
 
     def test_counter_behind_local_files(self):
@@ -456,6 +561,142 @@ class HookTest(unittest.TestCase):
         self.counter(1)
         self.assertEqual(self.run_hook(), 3)
         self.assertEqual(tl.scan_wal(self.wal), {2: False})
+
+    # --- another node's newer reservation (D49) ---
+
+    def accept(self, t, node, until=1797000600, rev=None, extra=None):
+        """Writes this node's record with an acceptance of the counter's
+        current revision (or rev)."""
+        acc = {"timeline": t, "counter_revision": rev if rev is not None else self.etcd.kv[COUNTER_KEY][2],
+               "at": 1796999900, "until": until}
+        if node:
+            acc["node"] = node
+        rec = {"node": NAME, "mode": "auto", "promote_accepted": acc}
+        rec.update(extra or {})
+        self.etcd.put(NODE_KEY, json.dumps(rec))
+
+    def test_refuses_another_nodes_newer_reservation(self):
+        # Run 5 of the G2 lab: node-a promoted 6 and served; node-b, the old
+        # leader on 5, was never rewound onto 6.
+        self.on_timeline(5)
+        self.counter(6)
+        before = self.etcd.kv[COUNTER_KEY]
+        with self.assertRaisesRegex(tl.Refused, "the reservation of timeline 6 is above this node's timeline 5, and "
+                                    "node-a's promotion reserved it \\(D49\\).*`synha rejoin` on this node.*"
+                                    "`synha promote --yes` on this node accepts losing those writes"):
+            self.run_hook()
+        self.assertEqual(self.etcd.kv[COUNTER_KEY], before)
+        self.assertEqual(self.puts(), [])
+        self.assertEqual(tl.scan_wal(self.wal), {n: False for n in range(2, 6)})
+        self.assertEqual(len(self.replay_reads), 1)
+        self.assertLessEqual(self.replay_reads[0], tl.REQUEST_TIMEOUT)
+
+    def test_refuses_across_a_gap(self):
+        # The gap case: node-a reserved 7 over a placeholder for 6, so the
+        # last line of its 00000007.history names 5 and Patroni's
+        # check_timeline sees nothing behind node-b on 5.
+        self.on_timeline(5)
+        self.counter(7)
+        with self.assertRaisesRegex(tl.Refused, "timeline 7 is above this node's timeline 5"):
+            self.run_hook()
+        self.assertEqual(self.puts(), [])
+
+    def test_allows_another_nodes_reservation_of_its_own_timeline(self):
+        # The normal failover: node-b streamed from node-a on 5.
+        self.on_timeline(5)
+        self.counter(5)
+        self.assertEqual(self.run_hook(), 6)
+        self.assertEqual(tl.scan_wal(self.wal), {n: False for n in range(2, 6)})
+
+    def test_allows_when_the_control_file_lags(self):
+        # The last checkpoint is on 5; Postgres already replays on 6.
+        self.on_timeline(6)
+        self.cd, _ = controldata_script(os.path.join(self.tmp.name, "bin-lag"), tli=5)
+        self.counter(6)
+        self.assertEqual(self.run_hook(), 7)
+        self.assertEqual(tl.scan_wal(self.wal), {n: False for n in range(2, 7)})
+
+    def test_refuses_a_raise_above_this_nodes_timeline(self):
+        self.on_timeline(5)
+        self.etcd.put(COUNTER_KEY, json.dumps({"timeline": 6, "seeded_by": "node-a", "at": 1}))
+        with self.assertRaisesRegex(tl.Refused, "timeline 6 is above this node's timeline 5, and node-a's agent raised"):
+            self.run_hook()
+        self.assertEqual(self.puts(), [])
+
+    def test_refuses_when_this_nodes_timeline_cannot_be_read(self):
+        self.on_timeline(5)
+        self.counter(6)
+        self.replay = OSError("connection refused")
+        with self.assertRaisesRegex(tl.Refused, "could not be read from its running Postgres \\(IDENTIFY_SYSTEM over a "
+                                    "local replication connection: OSError: connection refused\\), and the reservation "
+                                    "of timeline 6 \\(node-a's promotion reserved it\\)"):
+            self.run_hook()
+        self.assertEqual(self.puts(), [])
+        self.assertEqual(tl.scan_wal(self.wal), {n: False for n in range(2, 6)})
+
+    def test_a_newer_reservation_made_between_read_and_write_refuses(self):
+        self.on_timeline(5)
+        self.counter(5)
+
+        def promote(body):
+            if "compare" in body and self.etcd.before_txn:
+                self.etcd.before_txn = None
+                self.counter(6, nonce="y")
+        self.etcd.before_txn = promote
+        with self.assertRaisesRegex(tl.Refused, "timeline 6 is above this node's timeline 5"):
+            self.run_hook()
+        self.assertEqual(self.reserved()["nonce"], "y")
+        self.assertEqual(len(self.replay_reads), 1)   # read once
+
+    def test_acceptance_lets_one_promotion_through(self):
+        self.on_timeline(5)
+        self.counter(7)
+        self.accept(7, "node-a")
+        self.replay = OSError("not asked")
+        self.assertEqual(self.run_hook(), 8)
+        self.assertEqual(self.reserved()["node"], NAME)
+        self.assertEqual(tl.scan_wal(self.wal), {2: False, 3: False, 4: False, 5: False, 6: True, 7: True})
+        self.assertTrue(any("`synha promote --yes` accepted promoting over it" in l for l in self.logs), self.logs)
+        self.assertEqual(self.replay_reads, [])
+        # One-shot: the acceptance stays in the record, but a later
+        # reservation of node-a's is not the one it names.
+        for n in (6, 7):
+            tl.remove_placeholder(self.wal, n)
+        self.replay = 5
+        self.counter(9)
+        with self.assertRaisesRegex(tl.Refused, "timeline 9 is above this node's timeline 5"):
+            self.run_hook()
+
+    def test_acceptance_of_another_reservation_refuses(self):
+        cases = {
+            "another timeline": dict(t=6, node="node-a"),
+            "another node": dict(t=7, node="node-c"),
+            "a raise": dict(t=7, node=None),
+            "another revision": dict(t=7, node="node-a", rev=3),
+            "expired": dict(t=7, node="node-a", until=1797000000),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.on_timeline(5)
+                self.counter(7)
+                self.accept(**kw)
+                self.replay_reads = []
+                with self.assertRaisesRegex(tl.Refused, "timeline 7 is above this node's timeline 5"):
+                    self.run_hook()
+                self.assertEqual(len(self.replay_reads), 1)
+
+    def test_acceptance_of_a_raise(self):
+        self.on_timeline(5)
+        self.etcd.put(COUNTER_KEY, json.dumps({"timeline": 6, "seeded_by": "node-a", "at": 1}))
+        self.accept(6, None)
+        self.assertEqual(self.run_hook(), 7)
+
+    def test_acceptance_keeps_the_hold_check(self):
+        self.on_timeline(5)
+        self.counter(7)
+        self.accept(7, "node-a", extra={"timeline_hold": {"timeline": 5, "leader": "node-a", "epoch": 3}})
+        with self.assertRaisesRegex(tl.Refused, "shows a timeline hold"):
+            self.run_hook()
 
     def test_refuses_when_the_leader_key_names_another_node(self):
         self.etcd.put(LEADER_KEY, "node-a")
@@ -482,6 +723,9 @@ class HookTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.wal), [])
 
     def test_race_retries_above_the_winner(self):
+        # node-c's reservation of 2 is not above node-b's own timeline (an
+        # agent's raise to the number node-b streams on, say).
+        self.replay = 2
         self.counter(1)
         raced = []
 
@@ -495,7 +739,7 @@ class HookTest(unittest.TestCase):
         self.assertEqual(tl.scan_wal(self.wal), {2: True})
 
     def test_lost_reply_is_recognised_by_the_nonce(self):
-        self.counter(2)
+        self.counter(2, node=NAME)
         self.etcd.drop_reply = True
         self.assertEqual(self.run_hook(), 3)
         self.assertEqual(self.reserved()["timeline"], 3)   # not 4: the landed write was this hook's
@@ -566,7 +810,7 @@ class HookTest(unittest.TestCase):
         self.assertTrue(any("unreadable value" in l for l in self.logs))
 
     def test_terminated_while_writing_removes_the_placeholders(self):
-        self.counter(4)
+        self.counter(4, node=NAME)
         orig = tl.write_placeholder
         n = []
 
@@ -587,7 +831,7 @@ class HookTest(unittest.TestCase):
         self.assertEqual(self.reserved()["timeline"], 5)   # burnt: the next promotion skips it
 
     def test_a_history_file_appearing_meanwhile_moves_the_reservation_up(self):
-        self.counter(2)
+        self.counter(2, node=NAME)
         orig = tl.write_placeholder
         done = []
 
@@ -633,7 +877,16 @@ class HookTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("promotion refused: Patroni's leader key", r.stderr)
 
+        # Another node's newer reservation: the process reads this node's
+        # timeline from Postgres, which this configuration does not name
+        # (no postgresql.listen), and refuses (D49).
         self.etcd.put(LEADER_KEY, NAME)
+        self.counter(9)
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("promotion refused: this node's timeline could not be read from its running Postgres", r.stderr)
+
+        self.counter(9, node=NAME)
         self.etcd.delay = 2
         p = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, text=True)
         time.sleep(0.8)

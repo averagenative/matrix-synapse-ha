@@ -9,9 +9,11 @@ package e2e
 // starts, and the agents raise the reservation to the highest timeline their
 // nodes know.
 //
-//   - TimelineSkip: the reservation says another node took the next number;
-//     a `patronictl switchover` takes the one above it, with a placeholder,
-//     and the old leader, started again below the gap, follows.
+//   - TimelineSkip: the reservation says that a promotion of the standby
+//     reserved the next number and did not happen; a `patronictl switchover`
+//     takes the one above it, with a placeholder, and the old leader, started
+//     again below the gap, follows. (A reservation by another node above the
+//     standby's timeline refuses the promotion, D49: TimelineStaleReplicaPromotes.)
 //   - TimelinePlaceholderStart: a placeholder left on top of the standby's
 //     history (what a promotion cancelled after its hook wrote one leaves) is
 //     removed by the postgres wrapper when Patroni restarts Postgres, and by
@@ -375,11 +377,13 @@ func standbyTimeline(scenario string, n *node, tl int64, within time.Duration) {
 
 // --- TimelineSkip -------------------------------------------------------------
 
-// timelineSkip makes the reservation say that the old leader took the next
-// number (as its promotion during a partition would), then switches over
-// with patronictl. The new leader must take the number above, with a
-// placeholder for the skipped one; the old leader, started again on the
-// timeline below the gap, must fetch the placeholder and follow.
+// timelineSkip makes the reservation say that the standby took the next
+// number (as its promotion cancelled after its hook's write leaves), then
+// switches over with patronictl. The new leader must take the number above,
+// with a placeholder for the skipped one; the old leader, started again on
+// the timeline below the gap, must fetch the placeholder and follow. The
+// reservation names the standby: one by the old leader, above the standby's
+// timeline, would make the standby's hook refuse the promotion (D49).
 func (c *autoCluster) timelineSkip() {
 	const scenario = "TimelineSkip"
 	old, nw := c.leader, c.leader.peer
@@ -396,7 +400,7 @@ func (c *autoCluster) timelineSkip() {
 		c.t().Fatalf("%s: the reservation %q is above the leader's timeline %d before the scenario", scenario, raw, tl)
 	}
 	taken := tl + 1
-	c.putReservation(auto.TimelineRecord{Timeline: taken, Node: old.id, Nonce: "e2e", At: time.Now().Unix()})
+	c.putReservation(auto.TimelineRecord{Timeline: taken, Node: nw.id, Nonce: "e2e", At: time.Now().Unix()})
 	c.wantTimelineStatus(scenario, old, time.Minute, auto.TimelineNote, nil, fmt.Sprintf("numbers up to %d are taken", taken))
 	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the switchover")
 

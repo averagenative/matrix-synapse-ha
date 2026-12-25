@@ -37,6 +37,9 @@ type TimelineStatus struct {
 	// Led and Hold are this node's (auto_tlhold.go).
 	Led  *auto.TimelineLed  `json:"led,omitempty"`
 	Hold *auto.TimelineHold `json:"hold,omitempty"`
+	// PromoteAccepted is this node's standing acceptance of a promotion
+	// over another node's newer reservation (D49, auto_promote_accept.go).
+	PromoteAccepted *auto.PromoteAcceptance `json:"promote_accepted,omitempty"`
 }
 
 // timelineKnower is the part of postgres.Manager the counter's raise needs.

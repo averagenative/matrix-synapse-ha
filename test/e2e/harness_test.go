@@ -558,6 +558,12 @@ func (n *node) prepare() {
 	if v := os.Getenv("SYNHA_E2E_SSHD_IMAGE"); v != "" {
 		vars = append(vars, "SYNHA_SSHD_IMAGE="+v)
 	}
+	// The manual pair's Postgres (make e2e, and the migration suite's manual
+	// pair). The Patroni image of the automatic suites is built from the same
+	// image: make image-patroni BASE_IMAGE=$SYNHA_E2E_POSTGRES_IMAGE.
+	if v := os.Getenv("SYNHA_E2E_POSTGRES_IMAGE"); v != "" {
+		vars = append(vars, "POSTGRES_IMAGE="+v)
+	}
 	n.envVars = vars
 	if err := os.WriteFile(n.envFile, []byte(strings.Join(vars, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -728,7 +734,7 @@ func (n *node) composeMust(args ...string) cmdResult {
 	r, err := n.compose(ctx, args...)
 	n.e.logf("%s: %s", n, r)
 	if err != nil || r.code != 0 {
-		n.e.t.Fatalf("%s: compose %s failed: %v", n, strings.Join(args, " "), err)
+		n.e.t.Fatalf("%s: compose %s failed: %v (exit %d)\n%s", n, strings.Join(args, " "), err, r.code, lastLines(r.output(), 15))
 	}
 	return r
 }
@@ -844,6 +850,11 @@ func (n *node) cliMust(ctx context.Context, args ...string) cmdResult {
 	r, err := n.cli(ctx, args...)
 	n.e.logf("%s: %s", n, r)
 	if err != nil || r.code != 0 {
+		if err == nil {
+			// The command ran and exited non-zero: say which code and what
+			// it printed ("failed: <nil>" told nothing).
+			err = fmt.Errorf("exit %d: %s", r.code, truncate(strings.TrimSpace(r.output()), 400))
+		}
 		n.e.t.Fatalf("%s: %s %s failed: %v", n, n.h.cli, strings.Join(args, " "), err)
 	}
 	return r
@@ -1058,8 +1069,57 @@ func (n *node) attachLink(svcs ...string) {
 // detachLink cuts containers off the private link network.
 func (n *node) detachLink(svcs ...string) {
 	for _, s := range svcs {
-		n.cliMust(context.Background(), "network", "disconnect", linkName, n.container(s))
+		n.disconnectLink(s)
 	}
+}
+
+// rootlessReloadError is what rootless Podman prints when a network
+// disconnect took effect but its port forwarder could not be told: CI run
+// 51507807334 (podman, pg 15, LeaderIsolated) got exit 125 on the second of
+// four disconnects in a row, 120 ms after the first.
+const rootlessReloadError = "could not reload rootless port mappings"
+
+// disconnectLink takes the service's container off the link network. A
+// disconnect that fails with rootlessReloadError, and only that one, is tried
+// again up to 3 times in all; every attempt that ends in exit 0 or in that
+// error is followed by an inspect, and the call returns only when the
+// container is no longer on the network. Any other failure, or a container
+// still on the network after the third attempt, fails the test.
+func (n *node) disconnectLink(svc string) {
+	t := n.e.t
+	t.Helper()
+	ct := n.container(svc)
+	const attempts = 3
+	var last string
+	for i := 1; i <= attempts; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		r, err := n.cli(ctx, "network", "disconnect", linkName, ct)
+		cancel()
+		n.e.logf("%s: %s", n, r)
+		switch {
+		case err != nil:
+			t.Fatalf("%s: %s network disconnect %s %s failed: %v", n, n.h.cli, linkName, ct, err)
+		case r.code != 0 && !strings.Contains(r.output(), rootlessReloadError):
+			t.Fatalf("%s: %s network disconnect %s %s failed: exit %d: %s", n, n.h.cli, linkName, ct, r.code,
+				truncate(strings.TrimSpace(r.output()), 400))
+		}
+		ictx, icancel := context.WithTimeout(context.Background(), time.Minute)
+		ir, ierr := n.cli(ictx, "inspect", "--format", "{{json .NetworkSettings.Networks}}", ct)
+		icancel()
+		if ierr != nil || ir.code != 0 {
+			t.Fatalf("%s: inspect %s after the disconnect failed: %v %s", n, ct, ierr, ir)
+		}
+		if !strings.Contains(ir.stdout, `"`+linkName+`"`) {
+			if r.code != 0 {
+				n.e.logf("%s: the disconnect of %s from %s ended in %q but the container is off the network (attempt %d of %d)",
+					n, ct, linkName, rootlessReloadError, i, attempts)
+			}
+			return
+		}
+		last = strings.TrimSpace(r.output())
+		time.Sleep(time.Second)
+	}
+	t.Fatalf("%s: %s is still on %s after %d disconnects; the last said: %s", n, ct, linkName, attempts, truncate(last, 400))
 }
 
 func (n *node) waitPostgresReady() {

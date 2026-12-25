@@ -219,8 +219,11 @@ func (a *Agent) syncInactive() string {
 
 // autoPromote asks Patroni for a failover to this node, for when no member
 // holds the lock although this node is a replica (Patroni withheld the
-// promotion, for example over maximum_lag_on_failover). It needs quorum and
-// the operator's confirmation after seeing the lag.
+// promotion, for example over maximum_lag_on_failover, or because another
+// node reserved a newer timeline, D49). It needs quorum and the operator's
+// confirmation after seeing the lag; on another node's reservation it
+// publishes the operator's acceptance of it first, which the pre_promote hook
+// reads (auto_promote_accept.go).
 func (a *Agent) autoPromote(ctx context.Context, req PromoteRequest) (PromoteResult, error) {
 	self := a.cfg.NodeID
 	res := PromoteResult{NodeID: self, LagBytesAtLastContact: -1}
@@ -288,6 +291,7 @@ func (a *Agent) autoPromote(ctx context.Context, req PromoteRequest) (PromoteRes
 		return res, refuse("Patroni does not list this node as a replica (%s); it cannot be promoted", orDefault(m.Role, "not listed"))
 	}
 	res.LagBytesAtLastContact = m.LagBytes
+	acc := a.promoteAcceptanceOf(sv)
 	if !req.Confirm && !req.ConfirmOldLeaderDown {
 		lag := "an unknown amount"
 		if m.LagBytes >= 0 {
@@ -295,13 +299,28 @@ func (a *Agent) autoPromote(ctx context.Context, req PromoteRequest) (PromoteRes
 		}
 		return res, &ConfirmationRequiredError{Operation: "promote", Field: "confirm", Prompt: fmt.Sprintf(
 			"No member holds the leader lock. This node's replica is %s behind the last leader (%s); transactions it has not "+
-				"received are lost. Promote %s?", lag, orDefault(res.OldLeader, "unknown"), self)}
+				"received are lost.%s Promote %s?", lag, orDefault(res.OldLeader, "unknown"), newerReservationPrompt(acc, m.Timeline), self)}
+	}
+	if acc != nil {
+		// Published whether or not the reservation is above this node's
+		// timeline now: the hook compares it with the timeline Postgres
+		// replays on, which Patroni's view only approximates.
+		if err := a.publishPromoteAcceptance(ctx, acc); err != nil {
+			return res, refuse("could not publish the acceptance of the timeline reservation %d in this node's record (%v), which the "+
+				"pre_promote hook reads (D49); nothing was changed", acc.Timeline, err)
+		}
 	}
 	a.log.Warn("asking Patroni for a failover to this node", "op", "promote", "lag_bytes", m.LagBytes)
 	fctx, cancel := context.WithTimeout(ctx, a.switchoverTimeout())
 	err = pc.Failover(fctx, self)
 	cancel()
-	if err != nil {
+	var unknown *patroni.APIError
+	switch {
+	case err != nil && errors.As(err, &unknown) && !switchoverRefused(unknown):
+		// Patroni waited for the result and saw none yet: after a refused
+		// promotion it holds back for ttl, and the failover can still happen.
+		res.Warnings = append(res.Warnings, fmt.Sprintf("Patroni did not confirm the failover in time (%v); waiting for it", err))
+	case err != nil:
 		return res, fmt.Errorf("the failover to %s failed: %w", self, err)
 	}
 	held = false
@@ -317,6 +336,13 @@ func (a *Agent) autoPromote(ctx context.Context, req PromoteRequest) (PromoteRes
 		}
 		if time.Now().After(deadline) {
 			res.Epoch = st.Epoch
+			if v := a.askPatroni(ctx, pc); !v.leader {
+				res.Message = fmt.Sprintf("Patroni has not promoted %s", self)
+				res.Warnings = append(res.Warnings, "this node is not the leader "+autoServeWait.String()+" after the failover "+
+					"request; `synha status` says why Patroni withholds it, and the Postgres log shows any refusal of the "+
+					"pre_promote hook")
+				return res, nil
+			}
 			res.Message = fmt.Sprintf("Patroni promoted %s; Synapse is not serving yet", self)
 			res.Warnings = append(res.Warnings, "Synapse did not report healthy within "+autoServeWait.String()+"; see `synha status`")
 			return res, nil

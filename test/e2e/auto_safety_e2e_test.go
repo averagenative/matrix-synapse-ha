@@ -166,6 +166,23 @@ func (c *autoCluster) postgresKilledSince(n *node, t time.Time) []time.Time {
 	return c.e.mon.diesSince(n.container(svcPostgres), t)
 }
 
+// postgresKilledWithin is postgresKilledSince that waits up to within for
+// the die event. Postgres can stop accepting writes before the agent's kill
+// ends the container (Patroni demotes it as the lock lapses, and the agent's
+// fence follows): the monitor sees the stop on its own session, and a check
+// made at that moment read "killed never" although the die event came 0.6 s
+// later (run 51487832949, FrozenStaleLock on Postgres 17: writes ended +0.94 s
+// after the thaw, the agent logged its kill at +0.56 s, and the die event is
+// stamped +1.2 s). A container that is not killed never gets the event, so a
+// scenario that expects a kill still fails, after within.
+func (c *autoCluster) postgresKilledWithin(n *node, t time.Time, within time.Duration) []time.Time {
+	for end := time.Now().Add(within); ; time.Sleep(250 * time.Millisecond) {
+		if kills := c.postgresKilledSince(n, t); len(kills) > 0 || time.Now().After(end) {
+			return kills
+		}
+	}
+}
+
 // The conmon watch (watchConmon) guards against an exec loop: every exec
 // into a Postgres container leaves two of Podman's conmon helpers alive for
 // about five minutes after it ends, so an agent whose psql session retried
@@ -592,6 +609,26 @@ type lockWindow struct {
 
 func (w lockWindow) width() time.Duration { return w.hi.Sub(w.lo) }
 
+// margin is how long before the earliest possible expiry the fence came, or
+// "unknown" when no reading gave a window (w.lo is then the zero time and the
+// difference would print as an overflowed duration).
+func (w lockWindow) margin(fence time.Time) string {
+	if w.lo.IsZero() {
+		return "unknown"
+	}
+	return w.lo.Sub(fence).Round(time.Millisecond).String()
+}
+
+// lastReadError is the error of the last reading that failed, or "".
+func (w lockWindow) lastReadError() string {
+	for i := len(w.samples) - 1; i >= 0; i-- {
+		if w.samples[i].failed != "" {
+			return w.samples[i].failed
+		}
+	}
+	return ""
+}
+
 // String describes the window relative to t0.
 func (w lockWindow) String(t0 time.Time) string {
 	if w.lo.IsZero() {
@@ -636,10 +673,15 @@ func (c *autoCluster) sampleLockExpiry(cluster string, limit time.Duration) lock
 	etcdctl := func(args ...string) (string, error) {
 		// Only the witness's own member: an endpoint on the far side of a
 		// cut would cost a dial timeout inside the measured interval.
+		// The dial and command timeouts are 5 s and 6 s because a Podman
+		// name lookup stalled for up to about 10 s around the cut in CI (every
+		// reading of one LeaderPaused run failed at 2 s); a slow success costs
+		// nothing in the window, which is taken from the times asked and
+		// returned.
 		full := append([]string{"etcdctl", fmt.Sprintf("--endpoints=https://%s:%d", c.w.member, c.e.etcdClientPort),
 			"--cacert=/etc/synha-etcd/ca.crt", "--cert=/etc/synha-etcd/node.crt", "--key=/etc/synha-etcd/node.key",
-			"--command-timeout=3s", "--dial-timeout=2s"}, args...)
-		r, err := c.w.cliExec(10*time.Second, svcEtcd, full...)
+			"--command-timeout=6s", "--dial-timeout=5s"}, args...)
+		r, err := c.w.cliExec(15*time.Second, svcEtcd, full...)
 		if err == nil && r.code != 0 {
 			err = fmt.Errorf("exit %d: %s", r.code, strings.TrimSpace(r.output()))
 		}
@@ -742,8 +784,8 @@ func (c *autoCluster) judgeFence(scenario, what string, t0, fence time.Time, w l
 	t.Logf("%s: the lock's expiry from t0 = the fault: %s%s", scenario, w.String(t0), readings)
 	switch {
 	case w.lo.IsZero():
-		t.Errorf("%s: inconclusive: no usable reading of the lock's lease after the fault; %s %s%s",
-			scenario, what, since(t0, fence), readings)
+		t.Errorf("%s: inconclusive: reading the lock's lease failed every time after the fault (%d readings), so the margin between the fence and the lock's expiry is unknown. Last read error: %s; %s %s%s",
+			scenario, len(w.samples), truncate(w.lastReadError(), 300), what, since(t0, fence), readings)
 	case !fence.Before(w.hi):
 		t.Errorf("%s: SAFETY: %s %s, after the lock had expired at the latest (%s)%s",
 			scenario, what, since(t0, fence), w.String(t0), readings)
@@ -996,7 +1038,7 @@ func (c *autoCluster) patroniFrozen() {
 	})
 	w := lockExpiry()
 	c.reportf("PatroniFrozen: %s's agent killed its Postgres %s after the freeze, %v before the lock could expire, %s",
-		old, since(t0, killed), w.lo.Sub(killed).Round(time.Millisecond), w.String(t0))
+		old, since(t0, killed), w.margin(killed), w.String(t0))
 	c.judgeFence("PatroniFrozen", "the frozen leader's Postgres was killed", t0, killed, w)
 
 	// Usually the lock expires before the restarted Patroni is back, and the
@@ -1102,7 +1144,7 @@ func (c *autoCluster) leaderPaused() {
 	w := lockExpiry()
 	c.reportf("LeaderPaused: timeline from the cut (resumed on %s %s): %s's Synapse stopped %s, its Postgres killed %s "+
 		"(%v before the lock could expire, %s); %s writable %s (last seen not writable %s), its Synapse started %s (epoch %d)",
-		nw, since(t0, resumed), old, since(t0, synStop), since(t0, killed), w.lo.Sub(killed).Round(time.Millisecond), w.String(t0),
+		nw, since(t0, resumed), old, since(t0, synStop), since(t0, killed), w.margin(killed), w.String(t0),
 		nw, since(t0, wb.from), since(t0, wb.notBefore), since(t0, start), st.Node.Epoch)
 	c.judgeFence("LeaderPaused", "the paused leader's Postgres was killed", t0, killed, w)
 	if wb.notBefore.IsZero() || !killed.Before(wb.notBefore) {
@@ -1144,4 +1186,38 @@ func (c *autoCluster) leaderPaused() {
 	} else {
 		c.reportf("LeaderPaused: %s's start guard after the kill: %s", old, strings.Join(removed, " | "))
 	}
+}
+
+// unpauseAll thaws the containers (podman unpause, which takes them in the
+// order given). The agent, thawed first, can act before the command reaches
+// the rest: in run 51493801941 (Postgres 17, FrozenStaleLock) the thawed
+// agent fenced the node's Postgres within the 0.4 s it took the command to
+// get there, and `podman unpause` then said the container "is not paused"
+// and exited 125. That is the product's fence working, and what the scenario
+// asserts afterwards; a container that is no longer paused is not an error.
+// One that is still paused after the command is: it is asked again, and the
+// test fails if it stays paused.
+func (n *node) unpauseAll(names []string) {
+	n.e.t.Helper()
+	ctx, cancel := ctxFor(2 * time.Minute)
+	r, err := n.cli(ctx, append([]string{"unpause"}, names...)...)
+	cancel()
+	n.e.logf("%s: %s", n, r)
+	if err == nil && r.code == 0 {
+		return
+	}
+	var still []string
+	for _, name := range names {
+		ictx, icancel := ctxFor(30 * time.Second)
+		pr, perr := n.cli(ictx, "inspect", "--format", "{{.State.Paused}}", name)
+		icancel()
+		if perr != nil || strings.TrimSpace(pr.stdout) != "false" {
+			still = append(still, name)
+		}
+	}
+	if len(still) == 0 {
+		n.e.logf("%s: unpause exited %d (%v), and no container is paused any more: the thawed containers acted before the command reached the rest", n, r.code, err)
+		return
+	}
+	n.cliMust(context.Background(), append([]string{"unpause"}, still...)...)
 }

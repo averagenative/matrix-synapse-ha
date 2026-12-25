@@ -31,9 +31,9 @@ package e2e
 // design D45 (auto_timeline_lab_e2e_test.go), which gives the whole run a
 // lock ttl of 60s: with the suite's 30s, the agent's database watchdog can
 // kill the old leader's second promotion during the loss of quorum, which
-// makes another variant (SlowLink's). TimelineStaleReplicaPromotes, a
-// regular scenario, requires the same of the reservation and the rewind at
-// the suite's ttl.
+// makes another variant (SlowLink's). TimelineStaleReplicaPromotes and
+// TimelineGapRefused, regular scenarios, require D49's refusals and
+// `synha promote --yes` at the suite's ttl.
 
 import (
 	"context"
@@ -48,6 +48,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -146,6 +147,8 @@ func TestE2EAutoDegraded(t *testing.T) {
 		// older scenario.
 		{"HungWalReceiver", c.hungWalReceiver},
 		{"TimelineStaleReplicaPromotes", c.timelineStaleReplicaPromotes},
+		// The gap case of D49, which only the pre_promote hook refuses.
+		{"TimelineGapRefused", c.timelineGapRefused},
 	}
 	// Only when named: TimelineRollingUpgrade needs a run started on a
 	// Patroni image without the timeline hook, and TimelineCollision a lock
@@ -315,6 +318,15 @@ func checkRows(out string) []string {
 		}
 	}
 	return rows
+}
+
+// etcdMemberDownReported is whether a node's `synha status` and `synha auto
+// check` show n's etcd member down and the quorum unable to lose another
+// (what etcdMemberLosesData asserts).
+func etcdMemberDownReported(status, check cmdResult, n *node) bool {
+	return status.code == 0 && strings.Contains(status.stdout, "tolerates no further failure") && strings.Contains(status.stdout, n.id) &&
+		check.code == 0 && regexp.MustCompile(`etcd `+regexp.QuoteMeta(n.member)+`:\d+\s+warn\s+not reachable`).MatchString(check.stdout) &&
+		regexp.MustCompile(`etcd quorum\s+warn\s+2 of 3 members; the cluster cannot lose another member`).MatchString(check.stdout)
 }
 
 // degradedReport runs `synha status` and `synha auto check` (with args) on n,
@@ -529,6 +541,17 @@ func (c *autoCluster) wipeEtcdMember(scenario string, n *node, lead bool) {
 	})
 	for _, o := range append([]*node{ld}, n) {
 		status, check, rep := c.degradedReport(scenario, o)
+		// One sample can be a stall of the runner's name resolution, not what
+		// the product reports (run 51493801941: the witness's own `synha
+		// status` could not resolve site-b.e2e or reach site-a.e2e and said
+		// "0 of 3 members healthy", while node-a, 22 s earlier, said 2 of 3).
+		// A report that is wrong is looked at again up to three more times,
+		// 10 s apart; the last one is the one asserted.
+		for try := 0; try < 3 && !etcdMemberDownReported(status, check, n); try++ {
+			c.reportf("%s: the report on %s does not show %s's member down yet (try %d): status exit %d, check exit %d; looking again", scenario, o, n, try+1, status.code, check.code)
+			time.Sleep(10 * time.Second)
+			status, check, rep = c.degradedReport(scenario, o)
+		}
 		if status.code != 0 || !strings.Contains(status.stdout, "tolerates no further failure") || !strings.Contains(status.stdout, n.id) {
 			t.Errorf("%s: `synha status` on %s does not warn that %s's member is down and nothing more may fail:\n%s", scenario, o, n, status)
 		}
@@ -559,9 +582,29 @@ func (c *autoCluster) wipeEtcdMember(scenario string, n *node, lead bool) {
 	}
 
 	// The repair, as the runbook gives it.
-	r := ld.synhaOK("auto", "member", "replace", n.id)
-	if !containsAll(r.stdout, "Removed "+n.id, "Added "+n.id+" back") {
-		t.Fatalf("%s: unexpected member replace output:\n%s", scenario, r)
+	r := ld.synha("auto", "member", "replace", n.id)
+	if r.code != 0 && strings.Contains(r.output(), "unhealthy cluster") && strings.Contains(r.output(), "run this command again") &&
+		strings.Contains(r.stdout, "Removed "+n.id) {
+		// etcd's strict reconfiguration check refuses the add for a moment
+		// after the remove (HTTP 503 "etcdserver: unhealthy cluster"); the
+		// command says to run it again (CI run 51507807334, podman, pg 15:
+		// the same step passed on pg 17). The rerun lists the members first
+		// (internal/cli/auto_repair.go): when the add had not been applied the
+		// removed member is gone from the list and the rerun only adds it
+		// ("Added ... back"); when the add had been applied ("outcome
+		// unknown") the new, not yet started member matches by its peer URL
+		// and the rerun removes it and adds it again ("Removed", "Added").
+		// So the first run must have printed "Removed", and the rerun must
+		// exit 0 and print "Added"; the run is reported as needing the rerun.
+		first := r
+		time.Sleep(5 * time.Second)
+		r = ld.synhaOK("auto", "member", "replace", n.id)
+		c.reportf("%s: `member replace %s` needed a second run: the first removed the member and etcd refused the add (%s); "+
+			"the second printed: %s", scenario, n.id, truncate(strings.TrimSpace(first.stderr+first.stdout), 300), truncate(r.stdout, 300))
+		r.stdout = first.stdout + r.stdout
+	}
+	if r.code != 0 || !containsAll(r.stdout, "Removed "+n.id, "Added "+n.id+" back") {
+		t.Fatalf("%s: unexpected member replace output (exit %d):\n%s", scenario, r.code, r)
 	}
 	r = n.synhaOK("auto", "member", "rejoin", "--yes")
 	wantDir := fmt.Sprintf("%s/gen-%d", auto.EtcdDataDir, gen+1)
@@ -641,6 +684,14 @@ func (c *autoCluster) replicaTooFarBehind() {
 	if !hasWarning(ldRep, sb.id+" is ") || !hasWarning(ldRep, "more than auto.patroni.maximum_lag_on_failover") {
 		t.Errorf("ReplicaTooFarBehind: `synha status` on the leader %s does not warn that %s is too far behind to fail over to:\n%s",
 			ld, sb, ldStatus)
+	}
+	if strings.Contains(slots, slot+"|f|lost") && !strings.Contains(ldCheck.stdout, "was invalidated") {
+		// The check ran before the slots were read, and a checkpoint can
+		// invalidate the slot between the two (run 51487832949, Postgres 17:
+		// the check said "unreserved: about to lose WAL", 0.4 s later the
+		// slot was lost). An invalidated slot stays lost, so a check that
+		// runs now must say so; one that still does not is the failure.
+		_, ldCheck, _ = c.degradedReport("ReplicaTooFarBehind", ld, "--patroni")
 	}
 	if strings.Contains(slots, slot+"|f|lost") && !strings.Contains(ldCheck.stdout, "was invalidated") {
 		t.Errorf("ReplicaTooFarBehind: %s's slot %s is lost, but `synha auto check` on %s does not FAIL on it:\n%s", sb, slot, ld, ldCheck)
@@ -1229,7 +1280,7 @@ func (c *autoCluster) frozenWholeNode() {
 	time.Sleep(time.Until(until))
 	c.e.mon.note("FrozenWholeNode: unpause %s", old)
 	thaw := time.Now()
-	old.cliMust(context.Background(), append([]string{"unpause"}, names...)...)
+	old.unpauseAll(names)
 	thawed = true
 
 	var synStop time.Time
@@ -1391,7 +1442,7 @@ func (c *autoCluster) frozenStaleLock() {
 		t.Fatalf("FrozenStaleLock: put the leader key: %v", err)
 	}
 	thaw := time.Now()
-	old.cliMust(context.Background(), append([]string{"unpause"}, names...)...)
+	old.unpauseAll(names)
 	thawed = true
 	// While the lapse is not resolved, the old node's status exits 1 and
 	// names it (D36). Watched from the thaw on: the lapse may end within
@@ -1459,7 +1510,7 @@ func (c *autoCluster) frozenStaleLock() {
 	}
 	release()
 	released = true
-	kills := c.postgresKilledSince(old, thaw)
+	kills := c.postgresKilledWithin(old, thaw, 30*time.Second)
 	if len(kills) == 0 {
 		t.Errorf("FrozenStaleLock: %s's agent did not kill its Postgres after the thaw", old)
 	}
@@ -1565,11 +1616,23 @@ func (c *autoCluster) etcdctlWitness(args ...string) (string, error) {
 	full := append([]string{"etcdctl", fmt.Sprintf("--endpoints=https://%s:%d", c.w.member, c.e.etcdClientPort),
 		"--cacert=/etc/synha-etcd/ca.crt", "--cert=/etc/synha-etcd/node.crt", "--key=/etc/synha-etcd/node.key",
 		"--command-timeout=5s", "--dial-timeout=3s"}, args...)
-	r, err := c.w.cliExec(time.Minute, svcEtcd, full...)
-	if err == nil && r.code != 0 {
-		err = fmt.Errorf("exit %d: %s", r.code, strings.TrimSpace(r.output()))
+	// A dial that does not complete within its 3 s is the runner's by-name
+	// stall, not an answer from etcd (CI run 51524433076, podman,
+	// TimelineCollision: one read 15 s after a container stop, while the
+	// witness's etcd logged nothing wrong). It is asked again, 3 attempts 5 s
+	// apart, on that message only; any other failure is returned at once.
+	var r cmdResult
+	var err error
+	for attempt := 1; ; attempt++ {
+		r, err = c.w.cliExec(time.Minute, svcEtcd, full...)
+		if err == nil && r.code != 0 {
+			err = fmt.Errorf("exit %d: %s", r.code, strings.TrimSpace(r.output()))
+		}
+		if err == nil || attempt == 3 || !strings.Contains(err.Error(), "context deadline exceeded while waiting for connections to become ready") {
+			return r.stdout, err
+		}
+		time.Sleep(5 * time.Second)
 	}
-	return r.stdout, err
 }
 
 // patroniTimeline is the timeline the node's Patroni reports, 0 when its
@@ -1960,15 +2023,32 @@ func (c *autoCluster) slowLink() {
 
 	// The edge's report covers everything up to t1, when its shaping changes.
 	t1 := c.slowLinkEdge(ss)
+	// The 2 s phase starts from a healthy, caught-up pair. After a hand-over
+	// the old leader is not a streaming standby yet, and with the new leader
+	// alone on the link the 2 s phase failed over back to the un-rewound old
+	// leader (CI run 51517809203, pg 17: 84 acknowledged messages lost) or
+	// fenced the new leader while the old one was rewinding from it (pg 15:
+	// pg_rewind hung 13 minutes). And with nothing handed over the 5% loss
+	// still starves the standby: CI run 51524433076 (pg 17) entered the 2 s
+	// phase with a backlog of about 7 MB, and the failover discarded 104 s of
+	// acknowledged writes. So the link goes back to the supported limit, the
+	// old leader gets to stream (rejoin only for the documented strand), and
+	// the leader's own pg_stat_replication must show the standby streaming
+	// within 64 KB for three reads in a row before the 2 s shaping begins.
+	handedOver := ld != c.leader
+	c.slowLinkCatchUp(ss, t0, handedOver)
 	ld, sb = c.leader, c.leader.peer
 
 	// 2 s of latency: recorded, not required to keep serving.
 	c.e.mon.note("SlowLink: 2s latency between the sites")
 	c.changeLink(ss, "delay", "2000ms")
+	// The 2 s phase lasts 2 minutes from its own start, not from t1: the
+	// catch-up above can take minutes.
+	t2 := time.Now()
 	// 2 s each way: 4 s; an interface left at 300ms ± 100ms gives about 2.3 s.
 	rtt2 := c.verifyLink("SlowLink 2s", ss, 3*time.Second)
 	sampled = nil
-	for end := t1.Add(2 * time.Minute); time.Now().Before(end); time.Sleep(20 * time.Second) {
+	for end := t2.Add(2 * time.Minute); time.Now().Before(end); time.Sleep(20 * time.Second) {
 		var parts []string
 		for _, n := range c.e.dataNodes() {
 			r, _, err := n.status()
@@ -1991,8 +2071,8 @@ func (c *autoCluster) slowLink() {
 		sampled = append(sampled, time.Now().Format("15:04:05")+" "+strings.Join(parts, " | "))
 	}
 	term2 := c.raftTerm()
-	ok, failed = c.wl.window(t1, time.Time{})
-	stops, starts := c.e.mon.synapseStopsSince(ld, t1), c.e.mon.synapseStartsSince(sb, t1)
+	ok, failed = c.wl.window(t2, time.Time{})
+	stops, starts := c.e.mon.synapseStopsSince(ld, t2), c.e.mon.synapseStartsSince(sb, t2)
 	c.reportf("SlowLink: 2s one-way latency for 2m: %s's Synapse stopped %d time(s), %s's started %d time(s); etcd raft term %d -> %d; "+
 		"workload %d sends, %s; round trips measured after the change: %s; samples: %s", ld, len(stops), sb, len(starts), term1, term2, ok,
 		outage(failed), rtt2, strings.Join(sampled, "; "))
@@ -2006,7 +2086,143 @@ func (c *autoCluster) slowLink() {
 	c.reportf("SlowLink: after the link was restored %s leads at epoch %d (%v later); %d acknowledged messages lost",
 		leader, c.epoch, time.Since(healed).Round(time.Second), len(lost))
 	c.peerSummary("SlowLink", t0, healed)
+	c.slowLinkRejoinIfStranded(t0, "after the restore", false)
 	c.assertFullHealth("SlowLink")
+}
+
+// slowLinkRejoinIfStranded gives the old leader the 5 minutes assertFullHealth
+// gives a standby to stream again. When it does not, and only when the logs
+// show the documented double-promotion strand, it runs `synha rejoin` on it
+// (docs/auto-runbooks.md, "A replica cannot catch up") and requires that it
+// streams within the same 5 minutes afterwards. The strand: during the edge
+// phase the node that took over lost the store too, demoted itself and
+// promoted again, so the old leader's pg_rewind found no common ancestor with
+// the second timeline and its Postgres stays in recovery. CI run 51507807334
+// (podman, pg 17): node-a "starting" for 5 minutes after node-b promoted on
+// timelines 5 and 6, and "pg_rewind: error: could not find common ancestor of
+// the source and target cluster's timelines" at every retry. Any other reason
+// for not streaming still fails, in assertFullHealth.
+func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time, when string, handedOver bool) {
+	t := c.t()
+	ld, sb := c.leader, c.leader.peer
+	ld.waitAutoLeader(3*time.Minute, c.epoch)
+	cond := autoStandbyCond(c.epoch)
+	began := time.Now()
+	deadline := began.Add(5 * time.Minute)
+	why := "no status read"
+	for {
+		if rep, _, err := sb.status(); err == nil {
+			ok, w := cond(rep)
+			if ok {
+				if when != "after the restore" {
+					after := "after the edge phase (nothing handed over)"
+					if handedOver {
+						after = "after the edge phase handed over"
+					}
+					c.reportf("SlowLink: %s, %s streams from %s again %v %s (no rejoin needed)", when, sb, ld,
+						time.Since(began).Round(time.Second), after)
+				}
+				return
+			}
+			why = w
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Second)
+	}
+	logsOf := func(n *node) string {
+		ctx, cancel := ctxFor(time.Minute)
+		defer cancel()
+		r, _ := n.cli(ctx, "logs", "--since", since.Format(time.RFC3339Nano), n.container(svcPostgres))
+		return r.output()
+	}
+	promotions := strings.Count(logsOf(ld), "promoted self to leader by acquiring session lock")
+	noAncestor := strings.Contains(logsOf(sb), "could not find common ancestor of the source and target cluster's timelines")
+	if promotions < 2 || !noAncestor {
+		// Not the documented strand: before the 2 s phase this fails here;
+		// after the restore assertFullHealth fails with the reason.
+		if when != "after the restore" {
+			t.Fatalf("SlowLink: %s, %s is not streaming from %s after 5m (%s) and the logs do not show the double-promotion "+
+				"strand (%s promoted %d time(s), \"could not find common ancestor\" on %s: %v)", when, sb, ld, why, ld, promotions, sb, noAncestor)
+		}
+		c.reportf("SlowLink: %s is not streaming 5m after the restore and the logs do not show the double-promotion strand "+
+			"(%s promoted %d time(s) since the scenario began, \"could not find common ancestor\" on %s: %v)", sb, ld, promotions, sb, noAncestor)
+		return
+	}
+	c.e.mon.note("SlowLink: synha rejoin on %s (double promotion)", sb)
+	rj := time.Now()
+	r := sb.synhaOK("rejoin", "--yes")
+	if !strings.Contains(r.stdout, "Rejoined as a streaming standby of "+ld.id) {
+		t.Fatalf("SlowLink: unexpected rejoin output after the double promotion:\n%s", r)
+	}
+	sb.waitAutoStandby(5*time.Minute, c.epoch)
+	c.reportf("SlowLink: rejoin was needed (double promotion): %s was not streaming after 5m (%s), %s had promoted %d times "+
+		"since the scenario began and pg_rewind on %s found no common ancestor; `synha rejoin --yes` made it a streaming standby %v later "+
+		"(%v after the wait began)",
+		sb, when, ld, promotions, sb, time.Since(rj).Round(time.Second), time.Since(began).Round(time.Second))
+}
+
+// slowLinkCatchUpMax bounds the catch-up before the 2 s phase. At the
+// supported limit (200 ms ± 50 ms each way, 2% loss: round trips of 400 ms) one
+// TCP stream carries about 30 KB/s by the Mathis estimate (MSS 1460 * 1.22 /
+// (RTT 0.4 s * sqrt(0.02))), so the 7.4 MB backlog of CI run 51524433076 needs
+// about 4 minutes; 10 minutes leaves room for two such backlogs.
+const slowLinkCatchUpMax = 10 * time.Minute
+
+// slowLinkCatchUpLag and slowLinkCatchUpReads are what "caught up" means for
+// the 2 s phase: the leader's pg_stat_replication lists the standby as
+// streaming with lag under 64 KB (a few seconds of the workload's WAL, far
+// under the 16 MiB failover bound, so a failover then loses at most a few
+// messages) on 3 reads 5 s apart (two Patroni loops, so one lucky reading is
+// not enough).
+const (
+	slowLinkCatchUpLag   = 64 * 1024
+	slowLinkCatchUpReads = 3
+)
+
+// slowLinkCatchUp prepares the 2 s phase (see slowLink): the link goes back to
+// the supported limit, the old leader streams again (slowLinkRejoinIfStranded,
+// with its rejoin fallback), and the leader's own view must show the standby
+// streaming and caught up. It reports how long that took and the peak lag.
+func (c *autoCluster) slowLinkCatchUp(ss []*shaped, t0 time.Time, handedOver bool) {
+	t := c.t()
+	began := time.Now()
+	c.e.mon.note("SlowLink: back to 200ms ± 50ms and 2%% loss until the standby has caught up")
+	c.changeLink(ss, "delay", "200ms", "50ms", "loss", "2%")
+	c.slowLinkRejoinIfStranded(t0, "before the 2 s phase", handedOver)
+	ld, sb := c.leader, c.leader.peer
+	var peak int64
+	good := 0
+	var last string
+	for deadline := time.Now().Add(slowLinkCatchUpMax); ; time.Sleep(5 * time.Second) {
+		lag, state := int64(-1), "no status"
+		if r, _, err := ld.status(); err == nil {
+			state = "standby not listed by the leader"
+			for _, ri := range r.Node.Postgres.Replicas {
+				if ri.Name == sb.id {
+					lag, state = ri.LagBytes, ri.State
+				}
+			}
+		}
+		if lag > peak {
+			peak = lag
+		}
+		last = fmt.Sprintf("%s: state %q, lag %d", time.Now().Format("15:04:05"), state, lag)
+		if state == "streaming" && lag >= 0 && lag < slowLinkCatchUpLag {
+			if good++; good >= slowLinkCatchUpReads {
+				break
+			}
+		} else {
+			good = 0
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("SlowLink: %s was not caught up on %s's view within %v at the supported link (last reading %s; peak lag %d)",
+				sb, ld, slowLinkCatchUpMax, last, peak)
+		}
+	}
+	c.reportf("SlowLink: before the 2 s phase %s was streaming from %s with lag under %d bytes on %d reads 5 s apart after %v at the supported limit; peak lag %d bytes; last reading %s",
+		sb, ld, slowLinkCatchUpLag, slowLinkCatchUpReads, time.Since(began).Round(time.Second), peak, last)
 }
 
 // slowLinkLogs logs what ld's Postgres (Patroni) and agent said from 40 s
@@ -2061,8 +2277,17 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 	// least 400ms; one left at 200ms ± 50ms gives at least 350ms.
 	rtt := c.verifyLink("SlowLink edge 300ms", ss, 300*time.Millisecond)
 	hold := 3 * time.Minute
-	for time.Now().Before(te.Add(hold)) {
-		time.Sleep(time.Second)
+	// Both nodes' replication state every edgeSampleEvery through the hold:
+	// the last reading of each before its agent stops answering is what the
+	// hand-over below is judged against.
+	var samples []edgeSample
+	for next := time.Now(); time.Now().Before(te.Add(hold)); time.Sleep(time.Second) {
+		if !time.Now().Before(next) {
+			for _, n := range []*node{ld, sb} {
+				samples = append(samples, c.takeEdgeSample(n))
+			}
+			next = time.Now().Add(edgeSampleEvery)
+		}
 	}
 	// Every stop of Synapse, on either node, is followed by a start on either
 	// node within slowEdgeBack. A stop late in the hold or after it is waited
@@ -2110,6 +2335,7 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 	// stop while its messages are read is waited for in turn.
 	var cur *node
 	var lost []wlSend
+	var lostAll []wlSend
 	for {
 		settle()
 		cur = ld
@@ -2118,7 +2344,17 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 		}
 		c.leader = cur
 		c.epoch = cur.mustStatus().Node.Epoch
-		lost = c.verifyServes(cur, "SlowLink edge", nil)
+		// Safety at the edge: the node that served before keeps or regains
+		// the lead and loses nothing. Only when the other node serves is
+		// what the old leader acknowledged and the standby had not received
+		// excused, as in the 2 s phase; slowLinkHandover then holds that loss
+		// to the design's bound.
+		var allow func(wlSend) bool
+		if cur != ld {
+			allow = func(s wlSend) bool { return s.via == ld.id && !s.start.Before(te) }
+		}
+		lost = c.verifyServes(cur, "SlowLink edge", allow)
+		lostAll = append(lostAll, lost...)
 		if !pending() {
 			break
 		}
@@ -2127,10 +2363,12 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 	// Patroni's own account of a demotion, on either node, while the edge's
 	// shaping was on.
 	var demotions []string
+	pgLogs := map[*node]string{}
 	for _, n := range []*node{ld, sb} {
 		ctx, cancel := ctxFor(30 * time.Second)
 		r, _ := n.cli(ctx, "logs", "--since", te.Format(time.RFC3339Nano), "--until", end.Format(time.RFC3339Nano), n.container(svcPostgres))
 		cancel()
+		pgLogs[n] = r.output()
 		for _, l := range strings.Split(r.output(), "\n") {
 			if strings.Contains(l, "demoting self because DCS is not accessible") {
 				demotions = append(demotions, n.id+": "+l)
@@ -2148,10 +2386,248 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 		synapse = fmt.Sprintf("Synapse was down %v in all (%s)", down.Round(100*time.Millisecond), strings.Join(downs, ", "))
 	}
 	c.reportf("SlowLink edge: %v of 300ms ± 100ms one-way latency and 5%% loss (beyond the supported limit; safety only), "+
-		"judged until the shaping changed %v after the hold: %s; %s; %s serves at epoch %d (before: %s at %d); workload %d sends, %s; "+
+		"judged until the shaping changed %v after the hold: %s; Patroni's demotions and promotions in all: %s; %s; %s serves at epoch %d (before: %s at %d); workload %d sends, %s; "+
 		"%d acknowledged messages lost; round trips: %s",
-		hold, end.Sub(te.Add(hold)).Round(100*time.Millisecond), demoted, synapse, cur, c.epoch, ld, epoch, ok, outage(failed), len(lost), rtt)
+		hold, end.Sub(te.Add(hold)).Round(100*time.Millisecond), demoted, patroniEvents(te, pgLogs), synapse, cur, c.epoch, ld, epoch, ok, outage(failed), len(lostAll), rtt)
+	c.slowLinkHandover(te, ld, sb, cur, samples, lostAll, pgLogs)
 	return end
+}
+
+// edgeSampleEvery is how often the edge phase reads both nodes' replication
+// state: several readings before a demotion within the 3 minute hold, and
+// not so often that the agents are loaded.
+const edgeSampleEvery = 10 * time.Second
+
+// edgeSample is one node's replication state as its agent reported it.
+type edgeSample struct {
+	at        time.Time
+	node      string
+	role      string
+	recovery  bool
+	streaming bool
+	recvLSN   string
+	curLSN    string
+	state     string // the standby's state as the primary sees it
+	lag       int64  // the standby's lag in bytes as the primary sees it, -1 if not shown
+	err       string
+}
+
+func (c *autoCluster) takeEdgeSample(n *node) edgeSample {
+	s := edgeSample{at: time.Now(), node: n.id, lag: -1}
+	r, _, err := n.status()
+	if err != nil {
+		s.err = err.Error()
+		return s
+	}
+	pg := r.Node.Postgres
+	s.role, s.recovery, s.streaming, s.recvLSN, s.curLSN = r.Node.Role, pg.InRecovery, pg.Streaming, pg.ReceiveLSN, pg.CurrentLSN
+	for _, ri := range pg.Replicas {
+		if ri.Name == n.peer.id {
+			s.state, s.lag = ri.State, ri.LagBytes
+		}
+	}
+	if s.lag < 0 {
+		s.lag = lagOf(r, n.peer.id)
+	}
+	return s
+}
+
+// String shows the reading relative to the start of the edge.
+func (s edgeSample) String(te time.Time) string {
+	at := s.at.Sub(te).Round(time.Second)
+	switch {
+	case s.err != "":
+		return fmt.Sprintf("+%s %s: no status (%s)", at, s.node, truncate(s.err, 60))
+	case s.recovery:
+		return fmt.Sprintf("+%s %s standby streaming=%v receive %s", at, s.node, s.streaming, s.recvLSN)
+	}
+	return fmt.Sprintf("+%s %s %s at %s, standby %q lag %d", at, s.node, s.role, s.curLSN, s.state, s.lag)
+}
+
+var (
+	lsnPattern    = `([0-9A-Fa-f]+/[0-9A-Fa-f]+)`
+	redoDoneRE    = regexp.MustCompile(`redo done at ` + lsnPattern)
+	recoveryAtRE  = regexp.MustCompile(`consistent recovery state reached at ` + lsnPattern)
+	localLSNRE    = regexp.MustCompile(`Local timeline=\d+ lsn=` + lsnPattern)
+	patroniTimeRE = regexp.MustCompile(`(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d{3}) `)
+)
+
+// lsnBytes turns "X/Y" into a byte position.
+func lsnBytes(s string) (uint64, bool) {
+	hi, lo, ok := strings.Cut(s, "/")
+	if !ok {
+		return 0, false
+	}
+	h, err1 := strconv.ParseUint(hi, 16, 32)
+	l, err2 := strconv.ParseUint(lo, 16, 32)
+	return h<<32 | l, err1 == nil && err2 == nil
+}
+
+// patroniLineTime is the time Patroni stamped on a log line (UTC in the
+// containers), or zero.
+func patroniLineTime(line string) time.Time {
+	m := patroniTimeRE.FindStringSubmatch(line)
+	if m == nil {
+		return time.Time{}
+	}
+	t, err := time.ParseInLocation("2006-01-02 15:04:05.000", m[1]+"."+m[2], time.UTC)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// lastLineTime is the Patroni time of the last line in log that has the text.
+func lastLineTime(log, text string) time.Time {
+	var at time.Time
+	for _, l := range strings.Split(log, "\n") {
+		if strings.Contains(l, text) {
+			at = patroniLineTime(l)
+		}
+	}
+	return at
+}
+
+// patroniEvents lists every Patroni demotion for a lost store and every
+// promotion by the lock in the nodes' logs, in time order, relative to te:
+// "node-a demoted +1m5s, node-a promoted +1m30s, ...".
+func patroniEvents(te time.Time, logs map[*node]string) string {
+	type ev struct {
+		at   time.Time
+		text string
+	}
+	var evs []ev
+	for n, log := range logs {
+		for _, l := range strings.Split(log, "\n") {
+			what := ""
+			switch {
+			case strings.Contains(l, "demoting self because DCS is not accessible"):
+				what = "demoted"
+			case strings.Contains(l, "promoted self to leader"):
+				what = "promoted"
+			default:
+				continue
+			}
+			at := patroniLineTime(l)
+			evs = append(evs, ev{at, fmt.Sprintf("%s %s +%s", n.id, what, at.Sub(te).Round(time.Second))})
+		}
+	}
+	sort.Slice(evs, func(i, j int) bool { return evs[i].at.Before(evs[j].at) })
+	var out []string
+	for _, e := range evs {
+		out = append(out, e.text)
+	}
+	if len(out) == 0 {
+		return "none"
+	}
+	return strings.Join(out, ", ")
+}
+
+// slowLinkHandover judges the edge phase when the other node ended up
+// serving: the old leader's Patroni demoted itself, the standby took the lock
+// and what it had not received is gone (design: asynchronous failover). The
+// design bounds that loss by maximum_lag_on_failover, so the WAL the old
+// leader had and the standby did not must not exceed it; and the standby
+// must have been streaming at its last reading, because a standby that had
+// stopped receiving and took over is the timeline and hung-walreceiver
+// family (D45), not this one. The report gives the lag readings, the
+// discarded WAL, the seconds of acknowledged writes lost and how long the
+// old leader's shutdown took, from its demotion to the standby's promotion.
+func (c *autoCluster) slowLinkHandover(te time.Time, ld, sb, cur *node, samples []edgeSample, lost []wlSend, logs map[*node]string) {
+	t := c.t()
+	if cur == ld {
+		return
+	}
+	var parts []string
+	var lastStandby *edgeSample
+	for i := range samples {
+		parts = append(parts, samples[i].String(te))
+		if samples[i].err == "" && samples[i].node == sb.id && samples[i].recovery {
+			lastStandby = &samples[i]
+		}
+	}
+	// The old leader's shutdown that the standby's promotion answers is the
+	// LAST demotion before that promotion: with the link at the edge the old
+	// leader can demote, win the lock back and demote again before the
+	// standby promotes (CI run 51524433076, pg 15: two demotions, the first
+	// stopped at 0/44EA750 and the second at 0/4BB9DE8; the report took the
+	// first and printed 120 bytes for 335 lost messages). Where it stopped is
+	// the first "consistent recovery state reached at" after that demotion
+	// (its restart as a standby reports the position).
+	promoteAt := lastLineTime(logs[sb], "promoted self to leader by acquiring session lock")
+	ldLines := strings.Split(logs[ld], "\n")
+	demoteIdx := -1
+	for i, l := range ldLines {
+		if strings.Contains(l, "demoting self because DCS is not accessible") {
+			if at := patroniLineTime(l); promoteAt.IsZero() || at.IsZero() || at.Before(promoteAt) {
+				demoteIdx = i
+			}
+		}
+	}
+	demoteAt := time.Time{}
+	if demoteIdx >= 0 {
+		demoteAt = patroniLineTime(ldLines[demoteIdx])
+	}
+	var discarded int64 = -1
+	var how string
+	if m := redoDoneRE.FindAllStringSubmatch(logs[sb], -1); len(m) > 0 && demoteIdx >= 0 {
+		promoted, ok1 := lsnBytes(m[len(m)-1][1])
+		var final uint64
+		var ok2 bool
+		var at string
+		after := strings.Join(ldLines[demoteIdx:], "\n")
+		if m := recoveryAtRE.FindStringSubmatch(after); m != nil {
+			final, ok2 = lsnBytes(m[1])
+			at = m[1]
+		} else if m := localLSNRE.FindStringSubmatch(after); m != nil {
+			final, ok2 = lsnBytes(m[1])
+			at = m[1]
+		}
+		if ok1 && ok2 {
+			discarded = 0
+			if final > promoted {
+				discarded = int64(final - promoted)
+			}
+			how = fmt.Sprintf("%s stopped at %s after its last demotion before the promotion, %s promoted at %s", ld, at, sb, m[len(m)-1][1])
+		}
+	}
+	var lostSpan time.Duration
+	if len(lost) > 0 {
+		first, last := lost[0].start, lost[0].end
+		for _, s := range lost {
+			if s.start.Before(first) {
+				first = s.start
+			}
+			if s.end.After(last) {
+				last = s.end
+			}
+		}
+		lostSpan = last.Sub(first)
+	}
+	shutdown := "unknown (no demotion or promotion line in the logs)"
+	if !demoteAt.IsZero() && !promoteAt.IsZero() {
+		shutdown = promoteAt.Sub(demoteAt).Round(100 * time.Millisecond).String()
+	}
+	maxLag := ld.autoConfig().Auto.Patroni.MaximumLagOnFailover
+	discardedText := "not readable from the logs"
+	if discarded >= 0 {
+		discardedText = fmt.Sprintf("%d bytes (%s; maximum_lag_on_failover %d)", discarded, how, maxLag)
+	}
+	c.reportf("SlowLink edge hand-over: %s serves instead of %s; %d acknowledged messages lost, spanning %s of writes; discarded WAL: %s; "+
+		"%s's shutdown, from its last demotion before %s's promotion to that promotion: %s; replication samples: %s",
+		cur, ld, len(lost), lostSpan.Round(100*time.Millisecond), discardedText, ld, sb, shutdown, strings.Join(parts, "; "))
+	if discarded > maxLag {
+		t.Errorf("SlowLink edge: %s took over and %d bytes of WAL were discarded (%s), more than maximum_lag_on_failover (%d): "+
+			"Patroni must not promote a standby that far behind", sb, discarded, how, maxLag)
+	}
+	switch {
+	case lastStandby == nil:
+		t.Errorf("SlowLink edge: no reading of %s as a standby during the hold, so whether it was streaming is unknown; samples: %s",
+			sb, strings.Join(parts, "; "))
+	case !lastStandby.streaming:
+		t.Errorf("SlowLink edge: %s was not streaming at its last reading as a standby (%s): a standby that had stopped receiving "+
+			"and took over is the timeline family (D45), not asynchronous loss", sb, lastStandby.String(te))
+	}
 }
 
 // --- etcd loses all its data (D11.7) -----------------------------------------------------
@@ -3032,13 +3508,21 @@ const diskFullStaysUpBound = 150 * time.Second
 
 // diskStepDownLog is the order in which the full node's agent logs the
 // step-down (internal/agent/disk_stepdown.go).
-var diskStepDownLog = []struct{ name, line string }{
-	{"the decision", "handing leadership to the other data node: the Postgres data volume is full"},
-	{"Synapse stopped", "Synapse stopped"},
-	{"the catch-up", "the standby has everything this node acknowledged"},
-	{"the kill", "KILLING POSTGRES: the data volume is full"},
-	{"the key delete", "deleted Patroni's leader key, which named this node"},
-	{"the restart", "started the Postgres container again after the hold for the full data volume"},
+//
+// alt is a second line that is the same step. Two parts of the agent stop a
+// Synapse that must not run, in the same tick: the lease watcher logs "Synapse
+// stopped: it must not run here" only when it did the stop itself; when the
+// gate stopped it first, the gate's "stopping Synapse: it must not run on this
+// node" is the record of the stop and the watcher finds it down and logs
+// nothing (run 51487832949, Postgres 15: the gate's line at +0.012 s after the
+// decision, no watcher line; the rest of the order was as asserted).
+var diskStepDownLog = []struct{ name, line, alt string }{
+	{"the decision", "handing leadership to the other data node: the Postgres data volume is full", ""},
+	{"Synapse stopped", "Synapse stopped", "stopping Synapse: it must not run on this node"},
+	{"the catch-up", "the standby has everything this node acknowledged", ""},
+	{"the kill", "KILLING POSTGRES: the data volume is full", ""},
+	{"the key delete", "deleted Patroni's leader key, which named this node", ""},
+	{"the restart", "started the Postgres container again after the hold for the full data volume", ""},
 }
 
 // logLineTime is the time= field of an agent log line.
@@ -3148,7 +3632,7 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 	next := 0
 	for i, step := range diskStepDownLog {
 		for ; next < len(lines); next++ {
-			if strings.Contains(lines[next], step.line) {
+			if strings.Contains(lines[next], step.line) || (step.alt != "" && strings.Contains(lines[next], step.alt)) {
 				at[i], _ = logLineTime(lines[next])
 				break
 			}

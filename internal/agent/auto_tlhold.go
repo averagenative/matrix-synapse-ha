@@ -305,6 +305,7 @@ func (a *Agent) tlHoldTick(ctx context.Context, pc PatroniClient, v patroniView,
 		return
 	}
 	a.tlLedNote(v, sv)
+	a.promoteAcceptTick(ctx, sv)
 	am := a.am
 	am.mu.Lock()
 	d := am.disk

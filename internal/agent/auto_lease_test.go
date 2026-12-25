@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/config"
+	"github.com/averagenative/matrix-synapse-ha/internal/patroni"
 	"github.com/averagenative/matrix-synapse-ha/internal/postgres"
 	"github.com/averagenative/matrix-synapse-ha/internal/serve"
 )
@@ -553,6 +554,47 @@ func TestAutoPatroniConfigRetriesAfterError(t *testing.T) {
 	}
 	if len(aw.patches) != 0 {
 		t.Fatalf("the standby wrote the configuration: %v", aw.patches)
+	}
+}
+
+// A cluster created before D49 has no check_timeline in its dynamic
+// configuration, and one can be turned off with `patronictl edit-config`: the
+// standby reports it, the leader writes true back.
+func TestAutoPatroniConfigCheckTimeline(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		set     func(dc *patroni.DynamicConfig)
+		problem string
+	}{
+		{"missing", func(dc *patroni.DynamicConfig) { dc.CheckTimeline, dc.Missing = false, []string{"check_timeline"} },
+			"check_timeline is not set in Patroni's dynamic configuration (this node: true)"},
+		{"false", func(dc *patroni.DynamicConfig) { dc.CheckTimeline = false },
+			"check_timeline is false in Patroni's dynamic configuration, true in this node's configuration"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			aw := newAutoWorld(t)
+			c.set(&aw.dcs)
+			a := aw.addData("a", autoOpts{leader: true})
+			b := aw.addData("b", autoOpts{})
+			mustAutoTick(t, b)
+			if r := b.agent().Status(ctx); !strings.Contains(strings.Join(r.Problems, "\n"), c.problem) {
+				t.Fatalf("standby problems %v", r.Problems)
+			}
+			if len(aw.patches) != 0 {
+				t.Fatalf("the standby wrote the configuration: %v", aw.patches)
+			}
+			serving(t, aw, a)
+			if len(aw.patches) != 1 || aw.patches[0] != "a:map[check_timeline:true]" {
+				t.Fatalf("patches %v", aw.patches)
+			}
+			aw.ticks(t, a, 12, time.Second)
+			if !aw.dcs.CheckTimeline || len(aw.dcs.Missing) != 0 {
+				t.Fatalf("dynamic configuration after converging: %+v", aw.dcs)
+			}
+			if r := a.agent().Status(ctx); r.Auto.PatroniConfig == nil || len(r.Auto.PatroniConfig.Differences) != 0 || !r.Healthy {
+				t.Fatalf("leader status after converging: %+v %v", r.Auto.PatroniConfig, r.Problems)
+			}
+		})
 	}
 }
 

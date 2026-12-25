@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 )
@@ -325,7 +326,7 @@ func TestDynamicConfig(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/config":
 			_, _ = w.Write([]byte(`{"ttl":30,"loop_wait":"10","retry_timeout":10,"maximum_lag_on_failover":16777216,` +
-				`"synchronous_mode":"on","pause":true,"postgresql":{"use_pg_rewind":true}}`))
+				`"synchronous_mode":"on","check_timeline":true,"pause":true,"postgresql":{"use_pg_rewind":true}}`))
 		case r.Method == http.MethodPatch && r.URL.Path == "/config":
 			_, patchAuth, _ = func() (string, bool, string) { u, p, ok := r.BasicAuth(); return u, ok, p }()
 			b := make([]byte, 1024)
@@ -343,7 +344,8 @@ func TestDynamicConfig(t *testing.T) {
 	}
 	want := DynamicConfig{TTL: 30, LoopWait: 10, RetryTimeout: 10, MaximumLagOnFailover: 16777216, SynchronousMode: true, Paused: true}
 	if dc.TTL != want.TTL || dc.LoopWait != want.LoopWait || dc.RetryTimeout != want.RetryTimeout ||
-		dc.MaximumLagOnFailover != want.MaximumLagOnFailover || !dc.SynchronousMode || !dc.Paused || len(dc.Missing) != 0 {
+		dc.MaximumLagOnFailover != want.MaximumLagOnFailover || !dc.SynchronousMode || !dc.CheckTimeline || !dc.Paused ||
+		len(dc.Missing) != 0 {
 		t.Fatalf("got %+v", dc)
 	}
 	c.Username, c.Password = "u", "p"
@@ -352,6 +354,31 @@ func TestDynamicConfig(t *testing.T) {
 	}
 	if string(patched) != `{"ttl":45}` || !patchAuth {
 		t.Fatalf("patch body %q auth %v", patched, patchAuth)
+	}
+}
+
+// check_timeline (design D49) is read like synchronous_mode: a missing key is
+// reported, so that the agent writes it on a cluster created before it.
+func TestDynamicConfigCheckTimeline(t *testing.T) {
+	for _, c := range []struct {
+		body    string
+		want    bool
+		missing bool
+	}{
+		{`{"check_timeline":true}`, true, false},
+		{`{"check_timeline":"on"}`, true, false},
+		{`{"check_timeline":false}`, false, false},
+		{`{"check_timeline":"off"}`, false, false},
+		{`{"ttl":30}`, false, true},
+	} {
+		cl := newClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(c.body)) })
+		dc, err := cl.Config(context.Background())
+		if err != nil {
+			t.Fatalf("%s: %v", c.body, err)
+		}
+		if dc.CheckTimeline != c.want || slices.Contains(dc.Missing, "check_timeline") != c.missing {
+			t.Errorf("%s: check_timeline %v, missing %v", c.body, dc.CheckTimeline, dc.Missing)
+		}
 	}
 }
 
@@ -394,7 +421,7 @@ func TestDynamicConfigParameters(t *testing.T) {
 func TestDynamicConfigMissingFields(t *testing.T) {
 	c := newClient(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(`{"ttl":30}`)) })
 	dc, err := c.Config(context.Background())
-	if err != nil || len(dc.Missing) != 4 || dc.Paused {
+	if err != nil || len(dc.Missing) != 5 || dc.Paused {
 		t.Fatalf("got %+v %v", dc, err)
 	}
 	c = newClient(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) })

@@ -139,7 +139,7 @@ func TestRenderKeys(t *testing.T) {
 
 	dcs := sub(t, m, "bootstrap", "dcs")
 	if dcs["ttl"] != 30 || dcs["loop_wait"] != 10 || dcs["retry_timeout"] != 10 ||
-		dcs["maximum_lag_on_failover"] != 1048576 || dcs["synchronous_mode"] != true {
+		dcs["maximum_lag_on_failover"] != 1048576 || dcs["synchronous_mode"] != true || dcs["check_timeline"] != true {
 		t.Errorf("bootstrap.dcs: %v", dcs)
 	}
 	dpg := sub(t, dcs, "postgresql")
@@ -207,7 +207,8 @@ func TestRenderPlainEtcdAndDefaults(t *testing.T) {
 		t.Error("restapi.authentication present without credentials")
 	}
 	dcs := sub(t, m, "bootstrap", "dcs")
-	if dcs["ttl"] != 30 || dcs["loop_wait"] != 10 || dcs["retry_timeout"] != 10 || dcs["maximum_lag_on_failover"] != 1048576 {
+	if dcs["ttl"] != 30 || dcs["loop_wait"] != 10 || dcs["retry_timeout"] != 10 || dcs["maximum_lag_on_failover"] != 1048576 ||
+		dcs["check_timeline"] != true {
 		t.Errorf("defaults: %v", dcs)
 	}
 }

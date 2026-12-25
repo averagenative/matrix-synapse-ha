@@ -248,7 +248,24 @@ configuration cannot remove all of them.
 
 With the default asynchronous replication, the leader commits before the
 standby has the data. If the leader is lost, whatever the standby had not
-received is gone. This is usually a few seconds of writes.
+received is gone. This is usually a few seconds of writes, as long as the
+link between the nodes carries the rate at which the leader writes WAL.
+
+On a link that does not (the tests use 300 ms of latency each way with 5%
+packet loss, which carries about 13 KB/s), the standby can stay connected and
+still fall minutes of writes behind. If the leader then demotes itself, the
+standby can take over as long as it is within `auto.patroni.maximum_lag_on_failover`
+(16 MiB by default), and everything it had not received is lost. In one test
+run that was 331 messages, 66 seconds of writes. The loss is bounded by that
+setting, not by time. A lower value stops such a takeover, but then ordinary
+bursts of lag can leave the cluster without a leader until the old one returns
+or you run `synha promote`.
+
+Known limit: while the leader demotes itself, its Postgres waits to send the
+last WAL to the standby, and on a slow link that wait took 18 seconds in the
+test. During it the leader does not renew its lock, so the lock can expire and
+the standby can take over before the shutdown ends. Whether to limit that wait
+has not been decided.
 
 `synha status` shows the lag while the nodes are connected. `synha promote`
 shows the lag at last contact before you confirm, and the age of the last

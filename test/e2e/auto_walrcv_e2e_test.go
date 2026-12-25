@@ -14,7 +14,7 @@ package e2e
 //     walreceiver ends at wal_receiver_timeout (60 s). Each new one completes
 //     the TCP handshake (SYN and SYN-ACK pass) and sends its first message,
 //     but never hears the leader's answer: it waits in
-//     LibpqwalreceiverConnect, which nothing in Postgres ends.
+//     LibpqwalreceiverConnect (LibPQWalReceiverConnect on 15), which nothing in Postgres ends.
 //  2. The leader's `synha status` warns that the standby has not been seen
 //     streaming, with what a failover to it now loses.
 //  3. The standby's `synha status` says that its walreceiver has not
@@ -183,8 +183,11 @@ func (c *autoCluster) hungWalReceiver() {
 	})
 	connecting := problemWith(r, walrcvConnectText)
 	procsBefore := sb.psqlMust(time.Minute, "postgres", walrcvProcsSQL)
-	if !strings.Contains(procsBefore, "LibpqwalreceiverConnect") {
-		t.Errorf("%s: %s's walreceiver does not wait in LibpqwalreceiverConnect: %q", name, sb, procsBefore)
+	// Postgres 15 spells the wait event LibPQWalReceiverConnect, 16 and later
+	// LibpqwalreceiverConnect: the same event, renamed. Nothing in the product
+	// compares the name (it is only shown in the status text).
+	if !strings.Contains(strings.ToLower(procsBefore), "libpqwalreceiverconnect") {
+		t.Errorf("%s: %s's walreceiver does not wait in LibpqwalreceiverConnect (spelled LibPQWalReceiverConnect on Postgres 15): %q", name, sb, procsBefore)
 	}
 
 	// 4. The agent stops it.

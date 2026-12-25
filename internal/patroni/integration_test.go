@@ -20,10 +20,16 @@ import (
 	"github.com/averagenative/matrix-synapse-ha/internal/etcdgw"
 )
 
-const (
-	testBaseImage = "docker.io/library/postgres:17-alpine"
-	testEtcdImage = "quay.io/coreos/etcd:v3.5.37"
-)
+const testEtcdImage = "quay.io/coreos/etcd:v3.5.37"
+
+// testBaseImage is the Postgres image the Patroni image is built from:
+// SYNHA_TEST_PG_IMAGE (as in internal/postgres), else Postgres 17.
+var testBaseImage = func() string {
+	if v := os.Getenv("SYNHA_TEST_PG_IMAGE"); v != "" {
+		return v
+	}
+	return "docker.io/library/postgres:17-alpine"
+}()
 
 // engine runs the container engine CLI. Only the CLI is used (never the engine API) so no exec
 // helper processes are left behind.

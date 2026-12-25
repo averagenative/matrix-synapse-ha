@@ -367,6 +367,13 @@ func (c *autoCluster) reportExecs(scenario string, from, to time.Time) {
 		agents := func(s int, d time.Duration) string {
 			daemon := eng[s][0] - test[s][0] - mon[s][0]
 			cli := eng[s][1] - test[s][1] - mon[s][1]
+			if daemon < 0 || cli < 0 {
+				// The engine's events hold fewer execs than the harness made
+				// (Podman 4.9 on the CI runners records none of them: "test 3,
+				// agents -3"): the agents' share cannot be told, and a
+				// negative count is not one.
+				return "agents not known: the engine's events hold fewer execs than the harness made"
+			}
 			return fmt.Sprintf("agents %d: the daemon %d (%s), during the test's synha commands %d", daemon+cli, daemon, oneEvery(daemon, d), cli)
 		}
 		c.reportf("%s: execs into %s: Postgres up %v: %d (test %d, monitor %d, %s); down in a running container %v: %d (test %d, monitor %d, %s); container stopped %v: %d; the test's: %s",

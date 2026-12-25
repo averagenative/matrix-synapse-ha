@@ -1619,8 +1619,11 @@ func (c *autoCluster) etcdctlWitness(args ...string) (string, error) {
 	// A dial that does not complete within its 3 s is the runner's by-name
 	// stall, not an answer from etcd (CI run 51524433076, podman,
 	// TimelineCollision: one read 15 s after a container stop, while the
-	// witness's etcd logged nothing wrong). It is asked again, 3 attempts 5 s
-	// apart, on that message only; any other failure is returned at once.
+	// witness's etcd logged nothing wrong), and so is a request that hits its
+	// 5 s deadline just after an etcd leader election (TimelineReseed, twice on
+	// 2026-12-25). It is asked again, 3 attempts 5 s apart, on those messages
+	// only; any other failure is returned at once. A put or delete asked
+	// twice leaves the same state.
 	var r cmdResult
 	var err error
 	for attempt := 1; ; attempt++ {
@@ -1628,7 +1631,7 @@ func (c *autoCluster) etcdctlWitness(args ...string) (string, error) {
 		if err == nil && r.code != 0 {
 			err = fmt.Errorf("exit %d: %s", r.code, strings.TrimSpace(r.output()))
 		}
-		if err == nil || attempt == 3 || !strings.Contains(err.Error(), "context deadline exceeded while waiting for connections to become ready") {
+		if err == nil || attempt == 3 || !strings.Contains(err.Error(), "context deadline exceeded") {
 			return r.stdout, err
 		}
 		time.Sleep(5 * time.Second)
@@ -1941,11 +1944,17 @@ func (c *autoCluster) raftTerm() uint64 {
 	return term
 }
 
-// slowEdgeBack is how soon after Synapse stopped in the edge phase of
-// SlowLink a node must serve again by itself: Patroni's demotion and its
-// promotion with the session lock it kept took about 20 s (deg11, deg13,
-// deg16).
+// slowEdgeBack is how long the edge phase of SlowLink waits, from the moment
+// it looks, for a node to serve again by itself after a stop of Synapse:
+// Patroni's demotion and its promotion with the session lock it kept took
+// about 20 s (deg11, deg13, deg16). Past it the cluster may stay leaderless
+// while the shaping lasts (see slowEdgeRecover); that is reported, not failed.
 const slowEdgeBack = 60 * time.Second
+
+// slowEdgeRecover is how soon after the edge's shaping is removed a node
+// must serve, when none did while it was on: Patroni's lock ttl of 30 s, a
+// loop_wait of 10 s to notice, the promotion, and Synapse's start, with room.
+const slowEdgeRecover = 2 * time.Minute
 
 // slowLink degrades the link between the sites in steps. Up to the supported
 // limit, 200 ms ± 50 ms one way with 2% loss, for three minutes: nothing may
@@ -2300,6 +2309,8 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 	// for, and so is one that comes meanwhile.
 	var down time.Duration
 	var downs []string
+	var leaderless []string
+	var shapingOff time.Time
 	handled := map[*node]int{}
 	pending := func() bool {
 		for _, n := range []*node{ld, sb} {
@@ -2315,20 +2326,49 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 				stops := c.e.mon.synapseStopsSince(n, te)
 				for _, stop := range stops[handled[n]:] {
 					var back time.Time
-					c.e.waitFor(time.Until(stop.Add(slowEdgeBack))+time.Second, "a node serves again after the stop at "+c.e.mon.rel(stop),
-						func() (bool, string) {
-							for _, m := range []*node{ld, sb} {
-								for _, s := range c.e.mon.synapseStartsSince(m, stop) {
-									if back.IsZero() || s.Before(back) {
-										back = s
-									}
+					served := func() (bool, string) {
+						for _, m := range []*node{ld, sb} {
+							for _, s := range c.e.mon.synapseStartsSince(m, stop) {
+								if back.IsZero() || s.Before(back) {
+									back = s
 								}
 							}
-							return !back.IsZero(), "no Synapse start yet"
-						})
-					if back.Sub(stop) > slowEdgeBack {
-						t.Errorf("SlowLink edge: Synapse stopped on %s at %s and no node served again until %s, more than %v later",
-							n, c.e.mon.rel(stop), c.e.mon.rel(back), slowEdgeBack)
+						}
+						return !back.IsZero(), "no Synapse start yet"
+					}
+					what := "a node serves again after the stop at " + c.e.mon.rel(stop)
+					// While the shaping is on, no node serving is allowed (D50:
+					// the demoted old leader is restarted at once with all its
+					// WAL, and while it cannot reach etcd the other node sees
+					// it ahead and does not promote; nothing is lost). The
+					// wait is slowEdgeBack from now, not from the stop, which
+					// may be long past; then the shaping is removed, and a node
+					// must serve within slowEdgeRecover of that.
+					if shapingOff.IsZero() {
+						for end := time.Now().Add(slowEdgeBack); ; time.Sleep(500 * time.Millisecond) {
+							if ok, _ := served(); ok || time.Now().After(end) {
+								break
+							}
+							if c.e.beforePoll != nil {
+								c.e.beforePoll()
+							}
+						}
+						if back.IsZero() {
+							c.e.mon.note("SlowLink edge: no node serves; shaping removed")
+							c.changeLink(ss, "delay", "0ms")
+							shapingOff = time.Now()
+						}
+					}
+					if back.IsZero() {
+						c.e.waitFor(slowEdgeRecover, what+" and the shaping was removed at "+c.e.mon.rel(shapingOff), served)
+					}
+					if !shapingOff.IsZero() && back.After(shapingOff.Add(slowEdgeRecover)) {
+						t.Errorf("SlowLink edge: no node served until %s, more than %v after the shaping was removed at %s",
+							c.e.mon.rel(back), slowEdgeRecover, c.e.mon.rel(shapingOff))
+					}
+					if !shapingOff.IsZero() && back.After(shapingOff) {
+						leaderless = append(leaderless, fmt.Sprintf("after the stop at %s no node served for %v while the shaping was on, "+
+							"and %v after it was removed", c.e.mon.rel(stop), shapingOff.Sub(stop).Round(time.Second), back.Sub(shapingOff).Round(100*time.Millisecond)))
 					}
 					down += back.Sub(stop)
 					downs = append(downs, fmt.Sprintf("%s at %s for %v", n, c.e.mon.rel(stop), back.Sub(stop).Round(100*time.Millisecond)))
@@ -2419,6 +2459,14 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 	synapse := "Synapse did not stop"
 	if len(downs) > 0 {
 		synapse = fmt.Sprintf("Synapse was down %v in all (%s)", down.Round(100*time.Millisecond), strings.Join(downs, ", "))
+	}
+	if len(leaderless) > 0 {
+		ahead := 0
+		for _, l := range pgLogs {
+			ahead += strings.Count(l, "is ahead of my wal position")
+		}
+		synapse += fmt.Sprintf("; LEADERLESS while the shaping was on (allowed, D50: no promotion while the old leader's WAL is ahead): %s; "+
+			"the standby's Patroni logged \"ahead of my wal position\" %d time(s)", strings.Join(leaderless, "; "), ahead)
 	}
 	c.reportf("SlowLink edge: %v of 300ms ± 100ms one-way latency and 5%% loss (beyond the supported limit; safety only), "+
 		"judged until the shaping changed %v after the hold: %s; Patroni's demotions and promotions in all: %s; %s; %s serves at epoch %d (before: %s at %d); workload %d sends, %s; "+

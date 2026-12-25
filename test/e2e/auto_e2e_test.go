@@ -27,6 +27,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -487,8 +488,22 @@ func (c *autoCluster) waitConfigSynced(n *node) {
 // there too unless allow accepts its loss (it is then recorded as excused),
 // and that every media file is intact. It returns the newly excused sends.
 func (c *autoCluster) verifyServes(n *node, scenario string, allow func(wlSend) bool) []wlSend {
+	return c.verifyServesTolerating(n, scenario, allow, 0)
+}
+
+// verifyServesTolerating is verifyServes for a phase in which Patroni may
+// stop the serving node's Postgres while the history is read (SlowLink's
+// edge phase, beyond the supported limit): Synapse then answers 5xx for the
+// seconds until the node serves again. A read of the history that fails with
+// a 5xx is asked again, for at most tolerate, until the node answers; the
+// same loss checks then run on the history finally read. When the node does
+// not answer within tolerate, the test fails and says that no node served,
+// which is a different failure from one 5xx. Any other error, and every
+// check of what the history holds, is as strict as in verifyServes. With
+// tolerate 0 a 5xx is fatal.
+func (c *autoCluster) verifyServesTolerating(n *node, scenario string, allow func(wlSend) bool, tolerate time.Duration) []wlSend {
 	t := c.t()
-	ctx, cancel := ctxFor(3 * time.Minute)
+	ctx, cancel := ctxFor(3*time.Minute + tolerate)
 	defer cancel()
 	mx := c.client(n)
 	c.e.waitFor(2*time.Minute, n.id+": Synapse answers on its published port", func() (bool, string) {
@@ -505,6 +520,30 @@ func (c *autoCluster) verifyServes(n *node, scenario string, allow func(wlSend) 
 	}
 	asOf := time.Now()
 	got, err := mx.history(ctx, c.room)
+	if tolerate > 0 {
+		var me *matrixError
+		first := err
+		for deadline := time.Now().Add(tolerate); errors.As(err, &me) && me.Status >= 500; {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: %s: no node served: the room history still failed %v after the first error (%v), last: %v",
+					scenario, n, tolerate, first, err)
+			}
+			c.e.mon.note("%s: %s answered the history read with %v while its Postgres is between a stop and a start; asked again", scenario, n, err)
+			time.Sleep(3 * time.Second)
+			c.e.waitFor(tolerate, n.id+": Synapse answers on its published port again", func() (bool, string) {
+				if herr := mx.health(ctx); herr != nil {
+					return false, herr.Error()
+				}
+				return true, ""
+			})
+			// Only sends answered before this read can be expected in it.
+			if c.wl != nil {
+				sends = c.wl.snapshot()
+			}
+			asOf = time.Now()
+			got, err = mx.history(ctx, c.room)
+		}
+	}
 	if err != nil {
 		t.Fatalf("%s: %v", n, err)
 	}

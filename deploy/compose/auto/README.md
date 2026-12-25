@@ -443,6 +443,12 @@ A Patroni container that starts before etcd has quorum waits in its start
 guard until etcd answers, then starts Patroni. That is normal after a reboot
 of several nodes.
 
+Before you reboot or stop the node that serves, run `synha switchover` so the
+other node takes over cleanly. A reboot without it works, but it is an
+unplanned failover: about 80 s of unavailability were observed, and the
+rebooted node needs a `pg_rewind` when it comes back, so the last moments of
+writes before the shutdown can be lost.
+
 ## Moving a manual-mode cluster to automatic mode
 
 Call the two data nodes `L` (the leader, whose Postgres is the primary) and

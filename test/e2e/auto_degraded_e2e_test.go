@@ -2031,7 +2031,7 @@ func (c *autoCluster) slowLink() {
 	// pg_rewind hung 13 minutes). And with nothing handed over the 5% loss
 	// still starves the standby: CI run 51524433076 (pg 17) entered the 2 s
 	// phase with a backlog of about 7 MB, and the failover discarded 104 s of
-	// acknowledged writes. So the link goes back to the supported limit, the
+	// acknowledged writes. So the shaping is removed for the catch-up, the
 	// old leader gets to stream (rejoin only for the documented strand), and
 	// the leader's own pg_stat_replication must show the standby streaming
 	// within 64 KB for three reads in a row before the 2 s shaping begins.
@@ -2115,9 +2115,9 @@ func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time, when string, han
 			ok, w := cond(rep)
 			if ok {
 				if when != "after the restore" {
-					after := "after the edge phase (nothing handed over)"
+					after := "after the edge phase (the leader did not change)"
 					if handedOver {
-						after = "after the edge phase handed over"
+						after = "after the edge phase (the leader changed)"
 					}
 					c.reportf("SlowLink: %s, %s streams from %s again %v %s (no rejoin needed)", when, sb, ld,
 						time.Since(began).Round(time.Second), after)
@@ -2163,11 +2163,13 @@ func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time, when string, han
 		sb, when, ld, promotions, sb, time.Since(rj).Round(time.Second), time.Since(began).Round(time.Second))
 }
 
-// slowLinkCatchUpMax bounds the catch-up before the 2 s phase. At the
-// supported limit (200 ms ± 50 ms each way, 2% loss: round trips of 400 ms) one
-// TCP stream carries about 30 KB/s by the Mathis estimate (MSS 1460 * 1.22 /
-// (RTT 0.4 s * sqrt(0.02))), so the 7.4 MB backlog of CI run 51524433076 needs
-// about 4 minutes; 10 minutes leaves room for two such backlogs.
+// slowLinkCatchUpMax bounds the catch-up before the 2 s phase, which runs with
+// the shaping removed. The shaped link was the problem: at the supported limit
+// (200 ms ± 50 ms each way, 2% loss) one TCP stream carries about 58 KB/s while
+// the workload writes about 47 KB/s, so the 18 MB backlog the edge phase left
+// (CI run of 2026-12-25, pg 17: "catchup", lag 18748784 after 10 minutes) never
+// drained. Unshaped, the link carries far more than the workload writes and
+// even a pg_rewind of the old leader takes seconds.
 const slowLinkCatchUpMax = 10 * time.Minute
 
 // slowLinkCatchUpLag and slowLinkCatchUpReads are what "caught up" means for
@@ -2181,15 +2183,19 @@ const (
 	slowLinkCatchUpReads = 3
 )
 
-// slowLinkCatchUp prepares the 2 s phase (see slowLink): the link goes back to
-// the supported limit, the old leader streams again (slowLinkRejoinIfStranded,
+// slowLinkCatchUp prepares the 2 s phase (see slowLink): the shaping is removed,
+// the old leader streams again (slowLinkRejoinIfStranded,
 // with its rejoin fallback), and the leader's own view must show the standby
 // streaming and caught up. It reports how long that took and the peak lag.
 func (c *autoCluster) slowLinkCatchUp(ss []*shaped, t0 time.Time, handedOver bool) {
 	t := c.t()
 	began := time.Now()
-	c.e.mon.note("SlowLink: back to 200ms ± 50ms and 2%% loss until the standby has caught up")
-	c.changeLink(ss, "delay", "200ms", "50ms", "loss", "2%")
+	// The catch-up is a precondition of the 2 s phase, not the thing under test:
+	// the edge phase left a backlog the supported link cannot drain while the
+	// workload keeps writing. Netem stays installed with no delay and no loss,
+	// and the 2 s phase changes it again.
+	c.e.mon.note("SlowLink: shaping removed until the standby has caught up")
+	c.changeLink(ss, "delay", "0ms")
 	c.slowLinkRejoinIfStranded(t0, "before the 2 s phase", handedOver)
 	ld, sb := c.leader, c.leader.peer
 	var peak int64
@@ -2217,11 +2223,11 @@ func (c *autoCluster) slowLinkCatchUp(ss []*shaped, t0 time.Time, handedOver boo
 			good = 0
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("SlowLink: %s was not caught up on %s's view within %v at the supported link (last reading %s; peak lag %d)",
+			t.Fatalf("SlowLink: %s was not caught up on %s's view within %v with the shaping removed (last reading %s; peak lag %d)",
 				sb, ld, slowLinkCatchUpMax, last, peak)
 		}
 	}
-	c.reportf("SlowLink: before the 2 s phase %s was streaming from %s with lag under %d bytes on %d reads 5 s apart after %v at the supported limit; peak lag %d bytes; last reading %s",
+	c.reportf("SlowLink: before the 2 s phase %s was streaming from %s with lag under %d bytes on %d reads 5 s apart after %v with the shaping removed for the catch-up wait; peak lag %d bytes; last reading %s",
 		sb, ld, slowLinkCatchUpLag, slowLinkCatchUpReads, time.Since(began).Round(time.Second), peak, last)
 }
 
@@ -2569,8 +2575,21 @@ func (c *autoCluster) slowLinkHandover(te time.Time, ld, sb, cur *node, samples 
 	}
 	var parts []string
 	var lastStandby *edgeSample
+	// sb may have led once and demoted itself before it led for good; its
+	// readings after that first promotion are of a node that was no longer
+	// the standby whose streaming is being judged.
+	var firstPromote time.Time
+	for _, l := range strings.Split(logs[sb], "\n") {
+		if strings.Contains(l, "promoted self to leader by acquiring session lock") {
+			firstPromote = patroniLineTime(l)
+			break
+		}
+	}
 	for i := range samples {
 		parts = append(parts, samples[i].String(te))
+		if !firstPromote.IsZero() && !samples[i].at.Before(firstPromote) {
+			continue
+		}
 		if samples[i].err == "" && samples[i].node == sb.id && samples[i].recovery {
 			lastStandby = &samples[i]
 		}
@@ -2654,7 +2673,7 @@ func (c *autoCluster) slowLinkHandover(te time.Time, ld, sb, cur *node, samples 
 		t.Errorf("SlowLink edge: no reading of %s as a standby during the hold, so whether it was streaming is unknown; samples: %s",
 			sb, strings.Join(parts, "; "))
 	case !lastStandby.streaming:
-		t.Errorf("SlowLink edge: %s was not streaming at its last reading as a standby (%s): a standby that had stopped receiving "+
+		t.Errorf("SlowLink edge: %s was not streaming at its last reading as a standby before its first promotion (%s): a standby that had stopped receiving "+
 			"and took over is the timeline family (D45), not asynchronous loss", sb, lastStandby.String(te))
 	}
 }

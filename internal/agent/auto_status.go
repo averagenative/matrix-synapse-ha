@@ -508,6 +508,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 				as.Timeline = timelineStatus(tf)
 				as.Timeline.Led, as.Timeline.Hold = ownLed, ownHold
 				as.Timeline.PromoteAccepted = a.promoteAccepted()
+				as.Timeline.Standoff = a.standoffStatus()
 				if as.Timeline.Level == auto.TimelineWarn {
 					a.warn.set(wAutoTimeline, as.Timeline.Message)
 				} else {

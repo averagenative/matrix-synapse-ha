@@ -2,9 +2,9 @@
 
 package e2e
 
-// Two scenarios of the degraded suite (auto_degraded_e2e_test.go) with a
+// Scenarios of the degraded suite (auto_degraded_e2e_test.go) with a
 // walreceiver that connects for good while the other node's Postgres runs
-// (design D45).
+// (design D45), and the timeline refusals that come from it (D49, D53).
 //
 // HungWalReceiver: the standby's walreceiver gets no answer from the leader.
 //
@@ -81,12 +81,37 @@ package e2e
 //     hook refuses: N+1 is reserved by L, above S's timeline. No member
 //     holds the lock for 2 ttl.
 //  5. L's Postgres container starts (its filter went with its stop): L leads
-//     again (or, when Patroni defers to S, whose WAL position on N can be
-//     ahead, after `synha promote --yes` on L), S is rewound onto L's
-//     timeline, and L's rows are on both. What S took on N was given up in 2.
+//     again by itself within 3 minutes (when Patroni defers to S, whose WAL
+//     position on N can be ahead, L's agent asks Patroni for the failover to
+//     L, D53), S is rewound onto L's timeline, and L's rows are on both. What
+//     S took on N was given up in 2.
+//
+// TimelineStandoff: the WAL position standoff of CI run 12b (D53), built on
+// purpose. The replica O, behind the newest timeline, is ahead in WAL: Patroni
+// on R, whose promotion reserved that timeline, defers to O, and D49 refuses
+// O, so no node leads until R's agent asks Patroni for a failover to R.
+//
+//  1. O leads on T; R streams with the common rows; a checkpoint on O.
+//  2. A filter on O's Postgres container drops every segment without SYN
+//     from its port 5432 to R's: R receives nothing more. O writes rows and
+//     three WAL segment switches (O is 32 to 48 MB ahead of R), and the
+//     workload writes through O.
+//  3. O's Postgres container stops. R, too far behind for Patroni's
+//     maximum_lag_on_failover, is promoted with `synha promote --yes` (if
+//     Patroni does not promote it first): R leads on T+1, reserved by R. What
+//     O accepted after the filter is given up here.
+//  4. R writes rows; the precondition: R's WAL position is below O's.
+//  5. R's Postgres container stops, and O's starts: O runs as a replica on T
+//     and is refused (check_timeline or its hook). No member holds the lock.
+//  6. R's Postgres container starts: a replica on T+1, behind O's WAL
+//     position. R's agent asks Patroni for a failover to R (the log line, and
+//     status's timeline.standoff.asked); R leads on T+2 within 3 minutes of
+//     its start, O is rewound and follows with R's rows, O's rows from 2 are
+//     gone, and no acknowledged message outside O's tail is lost.
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -680,13 +705,18 @@ func (c *autoCluster) timelineGapRefused() {
 	c.reportf("%s: %s's Postgres stopped; %s, on %d, passed check_timeline and its hook refused: %s; status: %s", name, ld, sb,
 		tlN, refused, truncate(withheld, 500))
 
-	// 5. L comes back and leads; S is rewound onto its timeline.
+	// 5. L comes back and leads by itself: Patroni promotes it, or, when
+	// Patroni defers to S, whose WAL position can be ahead, L's agent asks
+	// for the failover (D53). S is rewound onto its timeline.
 	startL := time.Now()
 	ld.composeMust("start", svcPostgres)
-	how := "by itself"
-	if l := c.waitLeaderWithin(ld, 3*time.Minute); !l {
-		how = "after `synha promote --yes` (Patroni deferred to " + sb.id + ", whose WAL position is ahead)"
-		ld.promoteYes(name)
+	if !c.waitLeaderWithin(ld, 3*time.Minute) {
+		t.Fatalf("%s: %s, on the newest timeline %d, is not writable 3 minutes after its start (D53); its agent's log: %s", name, ld,
+			tlL, truncate(standoffLog(ld, startL), 600))
+	}
+	how := "by itself (Patroni promoted it)"
+	if l := standoffLog(ld, startL); l != "" {
+		how = "by itself (its agent asked Patroni for the failover, D53: " + truncate(l, 300) + ")"
 	}
 	stL = ld.waitAutoLeader(4*time.Minute, 0)
 	c.leader, c.epoch = ld, stL.Node.Epoch
@@ -715,6 +745,187 @@ func (c *autoCluster) timelineGapRefused() {
 		tlL2, how, time.Since(startL).Round(time.Second), sb, ld, describeLab(rowsL))
 	ld.psqlMust(time.Minute, "postgres", "DROP TABLE "+labTable)
 	c.assertFullHealth(name)
+}
+
+// standoffAskedLine is the agent's log line of its request for a failover
+// in the WAL position standoff (internal/agent/auto_standoff.go, D53).
+const standoffAskedLine = "asking Patroni for a failover to this node, whose promotion reserved the newest timeline"
+
+// standoffLog is the first line of n's agent log since since with
+// standoffAskedLine, "" when there is none.
+func standoffLog(n *node, since time.Time) string {
+	for _, l := range strings.Split(n.logsSince(svcAgent, since), "\n") {
+		if strings.Contains(l, standoffAskedLine) {
+			return strings.TrimSpace(l)
+		}
+	}
+	return ""
+}
+
+// lsnAhead is how many bytes of WAL position a is ahead of b, read on n.
+func lsnAhead(n *node, a, b string) int64 {
+	n.e.t.Helper()
+	out := n.psqlMust(time.Minute, "postgres", fmt.Sprintf("SELECT pg_wal_lsn_diff('%s', '%s')::bigint", a, b))
+	v, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	if err != nil {
+		n.e.t.Fatalf("%s: pg_wal_lsn_diff(%s, %s): %q", n, a, b, out)
+	}
+	return v
+}
+
+func (c *autoCluster) timelineStandoff() {
+	const name = "TimelineStandoff"
+	t := c.t()
+	o, r := c.leader, c.leader.peer
+	cluster := o.autoConfig().Auto.Cluster
+	r.waitAutoStandby(time.Minute, c.epoch)
+	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before "+name)
+	o.psqlMust(time.Minute, "postgres", fmt.Sprintf("DROP TABLE IF EXISTS %[1]s; CREATE TABLE %[1]s (tag text, n int, PRIMARY KEY (tag, n))", labTable))
+	labWrite(o, "common")
+	tlO, _ := primaryTimeline(o)
+	c.e.waitFor(2*time.Minute, r.id+" has the common rows", func() (bool, string) {
+		got, err := labState(r)
+		if err != nil {
+			return false, err.Error()
+		}
+		return got["common"].count == labRows, describeLab(got)
+	})
+	// The last checkpoint the two share is just before the fork: O's rewind
+	// in 6 needs O's WAL from its redo point (wal_keep_size 64MB).
+	o.psqlMust(5*time.Minute, "postgres", "CHECKPOINT")
+
+	// 2. R receives nothing more; O writes past what R has.
+	unblock := c.blockAnswers(name, o, r)
+	defer unblock()
+	t0 := time.Now()
+	labWrite(o, "tail")
+	for i := 0; i < 3; i++ {
+		o.psqlMust(time.Minute, "postgres", "SELECT pg_logical_emit_message(true, 'e2e', repeat('x', 1000)); SELECT pg_switch_wal()")
+	}
+	c.wl.waitAcked(time.Minute, t0, 5, fmt.Sprintf("the workload writes through %s on timeline %d", o, tlO))
+	lsnO := strings.TrimSpace(o.psqlMust(time.Minute, "postgres", "SELECT pg_current_wal_lsn()"))
+
+	// 3. O stops; R leads on T+1.
+	c.e.mon.note("%s: stop %s's Postgres container", name, o)
+	stopO := time.Now()
+	o.composeMust("stop", svcPostgres)
+	unblock() // the filter went with the container
+	how := "Patroni promoted it"
+	if !c.waitLeaderWithin(r, c.ttl+20*time.Second) {
+		how = "`synha promote --yes` (Patroni withheld it, " + r.id + " being behind)"
+		r.promoteYes(name)
+	}
+	stR := r.waitAutoLeader(4*time.Minute, 0)
+	c.leader, c.epoch = r, stR.Node.Epoch
+	tlR, _ := primaryTimeline(r)
+	if tlR <= tlO {
+		t.Fatalf("%s: %s leads on timeline %d, not above %s's %d", name, r, tlR, o, tlO)
+	}
+	c.wantReservation(name, tlR, r)
+	hist := c.waitHistory(cluster, tlO, time.Minute)
+	c.reportf("%s: %s wrote rows and 3 WAL segment switches after the filter, up to %s; it stopped, and %s leads on timeline %d "+
+		"at epoch %d (%s, %v after the stop); /history: %s", name, o, lsnO, r, tlR, c.epoch, how, time.Since(stopO).Round(time.Second), hist)
+
+	// 4. R writes; it must be behind O in WAL for the standoff.
+	labWrite(r, "newer")
+	c.wl.waitAcked(time.Minute, time.Now(), 5, fmt.Sprintf("the workload writes through %s on timeline %d", r, tlR))
+	lsnR := strings.TrimSpace(r.psqlMust(time.Minute, "postgres", "SELECT pg_current_wal_lsn()"))
+	if ahead := lsnAhead(r, lsnO, lsnR); ahead < 1<<20 {
+		t.Fatalf("%s: precondition: %s's WAL position %s is not 1 MB ahead of %s's %s (%d bytes); the scenario needs it ahead",
+			name, o, lsnO, r, lsnR, ahead)
+	}
+	rowsR, err := labState(r)
+	if err != nil {
+		t.Fatalf("%s: the lab table on %s: %v", name, r, err)
+	}
+
+	// 5. R stops, O starts and is refused.
+	c.e.mon.note("%s: stop %s's Postgres container, start %s's", name, r, o)
+	stopR := time.Now()
+	r.composeMust("stop", svcPostgres)
+	o.composeMust("start", svcPostgres)
+	withheld := c.wantNoPromotion(name, o, stopR, c.ttl+20*time.Second, withheldNewer(tlR, r.id, o))
+	replayO := strings.TrimSpace(o.psqlMust(time.Minute, "postgres", "SELECT pg_last_wal_replay_lsn()"))
+	if ahead := lsnAhead(o, replayO, lsnR); ahead < 1<<20 {
+		t.Fatalf("%s: precondition: %s replays up to %s, not 1 MB ahead of %s's %s (%d bytes)", name, o, replayO, r, lsnR, ahead)
+	}
+	c.reportf("%s: %s's Postgres stopped at %s; %s runs as a replica on timeline %d up to %s, refused: %s", name, r, lsnR, o, tlO,
+		replayO, truncate(withheld, 400))
+
+	// 6. R starts behind O's WAL position; its agent ends the standoff.
+	c.e.mon.note("%s: start %s's Postgres container", name, r)
+	startR := time.Now()
+	r.composeMust("start", svcPostgres)
+	if !c.waitLeaderWithin(r, 3*time.Minute) {
+		t.Fatalf("%s: %s, on the newest timeline %d, is not writable 3 minutes after its start (D53); its agent's log: %s; "+
+			"its Patroni: %s", name, r, tlR, truncate(standoffLog(r, startR), 600),
+			postgresLogLine(r, startR, "is ahead of my wal position", 10*time.Second))
+	}
+	writable := time.Since(startR)
+	asked := standoffLog(r, startR)
+	if asked == "" {
+		t.Fatalf("%s: %s leads, but its agent did not log %q: Patroni promoted it by itself, and the scenario did not make "+
+			"the standoff", name, r, standoffAskedLine)
+	}
+	deferred := postgresLogLine(r, startR, "Wal position of "+o.id+" is ahead of my wal position", 5*time.Second)
+	stR = r.waitAutoLeader(4*time.Minute, 0)
+	c.leader, c.epoch = r, stR.Node.Epoch
+	tlR2, _ := primaryTimeline(r)
+	if tlR2 != tlR+1 {
+		t.Fatalf("%s: %s leads on timeline %d after the failover, want %d", name, r, tlR2, tlR+1)
+	}
+	c.wantReservation(name, tlR2, r)
+	reserved := requireLog(name, r, startR, reservedLine(tlR2, r.id))
+	st := r.waitStatus(time.Minute, r.id+"'s status shows the request", func(rep agent.StatusReport) (bool, string) {
+		if rep.Auto == nil || rep.Auto.Timeline == nil || rep.Auto.Timeline.Standoff == nil || rep.Auto.Timeline.Standoff.Asked == nil {
+			return false, "no request in timeline.standoff"
+		}
+		a := rep.Auto.Timeline.Standoff.Asked
+		return a.Timeline == tlR && a.Other == o.id && a.OtherTimeline == tlO && !a.Refused, fmt.Sprintf("%+v", *a)
+	})
+	ask := *st.Auto.Timeline.Standoff.Asked
+	o.waitAutoStandby(5*time.Minute, c.epoch)
+	standbyTimeline(name, o, tlR2, 3*time.Minute)
+	if !strings.Contains(podLog(o, startR), "running pg_rewind") {
+		t.Fatalf("%s: Patroni did not run pg_rewind on %s (timeline %d) before it followed %s (timeline %d)", name, o, tlO, r, tlR2)
+	}
+	if began, _ := c.e.mon.writableSince(o, stopO); len(began) > 0 {
+		t.Fatalf("%s: %s was writable at %s", name, o, c.e.mon.rel(began[0]))
+	}
+	rowsR2, err := labState(r)
+	if err != nil {
+		t.Fatalf("%s: the lab table on %s: %v", name, r, err)
+	}
+	if e, m := labDiff(rowsR2, rowsR); e+m != 0 || rowsR2["tail"].count != 0 {
+		t.Fatalf("%s: the lab rows on %s: %s; want those of timeline %d (%s), without O's tail", name, r, describeLab(rowsR2), tlR,
+			describeLab(rowsR))
+	}
+	c.e.waitFor(2*time.Minute, o.id+" has the leader's lab rows", func() (bool, string) {
+		got, err := labState(o)
+		if err != nil {
+			return false, err.Error()
+		}
+		e, m := labDiff(got, rowsR2)
+		return e+m == 0, describeLab(got)
+	})
+	// What O accepted after the filter was given up in 3; nothing else may
+	// be missing.
+	given := c.verifyServes(r, name, func(s wlSend) bool { return s.via == o.id && !s.start.Before(t0) })
+	c.reportf("%s: %s's Postgres started; %s writable %v later (%d s without a leader at the request): %s; Patroni: %s; "+
+		"its hook: %s; %s follows on timeline %d after pg_rewind with %s's rows (%s); %d acknowledged messages %s took after "+
+		"the filter given up in 3, none other lost", name, r, r, writable.Round(time.Second), ask.LeaderlessSeconds, asked,
+		deferralOf(deferred), reserved, o, tlR2, r, describeLab(rowsR2), len(given), o)
+	r.psqlMust(time.Minute, "postgres", "DROP TABLE "+labTable)
+	c.assertFullHealth(name)
+}
+
+// deferralOf is s, or why there is none for a "(no line" answer of
+// postgresLogLine.
+func deferralOf(s string) string {
+	if strings.HasPrefix(s, "(no line") {
+		return "(no deferral line: the agent asked before Patroni's race logged one)"
+	}
+	return s
 }
 
 // waitLeaderWithin reports whether n is writable within d.

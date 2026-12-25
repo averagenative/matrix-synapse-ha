@@ -359,6 +359,9 @@ func renderAutoStatus(w io.Writer, r agent.StatusReport) error {
 	if as.PromotionWithheld != "" {
 		line("Promotion", "WITHHELD (see warnings)")
 	}
+	if tl := as.Timeline; tl != nil && tl.Standoff != nil && !witness {
+		line("Standoff", "%s", standoffLine(tl.Standoff))
+	}
 	if q := as.Quorum; q != nil {
 		if q.HasQuorum {
 			line("etcd", "quorum, %d of %d members healthy, tolerates %d more failure(s)", q.Healthy, q.Total, q.Tolerates)
@@ -435,6 +438,24 @@ func rejoinLine(rj *agent.RejoinStatus) string {
 			": STALLED (see problems)"
 	}
 	return out + "; Patroni copies the leader's database since " + rj.Reinitialized.UTC().Format(time.RFC3339)
+}
+
+// standoffLine is the agent's watch for the WAL position standoff (D53).
+func standoffLine(s *agent.StandoffStatus) string {
+	var parts []string
+	if !s.Since.IsZero() {
+		p := "no member has held the leader lock since " + s.Since.UTC().Format(time.RFC3339) +
+			"; the agent asks Patroni for a failover to this node from " + s.Due.UTC().Format(time.RFC3339)
+		if s.Blocked != "" {
+			p += ", NOT NOW: " + s.Blocked
+		}
+		parts = append(parts, p)
+	}
+	if a := s.Asked; a != nil {
+		parts = append(parts, fmt.Sprintf("asked Patroni for a failover to this node at %s, after %ds without a leader (D53): %s",
+			a.At.UTC().Format(time.RFC3339), a.LeaderlessSeconds, a.Result))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func fenceLine(f *agent.PostgresFenceStatus) string {

@@ -40,6 +40,9 @@ type TimelineStatus struct {
 	// PromoteAccepted is this node's standing acceptance of a promotion
 	// over another node's newer reservation (D49, auto_promote_accept.go).
 	PromoteAccepted *auto.PromoteAcceptance `json:"promote_accepted,omitempty"`
+	// Standoff is this node's watch for the WAL position standoff (D53,
+	// auto_standoff.go), nil when there is nothing to show.
+	Standoff *StandoffStatus `json:"standoff,omitempty"`
 }
 
 // timelineKnower is the part of postgres.Manager the counter's raise needs.

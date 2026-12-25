@@ -312,6 +312,9 @@ type autoMode struct {
 	// leader's view of each other data node's stream (auto_walrcv.go).
 	walrcv   walrcvWatch
 	replicas replicaWatch
+	// standoff is the watch for the WAL position standoff (D53,
+	// auto_standoff.go).
+	standoff standoffWatch
 }
 
 type handoverState struct {

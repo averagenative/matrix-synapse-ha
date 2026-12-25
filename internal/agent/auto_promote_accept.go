@@ -159,14 +159,19 @@ func (a *Agent) promotionWithheldNewer(cl patroni.Cluster, counter etcdgw.KV, ac
 		strings.Join(behind, " and "), who, rec.Timeline)
 	if reserverRuns {
 		// Patroni defers to a member whose WAL position is ahead, whatever
-		// its timeline: the refused replica can keep the reserver out.
+		// its timeline: the refused replica can keep the reserver out. The
+		// reserver's agent ends that (D53).
+		_, wait := a.standoffTimings()
 		msg += fmt.Sprintf("%s runs on that timeline but does not take the lock, for example because Patroni defers to a "+
-			"replica whose WAL position is ahead on an older timeline: run `synha promote --yes` on %s, which has the newest "+
-			"timeline. Patroni then makes the other replica follow it (if it cannot, run `synha rejoin` on it)", who, who)
+			"replica whose WAL position is ahead on an older timeline. The agent on %s asks Patroni for a failover to it once "+
+			"no member has held the lock for %s (D53); `synha status` on %s says when, or why not. To do it now, run "+
+			"`synha promote --yes` on %s, which has the newest timeline; that loses nothing acknowledged since the failover to it. "+
+			"Patroni then rewinds the other "+
+			"replica and makes it follow (if it cannot, run `synha rejoin` on it once %s leads)", who, who, wait, who, who, who)
 	} else {
 		msg += fmt.Sprintf("Start %s again: it leads, and Patroni makes the replica follow it (if the replica cannot, run "+
-			"`synha rejoin` on it). If %s is lost, run `synha promote --yes` on the replica to make it leader; that loses "+
-			"those writes", who, who)
+			"`synha rejoin` on it once %s leads; with no leader there is nothing to copy from). If %s is lost, run "+
+			"`synha promote --yes` on the replica to make it leader; that loses those writes", who, who, who)
 	}
 	if acc.Matches(counter.Value, true, counter.ModRevision, a.now()) {
 		msg += fmt.Sprintf(". `synha promote --yes` on this node accepted that until %s: Patroni promotes this node "+

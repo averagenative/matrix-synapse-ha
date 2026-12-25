@@ -450,6 +450,10 @@ func (a *Agent) autoTick(ctx context.Context) error {
 	// A timeline collision the reservation did not prevent (D45).
 	a.tlHoldTick(ctx, pc, v, sv)
 	tr.step("timeline hold")
+	// No leader because Patroni defers to a replica behind this node's
+	// newer timeline (D53).
+	a.standoffTick(ctx, pc, v, sv)
+	tr.step("standoff")
 	// A hung walreceiver here, a replica that does not stream from here
 	// (D45).
 	a.walrcvTick(ctx, pc, v)

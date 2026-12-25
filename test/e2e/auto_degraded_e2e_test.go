@@ -33,7 +33,8 @@ package e2e
 // kill the old leader's second promotion during the loss of quorum, which
 // makes another variant (SlowLink's). TimelineStaleReplicaPromotes and
 // TimelineGapRefused, regular scenarios, require D49's refusals and
-// `synha promote --yes` at the suite's ttl.
+// `synha promote --yes` at the suite's ttl; TimelineStandoff requires the
+// agent's failover of D53 to end a leaderless cluster within 3 minutes.
 
 import (
 	"context"
@@ -149,6 +150,9 @@ func TestE2EAutoDegraded(t *testing.T) {
 		{"TimelineStaleReplicaPromotes", c.timelineStaleReplicaPromotes},
 		// The gap case of D49, which only the pre_promote hook refuses.
 		{"TimelineGapRefused", c.timelineGapRefused},
+		// The WAL position standoff (D53), which the agent of the node on
+		// the newest timeline ends.
+		{"TimelineStandoff", c.timelineStandoff},
 	}
 	// Only when named: TimelineRollingUpgrade needs a run started on a
 	// Patroni image without the timeline hook, and TimelineCollision a lock
@@ -3420,6 +3424,9 @@ func (c *autoCluster) certExpiry() {
 	c.e.mon.note("CertExpiry: rolling Patroni restart")
 	sb.composeMust("restart", svcPostgres)
 	sb.waitAutoStandby(5*time.Minute, c.epoch)
+	// Patroni's cluster view, which the switchover asks, can still list the
+	// standby as stopped for a few seconds after its walreceiver streams.
+	sb.waitPatroniStreaming(time.Minute)
 	sw := time.Now()
 	r = ld.synhaOK("switchover")
 	c.epoch++
@@ -3520,6 +3527,7 @@ func (c *autoCluster) diskFullLeader(scenario string) (small, other *node, lastS
 	small.waitAutoStandby(time.Minute, c.epoch)
 	if c.leader != small {
 		c.e.mon.note("%s: switchover to %s", scenario, small)
+		small.waitPatroniStreaming(time.Minute)
 		c.leader.synhaOK("switchover")
 		c.epoch++
 		c.leader = small

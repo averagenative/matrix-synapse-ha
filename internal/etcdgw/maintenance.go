@@ -127,6 +127,78 @@ func (c *Client) statusDetail(ctx context.Context, ep string) StatusDetail {
 	return d
 }
 
+// VersionInfo is what one endpoint's GET /version says. The cluster version
+// is what the etcd leader decided from the server versions it could read from
+// every member; it stays at 3.0.0 when the leader cannot reach a member to ask
+// it, even when that member runs 3.5 and the cluster has quorum. Patroni
+// refuses to start on a cluster version below 3.1.
+type VersionInfo struct {
+	Endpoint string
+	// Server is this member's own version ("3.5.37"), Cluster the cluster
+	// version it reports ("3.0.0"). Both are empty when Err is set.
+	Server, Cluster string
+	Err             string
+}
+
+// ClusterVersions asks every endpoint, in parallel, for GET /version. It never
+// returns an error: an endpoint that does not answer has Err set. The result
+// is in endpoint order. The answer is the plain JSON that etcd serves outside
+// the v3 gateway, {"etcdserver":"3.5.37","etcdcluster":"3.5.0"}.
+func (c *Client) ClusterVersions(ctx context.Context) []VersionInfo {
+	out := make([]VersionInfo, len(c.endpoints))
+	var wg sync.WaitGroup
+	for i, ep := range c.endpoints {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out[i] = c.versionInfo(ctx, ep)
+		}()
+	}
+	wg.Wait()
+	return out
+}
+
+func (c *Client) versionInfo(ctx context.Context, ep string) VersionInfo {
+	v := VersionInfo{Endpoint: ep}
+	rctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodGet, ep+"/version", nil)
+	if err != nil {
+		v.Err = err.Error()
+		return v
+	}
+	res, err := c.hc.Do(req)
+	if err != nil {
+		v.Err = err.Error()
+		return v
+	}
+	defer func() { _ = res.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxBody))
+	if err != nil {
+		v.Err = fmt.Sprintf("reading response: %v", err)
+		return v
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		v.Err = (&apiError{res.StatusCode, describeBody(data)}).Error()
+		return v
+	}
+	var r struct {
+		Server   string `json:"etcdserver"`
+		Cluster  string `json:"etcdcluster"`
+		Cluster2 string `json:"cluster"`
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		v.Err = fmt.Sprintf("bad version response: %v", err)
+		return v
+	}
+	v.Server = r.Server
+	v.Cluster = r.Cluster
+	if v.Cluster == "" {
+		v.Cluster = r.Cluster2
+	}
+	return v
+}
+
 // The errors etcd gives for a refused or failed leader transfer. MoveLeader
 // wraps them so a caller can tell them apart with errors.Is.
 var (

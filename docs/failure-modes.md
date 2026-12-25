@@ -218,6 +218,22 @@ unit and model tests; no end-to-end scenario produces that failure yet.
   leader's agent cannot place etcd's leadership for 3 minutes, for example
   because the witness's member leads and the leader cannot reach it,
   `status` shows the warning `auto.etcd_leader` with the reason.
+- **etcd's cluster version stays at 3.0.** Every member runs etcd 3.5, and
+  the cluster has quorum, but the etcd leader cannot read the version of one
+  member because that member's peers cannot connect to its peer port: a
+  firewall blocks the port, or the peers' source address is rewritten (NAT, or
+  a VPN node that advertises subnet routes and masquerades the traffic it
+  forwards to a published container port), so the member's check of the peer
+  certificate fails. etcd then keeps the cluster version at 3.0. Patroni
+  refuses to start with `Detected Etcd version 3.0.0 is lower than 3.1.0`.
+  `synha auto check` fails in the row `etcd cluster version`, and `synha
+  status` shows a problem. In the log of the member that refuses (`compose
+  logs etcd`), look for lines that name a peer address and `does not match any
+  of DNSNames` or a timeout. Fix the path so that the peers arrive with their
+  own address: remove the masquerade for the peer port, or run that etcd member
+  with host networking and listen URLs bound to the node's address on the
+  private link. The cluster version rises by itself after the
+  leader can read every member again.
 - **The sync sidecar and the agent upgraded apart.** A sync sidecar from the
   release that adds the receive marker (design D40) refuses every push until
   its node's agent runs that release too. See
@@ -331,7 +347,7 @@ This happens after every switchover, planned or not, on the node that served bef
 docker exec synha-agent sh -c 'rm -rf /data/.synha-rescue/2*'
 ```
 
-With Podman, use `podman` (or `sudo podman`) instead of `docker`. Replace `/data` if your `sync.root` is different. The command removes only stamp directories, whose names start with the year. A push that runs at that moment can fail to keep a file; that push fails and the next cycle repeats it. To keep nothing in the next windows, set `sync.rescue_window: 0s` and restart the agent. The restarted agent writes its marker without a window.
+A backup that archives the Synapse data directory should exclude `.synha-rescue` (for example `tar --exclude=.synha-rescue`). The agent makes it owned by the owner and group of the data directory, mode 0700, so a backup that runs as that owner can read it; a directory that an older release made as root is corrected the next time a rescue window is open. With Podman, use `podman` (or `sudo podman`) instead of `docker`. Replace `/data` if your `sync.root` is different. The command removes only stamp directories, whose names start with the year. A push that runs at that moment can fail to keep a file; that push fails and the next cycle repeats it. To keep nothing in the next windows, set `sync.rescue_window: 0s` and restart the agent. The restarted agent writes its marker without a window.
 
 ### Federation follows only after remote caches expire
 

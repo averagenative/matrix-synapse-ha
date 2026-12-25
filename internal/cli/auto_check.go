@@ -305,6 +305,9 @@ func etcdChecks(ctx context.Context, cfg config.Config, cl *etcdgw.Client) []che
 		slices.Sort(parts)
 		add("etcd versions", resWarn, "members run different etcd versions (%s); finish the rolling upgrade", strings.Join(parts, "; "))
 	}
+	vctx, vcancel := context.WithTimeout(ctx, etcdCheckTimeout+time.Second)
+	rows = append(rows, clusterVersionRow(cl.ClusterVersions(vctx)))
+	vcancel()
 	rows = append(rows, nodeVersionRow(ctx, cfg, cl))
 	rows = append(rows, bootstrapRow(ctx, cfg, cl))
 	return rows

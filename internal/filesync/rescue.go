@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"regexp"
 	"time"
 )
@@ -83,9 +84,20 @@ func openRescue(dir string) (*os.Root, error) {
 	return root, nil
 }
 
+// ownerOf and chownRescue are variables for tests.
+var (
+	ownerOf     = owner
+	chownRescue = func(f *os.File, uid, gid int) error { return f.Chown(uid, gid) }
+)
+
 // EnsureRescueDir makes the rescue directory if it is missing, and makes
 // sure it is a directory, not a symbolic link, that only its owner can read
-// (the forced command runs as root, so rsync can write into it).
+// (the forced command runs as root, so rsync can write into it). The agent
+// runs as root, so the directory is given the owner and group of its parent,
+// the Synapse data directory: a backup that runs as that owner and archives
+// the data directory can then read it. The mode stays 0700, so no one else
+// can. The change is best effort (a container without CAP_CHOWN keeps root
+// as the owner, as before); root writes into the directory either way.
 func EnsureRescueDir(dir string) error {
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return fmt.Errorf("create the rescue dir: %w", err)
@@ -107,6 +119,13 @@ func EnsureRescueDir(dir string) error {
 	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
 		if err := f.Chmod(perm &^ 0o077); err != nil {
 			return fmt.Errorf("make the rescue dir owner-only: %w", err)
+		}
+	}
+	if pfi, perr := os.Stat(filepath.Dir(dir)); perr == nil {
+		uid, gid, ok := ownerOf(fi)
+		puid, pgid, pok := ownerOf(pfi)
+		if ok && pok && (uid != puid || gid != pgid) {
+			_ = chownRescue(f, puid, pgid)
 		}
 	}
 	return nil

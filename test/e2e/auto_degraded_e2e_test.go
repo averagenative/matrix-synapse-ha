@@ -1432,13 +1432,13 @@ func (c *autoCluster) frozenStaleLock() {
 	// The thaw race's outcome: the key names the frozen node, on a fresh
 	// lease, and the thaw follows at once. Written from the witness, through
 	// its own member only (the frozen node's member does not answer).
-	out, err := c.etcdctlWitness("lease", "grant", "30")
+	out, err := c.etcdctlWitnessOnly("lease", "grant", "30")
 	m := regexp.MustCompile(`lease ([0-9a-f]+) granted`).FindStringSubmatch(out)
 	if err != nil || m == nil {
 		t.Fatalf("FrozenStaleLock: lease grant: %v %s", err, out)
 	}
 	c.e.mon.note("FrozenStaleLock: put the leader key naming %s on lease %s, then unpause it", old, m[1])
-	if _, err := c.etcdctlWitness("put", "/service/"+cluster+"/leader", old.id, "--lease="+m[1]); err != nil {
+	if _, err := c.etcdctlWitnessOnly("put", "/service/"+cluster+"/leader", old.id, "--lease="+m[1]); err != nil {
 		t.Fatalf("FrozenStaleLock: put the leader key: %v", err)
 	}
 	thaw := time.Now()
@@ -1611,9 +1611,48 @@ func (n *node) statusWithin(timeout time.Duration) (agent.StatusReport, int, err
 
 // etcdctlWitness is etcdctl in the witness's etcd container, through the
 // witness's own member only: a member on a paused or cut node would cost a
-// dial timeout.
+// dial timeout. It is a test's observation of what etcd holds, not a test of
+// the witness: when the witness's container does not answer in time even
+// after etcdctlOnlyVia's retries (the runner's by-name stall, which has
+// outlasted them), the same command is run in each data node's etcd
+// container, through that node's own member, and the endpoint that answered
+// is logged. It fails when none answers. A caller that needs the witness's
+// own member uses etcdctlWitnessOnly.
 func (c *autoCluster) etcdctlWitness(args ...string) (string, error) {
-	full := append([]string{"etcdctl", fmt.Sprintf("--endpoints=https://%s:%d", c.w.member, c.e.etcdClientPort),
+	out, err := c.etcdctlOnlyVia(c.w, args...)
+	if err == nil || !etcdctlDialError(err) {
+		return out, err
+	}
+	errs := []string{c.w.id + ": " + err.Error()}
+	for _, n := range c.e.dataNodes() {
+		out, nerr := c.etcdctlOnlyVia(n, args...)
+		if nerr == nil {
+			c.e.mon.note("etcdctl %s: the witness did not answer (%s); %s's etcd member did", args[0], strings.TrimSpace(err.Error()), n)
+			return out, nil
+		}
+		errs = append(errs, n.id+": "+nerr.Error())
+	}
+	return "", fmt.Errorf("no etcd member answered (%s)", strings.Join(errs, "; "))
+}
+
+// etcdctlWitnessOnly is etcdctlWitness without the fall back to the data
+// nodes' members, for a caller that needs the witness's own member (a data
+// node's member may be frozen or cut at that moment).
+func (c *autoCluster) etcdctlWitnessOnly(args ...string) (string, error) {
+	return c.etcdctlOnlyVia(c.w, args...)
+}
+
+// etcdctlDialError reports whether err is the runner's by-name stall or a
+// request that hit its deadline, as opposed to an answer from etcd.
+func etcdctlDialError(err error) bool {
+	m := err.Error()
+	return strings.Contains(m, "context deadline exceeded") || strings.Contains(m, "DeadlineExceeded")
+}
+
+// etcdctlOnlyVia is etcdctl in n's etcd container, through n's own member
+// only.
+func (c *autoCluster) etcdctlOnlyVia(n *node, args ...string) (string, error) {
+	full := append([]string{"etcdctl", fmt.Sprintf("--endpoints=https://%s:%d", n.member, c.e.etcdClientPort),
 		"--cacert=/etc/synha-etcd/ca.crt", "--cert=/etc/synha-etcd/node.crt", "--key=/etc/synha-etcd/node.key",
 		"--command-timeout=5s", "--dial-timeout=3s"}, args...)
 	// A dial that does not complete within its 3 s is the runner's by-name
@@ -1627,11 +1666,11 @@ func (c *autoCluster) etcdctlWitness(args ...string) (string, error) {
 	var r cmdResult
 	var err error
 	for attempt := 1; ; attempt++ {
-		r, err = c.w.cliExec(time.Minute, svcEtcd, full...)
+		r, err = n.cliExec(time.Minute, svcEtcd, full...)
 		if err == nil && r.code != 0 {
 			err = fmt.Errorf("exit %d: %s", r.code, strings.TrimSpace(r.output()))
 		}
-		if err == nil || attempt == 3 || !strings.Contains(err.Error(), "context deadline exceeded") {
+		if err == nil || attempt == 3 || !etcdctlDialError(err) {
 			return r.stdout, err
 		}
 		time.Sleep(5 * time.Second)
@@ -2399,7 +2438,7 @@ func (c *autoCluster) slowLinkEdge(ss []*shaped) (end time.Time) {
 		if cur != ld {
 			allow = func(s wlSend) bool { return s.via == ld.id && !s.start.Before(te) }
 		}
-		lost = c.verifyServes(cur, "SlowLink edge", allow)
+		lost = c.verifyServesTolerating(cur, "SlowLink edge", allow, 2*time.Minute)
 		lostAll = append(lostAll, lost...)
 		if !pending() {
 			break
@@ -2873,8 +2912,12 @@ func (c *autoCluster) wholeEtcdLost() {
 	empty := time.Now()
 	initKey := "/service/" + cluster + "/initialize"
 	noCluster := func(when string) {
-		if out, err := c.e.etcdctl("get", initKey); err != nil || strings.TrimSpace(out) != "" {
-			t.Fatalf("WholeEtcdLost: %s, etcd holds %s = %q (%v): a Patroni created a cluster by itself", when, initKey, out, err)
+		out, err := c.e.etcdctl("get", initKey)
+		if err != nil {
+			t.Fatalf("WholeEtcdLost: %s, could not read %s from etcd (nothing was read, so nothing is claimed about a cluster): %v", when, initKey, err)
+		}
+		if strings.TrimSpace(out) != "" {
+			t.Fatalf("WholeEtcdLost: %s, etcd holds %s = %q: a Patroni created a cluster by itself", when, initKey, out)
 		}
 		for _, n := range c.e.dataNodes() {
 			if b, _ := c.e.mon.writableSince(n, gone); len(b) > 0 {

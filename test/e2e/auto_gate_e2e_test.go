@@ -43,6 +43,70 @@ func (c *autoCluster) waitRefused(scenario string, n *node, t time.Time, exact b
 	}
 }
 
+// waitClusterSettled waits, within timeout, until the cluster is ready for a
+// planned switchover: both data nodes report healthy in their status (which
+// includes the peer answering), the standby streams, and the leader's view of
+// Patroni lists both members, the standby streaming with a lag of at most
+// 1 MiB, in two samples in a row. The scenario before OperatorStartsSynapse
+// (TakeoverWaitAgentRestart) boots node-b's containers a few seconds earlier,
+// and the switchover then ran while the engine's DNS and Patroni were still
+// settling (CI run of PR 15, pg15: rsync "Could not resolve hostname
+// site-b.e2e: Try again" 11.5 s after the boot; PR 9: Patroni's /leader did
+// not answer in 2 s). It fails with a message that names what was not ready.
+func (c *autoCluster) waitClusterSettled(scenario string, ld, sb *node, timeout time.Duration) {
+	c.t().Helper()
+	const maxLag = 1 << 20
+	steady := 0
+	ready := func(r agent.StatusReport) (bool, string) {
+		if !r.Healthy {
+			return false, "not healthy: " + strings.Join(r.Problems, "; ")
+		}
+		if r.Auto == nil || r.Auto.Patroni == nil {
+			return false, "no Patroni status"
+		}
+		return true, ""
+	}
+	c.e.waitFor(timeout, scenario+": precondition: both nodes healthy, Patroni lists both members and the standby streams", func() (bool, string) {
+		ok := false
+		why := ""
+		lr, _, lerr := ld.statusWithin(30 * time.Second)
+		sr, _, serr := sb.statusWithin(30 * time.Second)
+		switch {
+		case lerr != nil:
+			why = fmt.Sprintf("%s status: %v", ld, lerr)
+		case serr != nil:
+			why = fmt.Sprintf("%s status: %v", sb, serr)
+		default:
+			if good, w := ready(lr); !good {
+				why = fmt.Sprintf("%s: %s", ld, w)
+			} else if good, w := ready(sr); !good {
+				why = fmt.Sprintf("%s: %s", sb, w)
+			} else {
+				seen := map[string]bool{}
+				for _, m := range lr.Auto.Patroni.Members {
+					seen[m.Name] = true
+					if m.Name == sb.id && (m.State != "streaming" || m.LagBytes < 0 || m.LagBytes > maxLag) {
+						why = fmt.Sprintf("Patroni lists %s %q, lag %d", sb, m.State, m.LagBytes)
+					}
+				}
+				switch {
+				case why != "":
+				case !seen[ld.id] || !seen[sb.id]:
+					why = "Patroni's cluster view does not list both members"
+				default:
+					ok = true
+				}
+			}
+		}
+		if !ok {
+			steady = 0
+			return false, why
+		}
+		steady++
+		return steady >= 2, "settled in one sample, once more"
+	})
+}
+
 // operatorStartsSynapse starts Synapse behind the agents' backs: on the
 // standby; on the old leader again and again through a planned switchover,
 // from the moment its Synapse stops (right after its agent deleted the
@@ -53,6 +117,7 @@ func (c *autoCluster) waitRefused(scenario string, n *node, t time.Time, exact b
 func (c *autoCluster) operatorStartsSynapse() {
 	t := c.t()
 	ld, sb := c.leader, c.leader.peer
+	c.waitClusterSettled("OperatorStartsSynapse", ld, sb, 2*time.Minute)
 	sb.waitAutoStandby(time.Minute, c.epoch)
 	c.wl.waitAcked(time.Minute, time.Now(), 10, "the workload runs before the foreign starts")
 

@@ -619,9 +619,12 @@ func (c *autoCluster) timelineGapRefused() {
 	tlBefore, _ := primaryTimeline(ld)
 
 	// 1. S promotes to N; L stays on N-1; S's Postgres stops.
+	// t0 is taken before the block: the filter drops segments from part-way
+	// through blockAnswers, and a send acknowledged in that moment is one the
+	// block kept from the other node.
+	t0 := time.Now()
 	unblockS := c.blockAnswers(name, sb, ld)
 	defer unblockS()
-	t0 := time.Now()
 	ld.synhaOK("switchover")
 	c.epoch++
 	c.leader = sb
@@ -795,9 +798,12 @@ func (c *autoCluster) timelineStandoff() {
 	o.psqlMust(5*time.Minute, "postgres", "CHECKPOINT")
 
 	// 2. R receives nothing more; O writes past what R has.
+	// t0 is taken before the block: the filter drops segments from part-way
+	// through blockAnswers, and a send acknowledged in that moment is one the
+	// block kept from the other node.
+	t0 := time.Now()
 	unblock := c.blockAnswers(name, o, r)
 	defer unblock()
-	t0 := time.Now()
 	labWrite(o, "tail")
 	for i := 0; i < 3; i++ {
 		o.psqlMust(time.Minute, "postgres", "SELECT pg_logical_emit_message(true, 'e2e', repeat('x', 1000)); SELECT pg_switch_wal()")

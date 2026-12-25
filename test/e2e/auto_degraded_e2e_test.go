@@ -3020,7 +3020,22 @@ func (c *autoCluster) wholeEtcdLost() {
 
 	// Steps 7 to 9.
 	c.e.mon.note("WholeEtcdLost: synha auto bootstrap restore on %s", chosen)
-	chosen.synhaOK("auto", "bootstrap", "restore", "--sysid", guards[chosen].SystemID, "--yes")
+	// The restore checks etcd's quorum before it writes anything, with one
+	// short probe per member; on a stalled runner that probe has failed while
+	// etcd was healthy. It is asked again only on that refusal, which changes
+	// nothing.
+	chosen.waitQuorum(2*time.Minute, 3)
+	for end := time.Now().Add(time.Minute); ; {
+		r := chosen.synha("auto", "bootstrap", "restore", "--sysid", guards[chosen].SystemID, "--yes")
+		if r.code == 0 {
+			break
+		}
+		if !strings.Contains(r.output(), "etcd has no quorum") || time.Now().After(end) {
+			t.Fatalf("WholeEtcdLost: synha auto bootstrap restore on %s exited %d: %s", chosen, r.code, r.output())
+		}
+		c.e.mon.note("WholeEtcdLost: bootstrap restore saw no quorum; asking again")
+		time.Sleep(5 * time.Second)
+	}
 	designated := time.Now()
 	c.restoreForcedDelay(chosen, cluster, initKey, designated)
 	chosen.composeMust("logs", "--tail", "20", svcPostgres)

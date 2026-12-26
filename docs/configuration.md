@@ -271,6 +271,42 @@ upgrade](auto-runbooks.md#steps-the-synha-agent). `synha auto check` warns in
 its `wal_keep_size` row while the value in etcd differs from the one the node
 renders, and prints the command.
 
+## libpq keepalives in the Patroni image
+
+The Patroni image sets these libpq connection settings for every connection
+that Patroni and Postgres make in the container: `pg_rewind`'s connection to
+the node it copies from, base backups, the walreceiver, and Patroni's own
+connections to the other node (design D52). They are not in `config.yaml` or
+`patroni.yml`: Patroni drops such settings from the connection strings it
+builds, so they come with the image, in its libpq service file
+`/usr/local/lib/synha/pg_service.conf`.
+
+| Setting | Value | Meaning |
+| --- | --- | --- |
+| `keepalives` | `1` | TCP keepalives on. |
+| `keepalives_idle` | `10` | Seconds of silence before the first probe. |
+| `keepalives_interval` | `10` | Seconds between probes. |
+| `keepalives_count` | `11` | Unanswered probes before the connection ends, where `tcp_user_timeout` is not available: 10 + 11 x 10 = 120 seconds. |
+| `tcp_user_timeout` | `120000` | Milliseconds that sent data, or a probe, may stay unanswered before the connection ends. |
+
+A connection therefore ends 2 minutes after the other side stopped answering
+at all, for example because its host died or the link drops everything. A
+slow link, or a long query on the other side, does not end it: the other
+side's kernel answers the probes. Without these settings such a connection
+waits about 15 minutes, or for hours. Connections over a Unix socket ignore
+them, and a connection that sets one of them itself keeps its own value.
+
+| Variable in the Postgres container's environment | Effect |
+| --- | --- |
+| `SYNHA_LIBPQ_KEEPALIVES=off` | The image does not set them. |
+| `PGSERVICE` or `PGSERVICEFILE` | The image does not set them either, because libpq reads only one service. |
+
+The container's log says which applies, in a line that starts with
+`synha-guard: libpq keepalives`. On rootless Podman between hosts, Podman's
+network helper answers the probes for the other host, so they detect less
+there; see the [known
+limits](failure-modes.md#known-limits-in-automatic-mode).
+
 ## Command-line flags
 
 These flags apply to every `synha` command.

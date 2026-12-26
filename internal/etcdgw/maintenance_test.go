@@ -313,6 +313,38 @@ func TestMemberAdd(t *testing.T) {
 	}
 }
 
+// etcd's strict reconfiguration check refuses a member add with
+// "unhealthy cluster" before it proposes it; only that answer is reported as
+// such. Other 503s (no leader, a leader change during the proposal) and
+// other refusals are not.
+func TestMemberAddUnhealthyCluster(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   bool
+	}{
+		{503, `{"error":"etcdserver: unhealthy cluster","code":14,"message":"etcdserver: unhealthy cluster"}`, true},
+		{503, `{"error":"etcdserver: leader changed","code":14,"message":"etcdserver: leader changed"}`, false},
+		{503, `{"error":"etcdserver: request timed out","code":14,"message":"etcdserver: request timed out"}`, false},
+		{400, `{"error":"etcdserver: re-configuration failed due to not enough started members","code":9,` +
+			`"message":"etcdserver: re-configuration failed due to not enough started members"}`, false},
+		{400, `{"error":"etcdserver: unhealthy cluster","code":9,"message":"etcdserver: unhealthy cluster"}`, false},
+	} {
+		f := newFake(t, fixed(tc.status, tc.body))
+		c := New([]string{f.URL}, nil, time.Second)
+		_, _, err := c.MemberAdd(context.Background(), []string{"http://n3:2380"})
+		if err == nil {
+			t.Fatalf("%d %s: no error", tc.status, tc.body)
+		}
+		if got := UnhealthyCluster(err); got != tc.want {
+			t.Errorf("%d %s: UnhealthyCluster(%v) = %v, want %v", tc.status, tc.body, err, got, tc.want)
+		}
+	}
+	if UnhealthyCluster(nil) || UnhealthyCluster(errors.New("etcdserver: unhealthy cluster")) {
+		t.Error("UnhealthyCluster matched an error that etcd did not return")
+	}
+}
+
 func TestMemberRemove(t *testing.T) {
 	f := newFake(t, fixed(200, `{"members":[{"ID":"1","name":"n1","peerURLs":["http://n1:2380"]}]}`))
 	c := New([]string{f.URL}, nil, time.Second)

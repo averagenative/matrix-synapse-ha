@@ -674,6 +674,11 @@ type fakePatroni struct {
 	onFailover     func(candidate string)
 	reinits        int
 	onReinit       func()
+	// reinitRefusal, when set, is the answer to a reinitialize without
+	// force (a task in progress), and reinitForced records each request's
+	// force.
+	reinitRefusal error
+	reinitForced  []bool
 }
 
 var _ PatroniClient = (*fakePatroni)(nil)
@@ -770,6 +775,11 @@ func (p *fakePatroni) Reinitialize(ctx context.Context, force bool) error {
 		return err
 	}
 	p.mu.Lock()
+	p.reinitForced = append(p.reinitForced, force)
+	if refusal := p.reinitRefusal; refusal != nil && !force {
+		p.mu.Unlock()
+		return refusal
+	}
 	p.reinits++
 	hook := p.onReinit
 	p.pgStarted = p.aw.clock.now()

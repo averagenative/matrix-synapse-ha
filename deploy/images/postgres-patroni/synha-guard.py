@@ -80,6 +80,17 @@ environment does not set SYNHA_TIMELINE_RESERVATION=off
 (enable_timeline_hook). The setting comes with the image, not with the
 rendered patroni.yml, so a node runs the hook exactly when its image has it.
 
+It turns on libpq keepalives (design D52, pg_service.conf next to this file
+in the image): it sets PGSERVICEFILE and PGSERVICE in the environment it
+starts Patroni with, so that every libpq connection of Patroni and its
+children (pg_rewind, pg_basebackup, the walreceiver, Patroni's own) ends when
+its peer has acknowledged nothing for 2 minutes, instead of waiting for the
+kernel (about 15 minutes, or for good) when the peer is gone without a reset.
+Patroni drops such parameters from the connection strings it builds, so its
+configuration cannot carry them. Not when the image lacks the file, when the
+container's environment sets SYNHA_LIBPQ_KEEPALIVES=off, or when it sets
+PGSERVICE or PGSERVICEFILE itself (libpq_keepalives).
+
 Only the standard library and PyYAML (a Patroni dependency) are used. Run it
 with the Patroni virtualenv's interpreter and -I.
 """
@@ -878,6 +889,33 @@ def enable_timeline_hook(conf_path, conf, settings, environ):
         hook, wrapper)
 
 
+LIBPQ_SERVICE_FILE = "pg_service.conf"
+LIBPQ_SERVICE = "synha"
+
+
+def libpq_keepalives(environ, lib=SYNHA_LIB):
+    """(variables to add to Patroni's environment, what to log or None) for
+    the image's libpq service file (design D52). With PGSERVICEFILE and
+    PGSERVICE set, libpq gives every connection the file's settings that the
+    connection does not set itself; Patroni passes its environment on to
+    pg_rewind, pg_basebackup and Postgres. Nothing is added when the image
+    lacks the file, when SYNHA_LIBPQ_KEEPALIVES=off, or when the environment
+    names a service or service file already: that one is the operator's, and
+    libpq reads only one."""
+    if environ.get("SYNHA_LIBPQ_KEEPALIVES", "") == "off":
+        return {}, ("libpq keepalives are off (SYNHA_LIBPQ_KEEPALIVES=off): a pg_rewind, base backup or "
+                    "walreceiver whose peer is gone without a reset waits until the kernel gives up")
+    path = os.path.join(lib, LIBPQ_SERVICE_FILE)
+    if not os.path.isfile(path):
+        return {}, None
+    if "PGSERVICE" in environ or "PGSERVICEFILE" in environ:
+        return {}, ("the container's environment sets PGSERVICE or PGSERVICEFILE, so synha's libpq keepalives (%s) "
+                    "stay off" % path)
+    return {"PGSERVICEFILE": path, "PGSERVICE": LIBPQ_SERVICE}, (
+        "libpq keepalives on: Patroni's connections, pg_rewind, base backups and the walreceiver take the "
+        "keepalives and tcp_user_timeout of service %s in %s" % (LIBPQ_SERVICE, path))
+
+
 def main(argv):
     if len(argv) < 4:
         die("usage: synha-guard.py PATRONI_YML DATA_DIR COMMAND [ARG...]")
@@ -945,6 +983,12 @@ def main(argv):
     msg = enable_timeline_hook(conf_path, conf, timeline_hook_settings(conf_path), os.environ)
     if msg:
         log(msg)
+    # SYNHA_LIB is read here, not bound at definition, so tests can point it
+    # elsewhere.
+    env, msg = libpq_keepalives(os.environ, SYNHA_LIB)
+    if msg:
+        log(msg)
+    os.environ.update(env)
     try:
         os.execvp(command[0], command)
     except OSError as e:

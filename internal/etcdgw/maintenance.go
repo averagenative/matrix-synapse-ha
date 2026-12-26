@@ -555,6 +555,21 @@ func (c *Client) MemberAdd(ctx context.Context, peerURLs []string) (Member, []Me
 	return r.Member.member(), parseMembers(r.Members), nil
 }
 
+// unhealthyCluster is etcd's ErrUnhealthy.
+const unhealthyCluster = "etcdserver: unhealthy cluster"
+
+// UnhealthyCluster reports whether err is etcd's refusal "etcdserver:
+// unhealthy cluster" (gRPC Unavailable, HTTP 503 from the gateway). etcd 3.5
+// gives it to a member add when the member that took the request has not
+// been connected for HealthInterval (5 s) to a quorum of the voting members
+// counted with the new one (mayAddMember, the strict reconfiguration
+// check), before it proposes the change: such an add was not applied, and
+// the same request succeeds once those connections have lasted 5 s.
+func UnhealthyCluster(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && ae.status == http.StatusServiceUnavailable && ae.msg == unhealthyCluster
+}
+
 // MemberRemove removes the member with the given ID (decimal string, as Members returns it)
 // and returns the member list afterwards.
 func (c *Client) MemberRemove(ctx context.Context, id string) ([]Member, error) {

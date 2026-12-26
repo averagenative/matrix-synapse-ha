@@ -78,3 +78,14 @@ Before the guard starts Patroni on an existing data directory, it removes `synch
 `max_slot_wal_keep_size` from `postgresql.auto.conf`. Patroni manages both, and a value in that file would
 override it. A leftover `synchronous_standby_names` from manual mode names a standby that no longer exists, and
 every commit would wait.
+
+## libpq keepalives
+
+The guard starts Patroni with `PGSERVICEFILE=/usr/local/lib/synha/pg_service.conf` and `PGSERVICE=synha`
+(synha design D52). libpq then gives every connection that Patroni and its children make (`pg_rewind`,
+`pg_basebackup`, the walreceiver, Patroni's own) TCP keepalives and a `tcp_user_timeout` of 120 seconds, unless
+the connection sets them itself. A connection whose other side has answered nothing for 2 minutes ends, instead
+of waiting until the kernel gives up (about 15 minutes, or hours). Patroni's configuration cannot carry these
+settings: it drops them from the connection strings it builds. The guard leaves them out when the container's
+environment sets `SYNHA_LIBPQ_KEEPALIVES=off`, `PGSERVICE` or `PGSERVICEFILE`, and logs what it did. Commands
+run with `compose exec` do not get them. The build fails when a libpq in the image does not accept the file.

@@ -18,6 +18,17 @@ package agent
 // wal_retrieve_retry_interval (5 s by default), which connects afresh and
 // fetches the history files it lacks.
 //
+// Since D52 the Patroni image gives every libpq connection in the container,
+// the walreceiver's included, keepalives and a 120 s tcp_user_timeout through
+// a libpq service. When the answers are dropped, the kernel ends the
+// connection 120 s after the walreceiver's first unacknowledged message,
+// before this watchdog's first look past walrcvStuckAfter (the end-to-end
+// HungWalReceiver shows 120.5 to 120.9 s, and no stop), and with no back-off.
+// The watchdog stays for images without the service, for rootless Podman's
+// network helper (which answers keepalive probes and acknowledges data
+// itself), and for a peer whose TCP answers but whose Postgres never does.
+// Both ending the same walreceiver is harmless: Postgres starts one new one.
+//
 //   - Hung (postgres.Status.WalReceiverHang): a walreceiver process older
 //     than walrcvStuckAfter that has not connected, or that says streaming
 //     but has heard nothing for longer than the streaming bound.

@@ -61,6 +61,7 @@ import (
 	"fmt"
 	"github.com/averagenative/matrix-synapse-ha/internal/testenv"
 	"io"
+	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -490,14 +491,92 @@ func (e *env) newNode(name string, h *engineHandle) *node {
 	return n
 }
 
+// Published host ports come from below Linux's default ephemeral range
+// (32768-60999). A port inside that range can be handed by the kernel to an
+// outgoing connection or another listener between the probe here and the
+// engine's bind, and the start then fails with "address already in use" (CI:
+// rootlessport listen tcp 127.0.0.12:32871).
+const (
+	hostPortMin = 20000
+	hostPortMax = 29999
+)
+
+// hostPorts hands out the range's ports in turn from a random start, so that
+// one test process does not give a port out twice (until the range wraps,
+// which also covers successive scenarios) and two processes on one host are
+// unlikely to meet.
+var hostPorts struct {
+	sync.Mutex
+	next int // offset of the next candidate from hostPortMin
+	// skip reports ports the kernel's settings rule out; nil until the
+	// first call.
+	skip func(int) bool
+}
+
+// freePort returns a port in the range that nothing listens on at host, the
+// address it is going to be published on.
 func freePort(t *testing.T, host string) int {
 	t.Helper()
-	l, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
-	if err != nil {
-		t.Fatalf("find a free port on %s: %v", host, err)
+	hostPorts.Lock()
+	defer hostPorts.Unlock()
+	const size = hostPortMax - hostPortMin + 1
+	if hostPorts.skip == nil {
+		hostPorts.next = mrand.IntN(size)
+		hostPorts.skip = kernelPorts()
 	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	var last error
+	for range size {
+		port := hostPortMin + hostPorts.next
+		hostPorts.next = (hostPorts.next + 1) % size
+		if hostPorts.skip(port) {
+			continue
+		}
+		l, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+		if err != nil {
+			last = err
+			continue
+		}
+		_ = l.Close()
+		return port
+	}
+	t.Fatalf("no free port in %d-%d on %s: %v", hostPortMin, hostPortMax, host, last)
+	return 0
+}
+
+// kernelPorts reports the ports to leave alone according to the kernel's
+// settings, both readable without root: those in ip_local_reserved_ports,
+// which the host has set aside for a service of its own, and those in
+// ip_local_port_range, for a host whose ephemeral range was moved down into
+// ours. A range that covers all of ours is ignored: there is then nothing
+// better to choose. A file that cannot be read rules nothing out.
+func kernelPorts() func(int) bool {
+	var out [][2]int
+	if b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_reserved_ports"); err == nil {
+		// "8080,9148,30000-30100"
+		for _, item := range strings.Split(strings.TrimSpace(string(b)), ",") {
+			from, to, isRange := strings.Cut(item, "-")
+			if !isRange {
+				to = from
+			}
+			lo, err1 := strconv.Atoi(from)
+			hi, err2 := strconv.Atoi(to)
+			if err1 == nil && err2 == nil {
+				out = append(out, [2]int{lo, hi})
+			}
+		}
+	}
+	if b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
+		if f := strings.Fields(string(b)); len(f) == 2 {
+			lo, err1 := strconv.Atoi(f[0])
+			hi, err2 := strconv.Atoi(f[1])
+			if err1 == nil && err2 == nil && (lo > hostPortMin || hi < hostPortMax) {
+				out = append(out, [2]int{lo, hi})
+			}
+		}
+	}
+	return func(port int) bool {
+		return slices.ContainsFunc(out, func(r [2]int) bool { return port >= r[0] && port <= r[1] })
+	}
 }
 
 func (n *node) container(svc string) string { return n.prefix + containerSuffix[svc] }

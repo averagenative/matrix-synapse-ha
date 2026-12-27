@@ -205,6 +205,16 @@
       ],
       "matchCurrentVersion": "/^15([.-]|$)/",
       "allowedVersions": "/^15([.-]|$)/"
+    },
+    {
+      "description": "This project's own published images are versioned by its releases",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "/^ghcr\\.io\\/averagenative\\/matrix-synapse-ha\\//"
+      ],
+      "enabled": false
     }
   ]
 }

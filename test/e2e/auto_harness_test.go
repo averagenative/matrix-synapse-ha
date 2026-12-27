@@ -273,6 +273,11 @@ func (n *node) prepareAuto() {
 			vars = append(vars, v+"="+val)
 		}
 	}
+	// The suites test the Patroni image built from this tree (make
+	// image-patroni), never the published one that the compose file defaults to.
+	if n.data && os.Getenv("SYNHA_E2E_PATRONI_IMAGE") == "" {
+		vars = append(vars, "SYNHA_PATRONI_IMAGE=localhost/synha-postgres-patroni:latest")
+	}
 	n.envVars = vars
 	if err := os.WriteFile(n.envFile, []byte(strings.Join(vars, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)

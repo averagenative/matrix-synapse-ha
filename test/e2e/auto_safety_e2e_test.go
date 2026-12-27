@@ -12,6 +12,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -604,18 +605,23 @@ type lockSample struct {
 	granted, remaining time.Duration
 	gone               bool   // the lease had expired, or the leader key was no longer on it
 	failed             string // the reading failed: why
+	via                string // the endpoint that answered (lockReader), with the attempts that failed before it
 }
 
 func (s lockSample) String(t0 time.Time) string {
 	exec := s.returned.Sub(s.asked).Round(time.Millisecond)
+	via := ""
+	if s.via != "" {
+		via = ", " + s.via
+	}
 	switch {
 	case s.failed != "":
 		return fmt.Sprintf("asked %s returned %s (exec %v): failed: %s", since(t0, s.asked), since(t0, s.returned), exec, s.failed)
 	case s.gone:
-		return fmt.Sprintf("asked %s returned %s (exec %v): lease %x gone", since(t0, s.asked), since(t0, s.returned), exec, s.lease)
+		return fmt.Sprintf("asked %s returned %s (exec %v%s): lease %x gone", since(t0, s.asked), since(t0, s.returned), exec, via, s.lease)
 	}
-	return fmt.Sprintf("asked %s returned %s (exec %v): lease %x TTL %v remaining %v", since(t0, s.asked), since(t0, s.returned),
-		exec, s.lease, s.granted, s.remaining)
+	return fmt.Sprintf("asked %s returned %s (exec %v%s): lease %x TTL %v remaining %v", since(t0, s.asked), since(t0, s.returned),
+		exec, via, s.lease, s.granted, s.remaining)
 }
 
 // lockWindow is what the readings say about the lock's expiry: no earlier
@@ -687,30 +693,96 @@ func (c *autoCluster) startLockExpiry(cluster string, limit time.Duration) func(
 
 var lockTTLRE = regexp.MustCompile(`lease ([0-9a-f]+) granted with TTL\((\d+)s\), remaining\((-?\d+)s\)(?:, attached keys\(\[(.*)\]\))?`)
 
+// lockRead is one etcdctl call of the lock sampler (lockReader): the output,
+// when the attempt that answered was asked and returned (the first attempt's
+// start and the last one's end when none answered), which endpoint answered
+// after which failed attempts, and the error when none answered.
+type lockRead struct {
+	out             string
+	asked, returned time.Time
+	via             string
+	err             error
+}
+
+// lockReader returns the lock sampler's etcdctl. It reads only the witness's
+// own etcd member, from inside the witness's etcd container: an endpoint on
+// the far side of a cut would cost a dial timeout inside the measured
+// interval.
+//
+// The member is addressed by the link address the harness gave that
+// container, not by its name: every reading of a LeaderPaused run in CI (PR
+// 24, auto, podman, pg 17, 2026-12-27) took 5.06 to 5.10 s, which is Go's
+// resolver timeout for a nameserver that does not answer before it asks the
+// next, so the expiry was known only to within 5.4 s and the run was
+// inconclusive (an earlier run had every reading fail at a 2 s dial timeout).
+// The member's certificate names only the member's names (auto.CertHosts),
+// so a read by address skips the server-name check; the client still
+// authenticates with its own certificate, and the address is the container's
+// own. Dial and command timeouts are short (1 s and 3 s: nothing is resolved
+// and the connection is local). When that attempt fails, the loopback
+// address is tried, then the name with the earlier timeouts (5 s and 6 s), each
+// at once. A slow success costs only its own reading's width: the window is
+// taken from the times asked and returned of the attempt that answered,
+// which etcd evaluated in between.
+func (c *autoCluster) lockReader() func(args ...string) lockRead {
+	port := c.e.etcdClientPort
+	type attempt struct {
+		label, endpoint string
+		byAddress       bool
+		dial, command   time.Duration
+	}
+	var attempts []attempt
+	if ip := c.w.linkIPs[svcEtcd]; ip != "" {
+		attempts = append(attempts, attempt{"its link address " + ip, fmt.Sprintf("https://%s:%d", ip, port), true, time.Second, 3 * time.Second})
+	}
+	attempts = append(attempts,
+		attempt{"the loopback address", fmt.Sprintf("https://127.0.0.1:%d", port), true, time.Second, 3 * time.Second},
+		attempt{"its name " + c.w.member, fmt.Sprintf("https://%s:%d", c.w.member, port), false, 5 * time.Second, 6 * time.Second})
+	return func(args ...string) lockRead {
+		var rd lockRead
+		var failed []string
+		first := time.Time{}
+		for _, a := range attempts {
+			full := []string{"etcdctl", "--endpoints=" + a.endpoint,
+				"--cacert=/etc/synha-etcd/ca.crt", "--cert=/etc/synha-etcd/node.crt", "--key=/etc/synha-etcd/node.key",
+				"--dial-timeout=" + a.dial.String(), "--command-timeout=" + a.command.String()}
+			if a.byAddress {
+				full = append(full, "--insecure-skip-tls-verify")
+			}
+			full = append(full, args...)
+			rd.asked = time.Now()
+			if first.IsZero() {
+				first = rd.asked
+			}
+			r, err := c.w.cliExec(a.dial+a.command+10*time.Second, svcEtcd, full...)
+			rd.returned = time.Now()
+			if err == nil && r.code != 0 {
+				err = fmt.Errorf("exit %d: %s", r.code, strings.TrimSpace(r.output()))
+			}
+			if err == nil {
+				rd.out, rd.via = r.stdout, "via "+a.label
+				if len(failed) > 0 {
+					rd.via += " after " + strings.Join(failed, "; ")
+				}
+				return rd
+			}
+			failed = append(failed, fmt.Sprintf("%s failed in %v: %s", a.label, rd.returned.Sub(rd.asked).Round(time.Millisecond),
+				truncate(err.Error(), 200)))
+		}
+		rd.asked, rd.err = first, errors.New(strings.Join(failed, "; "))
+		return rd
+	}
+}
+
 func (c *autoCluster) sampleLockExpiry(cluster string, limit time.Duration) lockWindow {
 	key := "/service/" + cluster + "/leader"
 	end := time.Now().Add(limit)
-	etcdctl := func(args ...string) (string, error) {
-		// Only the witness's own member: an endpoint on the far side of a
-		// cut would cost a dial timeout inside the measured interval.
-		// The dial and command timeouts are 5 s and 6 s because a Podman
-		// name lookup stalled for up to about 10 s around the cut in CI (every
-		// reading of one LeaderPaused run failed at 2 s); a slow success costs
-		// nothing in the window, which is taken from the times asked and
-		// returned.
-		full := append([]string{"etcdctl", fmt.Sprintf("--endpoints=https://%s:%d", c.w.member, c.e.etcdClientPort),
-			"--cacert=/etc/synha-etcd/ca.crt", "--cert=/etc/synha-etcd/node.crt", "--key=/etc/synha-etcd/node.key",
-			"--command-timeout=6s", "--dial-timeout=5s"}, args...)
-		r, err := c.w.cliExec(15*time.Second, svcEtcd, full...)
-		if err == nil && r.code != 0 {
-			err = fmt.Errorf("exit %d: %s", r.code, strings.TrimSpace(r.output()))
-		}
-		return r.stdout, err
-	}
+	etcdctl := c.lockReader()
 	var w lockWindow
 	var lease int64
 	for lease == 0 && time.Now().Before(end) {
-		out, err := etcdctl("get", key, "-w", "json")
+		rd := etcdctl("get", key, "-w", "json")
+		out, err := rd.out, rd.err
 		var g struct {
 			Kvs []struct {
 				Lease int64 `json:"lease"`
@@ -723,16 +795,17 @@ func (c *autoCluster) sampleLockExpiry(cluster string, limit time.Duration) lock
 			lease = g.Kvs[0].Lease
 		}
 		if lease == 0 {
-			w.samples = append(w.samples, lockSample{asked: time.Now(), returned: time.Now(),
+			w.samples = append(w.samples, lockSample{asked: rd.asked, returned: rd.returned, via: rd.via,
 				failed: fmt.Sprintf("no leased leader key: %v %s", err, strings.TrimSpace(out))})
 			time.Sleep(300 * time.Millisecond)
 		}
 	}
 	var prev lockSample
 	for lease != 0 && time.Now().Before(end) {
-		s := lockSample{lease: lease, asked: time.Now()}
-		out, err := etcdctl("lease", "timetolive", strconv.FormatInt(lease, 16), "--keys")
-		s.returned = time.Now()
+		s := lockSample{lease: lease}
+		rd := etcdctl("lease", "timetolive", strconv.FormatInt(lease, 16), "--keys")
+		s.asked, s.returned, s.via = rd.asked, rd.returned, rd.via
+		out, err := rd.out, rd.err
 		m := lockTTLRE.FindStringSubmatch(out)
 		switch {
 		case err != nil:

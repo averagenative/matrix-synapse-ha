@@ -888,7 +888,12 @@ func (n *node) waitAutoLeader(timeout time.Duration, epoch uint64) agent.StatusR
 	if epoch > 0 {
 		what = fmt.Sprintf("serving leader at epoch %d", epoch)
 	}
-	return n.waitStatus(timeout, what, func(r agent.StatusReport) (bool, string) {
+	return n.waitStatus(timeout, what, autoLeaderCond(epoch))
+}
+
+// autoLeaderCond is waitAutoLeader's condition on a status report.
+func autoLeaderCond(epoch uint64) func(agent.StatusReport) (bool, string) {
+	return func(r agent.StatusReport) (bool, string) {
 		switch {
 		case r.Node.Role != "leader":
 			return false, "role " + r.Node.Role
@@ -904,7 +909,7 @@ func (n *node) waitAutoLeader(timeout time.Duration, epoch uint64) agent.StatusR
 			return false, "problems: " + strings.Join(r.Problems, "; ")
 		}
 		return true, ""
-	})
+	}
 }
 
 // waitAutoStandby waits until the node is a streaming replica that does not

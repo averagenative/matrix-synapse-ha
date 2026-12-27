@@ -9,7 +9,7 @@ name: synha
 
 services:
   synapse:
-    image: docker.io/matrixdotorg/synapse:v1.130.0
+    image: docker.io/matrixdotorg/synapse:v1.167.1
     container_name: ${CONTAINER_PREFIX:-}synapse
     restart: "no"
     # synha's start gate (design D33): Synapse starts only while the agent's

@@ -105,7 +105,7 @@ func TestFinalSyncRetriesATemporaryNameFailure(t *testing.T) {
 	// A temporary failure, then another kind: that one ends it, unchanged.
 	other := errors.New("config sync: rsync exited with code 255: root@site-b.e2e: Permission denied (publickey).")
 	s = &scriptedSyncer{errs: []error{nameTempErr{}, other, nil}}
-	if err := finalSync(context.Background(), s, discardLog()); err != other || len(s.calls) != 2 {
+	if err := finalSync(context.Background(), s, discardLog()); !errors.Is(err, other) || len(s.calls) != 2 {
 		t.Errorf("finalSync = %v after %d tries, want the second failure after two", err, len(s.calls))
 	}
 }

@@ -564,7 +564,12 @@ const unhealthyCluster = "etcdserver: unhealthy cluster"
 // been connected for HealthInterval (5 s) to a quorum of the voting members
 // counted with the new one (mayAddMember, the strict reconfiguration
 // check), before it proposes the change: such an add was not applied, and
-// the same request succeeds once those connections have lasted 5 s.
+// the same request succeeds once those connections have lasted 5 s. The
+// check is the member's own: another member whose connections have lasted
+// may accept the same add at once. (It gives it to a member removal that
+// would leave too few connected members too, also before proposing.) The
+// client reports this answer as NotApplied and does not send the request to
+// another endpoint by itself.
 func UnhealthyCluster(err error) bool {
 	var ae *apiError
 	return errors.As(err, &ae) && ae.status == http.StatusServiceUnavailable && ae.msg == unhealthyCluster

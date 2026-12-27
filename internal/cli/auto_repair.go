@@ -125,19 +125,27 @@ func (a *app) autoMemberCommand() *cobra.Command {
 	return cmd
 }
 
-// memberHealth reads the member list and which configured members answer.
-func memberHealth(ctx context.Context, cfg config.Config, cl *etcdgw.Client) ([]etcdgw.Member, map[string]bool, error) {
+// answering is a configured endpoint that answered the status probe, and the
+// ID of the member behind it.
+type answering struct{ endpoint, memberID string }
+
+// memberHealth reads the member list and which configured members answer:
+// by member ID, and as the endpoints that answered, in the client's order
+// (this node first).
+func memberHealth(ctx context.Context, cfg config.Config, cl *etcdgw.Client) ([]etcdgw.Member, map[string]bool, []answering, error) {
 	members, err := cl.Members(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read the etcd member list: %w", err)
+		return nil, nil, nil, fmt.Errorf("read the etcd member list: %w", err)
 	}
 	up := map[string]bool{}
+	var reach []answering
 	for _, d := range cl.StatusDetails(ctx) {
 		if d.Reachable {
 			up[d.MemberID] = true
+			reach = append(reach, answering{d.Endpoint, d.MemberID})
 		}
 	}
-	return members, up, nil
+	return members, up, reach, nil
 }
 
 // configuredFor returns the configured member an etcd member stands for: by
@@ -168,9 +176,11 @@ func (a *app) memberReplaceCommand() *cobra.Command {
 		Long: "Run on a node whose etcd is healthy. Refuses unless the cluster has quorum without NODE_ID, and unless " +
 			"NODE_ID's etcd does not answer (it lost its data or its machine; --force overrides the second check). " +
 			"Then removes NODE_ID from the etcd cluster and adds it back with the peer URL from auto.members, so it " +
-			"can rejoin empty. While etcd refuses the add as \"unhealthy cluster\" (it does until the member that " +
-			"takes it has been connected to the others for 5 s) it asks again every 2 s for up to a minute. Run " +
-			"`synha auto member rejoin` on NODE_ID next.",
+			"can rejoin empty. The add goes to this node's etcd first. A member refuses it as \"unhealthy cluster\" " +
+			"until its own connections to the others have lasted 5 s, and such a refusal changes nothing, so the " +
+			"command then asks the next member that answers at once; when all have refused, it asks them again in " +
+			"turn every 2 s for up to a minute. Before each further try it lists the members, and it never adds a " +
+			"member whose peer URL is listed already. Run `synha auto member rejoin` on NODE_ID next.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, _, err := a.loadAutoAny()
@@ -190,7 +200,7 @@ func (a *app) memberReplaceCommand() *cobra.Command {
 			}
 			ctx, cancel := context.WithTimeout(cmd.Context(), time.Minute)
 			defer cancel()
-			members, up, err := memberHealth(ctx, cfg, cl)
+			members, up, reach, err := memberHealth(ctx, cfg, cl)
 			if err != nil {
 				return err
 			}
@@ -224,11 +234,35 @@ func (a *app) memberReplaceCommand() *cobra.Command {
 				return fmt.Errorf("%s's etcd answers and is healthy: replacing it would throw away a working member. If its data "+
 					"really is broken, stop its etcd container and run this again, or give --force; nothing was changed", target.NodeID)
 			}
-			mcl, err := etcdClient(cfg, etcdMemberTimeout)
+			rt, err := auto.LoadRuntime(cfg.Auto.Dir)
 			if err != nil {
 				return err
 			}
-			mctx, mcancel := context.WithTimeout(cmd.Context(), 2*etcdMemberTimeout+memberAddWait+10*time.Second)
+			mcl := etcdgw.New(cfg.EtcdEndpoints(), rt.TLS, etcdMemberTimeout)
+			// The add goes to one member at a time, in the order of the
+			// status probe (this node first), and only to members of the
+			// cluster just listed that answered it: never to NODE_ID's
+			// endpoint, which may answer for a cluster of its own.
+			var targets []addTarget
+			for _, r := range reach {
+				i := slices.IndexFunc(members, func(m etcdgw.Member) bool { return m.ID == r.memberID })
+				if i < 0 || members[i].ID == old.ID || members[i].Name == target.NodeID || slices.Contains(members[i].PeerURLs, peerURL) {
+					continue
+				}
+				targets = append(targets, addTarget{name: memberLabel(members, r), cl: etcdgw.New([]string{r.endpoint}, rt.TLS, etcdMemberTimeout)})
+			}
+			if len(targets) == 0 { // not reached: the quorum check above counts the same members
+				return fmt.Errorf("no member other than %s answers to take the add; nothing was changed", target.NodeID)
+			}
+			list := func(ctx context.Context) ([]etcdgw.Member, error) {
+				lctx, lcancel := context.WithTimeout(ctx, etcdCheckTimeout)
+				defer lcancel()
+				return cl.Members(lctx)
+			}
+			// The removal, the refusals within memberAddWait, a list before
+			// each further try, and one last add that etcd answers slowly.
+			budget := 2*etcdMemberTimeout + memberAddWait + time.Duration(len(targets))*etcdCheckTimeout + 10*time.Second
+			mctx, mcancel := context.WithTimeout(cmd.Context(), budget)
 			defer mcancel()
 			out := &printer{w: cmd.OutOrStdout()}
 			if found {
@@ -238,7 +272,11 @@ func (a *app) memberReplaceCommand() *cobra.Command {
 				}
 				out.f("Removed %s (etcd member %s) from the cluster.\n", target.NodeID, old.ID)
 			}
-			added, after, err := addMemberBack(mctx, mcl, peerURL, out)
+			removedID := ""
+			if found {
+				removedID = old.ID
+			}
+			added, after, err := addMemberBack(mctx, targets, list, peerURL, removedID, out)
 			if err != nil {
 				return fmt.Errorf("add %s back with peer URL %s: %w; the cluster now has %d members: run this command again", target.NodeID, peerURL, err, n)
 			}
@@ -257,43 +295,135 @@ func (a *app) memberReplaceCommand() *cobra.Command {
 
 // memberAddWait bounds how long `member replace` asks etcd again to add the
 // member back while etcd refuses with "unhealthy cluster", and memberAddRetry
-// is the pause between two tries; variables for tests. etcd refuses an add
-// until the member that takes it has been connected for 5 s (HealthInterval)
-// to the other members that remain; right after a removal, or while a peer
-// stream reconnects over a poor link, that takes a moment. A minute is 12
-// such intervals, and also covers an etcd election (one or two election
-// timeouts, 5 to 10 s with auto.etcd's 5 s) that may break a stream on the
-// way. Connections that cannot last 5 s within a minute are something to
-// look at, not to wait out.
+// is the pause after every member asked has refused, before it asks them
+// again; variables for tests. etcd refuses an add until the member that
+// takes it has been connected for 5 s (HealthInterval) to the other members
+// that remain; right after a removal, or while a peer stream reconnects over
+// a poor link, that takes a moment. A minute is 12 such intervals, and also
+// covers an etcd election (one or two election timeouts, 5 to 10 s with
+// auto.etcd's 5 s) that may break a stream on the way. Connections that
+// cannot last 5 s within a minute are something to look at, not to wait out.
 var (
 	memberAddWait  = time.Minute
 	memberAddRetry = 2 * time.Second
 )
 
-// addMemberBack adds a member with peerURL. While etcd answers "unhealthy
-// cluster", a refusal it gives before it proposes the change
-// (etcdgw.UnhealthyCluster), it asks again every memberAddRetry for up to
-// memberAddWait and says once what it waits for. Any other failure, and the
-// refusal past the bound, it returns at once.
-func addMemberBack(ctx context.Context, cl *etcdgw.Client, peerURL string, out *printer) (etcdgw.Member, []etcdgw.Member, error) {
+// addTarget is a member that `member replace` may ask to add the member
+// back: a client for its endpoint alone, and the name it is shown by.
+type addTarget struct {
+	name string
+	cl   *etcdgw.Client
+}
+
+// memberLabel names the member behind an endpoint that answered: its etcd
+// name (the node ID), else the endpoint.
+func memberLabel(members []etcdgw.Member, r answering) string {
+	for _, m := range members {
+		if m.ID == r.memberID && m.Name != "" {
+			return m.Name
+		}
+	}
+	return r.endpoint
+}
+
+// addMemberBack adds a member with peerURL, asking the targets one at a time
+// in their order (D55). etcd's "unhealthy cluster" (etcdgw.UnhealthyCluster)
+// is the strict reconfiguration check of the member that took the request,
+// given before it proposes anything: the add was not applied, and another
+// member, whose own connections have lasted 5 s, may accept it at once. So
+// each such refusal moves the add to the next target at once; when every
+// target has refused, it waits memberAddRetry and asks them in the same
+// order again, until memberAddWait is up. Any other failure ends it at once:
+// one whose outcome is unknown must never be followed by a second add, and
+// the other refusals hold for the whole cluster.
+//
+// Before each try after the first it lists the members (list): a member with
+// peerURL other than removedID, the one just removed (a view that lags can
+// still list it), means an add went through, and none is sent again. The
+// first try needs no list: the caller listed the members before the removal.
+// The error names the members that refused and how often.
+func addMemberBack(ctx context.Context, targets []addTarget, list func(context.Context) ([]etcdgw.Member, error),
+	peerURL, removedID string, out *printer) (etcdgw.Member, []etcdgw.Member, error) {
 	start := time.Now()
-	for tries := 1; ; tries++ {
-		added, after, err := cl.MemberAdd(ctx, []string{peerURL})
-		if err == nil || !etcdgw.UnhealthyCluster(err) {
-			return added, after, err
+	refusals := make([]int, len(targets))
+	refusedBy := func() string {
+		var parts []string
+		for i, t := range targets {
+			switch {
+			case refusals[i] == 1:
+				parts = append(parts, t.name+" once")
+			case refusals[i] > 1:
+				parts = append(parts, fmt.Sprintf("%s %d times", t.name, refusals[i]))
+			}
+		}
+		return strings.Join(parts, ", ")
+	}
+	var names []string
+	for _, t := range targets {
+		names = append(names, t.name)
+	}
+	tries := 0
+	var last error
+	for round := 0; ; round++ {
+		for i, t := range targets {
+			if tries > 0 {
+				members, err := list(ctx)
+				if err != nil {
+					return etcdgw.Member{}, nil, fmt.Errorf("list the members before asking again, so as not to add the member "+
+						"twice: %w (etcd had refused the add as unhealthy: %s)", err, refusedBy())
+				}
+				for _, m := range members {
+					if m.ID != removedID && slices.Contains(m.PeerURLs, peerURL) {
+						out.f("etcd lists a member with peer URL %s already (member %s): an earlier try or another run added it, "+
+							"so it is not added again.\n", peerURL, m.ID)
+						return m, members, nil
+					}
+				}
+			}
+			tries++
+			added, after, err := t.cl.MemberAdd(ctx, []string{peerURL})
+			switch {
+			case err == nil:
+				if tries > 1 {
+					out.f("etcd on %s accepted the add.\n", t.name)
+				}
+				return added, after, nil
+			case !etcdgw.UnhealthyCluster(err):
+				if tries > 1 {
+					err = fmt.Errorf("%w (asked after etcd refused the add as unhealthy: %s)", err, refusedBy())
+				}
+				return etcdgw.Member{}, nil, err
+			}
+			refusals[i]++
+			last = err
+			if round == 0 {
+				next := ""
+				if i+1 < len(targets) {
+					next = fmt.Sprintf(" Asking %s instead.", targets[i+1].name)
+				} else if len(targets) > 1 {
+					next = fmt.Sprintf(" Asking %s again in turn every %s for up to %s.", strings.Join(names, ", "), memberAddRetry, memberAddWait)
+				} else {
+					next = fmt.Sprintf(" Asking again every %s for up to %s.", memberAddRetry, memberAddWait)
+				}
+				if i == 0 {
+					out.f("etcd refuses the add for now (unhealthy cluster) on %s: the member that takes it must have been "+
+						"connected to the other members for 5 s first.%s\n", t.name, next)
+				} else {
+					out.f("etcd on %s refuses it too.%s\n", t.name, next)
+				}
+			}
+			if ctx.Err() != nil {
+				return etcdgw.Member{}, nil, fmt.Errorf("%w (etcd had refused the add as unhealthy: %s: %w)", ctx.Err(), refusedBy(), err)
+			}
 		}
 		if time.Since(start)+memberAddRetry > memberAddWait {
-			return etcdgw.Member{}, nil, fmt.Errorf("etcd still refused after %d tries in %s, because the member that took "+
-				"the request had not been connected to the other members for 5 s: %w", tries,
-				time.Since(start).Round(100*time.Millisecond), err)
-		}
-		if tries == 1 {
-			out.f("etcd refuses the add for now (unhealthy cluster): the member that takes it must have been connected to "+
-				"the other members for 5 s first. Asking again every %s for up to %s.\n", memberAddRetry, memberAddWait)
+			return etcdgw.Member{}, nil, fmt.Errorf("etcd still refused after %d tries in %s, on every member that answers (%s), "+
+				"because the member that took the request had not been connected to the other members for 5 s: %w", tries,
+				time.Since(start).Round(100*time.Millisecond), refusedBy(), last)
 		}
 		select {
 		case <-ctx.Done():
-			return etcdgw.Member{}, nil, fmt.Errorf("%w (etcd had refused %d tries as unhealthy: %w)", ctx.Err(), tries, err)
+			return etcdgw.Member{}, nil, fmt.Errorf("%w (etcd had refused the add as unhealthy: %s: %w)", ctx.Err(), refusedBy(), last)
 		case <-time.After(memberAddRetry):
 		}
 	}
@@ -319,7 +449,7 @@ func (a *app) memberRemoveCommand() *cobra.Command {
 			}
 			ctx, cancel := context.WithTimeout(cmd.Context(), time.Minute)
 			defer cancel()
-			members, up, err := memberHealth(ctx, cfg, cl)
+			members, up, _, err := memberHealth(ctx, cfg, cl)
 			if err != nil {
 				return err
 			}

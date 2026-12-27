@@ -43,7 +43,8 @@
 - [x] 6.4 Settings carried over by `auto bootstrap adopt` (Postgres command-line options, written to `adopted-parameters.yaml`) and listed in its output; manual mode's slots ignored until `finish-migration`
 - [x] 6.5 Auto-mode paths for `switchover`, `promote` and `rejoin`
 - [x] 6.6 Extend `status` with coordination members, quorum, lock holder, lock timing and watchdog
-- [x] 6.7 `status` with one site dark (D56): the peer asked alongside the reads; the probes of a member or peer that did not answer the previous status either cut short 1 s after the reads are done and the answers show quorum (`no answer within`, `no_answer_within`); the CLI's checks skip the members the agent reported unreachable and ask status and versions together. About 1 s + 6 RTT from the second call on, instead of about 9 s (witness) and 13 s (data node) at every call (derived, not measured end to end)
+- [x] 6.7 `switchover` (both modes) tries the final sync again when ssh could not resolve the peer's name for a temporary reason (`EAI_AGAIN`): at most 3 tries, 2 s apart, none started after 10 s; every other failure aborts at once (D55). End to end not run with it yet
+- [x] 6.8 `status` with one site dark (D56): the peer asked alongside the reads; the probes of a member or peer that did not answer the previous status either cut short 1 s after the reads are done and the answers show quorum (`no answer within`, `no_answer_within`); the CLI's checks skip the members the agent reported unreachable and ask status and versions together. About 1 s + 6 RTT from the second call on, instead of about 9 s (witness) and 13 s (data node) at every call (derived, not measured end to end)
 
 ## 7. Chaos scenarios (three sites)
 
@@ -82,3 +83,4 @@
 - [ ] 9.14 Re-run the guard integration test after the third review's guard changes
 - [ ] 9.10 An end-to-end run of the migration procedure
 - [ ] 9.11 etcd role-based access control (not built; documented as a known limit)
+- [x] 9.15 `auto member replace`: an add that a member refuses as "unhealthy cluster" goes to the next member that answers at once, and to all in turn every 2 s for up to a minute; the members are listed before each further try so that an add is never made twice; the client reports that refusal as not applied instead of "outcome unknown" (D55). End to end (EtcdMemberLosesData) not run with it yet

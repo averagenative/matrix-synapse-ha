@@ -1,0 +1,237 @@
+name: canary
+
+# Runs the automatic-mode e2e suite (make e2e-auto) against the newest
+# upstream releases instead of the repo's pins, so that upstream breakage is
+# noticed within a week. Nothing here changes a pin: a red canary is a
+# report, not a bump (Renovate proposes the bumps).
+#
+# The "plan" job resolves, at run time:
+#   Synapse   latest stable vX.Y.Z tag of docker.io/matrixdotorg/synapse
+#   etcd      latest v3.5.x on quay.io/coreos/etcd; latest v3.6.x (next line)
+#   Patroni   latest 4.x on PyPI; latest overall (next major, when not 4.x)
+#   Postgres  15-alpine and 17-alpine (moving tags, so the latest minor);
+#             18-alpine (next major)
+#
+# Matrix: "latest" on podman and on docker is every supported line at its
+# newest release. Each "next" entry changes one thing from the podman
+# "latest" entry and is allowed to fail. A failure of a "latest" entry opens
+# (or updates) an issue.
+
+on:
+  schedule:
+    # Mondays 09:00 UTC, after Renovate's Monday-morning run.
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canary
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      versions: ${{ steps.plan.outputs.versions }}
+    steps:
+      - id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl_json() { curl -fsS --retry 3 --retry-delay 5 "$1"; }
+
+          # Synapse: the 100 most recently pushed tags of the repository,
+          # stable vX.Y.Z only (release candidates are vX.Y.ZrcN).
+          synapse=$(curl_json 'https://hub.docker.com/v2/repositories/matrixdotorg/synapse/tags?page_size=100&ordering=last_updated&name=v1.' \
+            | jq -r '.results[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+
+          # etcd: the tags of quay.io/coreos/etcd that match one line. The
+          # arm64 and other suffixed tags are dropped by the anchored pattern.
+          etcd_latest() {
+            local line=$1 page=1 more names=""
+            while :; do
+              local body
+              body=$(curl_json "https://quay.io/api/v1/repository/coreos/etcd/tag/?limit=100&page=${page}&onlyActiveTags=true&filter_tag_name=like:v${line}.")
+              names+=$(jq -r '.tags[].name' <<<"$body")$'\n'
+              more=$(jq -r '.has_additional' <<<"$body")
+              [ "$more" = true ] && [ "$page" -lt 10 ] || break
+              page=$((page + 1))
+            done
+            printf '%s' "$names" | grep -E "^v${line//./\\.}\.[0-9]+\$" | sort -V | tail -1
+          }
+          etcd35=$(etcd_latest 3.5)
+          etcd36=$(etcd_latest 3.6)
+
+          # Patroni: PyPI releases that have at least one file and no yanked
+          # file, final releases only (no a/b/rc/dev).
+          releases=$(curl_json https://pypi.org/pypi/patroni/json \
+            | jq -r '.releases | to_entries[]
+                     | select((.value | length) > 0 and all(.value[]; .yanked | not))
+                     | .key' \
+            | grep -E '^[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V)
+          patroni4=$(grep -E '^4\.' <<<"$releases" | tail -1)
+          patroni_any=$(tail -1 <<<"$releases")
+
+          for v in "$synapse" "$etcd35" "$etcd36" "$patroni4" "$patroni_any"; do
+            [ -n "$v" ] || { echo "::error::a version did not resolve"; exit 1; }
+          done
+
+          versions=$(jq -nc --arg synapse "$synapse" --arg etcd35 "$etcd35" --arg etcd36 "$etcd36" \
+            --arg patroni4 "$patroni4" --arg patroni_any "$patroni_any" \
+            '{synapse:$synapse, etcd35:$etcd35, etcd36:$etcd36, patroni4:$patroni4, patroni_any:$patroni_any}')
+
+          # One entry per job. "base" is the supported-line entry that each
+          # "next" entry copies and changes in one field.
+          matrix=$(jq -nc --argjson v "$versions" '
+            def entry($name; $engine; $pg; $etcd; $patroni; $allow):
+              {name:$name, engine:$engine, pg:$pg, etcd:$etcd, patroni:$patroni,
+               synapse:$v.synapse, allow_fail:$allow};
+            [ entry("latest, podman"; "podman"; "17"; $v.etcd35; $v.patroni4; false),
+              entry("latest, docker"; "docker"; "15"; $v.etcd35; $v.patroni4; false),
+              entry("next: etcd 3.6"; "podman"; "17"; $v.etcd36; $v.patroni4; true),
+              entry("next: Postgres 18"; "podman"; "18"; $v.etcd35; $v.patroni4; true) ]
+            + (if $v.patroni_any != $v.patroni4
+               then [entry("next: Patroni " + $v.patroni_any; "podman"; "17"; $v.etcd35; $v.patroni_any; true)]
+               else [] end)')
+
+          {
+            echo "matrix=$matrix"
+            echo "versions=$versions"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Resolved versions"
+            echo "| What | Version | Source |"
+            echo "| --- | --- | --- |"
+            echo "| Synapse (stable) | \`$synapse\` | Docker Hub tags of matrixdotorg/synapse |"
+            echo "| etcd 3.5 | \`$etcd35\` | quay.io/coreos/etcd |"
+            echo "| etcd 3.6 (allowed to fail) | \`$etcd36\` | quay.io/coreos/etcd |"
+            echo "| Patroni 4.x | \`$patroni4\` | PyPI |"
+            echo "| Patroni latest (allowed to fail) | \`$patroni_any\` | PyPI |"
+            echo "| Postgres | 15-alpine, 17-alpine; 18-alpine (allowed to fail) | moving tags |"
+            echo
+            echo "Jobs:"
+            jq -r '.[] | "- \(.name): \(.engine), pg \(.pg), etcd \(.etcd), Patroni \(.patroni)\(if .allow_fail then " (allowed to fail)" else "" end)"' <<<"$matrix"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  e2e:
+    name: e2e auto (${{ matrix.name }})
+    needs: plan
+    runs-on: ubuntu-24.04
+    # An allowed-to-fail entry that goes red does not turn the workflow or the
+    # "e2e" result red; the log and the summary still show it.
+    continue-on-error: ${{ matrix.allow_fail }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      SYNHA_TEST_ENGINE: ${{ matrix.engine }}
+      SYNHA_E2E_LOG_DIR: ${{ github.workspace }}/e2e-logs
+      SYNHA_E2E_PG_MAJOR: ${{ matrix.pg }}
+      PG_IMAGE: docker.io/library/postgres:${{ matrix.pg }}-alpine
+      SYNHA_E2E_POSTGRES_IMAGE: docker.io/library/postgres:${{ matrix.pg }}-alpine
+      SYNHA_E2E_SYNAPSE_IMAGE: docker.io/matrixdotorg/synapse:${{ matrix.synapse }}
+      SYNHA_E2E_ETCD_IMAGE: quay.io/coreos/etcd:${{ matrix.etcd }}
+      PATRONI_VERSION: ${{ matrix.patroni }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install podman-compose
+        if: matrix.engine == 'podman'
+        run: pipx install podman-compose
+      - run: ${{ matrix.engine }} version
+      - name: Pull the third-party images
+        run: |
+          for i in "$SYNHA_E2E_SYNAPSE_IMAGE" "$PG_IMAGE" docker.io/library/alpine:3.25 "$SYNHA_E2E_ETCD_IMAGE"; do
+            ${{ matrix.engine }} pull -q "$i"
+          done
+      - name: Record what runs
+        run: |
+          {
+            echo "### ${{ matrix.name }} (${{ matrix.engine }})"
+            echo "- Synapse: \`$SYNHA_E2E_SYNAPSE_IMAGE\` ($(${{ matrix.engine }} image inspect --format '{{index .RepoDigests 0}}' "$SYNHA_E2E_SYNAPSE_IMAGE"))"
+            echo "- etcd: \`$SYNHA_E2E_ETCD_IMAGE\`"
+            echo "- Patroni: \`$PATRONI_VERSION\`"
+            echo "- Postgres: \`$PG_IMAGE\`, server $(${{ matrix.engine }} run --rm --entrypoint postgres "$PG_IMAGE" --version)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build the agent, sidecar and Patroni images
+        # PATRONI_VERSION is the Makefile variable that becomes the
+        # Containerfile's build argument of the same name.
+        run: make image image-sshd image-patroni ENGINE=${{ matrix.engine }} BASE_IMAGE="$PG_IMAGE" PATRONI_VERSION="$PATRONI_VERSION"
+      - name: End-to-end test
+        shell: bash
+        run: |
+          # e2e-auto depends on image-patroni: pass the same variables so that
+          # it does not rebuild the image with the defaults.
+          make e2e-auto ENGINE=${{ matrix.engine }} BASE_IMAGE="$PG_IMAGE" PATRONI_VERSION="$PATRONI_VERSION" \
+            E2E_AUTO_TIMEOUT=70m 2>&1 | tee e2e-auto.log
+      - name: Fail when the engine tests were skipped
+        run: |
+          if grep -nE 'NO-ENGINE:|no container engine available|no podman API socket' e2e-auto.log; then
+            echo "::error::the engine tests were skipped because no container engine was usable"
+            exit 1
+          fi
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: canary-${{ strategy.job-index }}-${{ matrix.engine }}
+          path: |
+            e2e-logs
+            e2e-auto.log
+          retention-days: 7
+          if-no-files-found: warn
+
+  report:
+    # Runs when a supported-line entry failed. The result of "e2e" ignores the
+    # entries that are allowed to fail.
+    needs: [plan, e2e]
+    if: ${{ always() && needs.e2e.result == 'failure' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSIONS: ${{ needs.plan.outputs.versions }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open or update the issue
+        shell: bash
+        run: |
+          set -euo pipefail
+          title="Canary: e2e failed against latest upstream"
+          # No @-mentions: nothing below writes a user or team name.
+          body=$(cat <<EOF
+          The weekly canary ran the automatic-mode e2e suite against the newest upstream releases and a supported-line job failed.
+
+          Run: ${RUN_URL}
+
+          Resolved versions:
+
+          \`\`\`json
+          $(jq . <<<"$VERSIONS")
+          \`\`\`
+
+          Jobs marked "next" (etcd 3.6, Postgres 18, the newest Patroni) are allowed to fail and do not open this issue. The run summary lists every job. See CONTRIBUTING.md, "Canary".
+          EOF
+          )
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "Failed again.
+
+          $body"
+            echo "Updated issue #$number" >> "$GITHUB_STEP_SUMMARY"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

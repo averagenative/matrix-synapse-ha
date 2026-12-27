@@ -163,10 +163,29 @@ func (a *app) runChecks(ctx context.Context, needPatroni bool) []checkRow {
 	rows = append(rows, renderDrift(cfg, rt.Secrets)...)
 
 	cl := etcdgw.New(cfg.EtcdEndpoints(), rt.TLS, etcdCheckTimeout)
+	// The read-time row and the timelines row ask etcd on their own and need
+	// nothing from etcdChecks: start them with it (D56). The timelines row's
+	// Patroni half is a local call.
+	var readRow, tlRow checkRow
+	var pwg sync.WaitGroup
+	pwg.Add(1)
+	go func() {
+		defer pwg.Done()
+		readRow = etcdReadRow(ctx, cfg, func(ep string, timeout time.Duration) *etcdgw.Client {
+			return etcdgw.New([]string{ep}, rt.TLS, timeout)
+		})
+	}()
+	withTimeline := self.Role == config.RoleData && cfg.Mode == config.ModeAuto
+	if withTimeline {
+		pwg.Add(1)
+		go func() {
+			defer pwg.Done()
+			tlRow = timelineRow(ctx, cfg, cl, rt.Secrets)
+		}()
+	}
 	rows = append(rows, etcdChecks(ctx, cfg, cl)...)
-	rows = append(rows, etcdReadRow(ctx, cfg, func(ep string, timeout time.Duration) *etcdgw.Client {
-		return etcdgw.New([]string{ep}, rt.TLS, timeout)
-	}))
+	pwg.Wait()
+	rows = append(rows, readRow)
 	rows = append(rows, leaderRow())
 	if self.Role != config.RoleData {
 		return rows
@@ -176,8 +195,8 @@ func (a *app) runChecks(ctx context.Context, needPatroni bool) []checkRow {
 		rows = append(rows, lapseRow(cfg))
 	}
 	rows = append(rows, patroniChecks(ctx, cfg, rt.Secrets, needPatroni)...)
-	if cfg.Mode == config.ModeAuto {
-		rows = append(rows, timelineRow(ctx, cfg, cl, rt.Secrets))
+	if withTimeline {
+		rows = append(rows, tlRow)
 	}
 	rows = append(rows, postgresChecks(ctx, cfg, rt.Secrets, manual)...)
 	rows = append(rows, startGateRow(ctx, cfg, manual))
@@ -221,9 +240,37 @@ func etcdChecks(ctx context.Context, cfg config.Config, cl *etcdgw.Client) []che
 	add := func(name, result, format string, args ...any) {
 		rows = append(rows, checkRow{name, result, fmt.Sprintf(format, args...)})
 	}
-	cctx, cancel := context.WithTimeout(ctx, etcdCheckTimeout+time.Second)
-	details := cl.StatusDetails(cctx)
-	cancel()
+	// The probes below read different things and none feeds another: each
+	// is asked at once, so a member that does not answer costs one timeout
+	// for the whole command, not one per probe (D56). Each goroutine writes
+	// only its own variables, which are read after wg.Wait.
+	var (
+		wg        sync.WaitGroup
+		details   []etcdgw.StatusDetail
+		members   []etcdgw.Member
+		merr      error
+		alarmList []etcdgw.Alarm
+		alarmErr  error
+		versions1 []etcdgw.VersionInfo
+		nodeRow   checkRow
+		bootRow   checkRow
+	)
+	probe := func(f func(context.Context)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pctx, cancel := context.WithTimeout(ctx, etcdCheckTimeout+time.Second)
+			defer cancel()
+			f(pctx)
+		}()
+	}
+	probe(func(c context.Context) { details = cl.StatusDetails(c) })
+	probe(func(c context.Context) { members, merr = cl.Members(c) })
+	probe(func(c context.Context) { alarmList, alarmErr = cl.Alarms(c) })
+	probe(func(c context.Context) { versions1 = cl.ClusterVersions(c) })
+	probe(func(c context.Context) { nodeRow = nodeVersionRow(c, cfg, cl) })
+	probe(func(c context.Context) { bootRow = bootstrapRow(c, cfg, cl) })
+	wg.Wait()
 	statuses := make([]etcdgw.EndpointStatus, len(details))
 	for i, d := range details {
 		statuses[i] = d.EndpointStatus
@@ -256,9 +303,6 @@ func etcdChecks(ctx context.Context, cfg config.Config, cl *etcdgw.Client) []che
 	}
 
 	// The member list, which is what quorum is really counted over.
-	mctx, cancel := context.WithTimeout(ctx, etcdCheckTimeout+time.Second)
-	members, merr := cl.Members(mctx)
-	cancel()
 	total := q.Total
 	if merr == nil && len(members) > total {
 		total = len(members)
@@ -294,7 +338,7 @@ func etcdChecks(ctx context.Context, cfg config.Config, cl *etcdgw.Client) []che
 		add("etcd cluster ID", resFail, "members report different clusters (%s): they were bootstrapped separately. See \"Restore after losing etcd\" in the README", strings.Join(parts, "; "))
 	}
 
-	rows = append(rows, etcdStorageRows(ctx, cl, details)...)
+	rows = append(rows, etcdStorageRowsFrom(alarmList, alarmErr, details)...)
 	rows = append(rows, clockRow(details))
 
 	if len(versions) > 1 {
@@ -305,11 +349,7 @@ func etcdChecks(ctx context.Context, cfg config.Config, cl *etcdgw.Client) []che
 		slices.Sort(parts)
 		add("etcd versions", resWarn, "members run different etcd versions (%s); finish the rolling upgrade", strings.Join(parts, "; "))
 	}
-	vctx, vcancel := context.WithTimeout(ctx, etcdCheckTimeout+time.Second)
-	rows = append(rows, clusterVersionRow(cl.ClusterVersions(vctx)))
-	vcancel()
-	rows = append(rows, nodeVersionRow(ctx, cfg, cl))
-	rows = append(rows, bootstrapRow(ctx, cfg, cl))
+	rows = append(rows, clusterVersionRow(versions1), nodeRow, bootRow)
 	return rows
 }
 
@@ -353,6 +393,14 @@ func memberListRow(cfg config.Config, members []etcdgw.Member) checkRow {
 
 // etcdStorageRows reports alarms and the database size against the quota.
 func etcdStorageRows(ctx context.Context, cl *etcdgw.Client, details []etcdgw.StatusDetail) []checkRow {
+	actx, cancel := context.WithTimeout(ctx, etcdCheckTimeout+time.Second)
+	list, err := cl.Alarms(actx)
+	cancel()
+	return etcdStorageRowsFrom(list, err, details)
+}
+
+// etcdStorageRowsFrom makes the rows from alarms already read.
+func etcdStorageRowsFrom(list []etcdgw.Alarm, err error, details []etcdgw.StatusDetail) []checkRow {
 	var rows []checkRow
 	var alarms []string
 	for _, d := range details {
@@ -360,9 +408,6 @@ func etcdStorageRows(ctx context.Context, cl *etcdgw.Client, details []etcdgw.St
 			alarms = append(alarms, fmt.Sprintf("%s: %s", strings.TrimPrefix(d.Endpoint, "https://"), e))
 		}
 	}
-	actx, cancel := context.WithTimeout(ctx, etcdCheckTimeout+time.Second)
-	list, err := cl.Alarms(actx)
-	cancel()
 	for _, al := range list {
 		alarms = append(alarms, fmt.Sprintf("%s on member %s", al.Type, al.MemberID))
 	}

@@ -906,6 +906,8 @@ The agent logs the request at WARN (`no member has held the leader lock for 50s:
 
 **What an operator sees.** The etcd member line `UNREACHABLE: no answer within 1.12s; this member had no answer at the previous status either, so status did not wait for it longer once a majority of the etcd members had answered (D56)`, and the peer line `UNREACHABLE (no answer within 1.12s; last contact ...)`. The warning `auto.quorum` names the member as before.
 
+**`auto check` (added later).** `auto check` examines every member in full and skips none, but its independent etcd probes (member status, member list, alarms, cluster versions, the node records, the bootstrap state, the read-time row and the timelines row) no longer run one after another: they start together, and each keeps its own timeout, row and result, in the same order as before (`etcdChecks`, `runChecks` in `internal/cli/auto_check.go`). The Patroni and Postgres checks and the rows that read what the etcd probes found (quorum, cluster ID, size, clocks) keep their order. With one dark member the etcd part takes about one timeout (5 s with the defaults) instead of about 20 s; the read-time row waits twice the agent's read budget (7 s with the defaults, at most 10 s) for the dark member, so the whole command takes about that long. Derived, not measured on a live cluster; `TestAutoCheckDarkMemberRunsProbesTogether` measures it on loopback (2.7 s against 5.0 s before, with the output equal after the ports and durations are masked).
+
 **Alternatives considered.**
 
 - *Stop once a majority answered, without the previous probe*: false alarms for slow live members, above.

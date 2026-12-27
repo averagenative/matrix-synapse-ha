@@ -3,6 +3,8 @@ package cli
 import (
 	"context"
 	"os"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/averagenative/matrix-synapse-ha/internal/agent"
@@ -65,23 +67,33 @@ func (a *app) addAutoHealth(ctx context.Context, rep *agent.StatusReport) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, statusExtraTimeout)
 	defer cancel()
-	cl := etcdgw.New(cfg.EtcdEndpoints(), rt.TLS, statusExtraTimeout/2)
-	details := cl.StatusDetails(ctx)
-	for _, row := range etcdStorageRows(ctx, cl, details) {
-		switch row.result {
-		case resFail:
-			if row.name == "etcd alarms" {
-				problem(row.detail)
-			} else {
+	if eps := extraCheckEndpoints(cfg.EtcdEndpoints(), rep.Auto); len(eps) > 0 {
+		cl := etcdgw.New(eps, rt.TLS, statusExtraTimeout/2)
+		// Asked together, so that a member that does not answer costs one
+		// request timeout, not two in a row (D56).
+		var details []etcdgw.StatusDetail
+		var versions []etcdgw.VersionInfo
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); details = cl.StatusDetails(ctx) }()
+		go func() { defer wg.Done(); versions = cl.ClusterVersions(ctx) }()
+		wg.Wait()
+		for _, row := range etcdStorageRows(ctx, cl, details) {
+			switch row.result {
+			case resFail:
+				if row.name == "etcd alarms" {
+					problem(row.detail)
+				} else {
+					warn(wkEtcd, row.name+": "+row.detail)
+				}
+			case resWarn:
 				warn(wkEtcd, row.name+": "+row.detail)
 			}
-		case resWarn:
-			warn(wkEtcd, row.name+": "+row.detail)
 		}
-	}
 
-	if row := clusterVersionRow(cl.ClusterVersions(ctx)); row.result == resFail {
-		problem(row.name + ": " + row.detail)
+		if row := clusterVersionRow(versions); row.result == resFail {
+			problem(row.name + ": " + row.detail)
+		}
 	}
 
 	var slots []postgres.Slot
@@ -95,4 +107,31 @@ func (a *app) addAutoHealth(ctx context.Context, rep *agent.StatusReport) {
 			warn(wkSlot, is.text)
 		}
 	}
+}
+
+// extraCheckEndpoints are the etcd endpoints the checks above ask. When the
+// agent's report shows quorum, they leave out the members it has just
+// reported unreachable (D56): a member on a site that drops packets would
+// cost each request its whole timeout, and asking it adds nothing that the
+// checks can use. The alarm list is the cluster's, read through any member
+// that answers; the database sizes, the alarms in a member's own status and
+// the versions come only from members that answer, as they did when a member
+// did not. Without quorum in the report, they are every endpoint, as before.
+func extraCheckEndpoints(eps []string, as *agent.AutoStatus) []string {
+	if as == nil || as.Quorum == nil || !as.Quorum.HasQuorum {
+		return eps
+	}
+	down := map[string]bool{}
+	for _, m := range as.Etcd {
+		if !m.Reachable {
+			down[strings.TrimRight(m.Endpoint, "/")] = true
+		}
+	}
+	var out []string
+	for _, ep := range eps {
+		if !down[strings.TrimRight(ep, "/")] {
+			out = append(out, ep)
+		}
+	}
+	return out
 }

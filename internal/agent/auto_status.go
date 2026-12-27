@@ -18,7 +18,9 @@ import (
 )
 
 // autoStatusTimeout bounds the questions status asks in auto and witness
-// modes; they are asked in parallel.
+// modes; they are asked in parallel. Status waits for its reads to the end;
+// the probes of the members and the peer need not be waited for that long
+// (D56, auto_status_probes.go).
 const autoStatusTimeout = 5 * time.Second
 
 // AutoStatus is the part of status that exists only in auto and witness
@@ -118,6 +120,11 @@ type EtcdMemberStatus struct {
 	Error     string `json:"error,omitempty"`
 	Leader    bool   `json:"leader,omitempty"`
 	Version   string `json:"version,omitempty"`
+	// NoAnswerWithin is set when status stopped waiting for this member's
+	// probe before it ended: how long it waited (D56). Reachable is then
+	// false, Error says so, and the member's previous probe had no answer
+	// either.
+	NoAnswerWithin string `json:"no_answer_within,omitempty"`
 }
 
 // EtcdLeaderStatus is etcd's leadership and its placement (D43).
@@ -330,12 +337,19 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 	am := a.am
 	witness := am.witness
 	pc, ec, lerr := a.autoClients()
+	var peer PeerClient
+	var pi *PeerInfo
+	if !witness {
+		peer, pi = a.peerClient()
+	}
+	// Each member's status and certificate, and the peer's state: asked
+	// alongside the reads, and not always waited for to the end (D56).
+	probes := a.startStatusProbes(ctx, ec, peer, pi)
 
 	qctx, cancel := context.WithTimeout(ctx, autoStatusTimeout)
 	defer cancel()
 	var (
 		wg          sync.WaitGroup
-		eps         []etcdgw.EndpointStatus
 		rec         leaderRecord
 		recFound    bool
 		recErr      error
@@ -358,12 +372,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		wg.Add(1)
 		go func() { defer wg.Done(); f() }()
 	}
-	var certs []etcdgw.ServerCert
-	if cp, ok := ec.(certProber); ok {
-		run(func() { certs = cp.ServerCerts(qctx) })
-	}
 	if ec != nil {
-		run(func() { eps = ec.Status(qctx) })
 		run(func() { rec, _, recFound, recErr = readLeaderRecord(qctx, ec, leaderKey(clusterName)) })
 		run(func() { lockVal, _, lockFound, lockErr = ec.Get(qctx, patroniLeaderKey(clusterName)) })
 		if !witness {
@@ -387,6 +396,9 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		})
 	}
 	wg.Wait()
+	probes.wait(ctx)
+	pr := probes.results()
+	eps, certs := pr.eps, pr.certs
 
 	r := StatusReport{Time: a.now().UTC()}
 	a.mu.Lock()
@@ -423,6 +435,9 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		f.quorumKnown, f.quorum = true, q
 		as.Quorum = &QuorumStatus{Total: q.Total, Healthy: q.Healthy, HasQuorum: q.HasQuorum, Tolerates: q.Tolerates}
 		as.Etcd = a.etcdMembers(eps)
+		for i, waited := range pr.noAnswer {
+			as.Etcd[i].NoAnswerWithin = waited
+		}
 		as.EtcdLeader = a.etcdLeaderStatus(eps, as.Etcd)
 		a.quorumWarning(q, as.Etcd)
 		switch {
@@ -528,9 +543,7 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		} else {
 			a.warn.clear(wAutoLock)
 		}
-		if peer, pi := a.peerClient(); peer != nil {
-			r.Peer = a.autoPeerStatus(ctx, peer, pi)
-		}
+		r.Peer = pr.peer
 	}
 	r.Problems = autoProblems(f)
 	if p := timelineProblem(as.Timeline); p != "" {

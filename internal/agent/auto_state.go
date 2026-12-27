@@ -315,6 +315,9 @@ type autoMode struct {
 	// standoff is the watch for the WAL position standoff (D53,
 	// auto_standoff.go).
 	standoff standoffWatch
+	// probes is how status's last probes of the etcd members and the peer
+	// ended (D56, auto_status_probes.go).
+	probes probeMemory
 }
 
 type handoverState struct {

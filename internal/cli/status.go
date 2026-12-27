@@ -239,7 +239,11 @@ func peerLine(p *agent.PeerStatus) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s at %s: ", p.NodeID, p.Address)
 	if !p.Reachable {
-		fmt.Fprintf(&b, "UNREACHABLE (last contact %s)", when(p.LastContact))
+		b.WriteString("UNREACHABLE (")
+		if p.NoAnswerWithin != "" {
+			fmt.Fprintf(&b, "no answer within %s; ", p.NoAnswerWithin)
+		}
+		fmt.Fprintf(&b, "last contact %s)", when(p.LastContact))
 		if p.State != nil {
 			fmt.Fprintf(&b, "; last known %s at epoch %d", p.State.Role, p.State.Epoch)
 		}

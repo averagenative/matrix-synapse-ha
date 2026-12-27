@@ -1136,7 +1136,12 @@ own values back.
 - `../synha switchover`, on the leader: stops Synapse, runs a final file sync,
   marks the record released and asks Patroni to switch over to the other data
   node. The other node starts Synapse without waiting. If anything fails
-  before Patroni has moved the lock, Synapse starts here again.
+  before Patroni has moved the lock, Synapse starts here again. The one
+  failure it tries again is a final sync in which ssh could not resolve the
+  other node's name because of a temporary DNS failure (`Could not resolve
+  hostname ...: Try again`): up to 3 tries, 2 seconds apart, none started
+  more than 10 seconds after the first. The message after an abort is
+  `switchover aborted at final sync, ...` followed by the sync's error.
 - `../synha promote`, on a replica, when no member holds the lock although a
   replica exists (status shows `Promotion WITHHELD`, usually because the
   replica is further behind than `maximum_lag_on_failover`): asks Patroni to

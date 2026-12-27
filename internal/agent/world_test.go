@@ -1359,6 +1359,9 @@ type fakeSyncer struct {
 
 	// Guarded by w.mu.
 	status filesync.Status
+	// failWith are errors the next cycles return, one each, in order,
+	// recorded as "sync.failed".
+	failWith []error
 
 	// hold, when set, makes a cycle wait for it to close, or for its
 	// context, before it does anything; entered is told when it waits.
@@ -1381,6 +1384,13 @@ func (s *fakeSyncer) Cycle(ctx context.Context) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(s.failWith) > 0 {
+		err := s.failWith[0]
+		s.failWith = s.failWith[1:]
+		s.status.LastError, s.status.LastErrorAt = err.Error(), w.clock.now()
+		w.recordLocked(s.n.id, "sync.failed")
+		return err
+	}
 	if err := w.faultLocked(s.n.id, "sync"); err != nil {
 		s.status.LastError, s.status.LastErrorAt = err.Error(), w.clock.now()
 		return err

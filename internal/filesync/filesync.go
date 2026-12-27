@@ -64,7 +64,48 @@ var (
 	// ErrNoSentinel means the sync root does not carry the sentinel file,
 	// so the volume may not be mounted.
 	ErrNoSentinel = errors.New("sync root sentinel is missing")
+	// ErrNameTemporary marks an rsync failure in which ssh could not
+	// resolve the peer's name and the resolver called the failure temporary
+	// (EAI_AGAIN): ssh never connected, so nothing reached the peer. The
+	// error's text is rsync's, unchanged; errors.Is finds this.
+	ErrNameTemporary = errors.New("the peer's name did not resolve, a temporary failure")
 )
+
+// exitSSH is the exit code rsync passes on when ssh failed (ssh's 255).
+const exitSSH = 255
+
+// tempResolveError is an rsync error that ErrNameTemporary matches.
+type tempResolveError struct{ msg string }
+
+func (e tempResolveError) Error() string        { return e.msg }
+func (e tempResolveError) Is(target error) bool { return target == ErrNameTemporary }
+
+// nameTemporary reports whether rsync's output shows ssh failing to resolve
+// the host for a reason the resolver calls temporary: getaddrinfo's
+// EAI_AGAIN, which ssh prints as "ssh: Could not resolve hostname HOST: "
+// and gai_strerror's text, "Try again" from musl (the Alpine agent image)
+// and "Temporary failure in name resolution" from glibc. musl gives it when
+// no server answered within its timeout (5 s by default) or one answered
+// SERVFAIL. A name that does not exist ("Name does not resolve", "Name or
+// service not known") and every other ssh failure are not temporary.
+func nameTemporary(host, out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		rest, ok := strings.CutPrefix(line, "ssh: Could not resolve hostname ")
+		if !ok {
+			continue
+		}
+		// ssh prints at most 100 characters of the name.
+		name, why, ok := strings.Cut(rest, ": ")
+		if !ok || !strings.HasPrefix(strings.ToLower(host), strings.ToLower(name)) {
+			continue
+		}
+		if why == "Try again" || why == "Temporary failure in name resolution" {
+			return true
+		}
+	}
+	return false
+}
 
 // leaderCheckEvery is how often a running cycle re-checks leadership.
 var leaderCheckEvery = time.Second
@@ -429,6 +470,10 @@ func (s *Syncer) rsync(ctx context.Context, sources []string, dry bool) (string,
 				s.maxDelete, ErrMaxDelete)
 		}
 		return out, fmt.Errorf("stopped deleting at the limit of %d files: %w", s.maxDelete, ErrMaxDelete)
+	case exitSSH:
+		if nameTemporary(s.host, out) {
+			return out, tempResolveError{fmt.Sprintf("rsync exited with code %d: %s", code, tail(out))}
+		}
 	}
 	return out, fmt.Errorf("rsync exited with code %d: %s", code, tail(out))
 }

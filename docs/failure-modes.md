@@ -176,8 +176,10 @@ seconds at 100 ms). These times are derived from the code's timeouts, not
 measured. A member that answered the previous `status` is always waited for,
 so a slow link does not show a live member as unreachable. When the members
 that answer do not show quorum, `status` waits up to 5 seconds for every
-answer, as before. `synha auto check` asks every member in full and takes
-longer.
+answer, as before. `synha auto check` asks every member in full, but asks the
+members and the kinds of probe at the same time: with one member dark it takes
+about 7 seconds with the defaults (the read-time row waits twice the agent's read
+budget, at most 10), not the sum of the timeouts (about 20 seconds or more).
 
 ### Known limits in automatic mode
 

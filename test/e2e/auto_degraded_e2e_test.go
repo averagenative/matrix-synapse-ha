@@ -3527,8 +3527,11 @@ func (c *autoCluster) diskFullLeader(scenario string) (small, other *node, lastS
 		c.e.mon.note("%s: %s's Postgres data moves to a %s tmpfs volume", scenario, small, diskFullSize)
 		small.composeMust("stop", svcPostgres)
 		small.engineRm(svcPostgres)
+		// A pin left by an earlier scenario holds the old volume.
+		_, _ = small.cli(context.Background(), "rm", "-f", "-v", c.diskFullPin(small))
 		small.cliMust(context.Background(), "volume", "rm", vol)
 		small.cliMust(context.Background(), "volume", "create", "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", opts, vol)
+		c.pinDiskFullVolume(scenario, small, vol)
 		small.upLinked(svcPostgres)
 		small.waitAutoStandby(5*time.Minute, c.epoch)
 		on, d := c.onDiskFullVolume(small)
@@ -3537,6 +3540,10 @@ func (c *autoCluster) diskFullLeader(scenario string) (small, other *node, lastS
 			c.t().Fatalf("%s: %s's Postgres data is not on a tmpfs volume of at most %s:\n%s", scenario, small, diskFullSize, df)
 		}
 	}
+	// The node was already on the volume (an earlier scenario made it): its
+	// pin was removed with that scenario's cleanup, so pin again. A running
+	// pin is kept.
+	c.pinDiskFullVolume(scenario, small, small.volumeOf(svcPostgres, diskFullData))
 	c.reportf("%s: %s's Postgres data is on a %s tmpfs volume: %s", scenario, small, diskFullSize, strings.ReplaceAll(df, "\n", " | "))
 	other = small.peer
 	small.waitAutoStandby(time.Minute, c.epoch)
@@ -3552,6 +3559,47 @@ func (c *autoCluster) diskFullLeader(scenario string) (small, other *node, lastS
 	c.wl.waitAcked(time.Minute, time.Now(), 10, scenario+": the workload runs through "+small.id)
 	lastSeq, _ = c.lastReplicated(other)
 	return small, other, lastSeq
+}
+
+// diskFullPin is the name of the container that pins n's tmpfs data volume.
+func (c *autoCluster) diskFullPin(n *node) string { return n.prefix + "e2e-diskpin" }
+
+// pinDiskFullVolume starts a small container that mounts vol and sleeps, so
+// that the volume's mount count never drops to zero. The agent kills the
+// Postgres container and starts the same container again; rootless Podman
+// unmounts a tmpfs-type named volume when its last container exits, and the
+// restart would get a new, empty tmpfs. With the pin, the data and the filler
+// survive the kill. An existing pin that runs is kept. The removal is
+// registered with the scenario's cleanup, which runs when the scenario ends
+// (also after a failure), before the end-of-suite teardown (compose down -v,
+// removeByPrefix) and before any later `volume rm` of vol.
+func (c *autoCluster) pinDiskFullVolume(scenario string, n *node, vol string) {
+	name := c.diskFullPin(n)
+	c.t().Cleanup(func() {
+		ctx, cancel := ctxFor(time.Minute)
+		defer cancel()
+		_, _ = n.cli(ctx, "rm", "-f", "-v", name)
+	})
+	if r, err := n.cli(context.Background(), "inspect", "--format", "{{.State.Running}}", name); err == nil && r.code == 0 && strings.TrimSpace(r.stdout) == "true" {
+		return
+	}
+	_, _ = n.cli(context.Background(), "rm", "-f", "-v", name)
+	n.cliMust(context.Background(), "run", "-d", "--name", name, "--security-opt", "label=disable", "-v", vol+":/pin", helperImage, "sleep", "86400")
+	c.reportf("%s: %s's tmpfs volume %s is pinned by container %s, so it is not unmounted when its Postgres container stops", scenario, n, vol, name)
+}
+
+// guardEmptyLine returns the line in n's Postgres container log since t0 in
+// which the guard says the data directory is empty, or "".
+func (c *autoCluster) guardEmptyLine(n *node, t0 time.Time) string {
+	ctx, cancel := ctxFor(30 * time.Second)
+	defer cancel()
+	r, _ := n.cli(ctx, "logs", "--since", t0.Format(time.RFC3339Nano), n.container(svcPostgres))
+	for _, l := range strings.Split(r.output(), "\n") {
+		if strings.Contains(l, "this data directory is empty") {
+			return strings.TrimSpace(l)
+		}
+	}
+	return ""
 }
 
 // fillDiskFull writes a file of zeros into the data volume until nothing is
@@ -3859,31 +3907,16 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 	} else {
 		c.reportf("%s: %s's status was not read during the hold (it lasts from the kill until %s holds the lock)", scenario, small, other)
 	}
-	// Two paths, both honest. A: the data volume is still full after the
-	// container restarted, and status names the full volume and the
-	// step-down. B: the killed container's tmpfs volume came back empty
-	// (the filler went with it), Patroni cloned the node, and its agent
-	// found a test write working again and dropped the note ("the handover
-	// for the full volume is history", CI run of PR 13, pg17); then the
-	// agent's log, which is read below, holds the step-down from before the
-	// restart, and the node must end as a streaming replica. A "Patroni does
-	// not answer" problem is no verdict on either path: the wait goes on.
-	// The first path whose evidence is complete is taken; neither by the
-	// bound fails the scenario.
+	// One path: the data volume is still full after the container restarted,
+	// and status names the full volume and the step-down. The volume is
+	// pinned (pinDiskFullVolume), so the killed container's tmpfs is not
+	// unmounted and the filler survives. Without the pin the restarted
+	// container got a new, empty tmpfs, and whether the node looked full
+	// depended on whether this test's top-up refilled it before Patroni
+	// cloned. A "Patroni does not answer" problem is no verdict: the wait
+	// goes on. Neither within the bound fails the scenario.
 	var sr agent.StatusReport
 	path, handedText := "", ""
-	emptied := func() string {
-		ctx, cancel := ctxFor(30 * time.Second)
-		defer cancel()
-		r, _ := small.cli(ctx, "logs", "--since", t0.Format(time.RFC3339Nano), small.container(svcPostgres))
-		for _, l := range strings.Split(r.output(), "\n") {
-			if strings.Contains(l, "this data directory is empty") {
-				return strings.TrimSpace(l)
-			}
-		}
-		return ""
-	}
-	var emptyLine, historyLine string
 	waitEnd := time.Now().Add(time.Minute)
 	for path == "" {
 		rep, _, err := small.status()
@@ -3901,43 +3934,30 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 					t.Errorf("%s: %s's full volume reads almost full: %q", scenario, small, p)
 				}
 			}
-			switch {
-			case handedText != "" && hasProblem(rep, "the Postgres data volume is full"):
-				path = "A: the volume was still full after the restart and status names the full volume and the step-down"
-			default:
-				if emptyLine == "" {
-					emptyLine = emptied()
-				}
-				if emptyLine != "" {
-					for _, l := range strings.Split(c.containerLogs(small, svcAgent, t0), "\n") {
-						if strings.Contains(l, "the handover for the full volume is history") {
-							historyLine = l
-						}
-					}
-					if historyLine != "" && autoStandbyOK(rep) {
-						path = "B: the data directory came back empty and Patroni cloned the node (" + emptyLine + "); its agent logged that the handover for the full volume is history"
-					} else if historyLine == "" {
-						why = "the data directory came back empty, but the agent has not logged that the handover is history; problems " + strings.Join(rep.Problems, "; ")
-					} else {
-						why = "the data directory came back empty; the node is not yet a streaming replica"
-					}
-				} else {
-					why = fmt.Sprintf("status names neither the full volume with the step-down nor an emptied data directory; problems %v", rep.Problems)
-				}
+			if handedText != "" && hasProblem(rep, "the Postgres data volume is full") {
+				path = "A: the volume was still full after the restart (pinned, so its tmpfs was not unmounted) and status names the full volume and the step-down"
+			} else {
+				why = fmt.Sprintf("status names the full volume with the step-down; problems %v", rep.Problems)
 			}
 		}
 		if path != "" {
 			break
 		}
 		if time.Now().After(waitEnd) {
-			t.Errorf("%s: %s's status after the handover must name the full volume and the step-down (path A), or the data directory must have come back empty with the step-down in the agent's log and the node streaming (path B); neither within a minute: %s; problems %v, warnings %v",
+			t.Errorf("%s: %s's status after the handover must name the full volume and the step-down within a minute: %s; problems %v, warnings %v",
 				scenario, small, why, sr.Problems, sr.Warnings)
-			path = "neither (failed)"
+			path = "none (failed)"
 			break
 		}
 		time.Sleep(3 * time.Second)
 	}
-	c.reportf("%s: path %s", scenario, path)
+	// The pin held: the restarted Postgres container found its data, so its
+	// guard did not log that the data directory is empty
+	// (deploy/images/postgres-patroni/synha-guard.py).
+	if line := c.guardEmptyLine(small, t0); line != "" {
+		t.Errorf("%s: the pin did not hold the tmpfs volume: after the restart %s's Postgres container logged %q", scenario, small, line)
+	}
+	c.reportf("%s: %s's data volume is pinned by %s; path %s", scenario, small, c.diskFullPin(small), path)
 	or, _, err := other.status()
 	if err != nil || or.Node.Role != "leader" || !or.Healthy {
 		t.Errorf("%s: %s's status after the handover: role %s, healthy %v, problems %v (%v)", scenario, other, or.Node.Role, or.Healthy, or.Problems, err)
@@ -3957,12 +3977,6 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 	})
 	c.reportf("%s: %s's note of the step-down cleared %v after it streamed again", scenario, small, time.Since(freed).Round(time.Second))
 	c.assertFullHealth(scenario)
-}
-
-// autoStandbyOK reports whether the status is a streaming replica without
-// Synapse.
-func autoStandbyOK(r agent.StatusReport) bool {
-	return r.Node.Role == "standby" && r.Node.Postgres.InRecovery && r.Node.Postgres.Streaming && !r.Node.Synapse.Running
 }
 
 // diskFullCrashBound is the longest the workload may fail from Postgres

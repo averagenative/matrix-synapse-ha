@@ -115,6 +115,42 @@ Containerfiles and Go tests). The custom managers in `renovate.json` find
 them, and Renovate updates all of them in one pull request, so keep every
 copy of a pin identical when you edit one by hand.
 
+## Canary and security scans
+
+Two workflows run weekly, on Monday, apart from the pull request checks.
+
+`canary.yml` runs the automatic-mode suite (`make e2e-auto`) against the
+newest upstream releases instead of our pins. A `plan` job looks up the latest
+stable Synapse tag, the latest etcd 3.5.x and 3.6.x, the latest Patroni 4.x
+and the newest Patroni, and prints them in the run summary. The jobs are:
+
+- "latest" on Podman and on Docker: every supported line at its newest
+  release. These must pass.
+- "next" jobs, each changing one thing from the Podman job: etcd 3.6,
+  Postgres 18, and the newest Patroni when it is not 4.x. These are allowed
+  to fail; they tell you what the next planned upgrade will meet.
+
+When a "latest" job fails, the workflow opens an issue titled "Canary: e2e
+failed against latest upstream" (or adds a comment to the open one) with the
+resolved versions and a link to the run. To handle it:
+
+1. Open the run and find the failed job and its uploaded logs.
+2. Reproduce it with the versions in the issue: set `SYNHA_E2E_SYNAPSE_IMAGE`,
+   `SYNHA_E2E_ETCD_IMAGE`, `PATRONI_VERSION` (a `make` variable) and
+   `BASE_IMAGE` as the workflow does.
+3. Fix the code, or pin the dependency below the breaking release (and say why
+   in the pin's comment) until it is fixed. Close the issue when the next
+   canary run is green.
+
+`security.yml` runs `govulncheck` on the Go code and Trivy on the published
+images (`agent` and `sync-sshd` at `main`, `postgres-patroni` at `17-main` and
+`15-main`), for HIGH and CRITICAL findings that have a fix. It also runs on
+a pull request that changes `go.mod`, `go.sum` or `deploy/images/**`. The
+weekly run fails on a finding and uploads the results to code scanning. On a
+pull request, `govulncheck` fails the check, but the image scan only prints
+its table in the job summary: it scans the images already published from
+`main`, not the ones the pull request would build.
+
 ## Specifications and changes
 
 We use OpenSpec. Each change lives in `openspec/changes/<name>/`:

@@ -1,0 +1,117 @@
+name: security
+
+# Vulnerability checks, weekly and when a change touches the dependencies or
+# an image:
+#   govulncheck  the Go code, against the Go vulnerability database
+#   images       Trivy on the published images (HIGH and CRITICAL findings
+#                that have a fix)
+#
+# Scheduled and dispatched runs fail on a finding. A pull request run fails
+# on a govulncheck finding (the pull request changes go.mod or go.sum) but not
+# on an image finding: it scans the images published from main, which do not
+# contain the pull request's change, so a finding there is not the pull
+# request's doing. It still prints the table in the job summary.
+#
+# The SARIF results go to code scanning (Security > Code scanning) on
+# scheduled and dispatched runs only. A public repository needs no set-up for
+# that; a private one needs GitHub Advanced Security.
+
+on:
+  schedule:
+    # Mondays 08:00 UTC.
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - go.mod
+      - go.sum
+      - "deploy/images/**"
+      - .github/workflows/security.yml
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: govulncheck
+        # The tags the e2e and integration tests use are part of the module,
+        # so they are checked too.
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck -tags "integration e2e" ./...
+
+  images:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: agent, image: agent, tag: main}
+          - {name: sync-sshd, image: sync-sshd, tag: main}
+          - {name: postgres-patroni 17, image: postgres-patroni, tag: 17-main}
+          - {name: postgres-patroni 15, image: postgres-patroni, tag: 15-main}
+    env:
+      IMAGE_REF: ghcr.io/${{ github.repository }}/${{ matrix.image }}:${{ matrix.tag }}
+      # Findings fail the job except on a pull request (see the header).
+      FAIL_EXIT: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Scan (SARIF)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_REF }}
+          format: sarif
+          output: trivy.sarif
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          vuln-type: os,library
+          exit-code: "0"
+
+      - name: Upload to code scanning
+        # Not on a pull request (the results would attach to its merge ref),
+        # and not when the token is read-only.
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-${{ matrix.image }}-${{ matrix.tag }}
+
+      - name: Scan (table)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_REF }}
+          format: table
+          output: trivy.txt
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          vuln-type: os,library
+          exit-code: ${{ env.FAIL_EXIT }}
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### ${IMAGE_REF}"
+            echo "HIGH and CRITICAL findings with a fix available:"
+            echo '```'
+            cat trivy.txt 2>/dev/null || echo "(no report: the scan did not finish)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

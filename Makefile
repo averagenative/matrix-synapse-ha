@@ -19,6 +19,8 @@ SSHD_IMAGE  ?= localhost/synha-sync-sshd
 # Use the image (and so the major version) of your existing data directory.
 PATRONI_IMAGE ?= localhost/synha-postgres-patroni:latest
 BASE_IMAGE    ?= docker.io/library/postgres:17-alpine
+# Empty: the PATRONI_VERSION default of the Containerfile. The canary workflow sets it.
+PATRONI_VERSION ?=
 
 
 build:
@@ -100,6 +102,7 @@ image-sshd:
 image-patroni:
 	$(ENGINE) build -f deploy/images/postgres-patroni/Containerfile \
 		--build-arg BASE_IMAGE=$(BASE_IMAGE) \
+		$(if $(PATRONI_VERSION),--build-arg PATRONI_VERSION=$(PATRONI_VERSION)) \
 		-t $(PATRONI_IMAGE) deploy/images/postgres-patroni
 
 clean:

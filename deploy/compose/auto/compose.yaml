@@ -15,7 +15,9 @@ name: synha
 
 services:
   synapse:
-    image: docker.io/matrixdotorg/synapse:v1.167.1
+    # Set SYNHA_SYNAPSE_IMAGE in .env to run another Synapse release; use the
+    # same one on both data nodes.
+    image: ${SYNHA_SYNAPSE_IMAGE:-docker.io/matrixdotorg/synapse:v1.167.1}
     container_name: ${CONTAINER_PREFIX:-}synapse
     restart: "no"
     # synha's start gate (design D33): Synapse starts only while the agent's

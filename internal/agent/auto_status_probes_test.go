@@ -54,7 +54,7 @@ func (p *probingEtcd) Endpoints() []string {
 
 func (p *probingEtcd) StatusEach(ctx context.Context, each func(int, etcdgw.EndpointStatus)) {
 	var wg sync.WaitGroup
-	for i, st := range p.EtcdClient.Status(ctx) {
+	for i, st := range p.Status(ctx) {
 		hang := p.hangs(i)
 		wg.Add(1)
 		go func() {

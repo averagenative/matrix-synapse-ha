@@ -5,7 +5,7 @@ change.
 
 ## Build
 
-You need the Go version in `go.mod` (1.24).
+You need the Go version in `go.mod` (1.27).
 
 ```sh
 make build
@@ -80,6 +80,39 @@ make image image-sshd image-patroni
 
 `image-patroni` uses `BASE_IMAGE` (default `postgres:17-alpine`). Use the
 Postgres image and major version of your data directory.
+
+## Dependency updates
+
+The Renovate GitHub app opens update pull requests once a week, on Monday
+morning (Eastern time). Its settings are in `renovate.json`. Nothing merges
+by itself, and every pull request carries the `dependencies` label.
+
+Renovate groups most updates:
+
+- Go modules, together with the golangci-lint version in `ci.yml`.
+- GitHub Actions.
+- The go directive, the `golang` image and the `alpine` base image.
+
+Synapse, etcd, Patroni and Postgres each get their own pull request, with the
+extra label `needs-extended-suite`. These four decide whether a cluster
+fails over safely, and the normal CI run does not exercise all of that. Before
+you merge one of them, run the extended suite (the `e2e-extended` workflow)
+against the pull request and wait for it to pass.
+
+Renovate keeps etcd on the 3.5 line and Postgres on its current major (17
+for the default pins, 15 for the 15 jobs). It never proposes a major jump
+for them. Moving to etcd 3.6 or a new Postgres major is a separate, planned
+change: edit the `allowedVersions` rules in `renovate.json` when you start
+it.
+
+Renovate also skips three pins on purpose, because they are test fixtures
+and not versions the project ships: the etcd upgrade scenario's starting
+version, `test/e2e/testdata/upgrade`, and `openspec/`. Change those by hand.
+
+Image pins appear in several files (compose files, workflows, the Makefile,
+Containerfiles and Go tests). The custom managers in `renovate.json` find
+them, and Renovate updates all of them in one pull request, so keep every
+copy of a pin identical when you edit one by hand.
 
 ## Specifications and changes
 

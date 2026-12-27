@@ -87,7 +87,7 @@ const (
 	linkName   = runPrefix + "-link"
 	// helperImage runs file cleanup; the agent and sidecar images are
 	// built from it, so it is present.
-	helperImage = "docker.io/library/alpine:3.22"
+	helperImage = "docker.io/library/alpine:3.25"
 
 	// Timing used in the generated node configuration.
 	pollInterval = 2 * time.Second

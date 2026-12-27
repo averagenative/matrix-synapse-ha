@@ -1,0 +1,210 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Weekly dependency updates for the hosted Renovate GitHub app. Nothing merges by itself.",
+    "The four core dependencies (Synapse, etcd, Patroni, Postgres) each get their own PR and the needs-extended-suite label. See CONTRIBUTING.md, section Dependency updates."
+  ],
+  "extends": [
+    "config:recommended"
+  ],
+  "timezone": "America/New_York",
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "automerge": false,
+  "platformAutomerge": false,
+  "dependencyDashboard": true,
+  "postUpdateOptions": [
+    "gomodTidy"
+  ],
+  "ignorePaths": [
+    "openspec/**",
+    "test/e2e/testdata/upgrade/**",
+    "test/e2e/auto_etcd_upgrade_e2e_test.go"
+  ],
+  "dockerfile": {
+    "managerFilePatterns": [
+      "/(^|/)Containerfile$/",
+      "/(^|/)Dockerfile$/"
+    ]
+  },
+  "docker-compose": {
+    "managerFilePatterns": [
+      "/(^|/)deploy/compose/.*compose\\.ya?ml$/"
+    ]
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Image references with a registry host in workflow shell steps and env blocks, the Makefile and Go test code",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/^Makefile$/",
+        "/^(test|internal)/.+\\.go$/"
+      ],
+      "matchStrings": [
+        "(?<depName>(?:docker\\.io|quay\\.io|ghcr\\.io)/[a-z0-9][a-z0-9._/-]*):(?<currentValue>v?\\d+(?:\\.\\d+)*(?:-alpine)?)(?:[^\\w.-]|$)"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "The ${VAR:-image:tag} defaults in the compose files",
+      "managerFilePatterns": [
+        "/(^|/)deploy/compose/.*compose\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "\\$\\{\\w+:-(?<depName>(?:docker\\.io|quay\\.io|ghcr\\.io)/[a-z0-9][a-z0-9._/-]*):(?<currentValue>[^}\\s]+)\\}"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Patroni version (ARG in the Containerfile, the --build-arg example in the image README)",
+      "managerFilePatterns": [
+        "/^deploy/images/postgres-patroni/Containerfile$/",
+        "/^deploy/images/postgres-patroni/README\\.md$/"
+      ],
+      "matchStrings": [
+        "PATRONI_VERSION=(?<currentValue>\\d+(?:\\.\\d+)*)"
+      ],
+      "depNameTemplate": "patroni",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "pep440"
+    },
+    {
+      "customType": "regex",
+      "description": "golangci-lint version given to golangci-lint-action",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "golangci-lint-action@\\S+\\s+with:\\s+version:\\s+(?<currentValue>v\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "golangci/golangci-lint",
+      "datasourceTemplate": "github-releases"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Go modules and golangci-lint in one PR",
+      "matchManagers": [
+        "gomod"
+      ],
+      "groupName": "Go modules"
+    },
+    {
+      "matchDepNames": [
+        "golangci/golangci-lint"
+      ],
+      "groupName": "Go modules"
+    },
+    {
+      "description": "All GitHub Actions in one PR",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "GitHub Actions"
+    },
+    {
+      "description": "The go directive, the golang image and the Alpine base move together",
+      "matchDatasources": [
+        "golang-version"
+      ],
+      "groupName": "Base images (golang, alpine)"
+    },
+    {
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "/(^|\\/)(golang|alpine)$/"
+      ],
+      "groupName": "Base images (golang, alpine)"
+    },
+    {
+      "description": "Core dependency: Synapse, one PR each, extended suite before merge",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "/(^|\\/)synapse$/"
+      ],
+      "addLabels": [
+        "needs-extended-suite"
+      ]
+    },
+    {
+      "description": "Core dependency: etcd stays on 3.5.x for now",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "/(^|\\/)etcd$/"
+      ],
+      "allowedVersions": "/^v?3\\.5\\./",
+      "addLabels": [
+        "needs-extended-suite"
+      ]
+    },
+    {
+      "description": "etcd v3.5.21 is the deliberate upgrade-from version of the etcd upgrade scenario; never bump it",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "/(^|\\/)etcd$/"
+      ],
+      "matchCurrentValue": "/^v3\\.5\\.21$/",
+      "enabled": false
+    },
+    {
+      "description": "Core dependency: Patroni stays on 4.x until 5 has its own upgrade tests",
+      "matchDatasources": [
+        "pypi"
+      ],
+      "matchPackageNames": [
+        "patroni"
+      ],
+      "addLabels": [
+        "needs-extended-suite"
+      ],
+      "allowedVersions": "<5"
+    },
+    {
+      "description": "Core dependency: Postgres stays on its major (17 here)",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "/(^|\\/)postgres$/"
+      ],
+      "addLabels": [
+        "needs-extended-suite"
+      ]
+    },
+    {
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "/(^|\\/)postgres$/"
+      ],
+      "matchCurrentVersion": "/^17([.-]|$)/",
+      "allowedVersions": "/^17([.-]|$)/"
+    },
+    {
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "/(^|\\/)postgres$/"
+      ],
+      "matchCurrentVersion": "/^15([.-]|$)/",
+      "allowedVersions": "/^15([.-]|$)/"
+    }
+  ]
+}

@@ -11,8 +11,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - run: make build
@@ -28,8 +28,8 @@ jobs:
     env:
       SYNHA_TEST_ENGINE: ${{ matrix.engine }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - run: ${{ matrix.engine }} version
@@ -48,11 +48,11 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: golangci/golangci-lint-action@v8
+      - uses: golangci/golangci-lint-action@v10
         with:
           version: v2.15.0
   # Two complete nodes from deploy/compose on one engine, driven through
@@ -69,8 +69,8 @@ jobs:
       SYNHA_TEST_ENGINE: ${{ matrix.engine }}
       SYNHA_E2E_LOG_DIR: ${{ github.workspace }}/e2e-logs
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Install podman-compose
@@ -79,7 +79,7 @@ jobs:
       - run: ${{ matrix.engine }} version
       - name: Pull the third-party images
         run: |
-          for i in docker.io/matrixdotorg/synapse:v1.130.0 docker.io/library/postgres:17-alpine docker.io/library/alpine:3.22; do
+          for i in docker.io/matrixdotorg/synapse:v1.167.1 docker.io/library/postgres:17-alpine docker.io/library/alpine:3.25; do
             ${{ matrix.engine }} pull -q "$i"
           done
       - name: Build the agent and sidecar images
@@ -98,7 +98,7 @@ jobs:
           fi
       - name: Upload logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-logs-${{ matrix.engine }}
           path: e2e-logs
@@ -121,8 +121,8 @@ jobs:
       SYNHA_TEST_ENGINE: ${{ matrix.engine }}
       SYNHA_E2E_LOG_DIR: ${{ github.workspace }}/e2e-logs
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Install podman-compose
@@ -131,7 +131,7 @@ jobs:
       - run: ${{ matrix.engine }} version
       - name: Pull the third-party images
         run: |
-          for i in docker.io/matrixdotorg/synapse:v1.130.0 docker.io/library/postgres:17-alpine docker.io/library/alpine:3.22 quay.io/coreos/etcd:v3.5.37 quay.io/coreos/etcd:v3.5.21; do
+          for i in docker.io/matrixdotorg/synapse:v1.167.1 docker.io/library/postgres:17-alpine docker.io/library/alpine:3.25 quay.io/coreos/etcd:v3.5.37 quay.io/coreos/etcd:v3.5.21; do
             ${{ matrix.engine }} pull -q "$i"
           done
       - name: Build the agent, sidecar and Patroni images
@@ -150,7 +150,7 @@ jobs:
           fi
       - name: Upload logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-auto-logs-${{ matrix.engine }}
           path: e2e-logs
@@ -168,8 +168,8 @@ jobs:
       SYNHA_E2E_MIXED: docker-podman
       SYNHA_E2E_LOG_DIR: ${{ github.workspace }}/e2e-logs
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: Install podman-compose
@@ -177,7 +177,7 @@ jobs:
       - name: Pull the third-party images
         run: |
           for e in docker podman; do
-            for i in docker.io/matrixdotorg/synapse:v1.130.0 docker.io/library/postgres:17-alpine docker.io/library/alpine:3.22; do
+            for i in docker.io/matrixdotorg/synapse:v1.167.1 docker.io/library/postgres:17-alpine docker.io/library/alpine:3.25; do
               "$e" pull -q "$i"
             done
           done
@@ -201,7 +201,7 @@ jobs:
           fi
       - name: Upload logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-logs-mixed
           path: e2e-logs

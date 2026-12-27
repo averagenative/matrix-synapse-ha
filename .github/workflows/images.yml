@@ -1,16 +1,31 @@
 name: images
 
-# Builds the agent and sync sidecar images for amd64 and arm64 and pushes
-# them to the GitHub Container Registry:
+# Builds the agent, sync sidecar and Patroni images for amd64 and arm64 and
+# pushes them to the GitHub Container Registry:
 #   ghcr.io/<owner>/<repo>/agent
 #   ghcr.io/<owner>/<repo>/sync-sshd
+#   ghcr.io/<owner>/<repo>/postgres-patroni
 # A push to main publishes the tags "main" and "sha-<commit>"; a version tag
 # (v1.2.3) publishes "1.2.3", "1.2" and "latest".
+#
+# postgres-patroni is built once for each supported Postgres major, on the
+# official postgres:<major>-alpine image, and every tag starts with the major:
+# a push to main publishes "<major>-main" and "<major>-sha-<commit>"; a version
+# tag (v1.2.3) publishes "<major>-1.2.3" and "<major>-1.2", and, for a release
+# (not a pre-release), the moving tag "<major>". There is no "latest": the
+# image has no default major. The majors are the ones e2e-extended.yml runs
+# the automatic-mode suites on.
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
+  # A pull request that touches an image or this file builds every image for
+  # both architectures and pushes nothing.
+  pull_request:
+    paths:
+      - "deploy/images/**"
+      - ".github/workflows/images.yml"
   workflow_dispatch:
 
 permissions:
@@ -58,9 +73,48 @@ jobs:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
           platforms: linux/amd64,linux/arm64
-          push: true
+          push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
             COMMIT=${{ github.sha }}
+
+  patroni:
+    name: postgres-patroni (pg ${{ matrix.pg }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["15", "17"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}/postgres-patroni
+          flavor: |
+            latest=false
+          tags: |
+            type=ref,event=branch,prefix=${{ matrix.pg }}-
+            type=sha,prefix=${{ matrix.pg }}-sha-
+            type=semver,pattern={{version}},prefix=${{ matrix.pg }}-
+            type=semver,pattern={{major}}.{{minor}},prefix=${{ matrix.pg }}-
+            type=raw,value=${{ matrix.pg }},enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: deploy/images/postgres-patroni
+          file: deploy/images/postgres-patroni/Containerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BASE_IMAGE=docker.io/library/postgres:${{ matrix.pg }}-alpine

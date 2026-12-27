@@ -7,6 +7,24 @@ Alpine-based and Debian-based official images.
 Patroni runs as the container's main process (PID 1) and starts, promotes, demotes and rejoins
 Postgres itself. The official image's `docker-entrypoint.sh` (and its `initdb`) is not used.
 
+## Get the image
+
+The image is published to the GitHub Container Registry for Postgres 15 and 17, built on
+`docker.io/library/postgres:<major>-alpine` for `linux/amd64` and `linux/arm64`:
+
+```
+ghcr.io/averagenative/matrix-synapse-ha/postgres-patroni:<major>-<version>   a release, for example 17-0.3.0
+ghcr.io/averagenative/matrix-synapse-ha/postgres-patroni:<major>-<major.minor>   the newest patch of a release line, for example 17-0.3
+ghcr.io/averagenative/matrix-synapse-ha/postgres-patroni:<major>                the newest release, for example 17
+ghcr.io/averagenative/matrix-synapse-ha/postgres-patroni:<major>-main            the last push to main
+ghcr.io/averagenative/matrix-synapse-ha/postgres-patroni:<major>-sha-<commit>    one commit
+```
+
+Use the major of your data directory. Pin `<major>-<version>` in `SYNHA_PATRONI_IMAGE` so a pull
+never moves the image, and use the same synha release as the agent. There is no `latest`. Pre-releases
+(for example `v0.3.0-rc.1`) publish `<major>-0.3.0-rc.1` only. For another major, or a Debian-based
+or private Postgres image, build it yourself.
+
 ## Build
 
 ```sh

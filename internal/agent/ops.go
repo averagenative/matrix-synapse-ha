@@ -598,7 +598,9 @@ func (a *Agent) Switchover(ctx context.Context, _ SwitchoverRequest) (Switchover
 		return abort("stop Synapse", err)
 	}
 	log.Info("final file sync")
-	if err := syncer.Cycle(ctx); err != nil {
+	// A temporary name resolution failure is tried again, briefly
+	// (finalSync, D55); any other failure aborts.
+	if err := finalSync(ctx, syncer, log); err != nil {
 		return abort("final sync", err)
 	}
 

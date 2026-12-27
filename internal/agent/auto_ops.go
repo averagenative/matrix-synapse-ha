@@ -106,10 +106,11 @@ func (a *Agent) autoSwitchover(ctx context.Context) (SwitchoverResult, error) {
 		a.synapseWarnings(gst, gerr)
 		return resume("stop Synapse", gerr)
 	}
-	// 2. The last files.
+	// 2. The last files. A temporary name resolution failure is tried
+	// again, briefly (finalSync, D55); any other failure resumes here.
 	if syncer != nil {
 		log.Info("final file sync")
-		if err := syncer.Cycle(ctx); err != nil {
+		if err := finalSync(ctx, syncer, log); err != nil {
 			return resume("final sync", err)
 		}
 	} else {

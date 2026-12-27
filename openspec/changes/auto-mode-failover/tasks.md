@@ -33,6 +33,7 @@
 - [ ] 5.1 Implement handover on persistent Synapse failure with its standby-health preconditions and on/off setting
 - [ ] 5.2 Report withheld promotion (lag over limit) and loss of quorum in `status`
 - [ ] 5.3 Make file sync direction follow leadership changes automatically and report the sync age at failover
+- [x] 5.4 Back off a failing Synapse start (D54): 5 s doubling to 60 s from the last attempt, reset by a passed health check, by the node no longer allowed to run Synapse and by a new epoch; never delays a stop or the release; `start_failures`/`next_start` in status, the problem text and the warning `synapse.start_backoff`. Whether failed starts should count toward the handover (5.1, D6) is open
 
 ## 6. CLI
 
@@ -42,6 +43,7 @@
 - [x] 6.4 Settings carried over by `auto bootstrap adopt` (Postgres command-line options, written to `adopted-parameters.yaml`) and listed in its output; manual mode's slots ignored until `finish-migration`
 - [x] 6.5 Auto-mode paths for `switchover`, `promote` and `rejoin`
 - [x] 6.6 Extend `status` with coordination members, quorum, lock holder, lock timing and watchdog
+- [x] 6.7 `switchover` (both modes) tries the final sync again when ssh could not resolve the peer's name for a temporary reason (`EAI_AGAIN`): at most 3 tries, 2 s apart, none started after 10 s; every other failure aborts at once (D55). End to end not run with it yet
 
 ## 7. Chaos scenarios (three sites)
 
@@ -55,6 +57,7 @@
 - [ ] 7.8 Persistent Synapse failure on the leader triggers handover
 - [ ] 7.9 Per-node migration under workload (`auto bootstrap adopt`, convert the leader, convert the standby, `auto finish-migration`), including a missed designation and the way back
 - [ ] 7.10 Add the auto-mode scenarios to the spec-to-scenario mapping check
+- [ ] 7.11 SynapseStartBackoff (D54): the leader's Synapse killed at every start backs off 5/10/20/40 s with no handover and serves again at the same epoch (written, not run yet)
 
 ## 8. Documentation
 
@@ -79,3 +82,4 @@
 - [ ] 9.14 Re-run the guard integration test after the third review's guard changes
 - [ ] 9.10 An end-to-end run of the migration procedure
 - [ ] 9.11 etcd role-based access control (not built; documented as a known limit)
+- [x] 9.15 `auto member replace`: an add that a member refuses as "unhealthy cluster" goes to the next member that answers at once, and to all in turn every 2 s for up to a minute; the members are listed before each further try so that an add is never made twice; the client reports that refusal as not applied instead of "outcome unknown" (D55). End to end (EtcdMemberLosesData) not run with it yet

@@ -71,8 +71,8 @@ jobs:
       PG_IMAGE: docker.io/library/postgres:${{ matrix.pg }}-alpine
       SYNHA_E2E_POSTGRES_IMAGE: docker.io/library/postgres:${{ matrix.pg }}-alpine
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
@@ -141,7 +141,7 @@ jobs:
       - run: ${{ matrix.engine }} version
       - name: Pull the third-party images
         run: |
-          for i in docker.io/matrixdotorg/synapse:v1.130.0 "$PG_IMAGE" docker.io/library/alpine:3.22 quay.io/coreos/etcd:v3.5.37 quay.io/coreos/etcd:v3.5.21; do
+          for i in docker.io/matrixdotorg/synapse:v1.167.1 "$PG_IMAGE" docker.io/library/alpine:3.25 quay.io/coreos/etcd:v3.5.37 quay.io/coreos/etcd:v3.5.21; do
             ${{ matrix.engine }} pull -q "$i"
           done
       - name: Record the Postgres image
@@ -182,7 +182,7 @@ jobs:
           excluded=""
           fail=""
           note() { echo "::warning::$1"; echo "- $1" >> "$GITHUB_STEP_SUMMARY"; }
-          $e run -d --name probe docker.io/library/alpine:3.22 sleep 300 >/dev/null
+          $e run -d --name probe docker.io/library/alpine:3.25 sleep 300 >/dev/null
           trap '$e rm -f probe >/dev/null 2>&1; $e volume rm -f probe-vol >/dev/null 2>&1' EXIT
           # Freeze: FrozenWholeNode, FrozenStaleLock, WholeEtcdLost,
           # TimelineCollision pause containers.
@@ -191,7 +191,7 @@ jobs:
           fi
           # tmpfs volumes: LeaderDiskFullStaysUp, LeaderDiskFullCrashes.
           if ! { $e volume create --opt type=tmpfs --opt device=tmpfs --opt o=size=64m probe-vol \
-                 && $e run --rm -v probe-vol:/v docker.io/library/alpine:3.22 df /v; } >/dev/null 2>&1; then
+                 && $e run --rm -v probe-vol:/v docker.io/library/alpine:3.25 df /v; } >/dev/null 2>&1; then
             excluded="$excluded LeaderDiskFullStaysUp LeaderDiskFullCrashes"
             note "LeaderDiskFullStaysUp and LeaderDiskFullCrashes left out: a tmpfs volume cannot be created and mounted here"
           fi
@@ -288,7 +288,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-extended-${{ matrix.suite }}-${{ matrix.engine }}-pg${{ matrix.pg }}
           path: |

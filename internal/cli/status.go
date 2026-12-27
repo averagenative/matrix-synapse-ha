@@ -13,6 +13,7 @@ import (
 
 	"github.com/averagenative/matrix-synapse-ha/internal/agent"
 	"github.com/averagenative/matrix-synapse-ha/internal/api"
+	"github.com/averagenative/matrix-synapse-ha/internal/synapse"
 )
 
 // Exit codes of synha status.
@@ -163,6 +164,10 @@ func synapseLine(s agent.SynapseStatus) string {
 			s.FailedProbes, s.FailureLimit, prefixed(": ", s.LastError))
 	case s.Running:
 		return fmt.Sprintf("running, not healthy (%d failed checks)%s", s.ConsecutiveFailures, prefixed(": ", s.LastError))
+	case !s.NextStart.IsZero():
+		// D54: the start back-off holds the next start.
+		return fmt.Sprintf("stopped, start BACKING OFF after %s (last: %s); next start at %s",
+			synapse.FailedStarts(s.StartFailures), s.StartFailure, s.NextStart.UTC().Format(time.RFC3339))
 	}
 	return "stopped" + prefixed(": ", s.Reason)
 }

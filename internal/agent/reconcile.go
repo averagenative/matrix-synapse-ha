@@ -161,7 +161,9 @@ func (a *Agent) reconcileLeader(ctx context.Context, st leadership.State) error 
 		writable = w
 	}
 
-	cond := synapse.Conditions{Leader: true, FencePassed: pass, PostgresWritable: writable, StartGuard: a.manualStartGuard(st.Epoch)}
+	// Term: a new epoch ends the start back-off (D54).
+	cond := synapse.Conditions{Leader: true, FencePassed: pass, PostgresWritable: writable, StartGuard: a.manualStartGuard(st.Epoch),
+		Term: st.Epoch}
 	if !cond.Allowed() {
 		// Withdraw before the gate stops Synapse, and no token (D33).
 		a.withdraw(ctx)
@@ -661,6 +663,38 @@ func (a *Agent) synapseWarnings(gst synapse.Status, err error) {
 	} else {
 		a.warn.clear(wSynapse)
 	}
+	a.warn.set(wStartBackoff, startBackoffText(gst))
+}
+
+// startBackoffText is the warning for starts of Synapse that failed in a row
+// (D54); "" when none did, or when Synapse may not run here.
+func startBackoffText(gs synapse.Status) string {
+	if gs.StartFailures < 1 {
+		return ""
+	}
+	times := fmt.Sprintf("%d times in a row", gs.StartFailures)
+	if gs.StartFailures == 1 {
+		times = "once"
+	}
+	s := fmt.Sprintf("Synapse failed to start %s (the last time: %s)", times, gs.StartFailure)
+	switch {
+	case !gs.NextStart.IsZero():
+		s += "; the agent starts it again at " + gs.NextStart.UTC().Format(time.RFC3339)
+	case gs.Running:
+		s += "; it was started again at " + describeTime(gs.LastStart) + " and has not passed a health check yet"
+	}
+	return s + ". The time between starts doubles from 5 s to at most 60 s with each failure, and the count ends when " +
+		"Synapse passes a health check or this node's leadership changes; the Synapse container's log says why it failed"
+}
+
+// startBackoffNote adds the start back-off (D54) to a problem that says
+// Synapse is not running; "" when no start is held back.
+func startBackoffNote(gs synapse.Status) string {
+	if gs.NextStart.IsZero() {
+		return ""
+	}
+	return fmt.Sprintf(" (%s; the next start is at %s)", synapse.FailedStarts(gs.StartFailures),
+		gs.NextStart.UTC().Format(time.RFC3339))
 }
 
 // checkPostgresAutoStart warns when the engine would start the Postgres

@@ -654,8 +654,17 @@ type gateway struct {
 	membership  []string
 	// addRefusals is how many member adds etcd refuses as "unhealthy
 	// cluster" (HTTP 503) before it accepts one; each refusal is recorded in
-	// membership as "refused add ...".
-	addRefusals int
+	// membership as "refused add ...". refuseAddOn does the same for the
+	// member at one node only (node -> refusals left; a negative count
+	// refuses every add), and addFailOn makes that member answer every add
+	// with a 503 that leaves the outcome unknown. addVia records, for every
+	// add, the node it reached and "refused", "failed" or "added".
+	// afterRefusal, when set, runs (under the lock) after each refusal.
+	addRefusals  int
+	refuseAddOn  map[string]int
+	addFailOn    map[string]bool
+	addVia       []string
+	afterRefusal func()
 	// statusDelay is how long a member takes to answer status, and
 	// firstStatus when the first answer was sent.
 	statusDelay time.Duration
@@ -833,13 +842,34 @@ func (g *gateway) handler(cfg config.Config, id, node string) http.Handler {
 				api.WriteJSON(w, http.StatusOK, map[string]any{"members": g.members(cfg)})
 				break
 			}
-			if g.addRefusals > 0 {
-				g.addRefusals--
-				g.membership = append(g.membership, "refused add "+strings.Join(req.PeerURLs, ","))
-				api.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "etcdserver: unhealthy cluster",
-					"code": 14, "message": "etcdserver: unhealthy cluster"})
+			if g.addFailOn[node] {
+				g.addVia = append(g.addVia, node+":failed")
+				api.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "etcdserver: request timed out",
+					"code": 14, "message": "etcdserver: request timed out"})
 				break
 			}
+			refuse := false
+			if n, ok := g.refuseAddOn[node]; ok {
+				// This node's own count; the shared one does not apply.
+				refuse = n != 0
+				if n > 0 {
+					g.refuseAddOn[node]--
+				}
+			} else if g.addRefusals > 0 {
+				refuse = true
+				g.addRefusals--
+			}
+			if refuse {
+				g.membership = append(g.membership, "refused add "+strings.Join(req.PeerURLs, ","))
+				g.addVia = append(g.addVia, node+":refused")
+				api.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "etcdserver: unhealthy cluster",
+					"code": 14, "message": "etcdserver: unhealthy cluster"})
+				if g.afterRefusal != nil {
+					g.afterRefusal()
+				}
+				break
+			}
+			g.addVia = append(g.addVia, node+":added")
 			g.membership = append(g.membership, "add "+strings.Join(req.PeerURLs, ","))
 			api.WriteJSON(w, http.StatusOK, map[string]any{"member": map[string]any{"ID": "77", "peerURLs": req.PeerURLs},
 				"members": g.members(cfg)})

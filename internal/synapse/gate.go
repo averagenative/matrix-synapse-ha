@@ -41,6 +41,11 @@ type Conditions struct {
 	// returned an error may still be carried out, and the engine orders the
 	// stop after it.
 	StopAnyway bool
+	// Term names the leadership the conditions allow Synapse under, such as
+	// the epoch this node serves at. When it changes, the failed starts
+	// counted under the one before no longer hold a start back
+	// (Options.StartBackoff).
+	Term uint64
 }
 
 // Allowed reports whether Synapse may run.
@@ -98,6 +103,39 @@ type Status struct {
 	Restarts  int
 	LastStart time.Time
 	LastError string
+	// StartFailures counts the starts that failed in a row
+	// (Options.StartBackoff), and StartFailure says why the last one failed.
+	// Both are zero while the conditions do not allow Synapse, and without
+	// a StartBackoff.
+	StartFailures int
+	StartFailure  string
+	// NextStart, when not zero, is when the gate starts Synapse again: the
+	// conditions allow it, it is not running, and the back-off holds its
+	// start until then.
+	NextStart time.Time
+}
+
+// StartBackoff is the least time from one start of Synapse to the next
+// after n starts in a row have failed: 5, 10, 20, 40, then 60 seconds; 0
+// for n below 1.
+func StartBackoff(n int) time.Duration {
+	if n < 1 {
+		return 0
+	}
+	d := 5 * time.Second
+	for i := 1; i < n && d < time.Minute; i++ {
+		d *= 2
+	}
+	return min(d, time.Minute)
+}
+
+// FailedStarts says how many starts failed: "1 failed start", "3 failed
+// starts in a row".
+func FailedStarts(n int) string {
+	if n == 1 {
+		return "1 failed start"
+	}
+	return fmt.Sprintf("%d failed starts in a row", n)
 }
 
 // HealthChecker probes Synapse.
@@ -146,6 +184,17 @@ type Options struct {
 	// VerifyTimeout bounds waiting for a killed container to disappear.
 	// Zero means 10 seconds.
 	VerifyTimeout time.Duration
+	// StartBackoff, when set, spaces out starts that keep failing: after n
+	// failed starts in a row, the gate starts Synapse no sooner than
+	// StartBackoff(n) after it last asked the engine to start it. A start
+	// fails when the engine returns an error, or when the container stops,
+	// or is restarted for failed health checks, before Synapse has passed a
+	// health check since that start. A refusal of the start guard is not a
+	// failed start. The count starts again from zero when Synapse passes a
+	// health check, when the conditions do not allow it, and when their
+	// Term changes. A stop is never held back. Nil: no back-off, and no
+	// count.
+	StartBackoff func(n int) time.Duration
 
 	Logger *slog.Logger
 	// Now is the clock; nil means time.Now.
@@ -163,6 +212,13 @@ type Gate struct {
 	// mu serialises Reconcile calls; they hold it across engine calls.
 	mu        sync.Mutex
 	lastCheck time.Time
+	// The start back-off (Options.StartBackoff), guarded by mu: the term
+	// the failed starts are counted under, when the engine was last asked
+	// to start Synapse, and whether the start it made last has neither
+	// passed a health check nor been judged failed.
+	term        uint64
+	lastAttempt time.Time
+	unproven    bool
 
 	// smu guards status alone, so that Status never waits for a Reconcile
 	// in progress.
@@ -233,9 +289,44 @@ func (g *Gate) start(ctx context.Context, cond Conditions, id string) error {
 		}
 		done, ctx = d, sctx
 	}
+	g.lastAttempt = g.now()
 	err := g.eng.Start(ctx, id)
 	done(err)
 	return err
+}
+
+// startFailed counts a failed start (Options.StartBackoff) and logs when
+// the next one may be made.
+func (g *Gate) startFailed(st *Status, why string) {
+	g.unproven = false
+	if g.opts.StartBackoff == nil {
+		return
+	}
+	st.StartFailures++
+	st.StartFailure = why
+	next := g.lastAttempt.Add(g.opts.StartBackoff(st.StartFailures))
+	g.log.Warn("Synapse's start failed; the next start waits", "failed_starts", st.StartFailures, "why", why,
+		"next_start", next.UTC().Format(time.RFC3339))
+}
+
+// startHeld reports whether the back-off holds a start of Synapse now, and
+// until when.
+func (g *Gate) startHeld(st Status) (time.Time, bool) {
+	if g.opts.StartBackoff == nil || st.StartFailures < 1 {
+		return time.Time{}, false
+	}
+	next := g.lastAttempt.Add(g.opts.StartBackoff(st.StartFailures))
+	return next, g.now().Before(next)
+}
+
+// holdStart records in st that the back-off holds Synapse's start until
+// next. LastError keeps the last failure, as a start that failed again at
+// every reconcile did before the back-off.
+func holdStart(st *Status, next time.Time) {
+	st.NextStart = next
+	st.Reason = fmt.Sprintf("%s; the next start waits until %s", FailedStarts(st.StartFailures),
+		next.UTC().Format(time.RFC3339))
+	st.LastError = "the last start failed: " + st.StartFailure
 }
 
 // ErrStartRefused reports that the start guard refused a start.
@@ -258,8 +349,13 @@ func (g *Gate) reconcile(ctx context.Context, cond Conditions) (Status, error) {
 	defer g.mu.Unlock()
 
 	st := g.Status()
+	// What the gate last saw: a container that it started and saw running,
+	// and that is found stopped now, stopped by itself (MarkStopped and the
+	// gate's own stops set Running to false).
+	wasRunning := st.Running
 	st.LastError = ""
 	st.Reason = ""
+	st.NextStart = time.Time{}
 	defer func() { g.publish(st) }()
 
 	fail := func(err error) (Status, error) {
@@ -282,11 +378,13 @@ func (g *Gate) reconcile(ctx context.Context, cond Conditions) (Status, error) {
 		st.Misconfigured = why
 	}
 
-	// Not allowed: make sure it is down, whatever started it.
+	// Not allowed: make sure it is down, whatever started it. The back-off
+	// plays no part here, and starts again from zero.
 	if !cond.Allowed() {
 		st.Reason = cond.reason()
 		st.Healthy = false
 		st.ConsecutiveFailures = 0
+		st.StartFailures, st.StartFailure, g.unproven = 0, "", false
 		if !ct.Running && cond.StopAnyway {
 			// A start that failed may still be carried out: stop it anyway
 			// (the engine orders the stop after a start it is running).
@@ -312,6 +410,12 @@ func (g *Gate) reconcile(ctx context.Context, cond Conditions) (Status, error) {
 		return st, nil
 	}
 
+	// A new term: the failed starts of the one before hold nothing back.
+	if cond.Term != g.term {
+		g.term = cond.Term
+		st.StartFailures, st.StartFailure = 0, ""
+	}
+
 	// Allowed, but something else would start this container. Never start
 	// it ourselves; leave a running one alone, since this node is the
 	// legitimate leader, and report the problem.
@@ -324,14 +428,28 @@ func (g *Gate) reconcile(ctx context.Context, cond Conditions) (Status, error) {
 	}
 
 	if !ct.Running {
+		if wasRunning && g.unproven {
+			// It ran after the gate's start and stopped before it passed a
+			// health check: a crash at boot, say, or a refusal of the
+			// container's own start gate.
+			g.startFailed(&st, fmt.Sprintf("the container stopped (exit code %d) before Synapse passed a health check", ct.ExitCode))
+		}
+		if next, held := g.startHeld(st); held {
+			holdStart(&st, next)
+			return st, nil
+		}
 		g.log.Info("starting Synapse")
 		if err := g.start(ctx, cond, ct.ID); err != nil {
 			st.Reason = "start failed"
 			if errors.Is(err, ErrStartRefused) {
 				st.Reason = "start refused"
+			} else {
+				g.startFailed(&st, "the container engine did not start it: "+err.Error())
+				st.NextStart, _ = g.startHeld(st)
 			}
 			return fail(fmt.Errorf("start Synapse: %w", err))
 		}
+		g.unproven = true
 		st.Running = true
 		st.Healthy = false
 		st.Passed, st.FailedSincePass = false, 0
@@ -360,6 +478,8 @@ func (g *Gate) reconcile(ctx context.Context, cond Conditions) (Status, error) {
 		st.Healthy = true
 		st.Passed, st.FailedSincePass = true, 0
 		st.ConsecutiveFailures = 0
+		// It came up: the back-off starts again from zero.
+		st.StartFailures, st.StartFailure, g.unproven = 0, "", false
 		return st, nil
 	} else if ctx.Err() != nil {
 		return st, ctx.Err()
@@ -382,16 +502,34 @@ func (g *Gate) reconcile(ctx context.Context, cond Conditions) (Status, error) {
 
 	// A health failure never changes the node's role. Restart in place.
 	g.log.Warn("restarting Synapse after failed health checks", "failures", st.ConsecutiveFailures)
+	if g.unproven {
+		// The gate's start never passed a health check: it failed.
+		g.startFailed(&st, "Synapse did not pass a health check after its start, so it was restarted")
+	}
 	g.publish(st)
 	if err := g.stop(ctx, ct.ID); err != nil {
 		return fail(err)
 	}
 	st.Running = false
+	if next, held := g.startHeld(st); held {
+		// Down now; the start comes when the back-off allows it, through
+		// the start above. It counts as a restart already.
+		st.Healthy, st.ConsecutiveFailures = false, 0
+		st.Passed, st.FailedSincePass = false, 0
+		st.Restarts++
+		holdStart(&st, next)
+		return st, nil
+	}
 	g.publish(st)
 	if err := g.start(ctx, cond, ct.ID); err != nil {
 		st.Reason = "restart failed"
+		if !errors.Is(err, ErrStartRefused) {
+			g.startFailed(&st, "the container engine did not start it: "+err.Error())
+			st.NextStart, _ = g.startHeld(st)
+		}
 		return fail(fmt.Errorf("restart Synapse: %w", err))
 	}
+	g.unproven = true
 	st.Running = true
 	st.Passed, st.FailedSincePass = false, 0
 	st.Restarts++

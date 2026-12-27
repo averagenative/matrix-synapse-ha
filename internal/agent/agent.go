@@ -270,7 +270,9 @@ func New(ctx context.Context, cfg config.Config, log *slog.Logger) (*Agent, erro
 		HealthInterval: cfg.Synapse.HealthInterval,
 		HealthFailures: cfg.Synapse.HealthFailures,
 		StartupGrace:   cfg.Synapse.StartupGrace,
-		Logger:         log,
+		// D54: starts that keep failing are spaced out, 5 s doubling to 60 s.
+		StartBackoff: synapse.StartBackoff,
+		Logger:       log,
 	})
 	newPG := func(pw string) Postgres {
 		return postgres.New(eng, postgres.Options{

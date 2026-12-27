@@ -43,6 +43,7 @@
 - [x] 6.4 Settings carried over by `auto bootstrap adopt` (Postgres command-line options, written to `adopted-parameters.yaml`) and listed in its output; manual mode's slots ignored until `finish-migration`
 - [x] 6.5 Auto-mode paths for `switchover`, `promote` and `rejoin`
 - [x] 6.6 Extend `status` with coordination members, quorum, lock holder, lock timing and watchdog
+- [x] 6.7 `status` with one site dark (D56): the peer asked alongside the reads; the probes of a member or peer that did not answer the previous status either cut short 1 s after the reads are done and the answers show quorum (`no answer within`, `no_answer_within`); the CLI's checks skip the members the agent reported unreachable and ask status and versions together. About 1 s + 6 RTT from the second call on, instead of about 9 s (witness) and 13 s (data node) at every call (derived, not measured end to end)
 
 ## 7. Chaos scenarios (three sites)
 

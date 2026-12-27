@@ -179,6 +179,11 @@ type PeerStatus struct {
 	// State is what the peer reported; it is the last known state when
 	// the peer is unreachable.
 	State *api.NodeState `json:"state,omitempty"`
+	// NoAnswerWithin is set, in automatic mode, when status stopped waiting
+	// for the peer's answer before the call ended: how long it waited
+	// (D56). Reachable is then false, Error says so, and the peer did not
+	// answer the previous status either.
+	NoAnswerWithin string `json:"no_answer_within,omitempty"`
 }
 
 // Status reports the node and its peer. It does not wait for an operation

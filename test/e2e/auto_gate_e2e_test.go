@@ -135,6 +135,13 @@ func (c *autoCluster) operatorStartsSynapse() {
 
 	// 2. On the old leader through a planned switchover.
 	old, nw := ld, sb
+	// Patroni refuses a switchover to a replica that its cluster view does
+	// not list as streaming ("HTTP 412: switchover is not possible: no good
+	// candidates have been found"): a CI run asked while the standby was not
+	// streaming again yet after the steps before. waitAutoStandby above reads
+	// the replica's own walreceiver, not Patroni's view (see
+	// waitPatroniStreaming).
+	nw.waitPatroniStreaming(time.Minute)
 	t1 := time.Now()
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup

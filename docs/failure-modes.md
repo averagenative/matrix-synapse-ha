@@ -155,6 +155,30 @@ unit and model tests; no end-to-end scenario produces that failure yet.
 | The disk under the agent's state file stops taking writes | The watchdog's kills, the reads of etcd and the ticks do not wait for it: the agent keeps its state in memory and writes it in the background. A release of the leader record and a start of Synapse wait for the state file, at most 5 seconds each, and are not made while it cannot be written: a leader that gives up its record does not release it, so the other node takes over after the wait instead of at once. | Each release or start attempt waits at most 5 seconds. Not measured end to end; from unit tests. | The warning `auto.state`: `writing the auto-mode state file ... has taken more than 5s`, or `cannot write the auto-mode state file`. |
 | The node that a rewind copies from is lost during the rewind (its host dies, or the link drops traffic without a reset) | Patroni on the rewound node waits for `pg_rewind`, and its Postgres stays stopped. With the Patroni image's libpq keepalives (design D52), the connection ends after 2 minutes in which the other side answered nothing, `pg_rewind` fails, and Patroni tries again in its next cycle, from whichever node leads then. A slow link that still answers is not cut. On rootless Podman between hosts the container's connection ends at Podman's network helper (pasta or slirp4netns), and the wait can last as long as before; `synha rejoin` then stops the rewind and copies the database instead. | About 2 to 2.5 minutes until Patroni acts again. Without the keepalives: about 15 minutes or more (13 min 48 s seen in the degraded suite, SlowLink). Not measured end to end with them. | `Patroni reports Postgres stopped`. Patroni does not report that a rewind runs; the Postgres container's log repeats `running pg_rewind from <node> in progress` every 10 seconds. |
 
+### How long `synha status` takes while a site is dark
+
+A site that is powered off behind a VPN drops packets instead of refusing
+connections, so every question to its etcd member or its agent waits for its
+timeout. `synha status` waits for its reads of the store, Patroni and Postgres
+as always. It stops waiting for a member or a peer that did not answer the
+previous `status` either, one second after the reads are done and a majority
+of the etcd members have answered and agree on a leader (design D56). The
+member line then says `UNREACHABLE: no answer within 1.12s; ...`, the `Peer`
+line `UNREACHABLE (no answer within 1.12s; ...)`, and the JSON output sets
+`no_answer_within` on that member or peer. The checks that `status` adds
+(alarms, database size, etcd's cluster version) skip the members that the
+agent reported unreachable.
+
+With one site dark, on the witness and on the surviving data node alike, the
+first `status` after the site went dark takes about 5 seconds, and each one
+after that about 1 second plus six round trips between the sites (about 1.6
+seconds at 100 ms). These times are derived from the code's timeouts, not
+measured. A member that answered the previous `status` is always waited for,
+so a slow link does not show a live member as unreachable. When the members
+that answer do not show quorum, `status` waits up to 5 seconds for every
+answer, as before. `synha auto check` asks every member in full and takes
+longer.
+
 ### Known limits in automatic mode
 
 - **Patroni stuck while the container engine hangs.** The agent kills a

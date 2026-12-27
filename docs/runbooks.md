@@ -55,7 +55,12 @@ rehearse a failover. A switchover loses no data.
       behind (16 MiB by default). It also checks that file sync is set up.
       If a check fails, the command stops and Synapse keeps running.
    2. Pauses file sync and stops Synapse. Users see an outage from here.
-   3. Runs a final file sync.
+   3. Runs a final file sync. If ssh cannot resolve the standby's name
+      because of a temporary DNS failure (`Could not resolve hostname ...:
+      Try again`, or `Temporary failure in name resolution`), it tries
+      again, up to 3 times, 2 seconds apart, and starts no try more than
+      10 seconds after the first. Any other sync failure stops the
+      switchover at once.
    4. Records `demoting`, stops Postgres cleanly, and reads the final WAL
       position. This is the point of no return.
    5. Asks the standby to take over. The standby waits until it has replayed
@@ -88,6 +93,15 @@ rehearse a failover. A switchover loses no data.
 - **A step fails before the point of no return.** The command restarts
   Synapse on the original leader and reports that the original node is still
   leader. Check `synha status` to confirm.
+- **The switchover stops with `switchover aborted at final sync`.** The rest
+  of the message is the sync's error. When it says `Could not resolve
+  hostname <standby>: Try again` or `Temporary failure in name resolution`,
+  usually followed by `(N tries in ...)`, the standby's name did not resolve
+  for several seconds: check DNS on the leader (`getent hosts <standby>` in
+  the agent container) and run the switchover again. Any other error, such
+  as `Permission denied (publickey)` or `Host key verification failed`, is
+  not retried: fix the file sync setup first (`synha status` shows the last
+  sync error).
 - **A step fails after the point of no return, before the standby is asked
   to take over.** For example, the old leader cannot read its own database's
   final position. The standby was never asked, so the old leader resumes by

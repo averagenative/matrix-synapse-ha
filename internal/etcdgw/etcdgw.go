@@ -11,7 +11,9 @@
 // A write that fails after its request may have reached a member is not sent
 // to another one: its outcome is unknown until the key is read again. One
 // that certainly was not applied says so (NotApplied): etcd refused it (the
-// NOSPACE alarm, for one), or no attempt ever had a connection to send it on.
+// NOSPACE alarm, for one, or "unhealthy cluster" for a membership change),
+// or no attempt ever had a connection to send it on. A refusal is not sent
+// to another member either: the caller decides.
 //
 // Every answer carries the etcd cluster's ID. A client told which cluster it
 // belongs to (SetCluster) does not take an answer from another one: a read
@@ -247,7 +249,9 @@ const (
 	// maybeSent: the request may have reached the server and been applied.
 	maybeSent
 	// refused: etcd answered that it did not carry the request out (HTTP
-	// 4xx: no space, too many requests, a request too large or malformed).
+	// 4xx: no space, too many requests, a request too large or malformed;
+	// and the 503 "unhealthy cluster" of a membership change, which etcd
+	// gives before it proposes anything).
 	refused
 )
 
@@ -259,8 +263,9 @@ func (e notAppliedError) Unwrap() error { return e.err }
 
 // NotApplied reports whether err, from a write, proves that the write was
 // not applied: etcd answered that it refused it (the NOSPACE alarm, too many
-// requests, a request too large or malformed), or no attempt ever had a
-// connection to send it on. Any other failure may have been applied.
+// requests, a request too large or malformed, a membership change refused as
+// "unhealthy cluster"), or no attempt ever had a connection to send it on.
+// Any other failure may have been applied.
 func NotApplied(err error) bool {
 	var na notAppliedError
 	return errors.As(err, &na)
@@ -376,6 +381,12 @@ func postVia(ctx context.Context, hc *http.Client, timeout, connectBy time.Durat
 	switch {
 	case res.StatusCode >= 200 && res.StatusCode < 300:
 		return data, false, notSent, nil
+	case res.StatusCode == http.StatusServiceUnavailable && describeBody(data) == unhealthyCluster:
+		// etcd gives "unhealthy cluster" only before it proposes anything
+		// (UnhealthyCluster): a refusal, not a 5xx whose write may have
+		// landed. Whether to ask another member is the caller's choice
+		// (`synha auto member replace` does), so the request ends here.
+		return nil, false, refused, &apiError{res.StatusCode, describeBody(data)}
 	case res.StatusCode >= 500:
 		return nil, true, maybeSent, &apiError{res.StatusCode, describeBody(data)}
 	case refusal(res.StatusCode):

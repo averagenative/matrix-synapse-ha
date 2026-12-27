@@ -230,8 +230,9 @@ witness in `deploy/compose/auto/witness`, with `../../synha`.
   still on. Turn it off, or use `--force` only when you are sure it will not
   come back.
 - **`member replace` waits with `etcd refuses the add for now (unhealthy
-  cluster)`, or then fails.** See [An etcd member lost its
-  data](#an-etcd-member-lost-its-data): running it again is safe.
+  cluster) on <node>`, or then fails.** It asks the other members in turn by
+  itself. See [An etcd member lost its data](#an-etcd-member-lost-its-data):
+  running it again is safe.
 - **`member replace` refuses because there is no quorum.** Two members are
   down. Do not continue. Use
   [Restore after losing etcd entirely](#restore-after-losing-etcd-entirely)
@@ -449,15 +450,26 @@ The old data stays in the volume, under `/etcd-data` or under the previous
 - **`member replace` refuses because there is no quorum.** Another member is
   down too. Fix that one first, or restore etcd.
 - **`member replace` waits with `etcd refuses the add for now (unhealthy
-  cluster)`.** etcd adds a member only once the member that takes the
-  request has been connected to the other members for 5 seconds, which right
-  after the removal, or on a poor link, takes a moment. The command asks
-  again every 2 seconds for up to a minute. If it then fails with `etcd still
-  refused after ...; the cluster now has 2 members: run this command again`,
-  check the link between the remaining members (`../synha auto check`, and
-  `compose logs etcd` for `rejecting member add request`), then run
+  cluster) on <node>`.** A member adds another only once its own connections
+  to the other members have lasted 5 seconds, which right after the removal,
+  or on a poor link, takes a moment. A member can also keep refusing for
+  longer, while another accepts. A refusal changes nothing, so the command
+  asks the next member that answers at once (`Asking <node> instead.`), and
+  when all have refused, asks them again in turn every 2 seconds for up to a
+  minute. Before each new try it lists the members, and it never adds a
+  member whose peer URL is listed already. If it then fails with `etcd still
+  refused after ..., on every member that answers (<node> N times, ...)`
+  and `the cluster now has 2 members: run this command again`, check the
+  link between the remaining members (`../synha auto check`, and `compose
+  logs etcd` for `rejecting member add request` and `peer became`), then run
   `../synha auto member replace <id>` again: it lists the members first and
   only adds the member back.
+- **`member replace` says the outcome of the add is unknown.** etcd took the
+  add but did not answer in time, or it answered with an error that does not
+  say whether the add was applied. The command does not ask another member
+  then. Run `../synha auto member replace <id>` again: if the add went
+  through, it finds the new member by its peer URL, removes it and adds it
+  back.
 - **`member replace` says the outcome of the removal is unknown.** etcd did
   not answer the membership change in time, usually because a disk is slow
   (etcd logs `slow fdatasync`). Run `../synha auto member replace <id>`

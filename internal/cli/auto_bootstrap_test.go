@@ -818,10 +818,20 @@ func membershipOf(g *gateway) []string {
 	return slices.Clone(g.membership)
 }
 
+// addViaOf returns, for every member add the fake received, the node it
+// reached and what it answered ("home:refused").
+func addViaOf(g *gateway) []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.addVia)
+}
+
 // Right after the removal etcd may refuse the add as "unhealthy cluster"
 // until the member that takes it has been connected to the others for 5 s
 // (seen in the end-to-end suite, twice in a row 5 s apart): `member replace`
-// asks again by itself and says once what it waits for.
+// asks again by itself, the next member first, and says once what it waits
+// for. The member being replaced (it answers here, with --force) is never
+// asked.
 func TestMemberReplaceRetriesAnUnhealthyAdd(t *testing.T) {
 	setMemberAddTiming(t, 5*time.Second, 20*time.Millisecond)
 	var g *gateway
@@ -843,11 +853,153 @@ func TestMemberReplaceRetriesAnUnhealthyAdd(t *testing.T) {
 			t.Fatalf("membership changes %q", got)
 		}
 	}
+	if via := addViaOf(g); !slices.Equal(via, []string{"home:refused", "witness:refused", "home:refused", "witness:added"}) {
+		t.Errorf("adds reached %q, want home and witness in turn", via)
+	}
 	if c := strings.Count(out, "etcd refuses the add for now (unhealthy cluster)"); c != 1 {
 		t.Errorf("the wait is said %d times, want once:\n%s", c, out)
 	}
 	if !strings.Contains(out, "Removed vps") || !strings.Contains(out, "Added vps back") || !strings.Contains(out, "member rejoin") {
 		t.Errorf("output:\n%s", out)
+	}
+}
+
+// CI (PR 19, degraded suite, both Postgres versions): this node's etcd held
+// a stale peer status and refused every add for two minutes, while the
+// witness would have accepted at once. A refusal moves the add to the next
+// member that answers, at once, without the pause.
+func TestMemberReplaceAsksTheNextMemberWhenOneRefuses(t *testing.T) {
+	setMemberAddTiming(t, 30*time.Second, 10*time.Second)
+	var g *gateway
+	n := healthyNode(t, func(n autoNode) *gateway {
+		g = newGateway(n)
+		g.refuseAddOn = map[string]int{"home": -1}
+		return g
+	}, [3]bool{true, true, true})
+	start := time.Now()
+	out, _, err := run(t, false, "", "--config", n.path, "auto", "member", "replace", "vps", "--force")
+	took := time.Since(start)
+	if err != nil {
+		t.Fatalf("member replace with home refusing every add: %v\n%s", err, out)
+	}
+	if via := addViaOf(g); !slices.Equal(via, []string{"home:refused", "witness:added"}) {
+		t.Errorf("adds reached %q, want home, then witness", via)
+	}
+	if took > 5*time.Second {
+		t.Errorf("took %s: the witness was not asked at once", took)
+	}
+	for _, want := range []string{"etcd refuses the add for now (unhealthy cluster) on home", "Asking witness instead.",
+		"etcd on witness accepted the add.", "Removed vps", "Added vps back as member 77"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// The node being replaced is never asked to take the add, even when its
+// endpoint answers while the cluster no longer lists it (a rerun after the
+// removal; a wiped member that formed a cluster of its own would answer so).
+func TestMemberReplaceNeverAsksTheReplacedNode(t *testing.T) {
+	setMemberAddTiming(t, 5*time.Second, 20*time.Millisecond)
+	var g *gateway
+	n := healthyNode(t, func(n autoNode) *gateway {
+		g = newGateway(n)
+		g.dropMember = "vps"
+		g.refuseAddOn = map[string]int{"home": -1}
+		return g
+	}, [3]bool{true, true, true})
+	out, _, err := run(t, false, "", "--config", n.path, "auto", "member", "replace", "vps")
+	if err != nil {
+		t.Fatalf("member replace: %v\n%s", err, out)
+	}
+	if via := addViaOf(g); !slices.Equal(via, []string{"home:refused", "witness:added"}) {
+		t.Errorf("adds reached %q, want home, then witness, and never vps", via)
+	}
+	if strings.Contains(out, "Removed vps") || !strings.Contains(out, "Asking witness instead.") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+// When every member that answers refuses, the command asks them again in
+// the same order after each pause, and says so once.
+func TestMemberReplaceCyclesThroughTheMembers(t *testing.T) {
+	setMemberAddTiming(t, 5*time.Second, 20*time.Millisecond)
+	var g *gateway
+	n := healthyNode(t, func(n autoNode) *gateway {
+		g = newGateway(n)
+		g.refuseAddOn = map[string]int{"home": 2, "witness": 2}
+		return g
+	}, [3]bool{true, true, true})
+	out, _, err := run(t, false, "", "--config", n.path, "auto", "member", "replace", "vps", "--force")
+	if err != nil {
+		t.Fatalf("member replace: %v\n%s", err, out)
+	}
+	want := []string{"home:refused", "witness:refused", "home:refused", "witness:refused", "home:added"}
+	if via := addViaOf(g); !slices.Equal(via, want) {
+		t.Errorf("adds reached %q, want %q", via, want)
+	}
+	if c := strings.Count(out, "etcd on witness refuses it too. Asking home, witness again in turn every 20ms for up to 5s."); c != 1 {
+		t.Errorf("the turn is said %d times, want once:\n%s", c, out)
+	}
+	if c := strings.Count(out, "refuses"); c != 2 {
+		t.Errorf("%d refusals are told, want the first round's two:\n%s", c, out)
+	}
+}
+
+// An add that a member refused was not applied; before it asks again the
+// command lists the members, and a member with the peer URL (added by
+// another run, or by an add that was not what it seemed) is never added a
+// second time. The member just removed, which the fake still lists, is a
+// lagging view and does not count.
+func TestMemberReplaceNeverAddsTwice(t *testing.T) {
+	setMemberAddTiming(t, 5*time.Second, 20*time.Millisecond)
+	var g *gateway
+	n := healthyNode(t, func(n autoNode) *gateway {
+		g = newGateway(n)
+		g.refuseAddOn = map[string]int{"home": 1}
+		vps, _ := memberOf(n.cfg, "vps")
+		g.afterRefusal = func() {
+			g.extraMembers = append(g.extraMembers, map[string]any{"ID": "88", "name": "", "peerURLs": []string{auto.EtcdPeerURL(n.cfg, vps)}})
+		}
+		return g
+	}, [3]bool{true, true, true})
+	out, _, err := run(t, false, "", "--config", n.path, "auto", "member", "replace", "vps", "--force")
+	if err != nil {
+		t.Fatalf("member replace: %v\n%s", err, out)
+	}
+	if via := addViaOf(g); !slices.Equal(via, []string{"home:refused"}) {
+		t.Fatalf("adds reached %q, want only the refused one", via)
+	}
+	if !strings.Contains(out, "lists a member with peer URL") || !strings.Contains(out, "(member 88)") ||
+		!strings.Contains(out, "it is not added again") || !strings.Contains(out, "Added vps back as member 88") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+// A failure whose outcome is unknown (a 503 other than "unhealthy cluster")
+// ends the command at once, after a refusal too: the add may have been
+// applied, so no other member is asked. The error names the refusal.
+func TestMemberReplaceStopsAtAnUnknownOutcome(t *testing.T) {
+	setMemberAddTiming(t, 5*time.Second, 20*time.Millisecond)
+	var g *gateway
+	n := healthyNode(t, func(n autoNode) *gateway {
+		g = newGateway(n)
+		g.refuseAddOn = map[string]int{"home": -1}
+		g.addFailOn = map[string]bool{"witness": true}
+		return g
+	}, [3]bool{true, true, true})
+	out, _, err := run(t, false, "", "--config", n.path, "auto", "member", "replace", "vps", "--force")
+	if err == nil {
+		t.Fatalf("member replace succeeded:\n%s", out)
+	}
+	if via := addViaOf(g); !slices.Equal(via, []string{"home:refused", "witness:failed"}) {
+		t.Errorf("adds reached %q, want home's refusal and witness's failure, nothing after", via)
+	}
+	for _, want := range []string{"outcome unknown", "request timed out", "asked after etcd refused the add as unhealthy: home once",
+		"run this command again"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err lacks %q: %v", want, err)
+		}
 	}
 }
 
@@ -868,10 +1020,13 @@ func TestMemberReplaceGivesUpOnAnUnhealthyAddAndARerunAddsOnly(t *testing.T) {
 		t.Fatalf("member replace succeeded although etcd refused every add:\n%s", out)
 	}
 	for _, want := range []string{"add vps back", "etcd still refused after", "unhealthy cluster",
-		"the cluster now has 2 members: run this command again"} {
+		"on every member that answers (home ", ", witness ", "the cluster now has 2 members: run this command again"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("err lacks %q: %v", want, err)
 		}
+	}
+	if strings.Contains(err.Error(), "outcome unknown") {
+		t.Errorf("a refused add is reported as of unknown outcome: %v", err)
 	}
 	got := membershipOf(g)
 	refused := 0
@@ -881,10 +1036,15 @@ func TestMemberReplaceGivesUpOnAnUnhealthyAddAndARerunAddsOnly(t *testing.T) {
 		}
 		refused++
 	}
-	// 200 ms at one try per 20 ms, and none once the next pause would end
-	// past the bound.
-	if !strings.HasPrefix(got[0], "remove ") || refused < 2 || refused > 11 || took > 5*time.Second {
+	// 200 ms at one round of two tries per 20 ms, and none once the next
+	// pause would end past the bound.
+	if !strings.HasPrefix(got[0], "remove ") || refused < 2 || refused > 22 || refused%2 != 0 || took > 5*time.Second {
 		t.Fatalf("%d refused adds in %s: %q", refused, took, got)
+	}
+	for i, v := range addViaOf(g) {
+		if want := []string{"home:refused", "witness:refused"}[i%2]; v != want {
+			t.Fatalf("add %d reached %s, want %s: home and witness in turn", i, v, want)
+		}
 	}
 
 	// The removal went through: etcd lists vps no more, and accepts adds.

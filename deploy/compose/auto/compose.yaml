@@ -55,7 +55,7 @@ services:
   # container through the engine, which Docker and Podman treat as a manual
   # stop that the restart policy does not undo, so the agent starts it again.
   postgres:
-    image: ${SYNHA_PATRONI_IMAGE:-localhost/synha-postgres-patroni:latest}
+    image: ${SYNHA_PATRONI_IMAGE:-ghcr.io/averagenative/matrix-synapse-ha/postgres-patroni:17}
     container_name: ${CONTAINER_PREFIX:-}synapse-postgres
     restart: unless-stopped
     # Patroni needs time to shut Postgres down cleanly on SIGTERM.

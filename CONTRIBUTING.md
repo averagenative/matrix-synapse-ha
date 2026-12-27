@@ -78,7 +78,8 @@ containers.
 make image image-sshd image-patroni
 ```
 
-`image-patroni` uses `BASE_IMAGE` (default `postgres:17-alpine`). Use the
+The images workflow publishes the Patroni image for Postgres 15 and 17 (the
+majors `e2e-extended.yml` runs); `make` builds it locally. `image-patroni` uses `BASE_IMAGE` (default `postgres:17-alpine`). Use the
 Postgres image and major version of your data directory.
 
 ## Dependency updates

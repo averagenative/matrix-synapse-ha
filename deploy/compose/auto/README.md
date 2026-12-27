@@ -106,7 +106,14 @@ nothing about location, so you must check the placement yourself.
   say) then restarts several times a second until you repair it, which loads
   the engine and the host; `compose stop <service>` ends the loop while you
   work on it.
-- Images. From the repository root:
+- Images. The Patroni image is published to the GitHub Container Registry for
+  Postgres 15 and 17, and `compose.yaml` pulls it by default (see
+  [the image's README](../../images/postgres-patroni/README.md#get-the-image)
+  for the tags). Set `SYNHA_PATRONI_IMAGE` in `.env` to the major of your data
+  directory, for example `ghcr.io/averagenative/matrix-synapse-ha/postgres-patroni:15-0.3.0`.
+  To build the Patroni image yourself, for another Postgres major or your own
+  Postgres image, use the commands below and set `SYNHA_PATRONI_IMAGE` to the
+  name you give it. From the repository root:
 
   ```sh
   make image image-sshd
@@ -116,7 +123,8 @@ nothing about location, so you must check the placement yourself.
   ```
 
   Use your own Postgres image as `BASE_IMAGE`. It must have the major version
-  of any existing data directory. The witness needs only the agent image.
+  of any existing data directory. The published image is built on
+  `postgres:<major>-alpine`; build your own for a Debian-based image. The witness needs only the agent image.
 
   Podman finds the `Containerfile` in the build directory by itself. Docker
   looks for a `Dockerfile` and does not, so on Docker name the file:

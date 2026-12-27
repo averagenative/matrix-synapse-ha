@@ -1873,7 +1873,15 @@ value. To use the new default:
 
 ### Steps: Postgres minor version and Patroni
 
-1. Rebuild the Patroni image with the new base image on both data nodes:
+1. Get the new Patroni image on both data nodes. Pull the published image,
+   with the major of your data directory, and set `SYNHA_PATRONI_IMAGE` in
+   `.env` to it:
+
+   ```sh
+   engine pull ghcr.io/averagenative/matrix-synapse-ha/postgres-patroni:17-0.3.0
+   ```
+
+   Or build it yourself with the new base image:
 
    ```sh
    engine build \
@@ -1930,6 +1938,121 @@ only to a replica that has the shutdown checkpoint. Still, prefer
 first.
 
 A major Postgres upgrade is not supported in place.
+
+### Steps: upgrade a running cluster to v0.3.0
+
+This is the order that upgrades a running automatic-mode cluster (a witness
+and two data nodes) to v0.3.0 with one switchover for each direction. It
+combines the steps above. Read the sections above on the steps that you
+repeat here, and the release notes.
+
+Name the services in every `compose` command. Run `compose up -d
+--force-recreate --no-deps <service>` for each service that you recreate. A
+plain `compose up -d` can want to recreate etcd, and `--no-deps` keeps compose
+from recreating the services that this one depends on. Never run `compose
+down`.
+
+Before you start, on each node:
+
+- Load or pull the new images: the agent, the sync sidecar and, on data nodes,
+  the Patroni image (the published `ghcr.io/averagenative/matrix-synapse-ha/postgres-patroni:<major>-0.3.0`, or one you built).
+  Loading an image before you recreate keeps the recreate short.
+- Keep the old images: do not remove or overwrite their tags. If you rebuild
+  under the same tag (`:latest`), first run `engine tag <old image>
+  <old image>-pre-0.3.0` and note the image IDs.
+- Copy the compose file, `.env` and `config/` aside, for example
+  `cp compose.yaml compose.yaml.pre-0.3.0`.
+- Run `../synha auto check` on every node (`../../synha auto check` on the
+  witness). Nothing may FAIL.
+
+Steps:
+
+1. **The witness.** On the witness, in `deploy/compose/auto/witness`, load the
+   new agent image and recreate only the agent:
+
+   ```sh
+   compose up -d --force-recreate --no-deps synha
+   ```
+
+   Then run `../../synha auto check`. It must show `3 of 3 members` and no
+   FAIL. The `synha versions` row warns until all three agents run the same
+   version.
+2. **The standby data node.** Find it with `../synha status`. On that node, in
+   this order:
+   1. Recreate the agent on the new image:
+
+      ```sh
+      compose up -d --force-recreate --no-deps synha
+      ```
+
+      After the new agent starts, the node reports unhealthy: `../synha
+      status` lists the problem "Patroni's settings differ from this
+      node's: check_timeline is not set in Patroni's dynamic configuration", and `auto check --patroni` warns on
+      the row `check_timeline`. Set it at once, on either data node:
+
+      ```sh
+      compose exec -T postgres patronictl -c /run/patroni/patroni.yml edit-config --set check_timeline=true --force
+      ```
+
+      The new agent checks this setting itself, but only the leader's agent
+      writes it back: it reads the setting when it starts a term as leader and
+      every 5 minutes, and sets `check_timeline` to `true` when it differs.
+      The leader is still on the old agent, so nothing writes it until a node
+      with the new agent leads. Setting it by hand ends the report now.
+   2. Render the files again:
+
+      ```sh
+      ../synha auto render
+      ```
+
+      It prints what changed and what to restart. It changes only the
+      generated files. Until you run it, `auto check` warns that they differ.
+   3. Recreate the sync sidecar after the agent. The new sidecar refuses
+      pushes until its node's agent has written the marker that allows them:
+
+      ```sh
+      compose up -d --force-recreate --no-deps sync-sshd
+      ```
+   4. Recreate Postgres on the new Patroni image:
+
+      ```sh
+      compose up -d --force-recreate --no-deps postgres
+      ```
+
+      Postgres on this node stops and starts again as a standby, and the
+      leader keeps serving.
+3. **Wait for the standby.** On the standby, wait until `../synha status`
+   shows it as a streaming standby with `0 bytes behind`, and `../synha auto check
+   --patroni` shows no FAIL and no WARN. The `postgres versions` and `patroni
+   versions` rows show the new version for this node, and the `check_timeline`
+   row is `ok`.
+4. **The switchover.** On the leader, run:
+
+   ```sh
+   ../synha switchover
+   ```
+
+   Synapse is unavailable for about 30 seconds while the leadership moves.
+   The new leader's agent writes any difference in Patroni's settings back
+   when it starts its term.
+5. **The other data node,** which is now the standby: repeat steps 2 and 3
+   there. Skip the `edit-config` command if the `check_timeline` row is
+   already `ok`. Then run `../synha auto check --patroni` on both data nodes.
+   Every agent must show the new version.
+6. **Optional: switch back.** To return the leadership to the node that led
+   before, run `../synha switchover` on the leader once both nodes are
+   healthy. It costs another interruption of about 30 seconds. Nothing in the
+   cluster needs it.
+
+If a step fails, stop and fix it before the next. Do not upgrade the second
+data node while the first is not streaming.
+
+To go back, do the same steps in reverse for the services that you changed:
+witness first, then the standby, then switch over and do the other node. On
+each node, restore the compose file, `.env` and `config/` that you copied, make
+the image tags point at the old images, and recreate the same services with
+`compose up -d --force-recreate --no-deps <service>`. Setting
+`check_timeline` to `true` stays in etcd; you do not need to undo it.
 
 ### Steps: etcd
 

@@ -92,8 +92,15 @@ On a leader, each tick does this:
    values of Synapse's database sequences to the WAL. See
    [Stream positions and sequences](#stream-positions-and-sequences). If that
    fails, Synapse is not started, `status` warns, and the next tick tries
-   again. If any of these conditions stops being true, the agent stops
-   Synapse. Synapse is the last thing to start and the first to stop.
+   again. If a start fails (the container engine returns an error, or the
+   container stops before Synapse passes a health check), the agent waits
+   before the next start: 5 seconds after the failed start, then 10, 20 and
+   40 seconds, and then 60 seconds for every start after that. The count ends
+   when Synapse passes a health check, when the node may no longer run
+   Synapse, and when the epoch changes. `synha status` shows the count and the
+   next start, and warns with `synapse.start_backoff` (design D54). If any of
+   these conditions stops being true, the agent stops Synapse; the wait never
+   delays a stop. Synapse is the last thing to start and the first to stop.
 5. It announces the node to the traffic backend once Synapse has passed a
    health check, and keeps the announcement through failed checks until
    `synapse.health_failures` of them have failed in a row since the last pass:
@@ -109,7 +116,8 @@ On a leader, each tick does this:
 7. It checks Synapse's health endpoint every `synapse.health_interval`. After
    `synapse.health_failures` failed checks in a row, it restarts Synapse in
    place, which also ends the announcement until the new Synapse passes a
-   check. The agent never fails over on its own.
+   check. A restart of a Synapse that has not passed a check since its start
+   counts as a failed start (item 4). The agent never fails over on its own.
 
 On a standby, each tick keeps Synapse stopped, keeps Postgres running as a
 replica, and adopts a higher epoch that the peer reports. A standby whose

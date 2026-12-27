@@ -296,6 +296,9 @@ type node struct {
 	unhealthy atomic.Bool
 	// newPeer overrides the real API peer client.
 	newPeer func(address, token string) PeerClient
+	// startBackoff is the gate's start back-off (D54); nil, the default
+	// here, turns it off.
+	startBackoff func(int) time.Duration
 
 	lead    *recLead
 	gate    *synapse.Gate
@@ -324,6 +327,8 @@ type nodeOpts struct {
 	token string
 	// rescue turns the rescue window on (D42), in a sync root of its own.
 	rescue bool
+	// startBackoff turns the gate's start back-off on (D54).
+	startBackoff func(int) time.Duration
 }
 
 // existingServer is a working single-node deployment: Synapse and a primary
@@ -356,7 +361,8 @@ func (w *world) addNode(id string, o nodeOpts) *node {
 		o.configure(&cfg)
 	}
 
-	n := &node{w: w, id: id, cfg: cfg, logs: &syncBuffer{}, ln: ln, newPeer: o.newPeer, recvDir: mkRecvDir(w.t, dir)}
+	n := &node{w: w, id: id, cfg: cfg, logs: &syncBuffer{}, ln: ln, newPeer: o.newPeer, recvDir: mkRecvDir(w.t, dir),
+		startBackoff: o.startBackoff}
 	if o.rescue {
 		if err := os.MkdirAll(filepath.Join(dir, "data"), 0o755); err != nil {
 			w.t.Fatal(err)
@@ -428,6 +434,7 @@ func (n *node) startAgent() {
 		HealthInterval: time.Second,
 		HealthFailures: 3,
 		VerifyTimeout:  20 * time.Millisecond,
+		StartBackoff:   n.startBackoff,
 		Logger:         log,
 		Now:            n.w.clock.now,
 	})

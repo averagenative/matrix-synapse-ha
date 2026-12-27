@@ -200,8 +200,11 @@ type autoFacts struct {
 	synHealthy bool
 	// synProbe is the problem text of a Synapse that failed its last probe
 	// and is still routable (unhealthyText); empty otherwise.
-	synProbe  string
-	announced bool
+	synProbe string
+	// synBackoff is the start back-off (D54) as an addition to a problem
+	// that says Synapse is not running (startBackoffNote); empty otherwise.
+	synBackoff string
+	announced  bool
 	// quorum is known when the endpoints were asked.
 	quorumKnown bool
 	quorum      etcdgw.Quorum
@@ -267,7 +270,7 @@ func autoProblems(f autoFacts) []string {
 			add("this node holds the leader lock and waits %s more for the previous leader's serving lease to end before it starts Synapse",
 				f.waitLeft.Round(time.Second))
 		case leader && !f.synRunning:
-			add("this node holds the leader lock but Synapse is not running")
+			add("this node holds the leader lock but Synapse is not running%s", f.synBackoff)
 		case leader && !f.synHealthy && f.synProbe != "":
 			add("this node holds the leader lock; %s", f.synProbe)
 		case leader && !f.synHealthy:
@@ -316,7 +319,8 @@ func (a *Agent) autoCachedFacts() autoFacts {
 	tlHold, tlHeld := tlProblemOf(&am.disk, wall, patroniState(am.view))
 	return autoFacts{witness: am.witness, materialErr: am.loadErr, view: am.view,
 		confirmed: st.Standing == "active", epochWhy: st.Why, waitLeft: st.WaitLeft,
-		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, synProbe: probeText(gs, announced), announced: announced, disk: a.diskProblem(),
+		synRunning: gs.Running, synHealthy: gs.Running && gs.Healthy, synProbe: probeText(gs, announced), synBackoff: startBackoffNote(gs),
+		announced: announced, disk: a.diskProblem(),
 		lapseHeld: am.lapse != nil && am.lapse.hold, lapse: lapseText(am.lapse), diskHold: diskHoldText(am.diskHold),
 		diskGaveUp: diskGaveUpText(am.disk.DiskGaveUp), tlHold: tlHold, tlHeld: tlHeld}
 }
@@ -449,15 +453,13 @@ func (a *Agent) autoStatus(ctx context.Context) StatusReport {
 		if synFound && synRunning != gs.Running {
 			gs.Running, gs.Healthy = synRunning, false
 			gs.Reason = "changed since the agent last looked"
+			// A start the back-off held is not held for a running Synapse.
+			gs.NextStart = time.Time{}
 		}
-		n.Synapse = SynapseStatus{
-			Found: gs.Found, Running: gs.Running, Healthy: gs.Running && gs.Healthy, Misconfigured: gs.Misconfigured,
-			Reason: gs.Reason, LastError: gs.LastError, ConsecutiveFailures: gs.ConsecutiveFailures,
-			Restarts: gs.Restarts, LastStart: gs.LastStart,
-			Routable: gs.Routable, FailedProbes: gs.FailedSincePass, FailureLimit: gs.FailureLimit,
-		}
+		n.Synapse = synapseStatusOf(gs)
 		f.synRunning, f.synHealthy = gs.Running, gs.Running && gs.Healthy
 		f.synProbe = probeText(gs, announced)
+		f.synBackoff = startBackoffNote(gs)
 		n.Postgres = postgresStatus(snap)
 		n.Postgres.Disk = a.diskReport()
 		n.Sync = SyncStatus{Active: why == "" && syncer != nil, Inactive: why}

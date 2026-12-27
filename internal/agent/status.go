@@ -77,6 +77,23 @@ type SynapseStatus struct {
 	ConsecutiveFailures int       `json:"consecutive_failures,omitempty"`
 	Restarts            int       `json:"restarts,omitempty"`
 	LastStart           time.Time `json:"last_start,omitzero"`
+	// StartFailures counts the starts that failed in a row, and StartFailure
+	// says why the last one failed; NextStart, when set, is when the agent
+	// starts Synapse again: until then the back-off holds its start (D54).
+	StartFailures int       `json:"start_failures,omitempty"`
+	StartFailure  string    `json:"start_failure,omitempty"`
+	NextStart     time.Time `json:"next_start,omitzero"`
+}
+
+// synapseStatusOf is the gate's status as status reports it.
+func synapseStatusOf(gs synapse.Status) SynapseStatus {
+	return SynapseStatus{
+		Found: gs.Found, Running: gs.Running, Healthy: gs.Running && gs.Healthy, Misconfigured: gs.Misconfigured,
+		Reason: gs.Reason, LastError: gs.LastError, ConsecutiveFailures: gs.ConsecutiveFailures,
+		Restarts: gs.Restarts, LastStart: gs.LastStart,
+		Routable: gs.Routable, FailedProbes: gs.FailedSincePass, FailureLimit: gs.FailureLimit,
+		StartFailures: gs.StartFailures, StartFailure: gs.StartFailure, NextStart: gs.NextStart,
+	}
 }
 
 // PostgresStatus is the local database and replication.
@@ -201,12 +218,7 @@ func (a *Agent) Status(ctx context.Context) StatusReport {
 			Forced: f.forced, At: f.at.UTC(),
 		}
 	}
-	n.Synapse = SynapseStatus{
-		Found: gs.Found, Running: gs.Running, Healthy: gs.Running && gs.Healthy, Misconfigured: gs.Misconfigured,
-		Reason: gs.Reason, LastError: gs.LastError, ConsecutiveFailures: gs.ConsecutiveFailures,
-		Restarts: gs.Restarts, LastStart: gs.LastStart,
-		Routable: gs.Routable, FailedProbes: gs.FailedSincePass, FailureLimit: gs.FailureLimit,
-	}
+	n.Synapse = synapseStatusOf(gs)
 	n.Postgres = postgresStatus(snap)
 	n.Postgres.Disk = a.diskReport()
 	n.Sync = SyncStatus{Active: why == "" && syncer != nil, Inactive: why}
@@ -285,7 +297,7 @@ func (a *Agent) problems(st leadership.State, synRunning, synHealthy bool, ps po
 		}
 		switch {
 		case !synRunning:
-			add("Synapse is not running")
+			add("Synapse is not running" + startBackoffNote(a.gate.Status()))
 		case !synHealthy:
 			add(unhealthyText(a.gate.Status(), announced))
 		}

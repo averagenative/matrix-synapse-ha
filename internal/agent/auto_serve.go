@@ -529,8 +529,9 @@ func (a *Agent) serveSynapse(ctx context.Context) (synapse.Status, error) {
 	s := a.serveState()
 	may := s.MayRun(now)
 	seq := s.StartSeq()
+	// Term: the record's epoch; a new one ends the start back-off (D54).
 	cond := synapse.Conditions{Leader: may, FencePassed: may, PostgresWritable: may, StartGuard: a.autoStartGuard,
-		StopAnyway: s.NeedStop(now)}
+		StopAnyway: s.NeedStop(now), Term: s.Status(now).Epoch}
 	if !may {
 		cond.Why = s.WhyNot(now)
 		a.cancelSync()

@@ -585,31 +585,23 @@ func (c *autoCluster) wipeEtcdMember(scenario string, n *node, lead bool) {
 		time.Sleep(2 * time.Second)
 	}
 
-	// The repair, as the runbook gives it.
+	// The repair, as the runbook gives it, in one run. etcd's strict
+	// reconfiguration check can refuse the add after the remove (HTTP 503
+	// "etcdserver: unhealthy cluster") on the member that takes it, until that
+	// member's own connections to the others have lasted 5 s; the refusal
+	// proposes nothing (CI of PR 19: node-a refused every add for two minutes
+	// while the witness would have accepted). The command now moves the add to
+	// the next member that answers at once, and asks them in turn for up to a
+	// minute (D55), so no rerun is left for the test to make: the command's
+	// remaining failures are a minute of refusals from every member, which
+	// D55 calls something to look at rather than wait out, and an add of
+	// unknown outcome, which against a healthy cluster is a fault for CI to
+	// show (the operator's rerun for it is unit-tested in internal/cli).
 	r := ld.synha("auto", "member", "replace", n.id)
-	if r.code != 0 && strings.Contains(r.output(), "unhealthy cluster") && strings.Contains(r.output(), "run this command again") &&
-		strings.Contains(r.stdout, "Removed "+n.id) {
-		// etcd's strict reconfiguration check refuses the add for a moment
-		// after the remove (HTTP 503 "etcdserver: unhealthy cluster"); the
-		// command says to run it again (CI run 51507807334, podman, pg 15:
-		// the same step passed on pg 17). The rerun lists the members first
-		// (internal/cli/auto_repair.go): when the add had not been applied the
-		// removed member is gone from the list and the rerun only adds it
-		// ("Added ... back"); when the add had been applied ("outcome
-		// unknown") the new, not yet started member matches by its peer URL
-		// and the rerun removes it and adds it again ("Removed", "Added").
-		// So the first run must have printed "Removed", and the rerun must
-		// exit 0 and print "Added"; the run is reported as needing the rerun.
-		first := r
-		time.Sleep(5 * time.Second)
-		r = ld.synhaOK("auto", "member", "replace", n.id)
-		c.reportf("%s: `member replace %s` needed a second run: the first removed the member and etcd refused the add (%s); "+
-			"the second printed: %s", scenario, n.id, truncate(strings.TrimSpace(first.stderr+first.stdout), 300), truncate(r.stdout, 300))
-		r.stdout = first.stdout + r.stdout
-	}
 	if r.code != 0 || !containsAll(r.stdout, "Removed "+n.id, "Added "+n.id+" back") {
-		t.Fatalf("%s: unexpected member replace output (exit %d):\n%s", scenario, r.code, r)
+		t.Fatalf("%s: `member replace %s` on %s did not succeed in one run (exit %d):\n%s", scenario, n.id, ld, r.code, r)
 	}
+	c.reportf("%s: `member replace %s` on %s: %s", scenario, n.id, ld, memberAddRotation(r.stdout))
 	r = n.synhaOK("auto", "member", "rejoin", "--yes")
 	wantDir := fmt.Sprintf("%s/gen-%d", auto.EtcdDataDir, gen+1)
 	if !strings.Contains(r.stdout, "initial-cluster-state existing, data directory "+wantDir) {
@@ -633,6 +625,46 @@ func (c *autoCluster) wipeEtcdMember(scenario string, n *node, lead bool) {
 	}
 	c.reportf("%s: repaired with `member replace` on %s, `member rejoin --yes` and the recreate on %s: 3 of 3 members %v after the fault; "+
 		"%s is member %x (was %x) in %s", scenario, ld, n, repaired.Sub(t0).Round(time.Second), n, newID, oldID, wantDir)
+}
+
+var (
+	addRefusedFirstRE = regexp.MustCompile(`etcd refuses the add for now \(unhealthy cluster\) on (\S+): the member that takes it`)
+	addRefusedTooRE   = regexp.MustCompile(`etcd on (\S+) refuses it too\.`)
+	addAcceptedRE     = regexp.MustCompile(`etcd on (\S+) accepted the add\.`)
+	addListedRE       = regexp.MustCompile(`etcd lists a member with peer URL (\S+) already \(member (\S+)\)`)
+)
+
+// memberAddRotation says, from `member replace`'s output, whether the add was
+// moved between members (D55): which members refused it in the first round,
+// whether all of them did and were asked again in turn (the command prints no
+// line for later refusals), which member accepted, and whether an earlier
+// try's add was found listed. "member add rotation (D55)" starts the text, so
+// that CI logs show how often the rotation is exercised.
+func memberAddRotation(out string) string {
+	var refused []string
+	for _, l := range strings.Split(out, "\n") {
+		if m := addRefusedFirstRE.FindStringSubmatch(l); m != nil {
+			refused = append(refused, m[1])
+		} else if m := addRefusedTooRE.FindStringSubmatch(l); m != nil {
+			refused = append(refused, m[1])
+		}
+	}
+	text := "member add rotation (D55): "
+	if len(refused) == 0 {
+		text += "not exercised, the first member asked (the command's own node's member) accepted the add"
+	} else {
+		text += fmt.Sprintf("refused (unhealthy cluster, not applied) in the first round by %s", strings.Join(refused, ", "))
+		if strings.Contains(out, "again in turn every") || strings.Contains(out, "Asking again every") {
+			text += "; every member asked refused, and they were asked again in turn"
+		}
+		if m := addAcceptedRE.FindStringSubmatch(out); m != nil {
+			text += "; accepted by " + m[1]
+		}
+	}
+	if m := addListedRE.FindStringSubmatch(out); m != nil {
+		text += fmt.Sprintf("; an earlier try's add was found listed (member %s with peer URL %s), not added again", m[2], m[1])
+	}
+	return text
 }
 
 func truncate(s string, n int) string {
@@ -1596,6 +1628,13 @@ func (n *node) statusQuiet() (agent.StatusReport, int, error) {
 
 // statusWithin is statusQuiet with its own timeout.
 func (n *node) statusWithin(timeout time.Duration) (agent.StatusReport, int, error) {
+	rep, _, code, err := n.statusWithinRaw(timeout)
+	return rep, code, err
+}
+
+// statusWithinRaw is statusWithin that also returns what the command
+// printed on stdout, for fields the report type does not have.
+func (n *node) statusWithinRaw(timeout time.Duration) (agent.StatusReport, string, int, error) {
 	ctx, cancel := ctxFor(timeout)
 	defer cancel()
 	env := append(os.Environ(), "SYNHA_CONTAINER="+n.container(svcAgent), "SYNHA_ENGINE="+n.h.cli)
@@ -1605,12 +1644,12 @@ func (n *node) statusWithin(timeout time.Duration) (agent.StatusReport, int, err
 	noteSynha(n.container(svcAgent), began, time.Now())
 	var rep agent.StatusReport
 	if err != nil {
-		return rep, r.code, err
+		return rep, r.stdout, r.code, err
 	}
 	if err := json.Unmarshal([]byte(r.stdout), &rep); err != nil {
-		return rep, r.code, fmt.Errorf("parse status (exit %d): %w", r.code, err)
+		return rep, r.stdout, r.code, fmt.Errorf("parse status (exit %d): %w", r.code, err)
 	}
-	return rep, r.code, nil
+	return rep, r.stdout, r.code, nil
 }
 
 // etcdctlWitness is etcdctl in the witness's etcd container, through the
@@ -2087,8 +2126,7 @@ func (c *autoCluster) slowLink() {
 	// old leader gets to stream (rejoin only for the documented strand), and
 	// the leader's own pg_stat_replication must show the standby streaming
 	// within 64 KB for three reads in a row before the 2 s shaping begins.
-	handedOver := ld != c.leader
-	c.slowLinkCatchUp(ss, t0, handedOver)
+	c.slowLinkCatchUp(ss, t0, ld)
 	ld, sb = c.leader, c.leader.peer
 
 	// 2 s of latency: recorded, not required to keep serving.
@@ -2138,8 +2176,99 @@ func (c *autoCluster) slowLink() {
 	c.reportf("SlowLink: after the link was restored %s leads at epoch %d (%v later); %d acknowledged messages lost",
 		leader, c.epoch, time.Since(healed).Round(time.Second), len(lost))
 	c.peerSummary("SlowLink", t0, healed)
-	c.slowLinkRejoinIfStranded(t0, "after the restore", false)
+	c.slowLinkRejoinIfStranded(t0, "after the restore", nil)
 	c.assertFullHealth("SlowLink")
+}
+
+// slowLinkSettle is how long, once a phase's shaping has changed, one node
+// must serve at one epoch with no stop of Synapse on either node before
+// SlowLink takes that node and epoch as the ones to expect: two of Patroni's
+// loop_waits (10 s in the suites), so that a demotion Patroni decided while
+// the link was shaped (its etcd retries run for up to retry_timeout, also
+// 10 s) shows first. CI of PR 22 (degraded-b, podman, pg 15, 2026-12-27): the edge
+// phase was judged with node-a serving at epoch 6; node-a's Patroni, whose
+// etcd retries had run under the shaping, logged "demoting self because DCS
+// is not accessible" 40 ms after the shaping was removed, promoted again with
+// the session lock it kept 3 s later, and node-a served at epoch 7. The wait
+// for node-a at epoch 6 then timed out after 3 minutes on a healthy cluster.
+const slowLinkSettle = 20 * time.Second
+
+// waitSettledLeader waits until exactly one data node serves (autoLeaderCond)
+// at an epoch of at least floor, and that node has served at that one epoch,
+// with no stop of Synapse on either data node, for slowLinkSettle. It makes
+// that node c.leader with its epoch, and returns it and how long the wait
+// took. Two nodes serving at once is never settled (and is the invariant
+// monitor's failure); an epoch below floor is never accepted.
+func (c *autoCluster) waitSettledLeader(timeout time.Duration, floor uint64) (*node, time.Duration) {
+	began := time.Now()
+	var cur *node
+	var epoch uint64
+	var from time.Time
+	what := fmt.Sprintf("one data node serving at epoch %d or later, unchanged and with no stop of Synapse for %v", floor, slowLinkSettle)
+	c.e.waitFor(timeout, what, func() (bool, string) {
+		var serving []*node
+		var at uint64
+		var detail []string
+		for _, n := range c.e.dataNodes() {
+			r, _, err := n.status()
+			if err != nil {
+				detail = append(detail, n.id+": "+err.Error())
+				continue
+			}
+			ok, why := autoLeaderCond(0)(r)
+			if ok && r.Node.Epoch < floor {
+				ok, why = false, fmt.Sprintf("epoch %d, below %d", r.Node.Epoch, floor)
+			}
+			if ok {
+				serving, at = append(serving, n), r.Node.Epoch
+				continue
+			}
+			detail = append(detail, fmt.Sprintf("%s: %s at epoch %d: %s", n.id, r.Node.Role, r.Node.Epoch, truncate(why, 300)))
+		}
+		now := time.Now()
+		if len(serving) != 1 {
+			cur = nil
+			return false, fmt.Sprintf("%d nodes serve; %s", len(serving), strings.Join(detail, " | "))
+		}
+		if serving[0] != cur || at != epoch {
+			cur, epoch, from = serving[0], at, now
+		}
+		for _, n := range c.e.dataNodes() {
+			if s := c.e.mon.synapseStopsSince(n, from); len(s) > 0 {
+				last := s[len(s)-1]
+				from = last.Add(time.Nanosecond)
+				return false, fmt.Sprintf("%s serves at epoch %d, but %s's Synapse stopped at %s", cur, epoch, n, c.e.mon.rel(last))
+			}
+		}
+		if held := now.Sub(from); held < slowLinkSettle {
+			return false, fmt.Sprintf("%s serves at epoch %d, unchanged for %v so far", cur, epoch, held.Round(time.Second))
+		}
+		return true, ""
+	})
+	c.leader, c.epoch = cur, epoch
+	return cur, time.Since(began)
+}
+
+// slowLinkSettled waits for the cluster to settle after a change of the
+// shaping (waitSettledLeader, from the node and epoch last recorded) and
+// returns the node that serves. When the serving node or its epoch moved
+// since they were recorded, the node now serving must at once show every
+// acknowledged message, with none newly excused, and the move is reported
+// with both epochs. The move came after the phase that was judged: the edge
+// phase excuses only what its old leader acknowledged during the edge, and
+// holds that to maximum_lag_on_failover (slowLinkHandover); a loss in a later
+// move is not excused.
+func (c *autoCluster) slowLinkSettled(when string) *node {
+	prev, prevEpoch := c.leader, c.epoch
+	ld, took := c.waitSettledLeader(3*time.Minute+slowLinkSettle, prevEpoch)
+	if ld == prev && c.epoch == prevEpoch {
+		return ld
+	}
+	c.verifyServes(ld, "SlowLink "+when, nil)
+	c.reportf("SlowLink: %s, the serving node moved after it was recorded: %s at epoch %d then, %s at epoch %d once settled "+
+		"(the same node at the same epoch with no stop of Synapse for %v, %v after the wait began); %s serves every acknowledged "+
+		"message, none newly excused", when, prev, prevEpoch, ld, c.epoch, slowLinkSettle, took.Round(time.Second), ld)
+	return ld
 }
 
 // slowLinkRejoinIfStranded gives the old leader the 5 minutes assertFullHealth
@@ -2154,10 +2283,16 @@ func (c *autoCluster) slowLink() {
 // timelines 5 and 6, and "pg_rewind: error: could not find common ancestor of
 // the source and target cluster's timelines" at every retry. Any other reason
 // for not streaming still fails, in assertFullHealth.
-func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time, when string, handedOver bool) {
+//
+// The node that leads and its epoch are taken once the cluster has settled
+// after the shaping changed (slowLinkSettled), not from before. edgeFrom is
+// the node that served before the edge phase, for the report; nil after the
+// restore.
+func (c *autoCluster) slowLinkRejoinIfStranded(since time.Time, when string, edgeFrom *node) {
 	t := c.t()
-	ld, sb := c.leader, c.leader.peer
-	ld.waitAutoLeader(3*time.Minute, c.epoch)
+	ld := c.slowLinkSettled(when)
+	sb := ld.peer
+	handedOver := edgeFrom != nil && edgeFrom != ld
 	cond := autoStandbyCond(c.epoch)
 	began := time.Now()
 	deadline := began.Add(5 * time.Minute)
@@ -2236,10 +2371,11 @@ const (
 )
 
 // slowLinkCatchUp prepares the 2 s phase (see slowLink): the shaping is removed,
-// the old leader streams again (slowLinkRejoinIfStranded,
+// the cluster settles, the old leader streams again (slowLinkRejoinIfStranded,
 // with its rejoin fallback), and the leader's own view must show the standby
 // streaming and caught up. It reports how long that took and the peak lag.
-func (c *autoCluster) slowLinkCatchUp(ss []*shaped, t0 time.Time, handedOver bool) {
+// edgeFrom is the node that served before the edge phase.
+func (c *autoCluster) slowLinkCatchUp(ss []*shaped, t0 time.Time, edgeFrom *node) {
 	t := c.t()
 	began := time.Now()
 	// The catch-up is a precondition of the 2 s phase, not the thing under test:
@@ -2248,7 +2384,7 @@ func (c *autoCluster) slowLinkCatchUp(ss []*shaped, t0 time.Time, handedOver boo
 	// and the 2 s phase changes it again.
 	c.e.mon.note("SlowLink: shaping removed until the standby has caught up")
 	c.changeLink(ss, "delay", "0ms")
-	c.slowLinkRejoinIfStranded(t0, "before the 2 s phase", handedOver)
+	c.slowLinkRejoinIfStranded(t0, "before the 2 s phase", edgeFrom)
 	ld, sb := c.leader, c.leader.peer
 	var peak int64
 	good := 0

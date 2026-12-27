@@ -736,11 +736,44 @@ func (c *autoCluster) leaderSiteLost() {
 	wsFrom := time.Now()
 	var wsCalls int
 	var wsLast time.Duration
+	// Report only, never a failure: the first call that failed, showed no
+	// record or took over 2 s, which later calls would otherwise hide (the
+	// wait keeps only the last call's details), and the witness agent's
+	// resolver state, read from the first call that took over 3 s (see
+	// witnessResolverState). Both are reported after the wait, and also when
+	// it fails.
+	var wsFirst string
+	var dnsCh chan string
+	var dnsCall int
+	var dnsTook time.Duration
+	reported := false
+	reportWitnessTrouble := func() {
+		if reported {
+			return
+		}
+		reported = true
+		if wsFirst != "" {
+			c.reportf("LeaderSiteLost: the first slow or failed witness status call (report only): %s", wsFirst)
+		}
+		if dnsCh != nil {
+			c.reportf("LeaderSiteLost: the witness agent's resolver, read when status call %d took %v (report only): %s",
+				dnsCall, dnsTook.Round(time.Millisecond), <-dnsCh)
+		}
+	}
+	defer reportWitnessTrouble()
 	c.e.waitFor(time.Minute, fmt.Sprintf("LeaderSiteLost: the witness shows the leader record %s at epoch %d", nw.id, c.epoch), func() (bool, string) {
 		began := time.Now()
-		rep, _, err := c.w.statusQuiet()
+		rep, raw, code, err := c.w.statusWithinRaw(30 * time.Second)
 		wsLast = time.Since(began)
 		wsCalls++
+		if wsFirst == "" && (err != nil || rep.Auto == nil || rep.Auto.LeaderRecord == nil || wsLast > 2*time.Second) {
+			wsFirst = fmt.Sprintf("call %d, %v after the wait began: %s", wsCalls, began.Sub(wsFrom).Round(time.Millisecond),
+				describeStatusCall(wsLast, code, err, raw))
+		}
+		if dnsCh == nil && wsLast > 3*time.Second {
+			dnsCh, dnsCall, dnsTook = make(chan string, 1), wsCalls, wsLast
+			go func() { dnsCh <- c.witnessResolverState(40 * time.Second) }()
+		}
 		if err != nil {
 			return false, fmt.Sprintf("witness status failed after %v: %v", wsLast.Round(time.Millisecond), err)
 		}
@@ -761,6 +794,7 @@ func (c *autoCluster) leaderSiteLost() {
 		c.reportf("LeaderSiteLost: the witness showed the leader record %s at epoch %d after %v and %d status calls (the last took %v)",
 			nw, c.epoch, time.Since(wsFrom).Round(time.Millisecond), wsCalls, wsLast.Round(time.Millisecond))
 	}
+	reportWitnessTrouble()
 	c.assertLeaderEndpoints()
 
 	lost := c.verifyServes(nw, "LeaderSiteLost", func(s wlSend) bool { return s.via == old.id && s.seq > lastSeq })
@@ -786,6 +820,169 @@ func (c *autoCluster) leaderSiteLost() {
 		}
 	}
 	c.noKills("LeaderSiteLost", killed, nw)
+}
+
+// statusCallDetail is the part of `synha status --json` that says why a read
+// failed. It is decoded from the JSON, not taken from agent.StatusReport, so
+// that the "no answer within" fields (D56: a member's probe, or the peer, that
+// had not answered when the agent stopped waiting) are shown once the agent
+// reports them, and the test builds against an agent that does not.
+type statusCallDetail struct {
+	Auto *struct {
+		LeaderRecordError string `json:"leader_record_error"`
+		Etcd              []struct {
+			Endpoint       string `json:"endpoint"`
+			Member         string `json:"member"`
+			Reachable      bool   `json:"reachable"`
+			Error          string `json:"error"`
+			NoAnswerWithin string `json:"no_answer_within"`
+		} `json:"etcd"`
+		Quorum *struct {
+			Total   int `json:"total"`
+			Healthy int `json:"healthy"`
+		} `json:"quorum"`
+		LeaderRecord *struct {
+			Node  string `json:"node"`
+			Epoch uint64 `json:"epoch"`
+		} `json:"leader_record"`
+	} `json:"auto"`
+	Peer *struct {
+		NodeID         string `json:"node_id"`
+		Reachable      bool   `json:"reachable"`
+		Error          string `json:"error"`
+		NoAnswerWithin string `json:"no_answer_within"`
+	} `json:"peer"`
+}
+
+// describeStatusCall describes one `synha status --json` call for a report:
+// how long it took, its exit code and error, the leader record or why it is
+// missing, and each etcd member's and the peer's answer. The error text names
+// the stage that stalled ("lookup site-w.e2e ...: i/o timeout" is the
+// resolver, "dial tcp ...: i/o timeout" the network, a deadline once
+// connected etcd).
+func describeStatusCall(took time.Duration, code int, err error, raw string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "took %v, exit %d", took.Round(time.Millisecond), code)
+	if err != nil {
+		fmt.Fprintf(&b, ", error: %s", truncate(err.Error(), 300))
+	}
+	var d statusCallDetail
+	if jerr := json.Unmarshal([]byte(raw), &d); jerr != nil {
+		fmt.Fprintf(&b, "; output not readable as a report (%v): %q", jerr, truncate(strings.TrimSpace(raw), 300))
+		return b.String()
+	}
+	if d.Auto == nil {
+		b.WriteString("; no auto section")
+	} else {
+		a := d.Auto
+		switch {
+		case a.LeaderRecord != nil:
+			fmt.Fprintf(&b, "; leader record %s at epoch %d", a.LeaderRecord.Node, a.LeaderRecord.Epoch)
+		case a.LeaderRecordError != "":
+			fmt.Fprintf(&b, "; no leader record: %s", truncate(a.LeaderRecordError, 300))
+		default:
+			b.WriteString("; no leader record and no error for it")
+		}
+		if a.Quorum != nil {
+			fmt.Fprintf(&b, "; quorum %d of %d", a.Quorum.Healthy, a.Quorum.Total)
+		}
+		for _, m := range a.Etcd {
+			fmt.Fprintf(&b, "; etcd %s (%s) reachable %v", orDash(m.Member), m.Endpoint, m.Reachable)
+			if m.NoAnswerWithin != "" {
+				fmt.Fprintf(&b, ", no answer within %s", m.NoAnswerWithin)
+			}
+			if m.Error != "" {
+				fmt.Fprintf(&b, ", error: %s", truncate(m.Error, 200))
+			}
+		}
+	}
+	if p := d.Peer; p != nil {
+		fmt.Fprintf(&b, "; peer %s reachable %v", orDash(p.NodeID), p.Reachable)
+		if p.NoAnswerWithin != "" {
+			fmt.Fprintf(&b, ", no answer within %s", p.NoAnswerWithin)
+		}
+		if p.Error != "" {
+			fmt.Fprintf(&b, ", error: %s", truncate(p.Error, 200))
+		}
+	}
+	return b.String()
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+// witnessResolverState reads, inside the witness's agent container, what
+// tells a resolver stall from a network one: /etc/resolv.conf, then for each
+// member's name (the witness's own included: its agent asks its own member
+// first, by name) a timed lookup through the C library (getent hosts; musl
+// asks every nameserver at once) and through each nameserver alone (busybox
+// nslookup NAME SERVER). The agent is built with CGO_ENABLED=0 and so uses
+// Go's resolver, which asks the nameservers in order and waits 5 s for each:
+// one that does not answer costs every lookup the agent's whole 5 s status
+// budget. The image is alpine (deploy/images/agent/Containerfile), whose
+// busybox and musl utilities give cat, getent, nslookup and timeout; nothing
+// is added to it. Each lookup is bounded inside the container (timeout) and
+// by its exec; steps that would start after budget are skipped and named.
+// It runs in its own goroutine and never touches the test's t.
+func (c *autoCluster) witnessResolverState(budget time.Duration) string {
+	end := time.Now().Add(budget)
+	var parts []string
+	step := func(label string, timeout time.Duration, cmd ...string) (string, bool) {
+		if time.Now().After(end) {
+			parts = append(parts, label+": skipped (past the "+budget.String()+" budget)")
+			return "", false
+		}
+		began := time.Now()
+		r, err := c.w.cliExec(timeout, svcAgent, cmd...)
+		took := time.Since(began).Round(time.Millisecond)
+		out := strings.TrimSpace(r.output())
+		switch {
+		case err != nil:
+			parts = append(parts, fmt.Sprintf("%s: %v, exec failed: %v %q", label, took, err, truncate(out, 160)))
+		default:
+			parts = append(parts, fmt.Sprintf("%s: %v, exit %d %q", label, took, r.code, truncate(nslookupAnswer(out), 200)))
+		}
+		return r.stdout, err == nil && r.code == 0
+	}
+	resolv, _ := step("cat /etc/resolv.conf", 10*time.Second, "cat", "/etc/resolv.conf")
+	var servers []string
+	for _, l := range strings.Split(resolv, "\n") {
+		if f := strings.Fields(l); len(f) >= 2 && f[0] == "nameserver" {
+			servers = append(servers, f[1])
+		}
+	}
+	var names []string
+	for _, n := range c.e.nodes() {
+		names = append(names, n.member)
+	}
+	for _, name := range names {
+		step("getent hosts "+name, 15*time.Second, "timeout", "8", "getent", "hosts", name)
+	}
+	for _, srv := range servers {
+		for _, name := range names {
+			step("nslookup "+name+" "+srv, 12*time.Second, "timeout", "6", "nslookup", name, srv)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// nslookupAnswer drops busybox nslookup's lines about the server it asked,
+// keeping the answer or the failure, on one line; other output passes
+// through with its lines joined.
+func nslookupAnswer(out string) string {
+	var keep []string
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" || strings.HasPrefix(l, "Server:") || (strings.HasPrefix(l, "Address:") && strings.HasSuffix(l, ":53")) {
+			continue
+		}
+		keep = append(keep, l)
+	}
+	return strings.Join(keep, " / ")
 }
 
 // --- the old leader returns ----------------------------------------------------------------

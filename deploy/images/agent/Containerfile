@@ -20,7 +20,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-$(go env GOARCH)}
 FROM docker.io/library/alpine:3.25
 # rsync and ssh run the file sync; tzdata and ca-certificates keep logs and
 # TLS sane.
-RUN apk add --no-cache rsync openssh-client ca-certificates tzdata
+RUN apk upgrade --no-cache && apk add --no-cache rsync openssh-client ca-certificates tzdata
 COPY --from=build /out/synha /usr/local/bin/synha
 
 # The agent runs as root inside the container, by design: it must read and

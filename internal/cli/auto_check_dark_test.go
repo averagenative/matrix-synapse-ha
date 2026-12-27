@@ -12,8 +12,8 @@ var checkDurationRe = regexp.MustCompile(`[0-9]+(\.[0-9]+)?(ms|µs|s)\b`)
 
 // darkCheck runs `synha auto check` against a cluster whose third member
 // accepts connections and never answers, and returns the output with the
-// durations masked, the error and how long it took.
-func darkCheck(t *testing.T, args ...string) (string, error, time.Duration) {
+// durations masked, how long it took and the error.
+func darkCheck(t *testing.T, args ...string) (string, time.Duration, error) {
 	t.Helper()
 	old, oldP := etcdCheckTimeout, patroniCheckTimeout
 	etcdCheckTimeout, patroniCheckTimeout = time.Second, 300*time.Millisecond
@@ -42,7 +42,7 @@ func darkCheck(t *testing.T, args ...string) (string, error, time.Duration) {
 	if p := os.Getenv("SYNHA_TEST_DUMP_CHECK"); p != "" {
 		_ = os.WriteFile(p, []byte(masked), 0o600)
 	}
-	return masked, err, took
+	return masked, took, err
 }
 
 // With a member that never answers, `synha auto check` still asks every
@@ -51,7 +51,7 @@ func darkCheck(t *testing.T, args ...string) (string, error, time.Duration) {
 // etcd probes, not one per probe, and the rows are those of the serial run,
 // in the same order.
 func TestAutoCheckDarkMemberRunsProbesTogether(t *testing.T) {
-	out, err, took := darkCheck(t)
+	out, took, err := darkCheck(t)
 	if err != nil { // two of three members answer: warnings only, exit code 0
 		t.Fatalf("one dark member of three but the check failed: %v\n%s", err, out)
 	}

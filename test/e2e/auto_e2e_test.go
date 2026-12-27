@@ -1325,12 +1325,48 @@ func (c *autoCluster) noQuorum() {
 		return ok1 && ok2, fmt.Sprintf("Synapse down for good %v, Postgres not writable %v", ok1, ok2)
 	})
 	restarts := len(c.e.mon.synapseStartsSince(ld, t0))
+	// The bounds are the design's (D58), counted from the loss, which comes
+	// after the start of the leader's last successful read of the store.
+	// Synapse: its lease watcher kills it 2 s before the serving lease of
+	// that read ends (D39). Postgres: Patroni demotes it, and when Patroni
+	// is late the agent's watchdog kills it 2 s before the lock's end as
+	// that read showed it (D21). The lock ends at most ttl after Patroni's
+	// last renewal, which came before the loss, or ttl plus etcd's election
+	// timeout after a change of etcd's leader shortly before the loss: a new
+	// etcd leader gives every lease a full ttl plus the election timeout
+	// (D43). In CI run 12b the agent had moved etcd's
+	// leadership a second before the cut, Patroni did not demote in time,
+	// and the watchdog's kill came 30.66 s after the loss: 2 s before the
+	// lock's end as the agent had read it, about 3 s before its real end.
+	lease := ld.autoConfig().Auto.ServeLease
+	lockMax := c.ttl + etcdElectionTimeout
+	synAfter, pgAfter := synStop.Sub(quorumLost), pgStop.Sub(quorumLost)
+	pgEnd := "no die event of its Postgres container, so Patroni demoted it"
+	for _, d := range c.e.mon.diesSince(ld.container(svcPostgres), t0) {
+		if !d.After(pgStop.Add(time.Second)) {
+			pgEnd = fmt.Sprintf("its Postgres container died %v after the loss: the agent killed it, not Patroni's demotion",
+				d.Sub(quorumLost).Round(time.Millisecond))
+			break
+		}
+	}
+	var moves []string
+	for _, e := range parsePlacementLog(strings.Split(ld.logsSince(svcAgent, quorumLost.Add(-lockMax)), "\n")) {
+		if e.kind == placeMoved && !e.at.After(quorumLost) && quorumLost.Sub(e.at) <= lockMax {
+			moves = append(moves, fmt.Sprintf("%s to %s %v before the loss", e.from, e.to, quorumLost.Sub(e.at).Round(time.Millisecond)))
+		}
+	}
 	c.reportf("NoQuorum: power cut at %s and %s began at %s, quorum lost %s; %s stopped Synapse for good %s after quorum was lost "+
-		"(restarted it %d times in between) and its Postgres was not writable %s after (bound: ttl %v)",
-		sb, w, c.e.mon.rel(t0), since(t0, quorumLost), ld, synStop.Sub(quorumLost).Round(time.Millisecond), restarts,
-		pgStop.Sub(quorumLost).Round(time.Millisecond), c.ttl)
-	if synStop.Sub(quorumLost) > c.ttl || pgStop.Sub(quorumLost) > c.ttl {
-		t.Errorf("%s took longer than the lock's ttl (%v) after quorum was lost to stop serving", ld, c.ttl)
+		"(restarted it %d times in between) and its Postgres was not writable %s after (%s); etcd leadership moves by %s's agent "+
+		"in the %v before the loss: %s (bounds: Synapse the serving lease %v, Postgres ttl %v plus etcd's election timeout %v; D58)",
+		sb, w, c.e.mon.rel(t0), since(t0, quorumLost), ld, synAfter.Round(time.Millisecond), restarts,
+		pgAfter.Round(time.Millisecond), pgEnd, ld, lockMax, orNone(strings.Join(moves, ", ")), lease, c.ttl, etcdElectionTimeout)
+	if synAfter > lease {
+		t.Errorf("%s's Synapse stopped %v after quorum was lost, after the serving lease (%v) of its last read of the store, "+
+			"which began before the loss, had ended (D39)", ld, synAfter.Round(time.Millisecond), lease)
+	}
+	if pgAfter > lockMax {
+		t.Errorf("%s's Postgres was writable %v after quorum was lost, later than the leader lock can last (ttl %v plus "+
+			"etcd's election timeout %v; D21, D43)", ld, pgAfter.Round(time.Millisecond), c.ttl, etcdElectionTimeout)
 	}
 	ld.waitStatus(time.Minute, "says quorum is lost", func(r agent.StatusReport) (bool, string) {
 		return hasProblem(r, "no quorum") && !r.Node.Synapse.Running && !r.Node.Postgres.Writable,

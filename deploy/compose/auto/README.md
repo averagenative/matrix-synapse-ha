@@ -1054,6 +1054,13 @@ rejoins as a replica. The agent never does this on a node that has not held
 the lock, or before any lock exists. `../synha status` shows each kill and its
 reason on the `Fencing` line.
 
+The kill comes 2s before the lock can expire, as the agent last read it from
+etcd. That is at most `ttl` after Patroni's last renewal, or `ttl` plus etcd's
+5s election timeout after a change of etcd's leader, which gives every lease a
+full `ttl` again. So when etcd loses its quorum and Patroni does not demote,
+Postgres stays writable for up to about 28s after the loss, or 33s when such a
+change came shortly before it (design D58).
+
 One case kills a healthy Postgres: the agent cannot reach any etcd member for
 about the lock's whole remaining life (about 28s with the defaults) while
 Patroni still can. Synapse has stopped on its lease by then, so the homeserver

@@ -32,6 +32,9 @@ const (
 	// wSequences: Synapse's sequences could not be written to the WAL
 	// before a start (D38).
 	wSequences = "synapse.sequences"
+	// wStartBackoff: starts of Synapse failed in a row, and the gate spaces
+	// out the next ones (D54).
+	wStartBackoff = "synapse.start_backoff"
 	// wLeaseFile: the serving lease file is slow to write or cannot be
 	// written; wLeaseWatcher: the Synapse container has no lease watcher
 	// (D39).

@@ -170,6 +170,8 @@ type autoOpts struct {
 	load func() (PatroniClient, EtcdClient, error)
 	// rescue turns the rescue window on (D42), in a sync root of its own.
 	rescue bool
+	// startBackoff turns the gate's start back-off on (D54).
+	startBackoff func(int) time.Duration
 }
 
 func (aw *autoWorld) addData(id string, o autoOpts) *node {
@@ -191,7 +193,7 @@ func (aw *autoWorld) addData(id string, o autoOpts) *node {
 		o.configure(&cfg)
 	}
 
-	n := &node{w: aw.world, id: id, cfg: cfg, logs: &syncBuffer{}}
+	n := &node{w: aw.world, id: id, cfg: cfg, logs: &syncBuffer{}, startBackoff: o.startBackoff}
 	n.fake = enginetest.New(engine.KindDocker)
 	// Synapse runs synha's start gate (D33), which watches the serving
 	// lease (D39).
@@ -329,6 +331,7 @@ func (aw *autoWorld) startAuto(n *node, load func() (PatroniClient, EtcdClient, 
 		HealthInterval: time.Second,
 		HealthFailures: 3,
 		VerifyTimeout:  20 * time.Millisecond,
+		StartBackoff:   n.startBackoff,
 		Logger:         log,
 		Now:            aw.nowOf(n.id),
 	})

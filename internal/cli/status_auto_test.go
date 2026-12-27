@@ -229,3 +229,26 @@ func TestSynapseLineFailedProbeStillRoutable(t *testing.T) {
 		t.Errorf("synapseLine of a non-routable Synapse = %q", got)
 	}
 }
+
+// D54: a start that the back-off holds says how many starts failed, why the
+// last one did, and when the next comes.
+func TestSynapseLineStartBackoff(t *testing.T) {
+	next := time.Date(2026, 12, 27, 12, 0, 40, 0, time.UTC)
+	got := synapseLine(agent.SynapseStatus{Found: true, StartFailures: 3, NextStart: next,
+		StartFailure: "the container stopped (exit code 1) before Synapse passed a health check",
+		Reason:       "3 failed starts in a row; the next start waits until 2026-12-27T12:00:40Z"})
+	want := "stopped, start BACKING OFF after 3 failed starts in a row (last: the container stopped (exit code 1) before Synapse " +
+		"passed a health check); next start at 2026-12-27T12:00:40Z"
+	if got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	got = synapseLine(agent.SynapseStatus{Found: true, StartFailures: 1, NextStart: next, StartFailure: "x"})
+	if want := "stopped, start BACKING OFF after 1 failed start (last: x); next start at 2026-12-27T12:00:40Z"; got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	// Failed starts without a held start (Synapse runs again): no back-off.
+	got = synapseLine(agent.SynapseStatus{Found: true, Running: true, StartFailures: 3})
+	if strings.Contains(got, "BACKING OFF") {
+		t.Errorf("synapseLine of a running Synapse = %q", got)
+	}
+}

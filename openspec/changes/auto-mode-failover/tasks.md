@@ -33,6 +33,7 @@
 - [ ] 5.1 Implement handover on persistent Synapse failure with its standby-health preconditions and on/off setting
 - [ ] 5.2 Report withheld promotion (lag over limit) and loss of quorum in `status`
 - [ ] 5.3 Make file sync direction follow leadership changes automatically and report the sync age at failover
+- [x] 5.4 Back off a failing Synapse start (D54): 5 s doubling to 60 s from the last attempt, reset by a passed health check, by the node no longer allowed to run Synapse and by a new epoch; never delays a stop or the release; `start_failures`/`next_start` in status, the problem text and the warning `synapse.start_backoff`. Whether failed starts should count toward the handover (5.1, D6) is open
 
 ## 6. CLI
 
@@ -55,6 +56,7 @@
 - [ ] 7.8 Persistent Synapse failure on the leader triggers handover
 - [ ] 7.9 Per-node migration under workload (`auto bootstrap adopt`, convert the leader, convert the standby, `auto finish-migration`), including a missed designation and the way back
 - [ ] 7.10 Add the auto-mode scenarios to the spec-to-scenario mapping check
+- [ ] 7.11 SynapseStartBackoff (D54): the leader's Synapse killed at every start backs off 5/10/20/40 s with no handover and serves again at the same epoch (written, not run yet)
 
 ## 8. Documentation
 

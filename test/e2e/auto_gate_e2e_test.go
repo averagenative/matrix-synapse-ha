@@ -107,6 +107,25 @@ func (c *autoCluster) waitClusterSettled(scenario string, ld, sb *node, timeout 
 	})
 }
 
+// switchoverRefusal reports whether a failed `synha switchover`, by what it
+// printed, is one that OperatorStartsSynapse may ask again because nothing
+// was changed: the leader's Patroni did not answer when asked whether this
+// node holds the lock (HTTP 409), or the switchover was aborted with the
+// lock kept and Synapse started here again. why is the line that says so.
+func switchoverRefusal(output string) (why string, ok bool) {
+	for _, line := range strings.Split(output, "\n") {
+		notPrimary := strings.Contains(line, "http 409") &&
+			strings.Contains(line, "this node is not the lock-holding primary") &&
+			strings.Contains(line, "Patroni does not answer")
+		aborted := strings.Contains(line, "switchover aborted at") &&
+			strings.Contains(line, "keeps the lock and Synapse is started here again")
+		if notPrimary || aborted {
+			return truncate(strings.TrimSpace(line), 300), true
+		}
+	}
+	return "", false
+}
+
 // operatorStartsSynapse starts Synapse behind the agents' backs: on the
 // standby; on the old leader again and again through a planned switchover,
 // from the moment its Synapse stops (right after its agent deleted the
@@ -133,67 +152,118 @@ func (c *autoCluster) operatorStartsSynapse() {
 	c.reportf("OperatorStartsSynapse: `compose up -d synapse` on the standby %s was refused by the start gate (%s); %s kept serving",
 		sb, since(t0, c.e.mon.refusedSince(sb, t0)[0]), ld)
 
-	// 2. On the old leader through a planned switchover.
+	// 2. On the old leader through a planned switchover. The starts churn
+	// the engine's network, which on rootless Podman can stall name
+	// resolution long enough that the switchover is refused or aborted
+	// (seen: HTTP 412 "no good candidates", ssh not resolving the peer,
+	// Patroni's /leader not answering). The property here is the start gate,
+	// not the switchover's first try: a refusal that changed nothing
+	// (switchoverRefusal) is reported, the starts pause until the cluster is
+	// healthy again, and the switchover is asked again, at most 3 more
+	// times. The monitor watches throughout.
+	const maxRetries = 3
 	old, nw := ld, sb
-	// Patroni refuses a switchover to a replica that its cluster view does
-	// not list as streaming ("HTTP 412: switchover is not possible: no good
-	// candidates have been found"): a CI run asked while the standby was not
-	// streaming again yet after the steps before. waitAutoStandby above reads
-	// the replica's own walreceiver, not Patroni's view (see
-	// waitPatroniStreaming).
-	nw.waitPatroniStreaming(time.Minute)
-	t1 := time.Now()
-	ctx, cancel := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-	var tries int
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		tick := time.NewTicker(300 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-			}
-			if _, ok := c.e.mon.synapseStoppedAt(old); !ok || c.e.mon.synapseRunning(old) {
-				continue
-			}
-			sctx, scancel := ctxFor(10 * time.Second)
-			_, _ = old.cli(sctx, "start", old.container(svcSynapse))
-			scancel()
-			tries++
+	var (
+		t1, tAttempt     time.Time // the first and the latest attempt
+		tries, lastTries int       // engine starts: all, and the latest attempt's
+		refusals         []string
+	)
+	for {
+		// The leader itself says it is the lock-holding primary and serves.
+		st := old.waitStatus(3*time.Minute, "serving leader before the switchover", autoLeaderCond(0))
+		if st.Node.Epoch < c.epoch {
+			t.Fatalf("OperatorStartsSynapse: %s serves at epoch %d, older than %d", old, st.Node.Epoch, c.epoch)
 		}
-	}()
-	c.e.mon.note("synha switchover on %s, with engine starts of its Synapse every 300 ms once it stops", old)
-	r := old.synhaOK("switchover")
-	if !strings.Contains(r.stdout, "Switched over: "+nw.id+" is leader") {
-		cancel()
-		wg.Wait()
-		t.Fatalf("unexpected switchover output:\n%s", r)
+		// An aborted switchover releases the leader record and claims it
+		// again, so the epoch is read, not assumed.
+		c.epoch = st.Node.Epoch
+		nw.waitAutoStandby(3*time.Minute, c.epoch)
+		c.waitClusterSettled("OperatorStartsSynapse", old, nw, 3*time.Minute)
+		// Patroni refuses a switchover to a replica that its cluster view
+		// does not list as streaming ("HTTP 412: switchover is not possible:
+		// no good candidates have been found"). waitAutoStandby above reads
+		// the replica's own walreceiver, not Patroni's view (see
+		// waitPatroniStreaming).
+		nw.waitPatroniStreaming(time.Minute)
+
+		tAttempt = time.Now()
+		if t1.IsZero() {
+			t1 = tAttempt
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		lastTries = 0
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tick := time.NewTicker(300 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+				}
+				if _, ok := c.e.mon.synapseStoppedAt(old); !ok || c.e.mon.synapseRunning(old) {
+					continue
+				}
+				sctx, scancel := ctxFor(10 * time.Second)
+				_, _ = old.cli(sctx, "start", old.container(svcSynapse))
+				scancel()
+				lastTries++
+			}
+		}()
+		stopStarts := func() {
+			cancel()
+			wg.Wait()
+		}
+		c.e.mon.note("synha switchover on %s, with engine starts of its Synapse every 300 ms once it stops", old)
+		r := old.synha("switchover")
+		if r.code == 0 {
+			if !strings.Contains(r.stdout, "Switched over: "+nw.id+" is leader") {
+				stopStarts()
+				t.Fatalf("unexpected switchover output:\n%s", r)
+			}
+			c.epoch++
+			c.leader = nw
+			nw.waitAutoLeader(2*time.Minute, c.epoch)
+			time.Sleep(3 * time.Second) // a few more starts with the new leader serving
+			stopStarts()
+			tries += lastTries
+			break
+		}
+		stopStarts()
+		tries += lastTries
+		why, ok := switchoverRefusal(r.output())
+		if !ok || len(refusals) == maxRetries {
+			t.Fatalf("%s: synha switchover failed after %d refusals that changed nothing %q:\n%s", old, len(refusals), refusals, r)
+		}
+		if s := c.e.mon.synapseStartsSince(nw, tAttempt); len(s) > 0 {
+			t.Fatalf("OperatorStartsSynapse: Synapse on %s started at %s although the switchover was refused", nw, c.e.mon.rel(s[0]))
+		}
+		refusals = append(refusals, why)
+		c.e.mon.note("switchover refused, nothing changed; waiting for health to ask again: %s", why)
 	}
-	c.epoch++
-	c.leader = nw
-	nw.waitAutoLeader(2*time.Minute, c.epoch)
-	time.Sleep(3 * time.Second) // a few more starts with the new leader serving
-	cancel()
-	wg.Wait()
 	refused := c.e.mon.refusedSince(old, t1)
-	if tries == 0 || len(refused) == 0 {
-		t.Fatalf("setup: %d engine starts of %s's Synapse, %d refusals", tries, old, len(refused))
+	lastRefused := c.e.mon.refusedSince(old, tAttempt)
+	if lastTries == 0 || len(lastRefused) == 0 {
+		t.Fatalf("setup: %d engine starts of %s's Synapse through the switchover, %d refusals", lastTries, old, len(lastRefused))
 	}
-	c.waitRefused("OperatorStartsSynapse", old, t1, false)
+	c.waitRefused("OperatorStartsSynapse", old, tAttempt, false)
 	stop, _ := c.e.mon.synapseStoppedAt(old)
-	start, ok := first(c.e.mon.synapseStartsSince(nw, t1))
+	start, ok := first(c.e.mon.synapseStartsSince(nw, tAttempt))
 	if !ok {
 		t.Fatalf("the monitor saw no start of %s's Synapse", nw)
 	}
 	c.noKills("OperatorStartsSynapse", t1, old, nw)
 	old.waitAutoStandby(5*time.Minute, c.epoch)
+	retried := ""
+	if len(refusals) > 0 {
+		retried = fmt.Sprintf("; %d earlier switchovers were refused with nothing changed: %s", len(refusals), strings.Join(refusals, " | "))
+	}
 	c.reportf("OperatorStartsSynapse: through the switchover %d engine starts of the old leader %s's Synapse, %d refused by the gate, "+
-		"none ran; its Synapse stopped %s, %s's started %s (%v later, no wait)", tries, old, len(refused), since(t1, stop), nw,
-		since(t1, start), start.Sub(stop).Round(time.Millisecond))
+		"none ran; its Synapse stopped %s, %s's started %s (%v later, no wait)%s", tries, old, len(refused), since(tAttempt, stop), nw,
+		since(tAttempt, start), start.Sub(stop).Round(time.Millisecond), retried)
 
 	// 3. On the new leader during its takeover wait.
 	ld, sb = c.leader, c.leader.peer

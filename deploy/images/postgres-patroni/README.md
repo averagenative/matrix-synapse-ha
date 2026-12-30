@@ -49,7 +49,9 @@ On start the entrypoint:
 - reads `postgresql.data_dir` from the file, creates it if needed, sets owner `postgres` and mode 0700 (only
   the top-level directory is changed, never its contents);
 - copies `patroni.yml` to a private file owned by `postgres` (it contains passwords, so keep the original at
-  mode 0600) and runs Patroni as `postgres` through `su-exec` or `gosu`.
+  mode 0600) and runs Patroni as `postgres` through `su-exec` (Alpine) or `setpriv` (Debian).
+  The image does not contain `gosu`: the build removes the one in the base image. To run a command
+  as `postgres` in the container, use `compose exec -u postgres`.
 
 - copies every file in `/etc/patroni/tls/` to `/run/patroni/tls/`, owned by `postgres`, with mode 0600 for
   files that end in `.key` and 0644 for the rest. The mounted originals are owned by root, and Patroni runs as

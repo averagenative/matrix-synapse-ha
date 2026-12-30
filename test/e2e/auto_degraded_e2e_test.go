@@ -3881,6 +3881,32 @@ func logLineTime(l string) (time.Time, bool) {
 	return t, err == nil
 }
 
+// diskNoteHistory reports whether the full node's agent log holds the
+// hand-over and, after it, the line that says the hand-over to other is
+// history (a test write worked again, so status no longer carries the note of
+// the step-down). avail is avail_bytes from the last "accepts writes again"
+// line between the two, or "unknown".
+func diskNoteHistory(log, other string) (avail string, ok bool) {
+	to := regexp.MustCompile(`\sto=` + regexp.QuoteMeta(other) + `(\s|$)`)
+	free := regexp.MustCompile(`\savail_bytes=(\d+)`)
+	handedOver := false
+	avail = "unknown"
+	for _, l := range strings.Split(log, "\n") {
+		switch {
+		case strings.Contains(l, diskStepDownLog[0].line):
+			handedOver = true
+		case !handedOver:
+		case strings.Contains(l, "the Postgres data volume accepts writes again"):
+			if m := free.FindStringSubmatch(l); m != nil {
+				avail = m[1]
+			}
+		case strings.Contains(l, "the handover for the full volume is history") && to.MatchString(l):
+			return avail, true
+		}
+	}
+	return "", false
+}
+
 // leaderDiskFullStaysUp fills the leader's data volume while pg_wal holds
 // recycled future segments. Postgres needs no new space for WAL, so it stays
 // up and only the heap fails ("could not extend file"). The agent's write
@@ -3911,7 +3937,10 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 	// While the volume is full `synha status` on it must say so, and during
 	// the hold it names the hold. Space that Postgres frees (a checkpoint
 	// removing a WAL segment) is filled again at once, as whatever filled
-	// the volume would.
+	// the volume would. This goes on until the other node serves, also after
+	// the full node's agent has logged that the handover is history: what
+	// fills a volume does not stop for that, the log keeps the evidence (path
+	// B below), and the repair below then has a full volume to free.
 	reported, holdSeen := false, ""
 	topUps := 0
 	handed := waitOtherServes(other, diskFullStaysUpBound+time.Minute, func() {
@@ -4043,16 +4072,23 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 	} else {
 		c.reportf("%s: %s's status was not read during the hold (it lasts from the kill until %s holds the lock)", scenario, small, other)
 	}
-	// One path: the data volume is still full after the container restarted,
-	// and status names the full volume and the step-down. The volume is
-	// pinned (pinDiskFullVolume), so the killed container's tmpfs is not
-	// unmounted and the filler survives. Without the pin the restarted
-	// container got a new, empty tmpfs, and whether the node looked full
-	// depended on whether this test's top-up refilled it before Patroni
-	// cloned. A "Patroni does not answer" problem is no verdict: the wait
-	// goes on. Neither within the bound fails the scenario.
+	// Two paths, each right for the product. A, preferred: the data volume is
+	// still full after the container restarted, and status names the full
+	// volume and the step-down. The volume is pinned (pinDiskFullVolume), so
+	// the killed container's tmpfs is not unmounted and the filler survives.
+	// Without the pin the restarted container got a new, empty tmpfs, and
+	// whether the node looked full depended on whether this test's top-up
+	// refilled it before Patroni cloned. B: space was freed on the pinned
+	// volume all the same after the restart, by the node itself and not by
+	// this test (seen in CI: about 475 MB ten seconds after the handover), a
+	// test write worked, and the agent dropped the note as history; a later
+	// top-up may have filled the volume again, without bringing the note back.
+	// B needs both lines in the agent's log (diskNoteHistory). A "Patroni does
+	// not answer" problem is no verdict: the wait goes on. Neither within the
+	// bound fails the scenario.
 	var sr agent.StatusReport
 	path, handedText := "", ""
+	noteWasHistory := false // path B
 	waitEnd := time.Now().Add(time.Minute)
 	for path == "" {
 		rep, _, err := small.status()
@@ -4076,11 +4112,18 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 				why = fmt.Sprintf("status names the full volume with the step-down; problems %v", rep.Problems)
 			}
 		}
+		if path == "" {
+			if avail, ok := diskNoteHistory(c.containerLogs(small, svcAgent, t0), other.id); ok {
+				noteWasHistory = true
+				path = "B: the volume accepted a test write again after the restart (avail_bytes=" + avail +
+					", not freed by this test) and the agent logged that the handover for the full volume is history"
+			}
+		}
 		if path != "" {
 			break
 		}
 		if time.Now().After(waitEnd) {
-			t.Errorf("%s: %s's status after the handover must name the full volume and the step-down within a minute: %s; problems %v, warnings %v",
+			t.Errorf("%s: %s's status after the handover must name the full volume and the step-down within a minute, or its agent log the handover as history: %s; problems %v, warnings %v",
 				scenario, small, why, sr.Problems, sr.Warnings)
 			path = "none (failed)"
 			break
@@ -4111,7 +4154,13 @@ func (c *autoCluster) leaderDiskFullStaysUp() {
 		}
 		return true, ""
 	})
-	c.reportf("%s: %s's note of the step-down cleared %v after it streamed again", scenario, small, time.Since(freed).Round(time.Second))
+	if noteWasHistory {
+		// The wait above only saw that the note did not come back.
+		c.reportf("%s: %s's note of the step-down was already history before this test freed the space (path B): its clearing "+
+			"after the repair is not checked, only that it is still absent", scenario, small)
+	} else {
+		c.reportf("%s: %s's note of the step-down cleared %v after it streamed again", scenario, small, time.Since(freed).Round(time.Second))
+	}
 	c.assertFullHealth(scenario)
 }
 

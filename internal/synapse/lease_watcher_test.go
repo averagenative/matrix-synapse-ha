@@ -21,6 +21,12 @@ import (
 // run the watcher as an ordinary process (SYNHA_LEASE_ANY_PID=1); the ones
 // that depend on it being the container's process 1 run it in a PID
 // namespace of its own (unshare), when this host allows that.
+// resumeKillBound is how long after a resume a kill still counts as "at
+// once": the watcher's next poll plus the shell's start-up on a loaded
+// machine (a CI runner took 1.06 s). The delay it must not be mistaken for is
+// kill_after, 30 s in these cases.
+const resumeKillBound = 2 * time.Second
+
 func TestLeaseWatcherScript(t *testing.T) {
 	sh, err := exec.LookPath("sh")
 	if err != nil {
@@ -463,7 +469,7 @@ while True:
 		if code := waitExit(r, 3*time.Second); code != 78 {
 			t.Fatalf("exit %d, want 78", code)
 		}
-		if d := r.exitedAt.Sub(at); d > time.Second {
+		if d := r.exitedAt.Sub(at); d > resumeKillBound {
 			t.Fatalf("killed %v after the resume, want at once", d)
 		}
 		if !strings.Contains(r.errOut.String(), "paused") {
@@ -481,7 +487,7 @@ while True:
 		if code := waitExit(r, 3*time.Second); code != 78 {
 			t.Fatalf("exit %d, want 78\nstderr %s", code, r.errOut.String())
 		}
-		if d := r.exitedAt.Sub(at); d > time.Second {
+		if d := r.exitedAt.Sub(at); d > resumeKillBound {
 			t.Fatalf("killed %v after the resume, want at once (kill_after is 30 s)", d)
 		}
 		if !strings.Contains(r.errOut.String(), "suspended") || strings.Contains(r.errOut.String(), "SIGTERM") {

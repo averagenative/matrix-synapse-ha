@@ -1424,7 +1424,10 @@ func (s *fakeSyncer) Status() filesync.Status {
 	s.n.w.mu.Lock()
 	defer s.n.w.mu.Unlock()
 	st := s.status
-	st.Since = s.n.w.clock.now()
+	if st.Since.IsZero() {
+		// A syncer just made, unless the test says when it was made.
+		st.Since = s.n.w.clock.now()
+	}
 	return st
 }
 

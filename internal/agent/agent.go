@@ -194,6 +194,9 @@ type Agent struct {
 	forceStart     bool
 	// pgHold is why a standby's stopped Postgres is not being started.
 	pgHold string
+	// pushSince is when this node, as leader, was first seen to owe the
+	// peer pushes (syncWarnings); zero while it does not.
+	pushSince time.Time
 	// lastSyncTarget is the target the current syncer was built for.
 	lastSyncTarget string
 

@@ -40,7 +40,7 @@ A planned switchover SHALL run a complete sync after Synapse has stopped on the 
 - **THEN** the media is present on the new leader when it starts serving
 
 ### Requirement: Sync status
-The agent SHALL record the time and result of the last successful sync for configuration and for media, and SHALL expose both through `status`.
+The agent SHALL record the time and result of the last successful sync for configuration and for media, and SHALL expose both through `status`. Only the leader SHALL warn that sync is behind, and it SHALL measure the threshold from no earlier than the time it became leader.
 
 #### Scenario: Sync failing
 - **WHEN** sync cycles have failed for longer than a configurable threshold

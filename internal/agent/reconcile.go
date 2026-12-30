@@ -78,6 +78,7 @@ func (a *Agent) noteState(st leadership.State) {
 	a.fence.passed = false
 	a.forceStart = false
 	a.pgHold = ""
+	a.pushSince = time.Time{} // a new term, if it is one that pushes
 	if st.Role != leadership.RoleLeader || a.confirmedEpoch != st.Epoch {
 		a.confirmedEpoch = 0
 	}
@@ -715,17 +716,43 @@ func (a *Agent) checkPostgresAutoStart(ctx context.Context) {
 	a.warn.clear(wPGMisconfigured)
 }
 
+// Only the leader pushes, so only it can be behind: in auto mode a node that
+// is not the leader still has the times of the pushes it made when it was.
+// Manual mode calls this on the leader only.
 func (a *Agent) syncWarnings() {
+	role := autoRoleLeader
+	if a.am != nil {
+		a.am.mu.Lock()
+		role = a.am.role
+		a.am.mu.Unlock()
+	}
 	a.mu.Lock()
 	s, serr, info := a.syncer, a.syncErr, a.peerInfo
+	// pushSince is kept while the role is unknown: a lost answer from
+	// Patroni must not put off the warning of a leader that is behind.
+	switch {
+	case role == autoRoleStandby:
+		a.pushSince = time.Time{}
+	case role == autoRoleLeader && a.pushSince.IsZero():
+		a.pushSince = a.now()
+	}
+	since := a.pushSince
 	a.mu.Unlock()
 	switch {
 	case info == nil:
 		a.warn.clear(wSync)
 	case s == nil:
 		a.warn.set(wSync, "file sync is not set up: "+errString(serr))
+	case role != autoRoleLeader:
+		a.warn.clear(wSync)
 	default:
-		a.warn.set(wSync, s.Status().Warning(a.now(), a.cfg.Sync.WarnAfter))
+		st := s.Status()
+		// Staleness is measured from when this node began to push at the
+		// earliest, not from a push of an earlier term.
+		if since.After(st.Since) {
+			st.Since = since
+		}
+		a.warn.set(wSync, st.Warning(a.now(), a.cfg.Sync.WarnAfter))
 	}
 }
 

@@ -14,9 +14,20 @@ ARG PATRONI_VERSION=4.1.5
 # or the Postgres packages. Everything is installed from wheels (psycopg[binary] and
 # cryptography ship musllinux and manylinux wheels); no compiler is installed, so a package that
 # would need one fails the build instead of silently growing the image.
+#
+# The base image's gosu is removed: it is a Go binary whose standard library keeps collecting
+# CVEs. The entrypoint drops to postgres with su-exec (Alpine, installed here) or setpriv (Debian,
+# part of the essential util-linux package). The build runs the drop once to check it.
+#
+# Nothing installs packages at run time, so pip and setuptools are removed from the virtualenv
+# after the install (venv puts them there on some Pythons, and both collect CVEs). `pip show`
+# first records in the build log what, if anything, declares a need for setuptools; the imports
+# and the two --version/--help runs afterwards check that Patroni does not. On Alpine the system
+# py3-pip, needed only to create the virtualenv, is removed too, with the system setuptools it
+# brought in.
 RUN set -eux; \
     if command -v apk >/dev/null 2>&1; then \
-        apk upgrade --no-cache busybox; apk add --no-cache python3 py3-pip; \
+        apk upgrade --no-cache busybox; apk add --no-cache python3 py3-pip su-exec; \
     elif command -v apt-get >/dev/null 2>&1; then \
         apt-get update; \
         apt-get install -y --no-install-recommends python3 python3-venv python3-pip; \
@@ -24,12 +35,24 @@ RUN set -eux; \
     else \
         echo "unsupported base image: neither apk nor apt-get found" >&2; exit 1; \
     fi; \
+    rm -f /usr/local/bin/gosu; \
+    if command -v su-exec >/dev/null 2>&1; then \
+        who=$(su-exec postgres id -un); \
+    else \
+        who=$(setpriv --reuid=postgres --regid=postgres --init-groups id -un); \
+    fi; \
+    test "$who" = postgres || { echo "dropping to postgres gave user '$who'" >&2; exit 1; }; \
     python3 -m venv /opt/patroni; \
     /opt/patroni/bin/pip install --no-cache-dir --prefer-binary \
         "patroni[etcd3,psycopg3]==${PATRONI_VERSION}"; \
     ln -s /opt/patroni/bin/patroni /usr/local/bin/patroni; \
     ln -s /opt/patroni/bin/patronictl /usr/local/bin/patronictl; \
+    /opt/patroni/bin/pip show setuptools || true; \
+    /opt/patroni/bin/pip uninstall -y setuptools pip; \
+    if command -v apk >/dev/null 2>&1; then apk del --no-cache py3-pip; fi; \
+    /opt/patroni/bin/python -I -c 'import patroni.__main__, patroni.ctl, patroni.dcs.etcd3, patroni.postgresql, psycopg, yaml'; \
     /opt/patroni/bin/patroni --version; \
+    /opt/patroni/bin/patronictl --help >/dev/null; \
     find /opt/patroni -name __pycache__ -prune -exec rm -rf {} +; \
     rm -rf /root/.cache
 

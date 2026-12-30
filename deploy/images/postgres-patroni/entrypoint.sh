@@ -77,12 +77,20 @@ if [ "$(id -u)" != 0 ]; then
     exec "$PY" -I "$GUARD" "$RUN_CONF" "$DATA_DIR" /opt/patroni/bin/patroni "$RUN_CONF"
 fi
 
+# DROP is the command prefix that runs Patroni as postgres. It is used unquoted, so it splits into
+# words; each tool execs the next, so Patroni keeps the guard's process. su-exec and gosu set HOME
+# to the user's home directory, setpriv does not: without it libpq and Patroni would look in /root,
+# which postgres cannot read.
 if command -v su-exec >/dev/null 2>&1; then
     DROP="su-exec postgres"
+elif command -v setpriv >/dev/null 2>&1; then
+    PG_HOME=$(getent passwd postgres | cut -d: -f6)
+    [ -n "$PG_HOME" ] || die "cannot find the home directory of the postgres user"
+    DROP="setpriv --reuid=postgres --regid=postgres --init-groups env HOME=$PG_HOME"
 elif command -v gosu >/dev/null 2>&1; then
     DROP="gosu postgres"
 else
-    die "neither su-exec nor gosu found; this does not look like an official postgres image"
+    die "none of su-exec, setpriv or gosu found; cannot run Patroni as postgres"
 fi
 
 mkdir -p "$DATA_DIR"

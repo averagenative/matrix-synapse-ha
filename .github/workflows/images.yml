@@ -118,3 +118,21 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             BASE_IMAGE=docker.io/library/postgres:${{ matrix.pg }}-alpine
+
+  # The Containerfile also supports the Debian-based official image (apt-get,
+  # setpriv instead of su-exec). Nothing is published from it; this job only
+  # checks that it still builds, with the build's own checks.
+  patroni-debian:
+    name: postgres-patroni (debian base, build only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: deploy/images/postgres-patroni
+          file: deploy/images/postgres-patroni/Containerfile
+          platforms: linux/amd64
+          push: false
+          build-args: |
+            BASE_IMAGE=docker.io/library/postgres:17
